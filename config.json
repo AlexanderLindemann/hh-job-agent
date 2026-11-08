@@ -1,0 +1,43 @@
+{
+  "target_query": "Java Developer",
+  "search_queries": [
+    "Java Developer",
+    "Java разработчик",
+    "Senior Java",
+    "Middle Java",
+    "Junior Java",
+    "Fullstack Java",
+    "Java Backend",
+    "Team Lead Java",
+    "Java"
+  ],
+  "city": "Москва",
+  "only_remote": false,
+  "min_salary": null,
+  "auto_apply": true,
+  "min_fit_score": 7,
+  "max_applications_per_run": null,
+  "lm_studio_url": "http://127.0.0.1:1235/v1",
+  "model_name": "qwen/qwen3.8-27b",
+  "cover_letters": {
+    "ru": "Добрый день!\nПрошу рассмотреть мое резюме:\nhttps://aleksandrs.store/cv\n\ntelegram: https://t.me/A_lindemann\nemail: contact.lindemann@gmail.com",
+    "en": "Hello!\nMy resume is available for your review at:\nhttps://aleksandrs.store/cv\n\nBest regards,\nAleksandr Lindemann\nSenior Java Backend Developer\nTelegram: https://t.me/A_lindemann\nEmail: contact.lindemann@gmail.com"
+  },
+  "cv_files": {
+    "ru": "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_ru.pdf",
+    "en": "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_en.pdf",
+    "ru_docx": "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_ru.docx",
+    "en_docx": "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_en.docx"
+  },
+  "candidate": {
+    "name": "Александр Линдеманн",
+    "title": "Senior Java Backend Developer | Microservices & Spring Boot",
+    "phone": "+7 (950) 542-1842",
+    "telegram": "@A_lindemann",
+    "email": "a_lindemann@icloud.com",
+    "linkedin": "https://linkedin.com/in/aleksandr-lindemann",
+    "english_level": "B2 (Upper Intermediate)"
+  },
+  "resume": "Александр Линдеманн. Senior Java Backend Developer (более 5 лет опыта в коммерческой разработке, финтех и банковские интеграции). Стек: Java 8-21, Spring Boot, Spring Cloud, Spring Security, Microservices, gRPC, Istio, Highload, PostgreSQL, Liquibase, Redis, Apache Kafka, RabbitMQ, Docker, Kubernetes, CI/CD, Keycloak, OAuth2, WebFlux, Spring AI, LLM API, n8n. Опыт проектирования с нуля и масштабирования систем (SmartDeal/ЦИАН, Дом.РФ, Сбербанк/Ай-Теко). Оптимизация SQL (N+1, индексы), распределенный кеш (Redis), асинхронные очереди (Kafka).",
+  "cover_letter_tone": "Уверенный, профессиональный, лаконичный, подчеркивающий сильный опыт в Senior Java, Spring Boot, Highload, FinTech и Kafka."
+}

@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+
+# Browser profiles (contain private cookies, sessions, cache)
+browser_data/
+habr_browser_data/
+getmatch_browser_data/
+hirify_browser_data/
+telegram_browser_data/
+
+# OS files
+.DS_Store
+*.swp
+*.tmp
