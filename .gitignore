@@ -37,6 +37,10 @@ scratch/
 llm_runtime_state.json
 reports/
 
+# Personal config & learned QA answers (local only; see *.example.json templates)
+config.json
+qa_answers.json
+
 # Legacy file logs (data lives in SQLite job_agent.db)
 applications_log.csv
 applications_log.md
