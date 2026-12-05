@@ -3,78 +3,66 @@ import sys
 import time
 from playwright.sync_api import sync_playwright
 
-USER_DATA_DIR = os.path.abspath("./browser_data")
+from auth_verifier import (
+    launch_auth_browser,
+    smart_auth_login_watcher,
+    cleanup_stale_singleton_lock
+)
 
-def is_logged_in(page):
-    try:
-        # Проверяем элементы профиля соискателя на hh.ru
-        selectors = [
-            '[data-qa="mainmenu_applicantProfile"]',
-            '[data-qa="mainmenu_myResumes"]',
-            'a[href*="/applicant/resumes"]',
-            'a[href*="/applicant/negotiations"]',
-            'text="Мои резюме"',
-            'text="Отклики"'
-        ]
-        for sel in selectors:
-            if page.query_selector(sel):
-                return True
-        # Проверяем куки
-        cookies = page.context.cookies()
-        cookie_names = [c["name"] for c in cookies]
-        if "hhtoken" in cookie_names or "hhuid" in cookie_names:
-            # Если не на странице логина
-            if "/login" not in page.url:
-                return True
-    except Exception:
-        pass
-    return False
+USER_DATA_DIR = os.path.abspath("./browser_data")
 
 def run_login():
     print("=" * 70)
     print("🚀 Запуск браузера для авторизации на hh.ru...")
     print(f"📁 Сессия будет сохранена в: {USER_DATA_DIR}")
     print("=" * 70)
-    
+
+    cleanup_stale_singleton_lock(USER_DATA_DIR)
+    # Окно авторизации hh.ru по умолчанию ВСЕГДА открывается в отдельном видимом окне (headful)
+    is_headless = False
+    if "--headless" in sys.argv:
+        is_headless = True
+    elif "--headful" in sys.argv or "--no-headless" in sys.argv:
+        is_headless = False
+
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
+        context = launch_auth_browser(
+            p,
             user_data_dir=USER_DATA_DIR,
-            headless=False,
-            viewport={"width": 1280, "height": 900},
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--start-maximized"
-            ]
+            headless=is_headless,
+            viewport={"width": 1080, "height": 1920}
         )
-        
-        page = context.new_page()
-        print("🌐 Открываем hh.ru/login...")
-        page.goto("https://hh.ru/login", wait_until="domcontentloaded")
-        
-        print("\n" + "!" * 70)
-        print("👉 В открывшемся окне браузера авторизуйтесь в своем аккаунте.")
-        print("👉 Введите телефон/почту, код из СМС, решите капчу (если появится).")
-        print("👉 Скрипт сам автоматически заметит, когда вы войдете в профиль!")
-        print("!" * 70 + "\n")
-        
-        # Ждем успешного входа (до 5 минут)
-        logged_in = False
-        start_time = time.time()
-        
-        while time.time() - start_time < 300:
-            if is_logged_in(page):
-                logged_in = True
-                break
-            time.sleep(2)
-            
-        if logged_in:
-            print("\n🎉 Успешная авторизация обнаружена!")
-            page.wait_for_timeout(2000)
-            print("💾 Сессия сохранена в папку browser_data. Браузер закрывается.")
-        else:
-            print("\n⚠️ Время ожидания (5 мин) истекло или вход не был завершен.")
-            
-        context.close()
+
+        page = context.pages[0] if context.pages else context.new_page()
+        target_login_url = "https://hh.ru/account/login?role=applicant&backurl=%2F"
+        print(f"🌐 Открываем {target_login_url}...")
+        try:
+            page.goto(target_login_url, wait_until="domcontentloaded", timeout=45000)
+        except Exception as e:
+            print(f"⚠️ Загрузка: {e}")
+
+        success = smart_auth_login_watcher(
+            page=page,
+            context=context,
+            platform="hh",
+            user_data_dir=USER_DATA_DIR,
+            on_consent_auto_click=True,
+            timeout=300
+        )
+
+        if success:
+            try:
+                context.storage_state(path=os.path.join(USER_DATA_DIR, "auth_state.json"))
+                context.storage_state(path=os.path.abspath("./hh_auth_state.json"))
+            except Exception:
+                pass
+
+        try:
+            context.close()
+        except Exception:
+            pass
+
+        return success
 
 if __name__ == "__main__":
     run_login()

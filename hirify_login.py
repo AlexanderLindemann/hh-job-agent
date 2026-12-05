@@ -3,46 +3,59 @@ import sys
 import time
 from playwright.sync_api import sync_playwright
 
+from auth_verifier import (
+    launch_auth_browser,
+    smart_auth_login_watcher,
+    cleanup_stale_singleton_lock
+)
+
 HIRIFY_USER_DATA_DIR = os.path.abspath("./hirify_browser_data")
 
 def main():
     print("=" * 70)
-    print("🚀 Открываем Hirify.me в Chrome")
+    print("🚀 Открываем Hirify.me в Chrome для авторизации")
     print(f"📁 Папка профиля: {HIRIFY_USER_DATA_DIR}")
     print("=" * 70)
-    print("👉 Окно браузера открыто и НЕ БУДЕТ закрываться автоматически!")
-    print("👉 Спокойно авторизуйтесь через Google или Email.")
-    print("👉 Когда завершите вход — можете просто закрыть окно браузера")
-    print("   или написать мне в чат: 'Я авторизовался на Hirify'.")
-    print("=" * 70 + "\n")
+
+    cleanup_stale_singleton_lock(HIRIFY_USER_DATA_DIR)
+    # Окно авторизации Hirify по умолчанию ВСЕГДА открывается в отдельном видимом окне (headful)
+    is_headless = False
+    if "--headless" in sys.argv:
+        is_headless = True
+    elif "--headful" in sys.argv or "--no-headless" in sys.argv:
+        is_headless = False
 
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
+        context = launch_auth_browser(
+            p,
             user_data_dir=HIRIFY_USER_DATA_DIR,
-            headless=False,
-            viewport={"width": 1280, "height": 900},
-            user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            args=["--disable-blink-features=AutomationControlled", "--start-maximized"]
+            headless=is_headless,
+            viewport={"width": 1080, "height": 1920},
+            user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
         )
-        page = context.new_page()
-        try:
-            page.goto("https://hirify.me/", wait_until="domcontentloaded", timeout=60000)
-        except Exception as e:
-            print(f"Загрузка: {e}")
 
-        # Держим браузер открытым до тех пор, пока пользователь сам не закроет окно
+        page = context.pages[0] if context.pages else context.new_page()
         try:
-            while not page.is_closed() and len(context.pages) > 0:
-                time.sleep(1)
-        except (KeyboardInterrupt, Exception):
-            pass
+            page.goto("https://hirify.me/", wait_until="domcontentloaded", timeout=45000)
+        except Exception as e:
+            print(f"⚠️ Загрузка: {e}")
+
+        # Запускаем интеллектуальный надзор за авторизацией
+        success = smart_auth_login_watcher(
+            page=page,
+            context=context,
+            platform="hirify",
+            user_data_dir=HIRIFY_USER_DATA_DIR,
+            on_consent_auto_click=True,
+            timeout=300
+        )
 
         try:
             context.close()
         except Exception:
             pass
 
-        print("\n✅ Сессия надежно сохранена в hirify_browser_data!")
+        return success
 
 if __name__ == "__main__":
     main()

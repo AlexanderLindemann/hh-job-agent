@@ -1,0 +1,1089 @@
+"""
+Tests for unified platform_router.py (URL classification, Option A native profile switching,
+mandatory LLM re-scoring, no-ReAct fallback on known platforms, and cycle protection).
+Uses mocked Playwright pages/contexts and LLM responses.
+"""
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import db
+import platform_router
+from auth_verifier import AuthCheckResult, AuthState
+
+
+def test_detect_platform_and_profiles():
+    assert platform_router.detect_platform("https://hh.ru/vacancy/123456") == "hh"
+    assert platform_router.detect_platform("https://spb.hh.ru/vacancy/999?from=share") == "hh"
+    assert platform_router.detect_platform("https://hh.kz/vacancy/555") == "hh"
+    assert platform_router.detect_platform("https://career.habr.com/vacancies/100014") == "habr"
+    assert platform_router.detect_platform("https://habr.com/ru/companies/acme/vacancies/123/") == "habr"
+    assert platform_router.detect_platform("https://getmatch.ru/vacancies/42-java-dev") == "getmatch"
+    assert platform_router.detect_platform("https://www.linkedin.com/jobs/view/123456789/") == "linkedin"
+    assert platform_router.detect_platform("https://hirify.me/vacancies/abc") == "hirify"
+    assert platform_router.detect_platform("https://api.hirify.me/go/xyz") == "hirify"
+    assert platform_router.detect_platform("https://t.me/recruiter_hr") == "telegram"
+    assert platform_router.detect_platform("tg://resolve?domain=recruiter_hr") == "telegram"
+    assert platform_router.detect_platform("mailto:jobs@example.com") == "email"
+    assert platform_router.detect_platform("https://max.ru/chat/123") == "max"
+    assert platform_router.detect_platform("https://boards.greenhouse.io/acme/jobs/123") == "external"
+
+    assert platform_router.get_profile_dir_for_platform("hh").endswith("/browser_data")
+    assert platform_router.get_profile_dir_for_platform("habr").endswith("/habr_browser_data")
+    assert platform_router.get_profile_dir_for_platform("getmatch").endswith("/getmatch_browser_data")
+    assert platform_router.get_profile_dir_for_platform("linkedin").endswith("/linkedin_browser_data")
+    assert platform_router.get_profile_dir_for_platform("external").endswith("/ats_browser_data")
+    print("✓ test_detect_platform_and_profiles")
+
+
+def _make_fake_page(url: str, title: str = "Java Developer", body_text: str = "Senior Java Kotlin Developer remote"):
+    page = MagicMock()
+    page.url = url
+    page.is_closed.return_value = False
+    page.title.return_value = title
+    page.content.return_value = f"<html><body><h1>{title}</h1><p>{body_text}</p></body></html>"
+    page.inner_text.return_value = body_text
+
+    body_el = MagicMock()
+    body_el.inner_text.return_value = body_text
+    h1_el = MagicMock()
+    h1_el.inner_text.return_value = title
+
+    def query_selector(sel):
+        if sel == "h1":
+            return h1_el
+        if sel == "body":
+            return body_el
+        return None
+
+    page.query_selector.side_effect = query_selector
+    page.context = MagicMock()
+    page.context.pages = [page]
+    return page
+
+
+def test_known_platform_auth_required_blocks_react_fallback():
+    page = _make_fake_page("https://hh.ru/vacancy/12345")
+    login_res = AuthCheckResult(AuthState.LOGIN_REQUIRED, "hh", "Требуется вход на hh.ru")
+
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=login_res), \
+         patch("universal_agent.run_universal_react_agent") as mock_react:
+        outcome = platform_router.dispatch_on_open_page(
+            page=page,
+            cfg={"min_fit_score": 7},
+            rescore=True,
+        )
+
+    assert not outcome.success
+    assert outcome.status == "auth_required"
+    assert outcome.platform_key == "hh"
+    mock_react.assert_not_called()
+    print("✓ test_known_platform_auth_required_blocks_react_fallback")
+
+
+def test_mandatory_rescore_rejects_low_score_even_with_initial_high_score():
+    page = _make_fake_page("https://getmatch.ru/vacancies/42-frontend")
+    logged_in = AuthCheckResult(AuthState.LOGGED_IN, "getmatch", "OK")
+
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=logged_in), \
+         patch("form_auditor.neural_select_job_apply_button", return_value=(MagicMock(), "easy_apply", "OK")), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.analyze_vacancy", return_value={"fit_score": 3, "verdict": "Frontend React, не Java", "language": "ru"}), \
+         patch("getmatch_agent.submit_getmatch_application_on_page") as mock_gm:
+        outcome = platform_router.dispatch_on_open_page(
+            page=page,
+            cfg={"min_fit_score": 7, "model_name": "qwen/qwen3.5-9b"},
+            score=9,  # Даже при высоком исходном скоре из очереди перепроверяем!
+            rescore=True,
+            enforce_min_score=True,
+        )
+
+    assert not outcome.success
+    assert outcome.status == "skipped_low_score"
+    assert outcome.score == 3
+    mock_gm.assert_not_called()
+    print("✓ test_mandatory_rescore_rejects_low_score_even_with_initial_high_score")
+
+
+def test_llm_error_keeps_pending_status():
+    page = _make_fake_page("https://career.habr.com/vacancies/100014")
+    logged_in = AuthCheckResult(AuthState.LOGGED_IN, "habr", "OK")
+
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=logged_in), \
+         patch("form_auditor.neural_select_job_apply_button", return_value=(MagicMock(), "easy_apply", "OK")), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.analyze_vacancy", return_value={"is_error": True, "fit_score": None, "verdict": "LM Studio offline"}), \
+         patch("habr_agent.submit_habr_application_on_page") as mock_habr:
+        outcome = platform_router.dispatch_on_open_page(
+            page=page,
+            cfg={"min_fit_score": 7},
+            score=8,
+            rescore=True,
+            enforce_min_score=True,
+        )
+
+    assert not outcome.success
+    assert outcome.status == "llm_error"
+    mock_habr.assert_not_called()
+    print("✓ test_llm_error_keeps_pending_status")
+
+
+def test_known_platform_adapters_called_instead_of_react():
+    # 1. GetMatch
+    gm_page = _make_fake_page("https://getmatch.ru/vacancies/99-java")
+    gm_auth = AuthCheckResult(AuthState.LOGGED_IN, "getmatch", "OK")
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=gm_auth), \
+         patch("form_auditor.neural_select_job_apply_button", return_value=(MagicMock(), "easy_apply", "OK")), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.analyze_vacancy", return_value={"fit_score": 9, "verdict": "Strong Java match", "language": "ru", "cover_letter": "Здравствуйте! Очень интересная позиция Java разработчика."}), \
+         patch("getmatch_agent.submit_getmatch_application_on_page", return_value=(True, "Подтверждено", "GetMatch")) as mock_gm, \
+         patch("universal_agent.run_universal_react_agent") as mock_react:
+        out_gm = platform_router.dispatch_on_open_page(page=gm_page, cfg={"min_fit_score": 7}, rescore=True)
+    assert out_gm.success and out_gm.status == "applied" and out_gm.platform_key == "getmatch"
+    mock_gm.assert_called_once()
+    mock_react.assert_not_called()
+
+    # 2. Habr
+    hb_page = _make_fake_page("https://career.habr.com/vacancies/777")
+    hb_auth = AuthCheckResult(AuthState.LOGGED_IN, "habr", "OK")
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=hb_auth), \
+         patch("form_auditor.neural_select_job_apply_button", return_value=(MagicMock(), "easy_apply", "OK")), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.analyze_vacancy", return_value={"fit_score": 8, "verdict": "Match", "language": "ru", "cover_letter": "Привет! Хочу откликнуться на позицию Senior Java Engineer."}), \
+         patch("habr_agent.submit_habr_application_on_page", return_value=(True, "OK", "Хабр Карьера")) as mock_hb, \
+         patch("universal_agent.run_universal_react_agent") as mock_react2:
+        out_hb = platform_router.dispatch_on_open_page(page=hb_page, cfg={"min_fit_score": 7}, rescore=True)
+    assert out_hb.success and out_hb.status == "applied" and out_hb.platform_key == "habr"
+    mock_hb.assert_called_once()
+    mock_react2.assert_not_called()
+
+    # 3. HH
+    hh_page = _make_fake_page("https://hh.ru/vacancy/888888")
+    hh_auth = AuthCheckResult(AuthState.LOGGED_IN, "hh", "OK")
+    fake_btn = MagicMock()
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=hh_auth), \
+         patch("search_and_apply.inspect_hh_vacancy_status", return_value=(True, "Доступна", "OK", fake_btn)), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.analyze_vacancy", return_value={"fit_score": 9, "verdict": "Great", "language": "en", "cover_letter": "Hello! Applying for Senior Java Engineer role with 8 years experience."}), \
+         patch("search_and_apply.apply_with_letter_in_modal", return_value=(True, "Подтверждено")) as mock_hh, \
+         patch("universal_agent.run_universal_react_agent") as mock_react3:
+        out_hh = platform_router.dispatch_on_open_page(page=hh_page, cfg={"min_fit_score": 7}, rescore=True)
+    assert out_hh.success and out_hh.status == "applied" and out_hh.platform_key == "hh"
+    mock_hh.assert_called_once()
+    assert mock_hh.call_args.kwargs["lang"] == "en"
+    assert "Engineer" in mock_hh.call_args.kwargs["target_resume_title"]
+    mock_react3.assert_not_called()
+    print("✓ test_known_platform_adapters_called_instead_of_react")
+
+
+def test_redirect_switches_to_native_profile():
+    ext_page = _make_fake_page("https://hh.ru/vacancy/555666")
+    hh_page = _make_fake_page("https://hh.ru/vacancy/555666")
+    ctx_mgr = MagicMock()
+    ctx_mgr.streamer = None
+    ctx_mgr.get_page_for.side_effect = [
+        (MagicMock(), ext_page),  # initial: external
+        (MagicMock(), hh_page),   # after redirect: native hh profile!
+    ]
+
+    with patch("platform_router._check_settled_history", return_value=None), \
+         patch("platform_router.browser_resilience.navigate_and_verify", side_effect=[
+             (True, ext_page, "ok"),
+             (True, hh_page, "ok"),
+         ]), \
+         patch("platform_router.dispatch_on_open_page", return_value=platform_router.RouteOutcome(
+             True, "applied", "hh", "HeadHunter", "OK", final_url="https://hh.ru/vacancy/555666"
+         )) as mock_disp:
+        out = platform_router.route_and_apply(
+            url="https://tracker.example.com/go/123",
+            context_manager=ctx_mgr,
+            cfg={"min_fit_score": 7},
+            rescore=True,
+        )
+
+    assert out.success and out.platform_key == "hh"
+    assert [c.args[0] for c in ctx_mgr.get_page_for.call_args_list] == ["external", "hh"]
+    mock_disp.assert_called_once()
+    assert mock_disp.call_args.kwargs["page"] is hh_page
+    print("✓ test_redirect_switches_to_native_profile")
+
+
+def test_settled_history_skips_duplicate():
+    with patch.object(db, "get_settled_and_failed_urls", return_value=({"https://hh.ru/vacancy/111222"}, set())), \
+         patch.object(db, "get_vacancy_by_url", return_value={"status": "УСПЕШНО ОТПРАВЛЕНО"}):
+        ctx_mgr = MagicMock()
+        out = platform_router.route_and_apply(
+            url="https://spb.hh.ru/vacancy/111222?from=tg",
+            context_manager=ctx_mgr,
+            skip_if_settled=True,
+        )
+    assert out.success and out.status == "already_applied"
+    ctx_mgr.get_page_for.assert_not_called()
+    print("✓ test_settled_history_skips_duplicate")
+
+
+def test_hirify_clicks_contacts_button_and_routes_extracted_link():
+    hirify_page = _make_fake_page("https://hirify.me/jobs/1472964-java-developer", title="Java Developer")
+    contacts_btn = MagicMock()
+    contacts_btn.is_visible.return_value = True
+    contacts_btn.inner_text.return_value = "Контакты"
+
+    def custom_qs(sel):
+        if "Контакты" in sel or "Показать контакты" in sel:
+            return contacts_btn
+        if sel == "h1":
+            h1 = MagicMock()
+            h1.inner_text.return_value = "Java Developer"
+            return h1
+        if sel == "body":
+            b = MagicMock()
+            b.inner_text.return_value = "Java Kotlin Spring Boot backend developer"
+            return b
+        return None
+
+    hirify_page.query_selector.side_effect = custom_qs
+    hirify_page.expect_popup.side_effect = Exception("no popup")
+
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=AuthCheckResult(AuthState.LOGGED_IN, "hirify", "OK")), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.analyze_vacancy", return_value={"fit_score": 8, "verdict": "Match", "language": "ru", "cover_letter": "Добрый день! Откликаюсь на Java Developer."}), \
+         patch("ats_handler.extract_contacts_from_page", return_value={
+             "page_status": "ready_to_apply",
+             "telegrams": [],
+             "emails": [],
+             "external_urls": ["https://boards.greenhouse.io/acme/jobs/123"],
+         }), \
+         patch("hirify_agent.route_and_dedupe_contacts", return_value=([], [], ["https://boards.greenhouse.io/acme/jobs/123"])), \
+         patch("platform_router.route_and_apply", return_value=platform_router.RouteOutcome(
+             True, "applied", "external", "External ATS", "Отправлено"
+         )) as mock_route:
+        out = platform_router.dispatch_on_open_page(
+            page=hirify_page,
+            cfg={"min_fit_score": 7},
+            rescore=True,
+            playwright_instance=object(),
+        )
+
+    contacts_btn.click.assert_called_once()
+    assert out.success and out.status == "applied"
+    mock_route.assert_called_once()
+    assert mock_route.call_args.kwargs["url"] == "https://boards.greenhouse.io/acme/jobs/123"
+    print("✓ test_hirify_clicks_contacts_button_and_routes_extracted_link")
+
+
+def test_hirify_deferred_mode_enqueues_instead_of_immediate_apply():
+    hirify_page = _make_fake_page("https://hirify.me/jobs/1472964-java-developer", title="Java Developer")
+    hirify_page.expect_popup.side_effect = Exception("no popup")
+    contacts_btn = MagicMock()
+    contacts_btn.is_visible.return_value = True
+    contacts_btn.inner_text.return_value = "Контакты"
+
+    def custom_qs(sel):
+        if "Контакты" in sel or "Показать контакты" in sel:
+            return contacts_btn
+        if sel == "h1":
+            h1 = MagicMock()
+            h1.inner_text.return_value = "Java Developer"
+            return h1
+        if sel == "body":
+            b = MagicMock()
+            b.inner_text.return_value = "Java Kotlin Spring Boot backend developer"
+            return b
+        return None
+
+    hirify_page.query_selector.side_effect = custom_qs
+
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=AuthCheckResult(AuthState.LOGGED_IN, "hirify", "OK")), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.analyze_vacancy", return_value={"fit_score": 8, "verdict": "Match", "language": "ru", "cover_letter": "Добрый день! Откликаюсь на Java Developer."}), \
+         patch("ats_handler.extract_contacts_from_page", return_value={
+             "page_status": "ready_to_apply",
+             "telegrams": ["@hr_team"],
+             "emails": [],
+             "external_urls": ["https://www.rgs.ru/careers/1"],
+         }), \
+         patch("hirify_agent.route_and_dedupe_contacts", return_value=(["@hr_team"], [], ["https://www.rgs.ru/careers/1"])), \
+         patch("db.enqueue_multichannel_items", return_value=2) as mock_enq, \
+         patch("platform_router.route_and_apply") as mock_route:
+        out = platform_router.dispatch_on_open_page(
+            page=hirify_page,
+            cfg={"min_fit_score": 7},
+            rescore=True,
+            defer_nested_external=True,
+            queue_source="hirify",
+            playwright_instance=object(),
+        )
+
+    assert out.success and out.status == "routed_to_contacts"
+    mock_route.assert_not_called()
+    mock_enq.assert_called_once()
+    enq_payload = mock_enq.call_args.args[0][0]
+    assert enq_payload["telegrams"] == ["@hr_team"]
+    assert enq_payload["external_urls"] == ["https://www.rgs.ru/careers/1"]
+    print("✓ test_hirify_deferred_mode_enqueues_instead_of_immediate_apply")
+
+
+def test_habr_and_hh_deferred_external_queues_instead_of_running_react():
+    # 1. Habr -> external company link -> saved to queue instead of running ReAct
+    hb_page = _make_fake_page("https://career.habr.com/vacancies/1000163623", title="Senior Java-разработчик")
+    hb_auth = AuthCheckResult(AuthState.LOGGED_IN, "habr", "OK")
+    ext_btn = MagicMock()
+    ext_btn.get_attribute.return_value = "/vacancies/1000163623/external_response"
+    hb_page.query_selector.side_effect = lambda sel: (
+        ext_btn if "external_response" in sel else _make_fake_page("https://career.habr.com/vacancies/1000163623", "Senior Java-разработчик").query_selector(sel)
+    )
+
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=hb_auth), \
+         patch("form_auditor.neural_select_job_apply_button", return_value=(ext_btn, "external_apply", "OK")), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.analyze_vacancy", return_value={"fit_score": 9, "verdict": "Great", "language": "ru", "cover_letter": "Привет! Откликаюсь на вакансию."}), \
+         patch("habr_agent._resolve_habr_external_url", return_value="https://www.rgs.ru/about/career/vacancies/123"), \
+         patch("db.add_to_multichannel_queue", return_value=1) as mock_add_q, \
+         patch("universal_agent.run_universal_react_agent") as mock_react:
+        out_hb = platform_router.dispatch_on_open_page(
+            page=hb_page,
+            cfg={"min_fit_score": 7},
+            rescore=True,
+            defer_nested_external=True,
+            queue_source="telegram",
+        )
+
+    assert out_hb.success and out_hb.status == "routed_to_contacts"
+    mock_react.assert_not_called()
+    mock_add_q.assert_called_once()
+    assert mock_add_q.call_args.kwargs["channel_type"] == "ats"
+    assert mock_add_q.call_args.kwargs["target"] == "https://www.rgs.ru/about/career/vacancies/123"
+
+    # 2. HH -> external employer button -> saved to queue instead of running ReAct
+    hh_page = _make_fake_page("https://hh.ru/vacancy/777888", title="Senior Java Developer")
+    hh_auth = AuthCheckResult(AuthState.LOGGED_IN, "hh", "OK")
+    hh_ext_btn = MagicMock()
+    hh_ext_btn.get_attribute.return_value = "https://careers.company.io/java"
+
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=hh_auth), \
+         patch("search_and_apply.inspect_hh_vacancy_status", return_value=(True, "Внешний ATS", "Отклик через внешний сайт", hh_ext_btn)), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.analyze_vacancy", return_value={"fit_score": 9, "verdict": "Great", "language": "ru", "cover_letter": "Добрый день!"}), \
+         patch("db.add_to_multichannel_queue", return_value=1) as mock_add_hh, \
+         patch("search_and_apply.apply_with_letter_in_modal") as mock_hh_modal, \
+         patch("universal_agent.run_universal_react_agent") as mock_react2:
+        out_hh = platform_router.dispatch_on_open_page(
+            page=hh_page,
+            cfg={"min_fit_score": 7},
+            rescore=True,
+            defer_nested_external=True,
+            queue_source="telegram",
+        )
+
+    assert out_hh.success and out_hh.status == "routed_to_contacts"
+    mock_hh_modal.assert_not_called()
+    mock_react2.assert_not_called()
+    mock_add_hh.assert_called_once()
+    assert mock_add_hh.call_args.kwargs["target"] == "https://careers.company.io/java"
+    print("✓ test_habr_and_hh_deferred_external_queues_instead_of_running_react")
+
+
+def test_redirect_to_hh_with_403_switches_to_native_profile():
+    ext_page_403 = _make_fake_page("https://hh.ru/vacancy/999000")
+    hh_page_ok = _make_fake_page("https://hh.ru/vacancy/999000")
+    ctx_mgr = MagicMock()
+    ctx_mgr.streamer = None
+    ctx_mgr.get_page_for.side_effect = [
+        (MagicMock(), ext_page_403),  # 1-й шаг: ats_browser_data
+        (MagicMock(), hh_page_ok),    # 2-й шаг: переключение на browser_data после 403 на hh.ru
+    ]
+
+    with patch("platform_router._check_settled_history", return_value=None), \
+         patch("platform_router.browser_resilience.navigate_and_verify", side_effect=[
+             (False, ext_page_403, "Страница недоступна (HTTP 403)"),
+             (True, hh_page_ok, "ok"),
+         ]), \
+         patch("platform_router.dispatch_on_open_page", return_value=platform_router.RouteOutcome(
+             True, "applied", "hh", "HeadHunter", "Отправлено через HH", final_url="https://hh.ru/vacancy/999000"
+         )) as mock_disp:
+        out = platform_router.route_and_apply(
+            url="https://nsprg.ru/r/240176/1",
+            context_manager=ctx_mgr,
+            cfg={"min_fit_score": 7},
+            rescore=True,
+        )
+
+    assert out.success and out.platform_key == "hh"
+    assert [c.args[0] for c in ctx_mgr.get_page_for.call_args_list] == ["external", "hh"]
+    mock_disp.assert_called_once()
+    assert mock_disp.call_args.kwargs["page"] is hh_page_ok
+    print("✓ test_redirect_to_hh_with_403_switches_to_native_profile")
+
+
+def test_mid_react_redirect_hands_off_to_known_platform():
+    ext_page = _make_fake_page("https://company.example.com/careers/java")
+
+    def fake_react(*args, **kwargs):
+        cb = kwargs.get("on_known_platform_redirect")
+        assert cb is not None
+        return cb("https://hh.ru/vacancy/321321")
+
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("universal_agent.run_universal_react_agent", side_effect=fake_react), \
+         patch("platform_router.route_and_apply", return_value=platform_router.RouteOutcome(
+             True, "applied", "hh", "HeadHunter", "Отправлено через HH", final_url="https://hh.ru/vacancy/321321"
+         )) as mock_route:
+        out = platform_router.dispatch_on_open_page(
+            page=ext_page,
+            cfg={"min_fit_score": 7},
+            score=8,
+            rescore=False,
+            context_manager=MagicMock(),
+        )
+
+    assert out.success and out.platform_key == "hh"
+    mock_route.assert_called_once()
+    assert mock_route.call_args.kwargs["url"] == "https://hh.ru/vacancy/321321"
+    print("✓ test_mid_react_redirect_hands_off_to_known_platform")
+
+
+def test_archived_habr_vacancy_skips_rescore_and_dismisses_queue_item():
+    import ats_handler
+
+    hb_page = _make_fake_page("https://career.habr.com/vacancies/1000167360", title="Senior Java")
+    hb_auth = AuthCheckResult(AuthState.LOGGED_IN, "habr", "OK")
+
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=hb_auth), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("form_auditor.neural_select_job_apply_button", return_value=(None, "none", "Вакансия в архиве")), \
+         patch("llm.analyze_vacancy") as mock_score:
+        out = platform_router.dispatch_on_open_page(page=hb_page, cfg={"min_fit_score": 7}, rescore=True)
+
+    assert not out.success and out.status == "skipped_closed"
+    mock_score.assert_not_called()
+
+    # Проверяем, что _run_ats_queue_internal удаляет архивную запись (status='dismissed') и пишет 'В АРХИВЕ'
+    fake_item = {
+        "id": 999,
+        "source": "hirify",
+        "channel_type": "ats",
+        "target": "https://career.habr.com/vacancies/1000167360",
+        "vac_url": "https://hirify.me/jobs/123",
+        "title": "Senior Java",
+        "company": "МТС",
+        "score": 8,
+        "lang": "ru",
+    }
+    with patch("db.get_pending_queue_items", return_value=[fake_item]), \
+         patch("platform_router.BrowserContextManager") as mock_cm, \
+         patch("platform_router.route_and_apply", return_value=out), \
+         patch("db.mark_queue_item_status") as mock_mark, \
+         patch("ats_handler.log_application") as mock_log:
+        sent = ats_handler._run_ats_queue_internal(
+            streamer=MagicMock(),
+            playwright_instance=MagicMock(),
+            is_headless=True,
+            candidate_cfg={},
+            qa_cfg={},
+            source=None,
+        )
+
+    assert sent == 0
+    mock_mark.assert_called_once_with(999, "dismissed", out.reason)
+    mock_log.assert_called_once()
+    assert mock_log.call_args.kwargs["status"] == "В АРХИВЕ"
+    mock_cm.return_value.close.assert_called_once()
+    print("✓ test_archived_habr_vacancy_skips_rescore_and_dismisses_queue_item")
+
+
+def test_prescored_external_form_trusts_existing_score():
+    # Голая форма (только заголовок и поля, без описания вакансии), но в очереди уже есть score=9
+    bare_form_page = _make_fake_page(
+        "https://forms.example.com/apply/java",
+        title="Application Form",
+        body_text="Full Name Email Resume Upload Cover Letter Submit",
+    )
+
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("llm.analyze_vacancy") as mock_score, \
+         patch("universal_agent.run_universal_react_agent", return_value=(True, "Форма заполнена и отправлена")) as mock_react:
+        out = platform_router.dispatch_on_open_page(
+            page=bare_form_page,
+            cfg={"min_fit_score": 7, "cv_files": {"en": "/tmp/cv_en.pdf"}, "cover_letters": {"en": "Hello!"}},
+            vacancy_title="Senior Java Developer",
+            company="Acme",
+            cover_letter="Добрый день!",
+            pdf_path="/tmp/cv_ru.pdf",
+            score=9,
+            lang="ru",
+            rescore=True,
+            enforce_min_score=True,
+        )
+
+    assert out.success and out.status == "applied"
+    mock_score.assert_not_called()
+    mock_react.assert_called_once()
+    assert mock_react.call_args.kwargs["lang"] == "en"
+    assert mock_react.call_args.kwargs["pdf_path"] == "/tmp/cv_en.pdf"
+    print("✓ test_prescored_external_form_trusts_existing_score")
+
+
+def test_known_platform_layout_failure_rescued_by_react():
+    hh_page = _make_fake_page("https://hh.ru/vacancy/654321")
+    hh_auth = AuthCheckResult(AuthState.LOGGED_IN, "hh", "OK")
+    fake_btn = MagicMock()
+
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=hh_auth), \
+         patch("search_and_apply.inspect_hh_vacancy_status", return_value=(True, "Доступна", "OK", fake_btn)), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.analyze_vacancy", return_value={"fit_score": 9, "verdict": "Great", "language": "ru", "cover_letter": "Добрый день! Откликаюсь на вакансию."}), \
+         patch("search_and_apply.apply_with_letter_in_modal", return_value=(False, "Кнопка в модалке изменилась")), \
+         patch("error_reporter.report_failure_incident") as mock_rep, \
+         patch("universal_agent.run_universal_react_agent", return_value=(True, "Отправлено универсальным агентом")) as mock_react:
+        out = platform_router.dispatch_on_open_page(
+            page=hh_page,
+            cfg={"min_fit_score": 7, "use_universal_agent": True},
+            rescore=True,
+        )
+
+    assert out.success and out.status == "applied"
+    assert "[ReAct Rescue]" in out.reason
+    mock_react.assert_called_once()
+    mock_rep.assert_called_once()
+    assert mock_rep.call_args.kwargs["error_code"] == "fast_path_failed_react_rescue"
+    print("✓ test_known_platform_layout_failure_rescued_by_react")
+
+
+def test_navigation_failure_preserves_target_url_over_chrome_error():
+    chrome_err_page = _make_fake_page("chrome-error://chromewebdata/")
+    ctx_mgr = MagicMock()
+    ctx_mgr.streamer = None
+    ctx_mgr.get_page_for.return_value = (MagicMock(), chrome_err_page)
+    target = "https://yandex.ru/jobs/vacancies/llm_razrabotchik-4887"
+
+    with patch("platform_router._check_settled_history", return_value=None), \
+         patch("platform_router.browser_resilience.navigate_and_verify", return_value=(
+             False, chrome_err_page, f"Page.goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE at {target}"
+         )), \
+         patch("error_reporter.report_failure_incident") as mock_rep:
+        out = platform_router.route_and_apply(
+            url=target,
+            context_manager=ctx_mgr,
+            cfg={"min_fit_score": 7},
+            rescore=True,
+        )
+
+    assert not out.success and out.status == "failed"
+    assert out.final_url == target
+    assert "chrome-error://" not in out.reason
+    assert target in out.reason
+    mock_rep.assert_called_once()
+    assert mock_rep.call_args.kwargs["url"] == target
+    assert mock_rep.call_args.kwargs["source_file"] == "platform_router.py"
+    assert mock_rep.call_args.kwargs["function_name"] == "route_and_apply"
+    print("✓ test_navigation_failure_preserves_target_url_over_chrome_error")
+
+
+def test_external_registration_wall_returns_skipped_auth_and_marks_queue():
+    import ats_handler
+
+    ext_page = _make_fake_page(
+        "https://portal.company.com/apply/login",
+        title="Sign in to apply",
+        body_text="Please create an account or sign in to submit your application.",
+    )
+
+    def fake_react(*args, **kwargs):
+        meta = kwargs.get("outcome_meta")
+        assert isinstance(meta, dict)
+        meta["status"] = "skipped_auth"
+        meta["final_url"] = "https://portal.company.com/apply/login"
+        return False, "Требуется авторизация/регистрация — пропущено для ручного отклика: Login wall"
+
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("universal_agent.run_universal_react_agent", side_effect=fake_react), \
+         patch("error_reporter.report_failure_incident") as mock_rep:
+        out = platform_router.dispatch_on_open_page(
+            page=ext_page,
+            cfg={"min_fit_score": 7},
+            vacancy_title="Senior Java Developer",
+            company="Company",
+            cover_letter="Hello!",
+            score=9,
+            lang="en",
+            rescore=False,
+        )
+
+    assert out.success is False
+    assert out.status == "skipped_auth"
+    mock_rep.assert_not_called()
+
+    fake_item = {
+        "id": 777,
+        "source": "hirify",
+        "channel_type": "ats",
+        "target": "https://portal.company.com/apply/login",
+        "vac_url": "https://hirify.me/jobs/777",
+        "title": "Senior Java Developer",
+        "company": "Company",
+        "score": 9,
+        "lang": "en",
+        "cover_letter": "Hello!",
+    }
+    with patch("db.get_pending_queue_items", return_value=[fake_item]), \
+         patch("platform_router.BrowserContextManager") as mock_cm, \
+         patch("platform_router.route_and_apply", return_value=out), \
+         patch("db.mark_queue_item_status") as mock_mark, \
+         patch("ats_handler.log_application") as mock_log:
+        sent = ats_handler._run_ats_queue_internal(
+            streamer=MagicMock(),
+            playwright_instance=MagicMock(),
+            is_headless=True,
+            candidate_cfg={},
+            qa_cfg={},
+            source=None,
+        )
+
+    assert sent == 0
+    mock_mark.assert_called_once_with(777, "skipped_auth", out.reason)
+    mock_log.assert_called_once()
+    assert mock_log.call_args.kwargs["status"] == "ПРОПУЩЕНО (Регистрация)"
+    mock_cm.return_value.close.assert_called_once()
+    print("✓ test_external_registration_wall_returns_skipped_auth_and_marks_queue")
+
+
+def test_habr_external_registration_wall_skips_react_rescue():
+    hb_page = _make_fake_page("https://career.habr.com/vacancies/1000999", title="Java Developer")
+    hb_auth = AuthCheckResult(AuthState.LOGGED_IN, "habr", "OK")
+
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=hb_auth), \
+         patch("form_auditor.neural_select_job_apply_button", return_value=(MagicMock(), "internal", "OK")), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.analyze_vacancy", return_value={"fit_score": 9, "verdict": "Great", "language": "ru", "cover_letter": "Добрый день!"}), \
+         patch("habr_agent.submit_habr_application_on_page", return_value=(False, "Требуется регистрация", "skipped_auth")), \
+         patch("platform_router.rescue_with_universal_react") as mock_rescue, \
+         patch("error_reporter.report_failure_incident") as mock_rep:
+        out = platform_router.dispatch_on_open_page(page=hb_page, cfg={"min_fit_score": 7}, rescore=True)
+
+    assert out.success is False
+    assert out.status == "skipped_auth"
+    mock_rescue.assert_not_called()
+    mock_rep.assert_not_called()
+    print("✓ test_habr_external_registration_wall_skips_react_rescue")
+
+
+def test_linkedin_post_prescored_keeps_cover_letter_queues_links_and_comments():
+    post_url = "https://www.linkedin.com/posts/jessica-z-519531154_were-hiring-7532009594659786752-Y5po/"
+    li_page = _make_fake_page(post_url, title="Hiring Java Developer")
+    li_auth = AuthCheckResult(AuthState.LOGGED_IN, "linkedin", "OK")
+
+    editor_el = MagicMock()
+    editor_el.is_visible.return_value = True
+    editor_el.inner_text.return_value = ""  # после отправки редактор очищен
+    submit_el = MagicMock()
+    submit_el.is_visible.return_value = True
+    submit_el.is_enabled.return_value = True
+
+    def custom_qs(sel):
+        if "ql-editor" in sel:
+            return editor_el
+        if "submit-button" in sel:
+            return submit_el
+        if sel == "body":
+            b = MagicMock()
+            b.inner_text.return_value = "We are hiring Java Engineer! Apply or write hr@acme.io / @hr_lead"
+            return b
+        return None
+
+    li_page.query_selector.side_effect = custom_qs
+    li_page.query_selector_all.return_value = []
+    li_page.evaluate.side_effect = [
+        {
+            "text": "We are hiring! Apply: https://boards.greenhouse.io/acme/jobs/777 or hr@acme.io / @hr_lead",
+            "links": [
+                {
+                    "href": "https://www.linkedin.com/redir/redirect?url=https%3A%2F%2Fboards.greenhouse.io%2Facme%2Fjobs%2F777",
+                    "text": "Apply here",
+                }
+            ],
+        },
+        {"mySlug": "aleksandr-lindemann", "myName": "aleksandr lindemann", "comments": []},
+    ]
+    li_page.keyboard = MagicMock()
+
+    orig_letter = "Здравствуйте! Откликаюсь на позицию Java Backend Engineer, опыт 8+ лет."
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=li_auth), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.analyze_linkedin_vacancy") as mock_li_score, \
+         patch("llm.llm_extract_recruiter_contacts", return_value=[
+             {"network": "external_apply", "account": "https://boards.greenhouse.io/acme/jobs/777", "is_service_support_or_bot": False},
+             {"network": "email", "account": "hr@acme.io", "is_service_support_or_bot": False},
+             {"network": "telegram", "account": "@hr_lead", "is_service_support_or_bot": False},
+         ]), \
+         patch("db.enqueue_multichannel_items", return_value=3) as mock_enq:
+        out = platform_router.dispatch_on_open_page(
+            page=li_page,
+            cfg={"min_fit_score": 7, "dry_run": False},
+            vacancy_title="Java Backend Engineer",
+            company="Acme",
+            cover_letter=orig_letter,
+            pdf_path="/tmp/cv_ru.pdf",
+            score=8,
+            lang="ru",
+            rescore=True,
+            enforce_min_score=True,
+            queue_source="hirify",
+        )
+
+    assert out.success and out.status == "applied"
+    assert out.platform_label == "LinkedIn (Post)"
+    mock_li_score.assert_not_called()
+    mock_enq.assert_called_once()
+    enq_item = mock_enq.call_args.args[0][0]
+    assert enq_item["cover_letter"] == orig_letter
+    assert enq_item["score"] == 8
+    assert enq_item["external_urls"] == ["https://boards.greenhouse.io/acme/jobs/777"]
+    assert enq_item["emails"] == ["hr@acme.io"]
+    assert enq_item["telegrams"] == ["@hr_lead"]
+    li_page.keyboard.insert_text.assert_called_once_with(orig_letter)
+    submit_el.click.assert_called_once()
+    print("✓ test_linkedin_post_prescored_keeps_cover_letter_queues_links_and_comments")
+
+
+def test_linkedin_post_skips_duplicate_comment_on_page_and_in_db():
+    post_url = "https://www.linkedin.com/posts/recruiter_java-7532009594659786752-Y5po/"
+    alt_url = "https://www.linkedin.com/feed/update/urn:li:activity:7532009594659786752/"
+    assert db.canonical_url(post_url) == db.canonical_url(alt_url)
+
+    # 1. На странице поста комментарий нашего профиля уже есть — повторно не отправляем
+    li_page = _make_fake_page(post_url, title="Hiring Java")
+    li_auth = AuthCheckResult(AuthState.LOGGED_IN, "linkedin", "OK")
+    submit_el = MagicMock()
+    li_page.query_selector.return_value = None
+    li_page.query_selector_all.return_value = []
+    li_page.evaluate.side_effect = [
+        {"text": "Hiring Java developer", "links": []},
+        {
+            "mySlug": "aleksandr-lindemann",
+            "myName": "aleksandr lindemann",
+            "comments": [{"slug": "aleksandr-lindemann", "authorName": "aleksandr lindemann", "text": "My cover letter"}],
+        },
+    ]
+
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=li_auth), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.llm_extract_recruiter_contacts", return_value=[]):
+        out = platform_router.dispatch_on_open_page(
+            page=li_page,
+            cfg={"min_fit_score": 7},
+            cover_letter="My cover letter",
+            score=8,
+            lang="en",
+            rescore=True,
+        )
+
+    assert out.success and out.status == "already_applied"
+    submit_el.click.assert_not_called()
+
+    # 2. В БД пост уже отмечен как settled — route_and_apply не открывает браузер вообще
+    with patch.object(db, "get_settled_and_failed_urls", return_value=({db.canonical_url(post_url)}, set())), \
+         patch.object(db, "get_vacancy_by_url", return_value={"status": "Успешно"}):
+        ctx_mgr = MagicMock()
+        out_db = platform_router.route_and_apply(
+            url=alt_url,
+            context_manager=ctx_mgr,
+            skip_if_settled=True,
+        )
+    assert out_db.success and out_db.status == "already_applied"
+    ctx_mgr.get_page_for.assert_not_called()
+    print("✓ test_linkedin_post_skips_duplicate_comment_on_page_and_in_db")
+
+
+def test_linkedin_job_prescored_low_rescore_extracts_nested_link_to_queue():
+    job_url = "https://www.linkedin.com/jobs/view/99887766/"
+    li_page = _make_fake_page(job_url, title="Java Engineer")
+    li_auth = AuthCheckResult(AuthState.LOGGED_IN, "linkedin", "OK")
+    li_page.evaluate.return_value = {
+        "text": "Apply on our portal: https://careers.company.io/apply/java",
+        "links": [{"href": "https://careers.company.io/apply/java", "text": "Apply"}],
+    }
+
+    orig_letter = "Hello! Applying for Java Engineer role."
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=li_auth), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.analyze_linkedin_vacancy", return_value={"fit_score": 3, "verdict": "Short text only", "language": "en"}), \
+         patch("llm.llm_extract_recruiter_contacts", return_value=[
+             {"network": "external_apply", "account": "https://careers.company.io/apply/java", "is_service_support_or_bot": False}
+         ]), \
+         patch("db.enqueue_multichannel_items", return_value=1) as mock_enq, \
+         patch("ats_handler.handle_linkedin_page_apply") as mock_li_apply:
+        out = platform_router.dispatch_on_open_page(
+            page=li_page,
+            cfg={"min_fit_score": 7},
+            vacancy_title="Java Engineer",
+            company="Company",
+            cover_letter=orig_letter,
+            pdf_path="/tmp/cv_en.pdf",
+            score=8,
+            lang="en",
+            rescore=True,
+            enforce_min_score=True,
+            queue_source="hirify",
+        )
+
+    assert out.success and out.status == "routed_to_contacts"
+    mock_li_apply.assert_not_called()
+    mock_enq.assert_called_once()
+    enq_item = mock_enq.call_args.args[0][0]
+    assert enq_item["external_urls"] == ["https://careers.company.io/apply/java"]
+    assert enq_item["cover_letter"] == orig_letter
+    assert enq_item["score"] == 8
+    print("✓ test_linkedin_job_prescored_low_rescore_extracts_nested_link_to_queue")
+
+
+def test_linkedin_post_comments_disabled_routes_links():
+    post_url = "https://www.linkedin.com/posts/hr_java-7532009594659786753-ABCD/"
+    li_page = _make_fake_page(post_url, title="Hiring")
+    li_auth = AuthCheckResult(AuthState.LOGGED_IN, "linkedin", "OK")
+
+    disabled_el = MagicMock()
+    disabled_el.is_visible.return_value = True
+
+    def custom_qs(sel):
+        if "comments-disabled-message" in sel:
+            return disabled_el
+        return None
+
+    li_page.query_selector.side_effect = custom_qs
+    li_page.query_selector_all.return_value = []
+    li_page.evaluate.side_effect = [
+        {"text": "Apply here: https://jobs.lever.co/acme/123", "links": [{"href": "https://jobs.lever.co/acme/123", "text": "Apply"}]},
+        {"mySlug": "", "myName": "", "comments": []},
+    ]
+
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=li_auth), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.llm_extract_recruiter_contacts", return_value=[
+             {"network": "external_apply", "account": "https://jobs.lever.co/acme/123", "is_service_support_or_bot": False}
+         ]), \
+         patch("db.enqueue_multichannel_items", return_value=1) as mock_enq:
+        out = platform_router.dispatch_on_open_page(
+            page=li_page,
+            cfg={"min_fit_score": 7},
+            cover_letter="Saved letter",
+            score=8,
+            lang="en",
+            rescore=True,
+        )
+
+    assert out.success and out.status == "routed_to_contacts"
+    mock_enq.assert_called_once()
+    print("✓ test_linkedin_post_comments_disabled_routes_links")
+
+
+def test_mid_react_mailto_and_telegram_deferred_in_ats_mode():
+    ext_page = _make_fake_page("https://finerymarkets.com/java-developer.html", title="Senior Java Backend Engineer")
+
+    def fake_react_mailto(*args, **kwargs):
+        cb = kwargs.get("on_known_platform_redirect")
+        assert cb is not None
+        return cb("mailto:hr@finerymarkets.com?subject=Senior%20Java%20Backend%20Engineer")
+
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("universal_agent.run_universal_react_agent", side_effect=fake_react_mailto), \
+         patch("db.add_to_multichannel_queue", return_value=1) as mock_add_q, \
+         patch("platform_router._route_mailto_url") as mock_send_mail:
+        out = platform_router.dispatch_on_open_page(
+            page=ext_page,
+            cfg={"min_fit_score": 7},
+            vacancy_title="Senior Java Backend Engineer",
+            company="Finery Markets",
+            cover_letter="Hello!",
+            pdf_path="/tmp/cv_en.pdf",
+            score=10,
+            lang="en",
+            rescore=False,
+            defer_nested_external=True,
+            queue_source="hirify",
+        )
+
+    assert out.success and out.status == "routed_to_contacts"
+    assert out.platform_key == "email"
+    mock_send_mail.assert_not_called()
+    mock_add_q.assert_called_once()
+    assert mock_add_q.call_args.kwargs["channel_type"] == "email"
+    assert mock_add_q.call_args.kwargs["target"] == "hr@finerymarkets.com"
+    assert mock_add_q.call_args.kwargs["cover_letter"] == "Hello!"
+    print("✓ test_mid_react_mailto_and_telegram_deferred_in_ats_mode")
+
+
+def test_restricted_telegram_skips_without_error_incident_and_dismisses_ats_queue():
+    import ats_handler
+
+    # 1. Прямой роутинг на tg://resolve?domain=thepartnerkin, уже закэшированный как restricted,
+    #    не запускает Telegram Web, возвращает skipped_telegram и не шлёт сбой в error_reporter
+    tg_page = _make_fake_page("tg://resolve?domain=thepartnerkin", title="Telegram")
+    cached_restricted = {
+        "thepartnerkin": {
+            "status": "restricted",
+            "reason": "Поле ввода недоступно для редактирования (contenteditable=false или скрыто)",
+        }
+    }
+    with patch("telegram_sender.load_telegram_contacts_cache", return_value=cached_restricted), \
+         patch("telegram_sender.send_telegram_message") as mock_send_tg, \
+         patch("error_reporter.report_failure_incident") as mock_report:
+        out_cached = platform_router.dispatch_on_open_page(
+            page=tg_page,
+            cfg={"min_fit_score": 7},
+            vacancy_title="CTO / Java Backend Developer",
+            company="JoySolutions",
+            rescore=False,
+        )
+    assert not out_cached.success
+    assert out_cached.status == "skipped_telegram", out_cached
+    assert out_cached.platform_key == "telegram"
+    mock_send_tg.assert_not_called()
+    mock_report.assert_not_called()
+
+    # 2. Живой пропуск в send_telegram_message (peer_type == 'restricted') через outcome_meta
+    def fake_send_restricted(**kwargs):
+        meta = kwargs.get("outcome_meta")
+        assert isinstance(meta, dict)
+        meta["skipped"] = True
+        meta["skip_reason"] = "restricted"
+        return False, "@thepartnerkin является restricted (Поле ввода недоступно для редактирования (contenteditable=false или скрыто))"
+
+    with patch("telegram_sender.load_telegram_contacts_cache", return_value={}), \
+         patch("telegram_sender.send_telegram_message", side_effect=fake_send_restricted), \
+         patch("error_reporter.report_failure_incident") as mock_report_live:
+        out_live = platform_router.dispatch_on_open_page(
+            page=tg_page,
+            cfg={"min_fit_score": 7},
+            vacancy_title="CTO / Java Backend Developer",
+            company="JoySolutions",
+            rescore=False,
+        )
+    assert not out_live.success
+    assert out_live.status == "skipped_telegram", out_live
+    mock_report_live.assert_not_called()
+
+    # 3. В ATS-режиме (defer_nested_external=True) редирект с partnerkin.com на закэшированный
+    #    restricted tg://resolve?domain=thepartnerkin не ставится в очередь и помечает ATS-элемент dismissed
+    ext_page = _make_fake_page("https://partnerkin.com/vacancy/24455_cto-java-backend-developer", title="CTO / Java Backend Developer")
+
+    def fake_react_tg(*_args, **kwargs):
+        cb = kwargs.get("on_known_platform_redirect")
+        assert cb is not None
+        return cb("tg://resolve?domain=thepartnerkin")
+
+    fake_ctx_mgr = MagicMock()
+    fake_ctx_mgr.page = ext_page
+    fake_ctx_mgr.streamer = None
+    fake_ctx_mgr.get_page_for.return_value = (MagicMock(), ext_page)
+
+    queue_item = {
+        "id": 212,
+        "source": "hirify",
+        "channel_type": "ats",
+        "target": "https://partnerkin.com/vacancy/24455_cto-java-backend-developer",
+        "vac_url": "https://hirify.me/jobs/1517935-cto-java-backend-igaming",
+        "title": "CTO / Java Backend Developer (iGaming)",
+        "company": "JoySolutions",
+        "cover_letter": "Добрый день!",
+        "pdf_path": "",
+        "score": 10,
+        "lang": "ru",
+    }
+    with patch("ats_handler.load_config", return_value={"min_fit_score": 7, "cv_files": {}, "cover_letters": {}}), \
+         patch("db.get_pending_queue_items", return_value=[queue_item]), \
+         patch("platform_router.BrowserContextManager", return_value=fake_ctx_mgr), \
+         patch("platform_router._check_settled_history", return_value=None), \
+         patch("platform_router.browser_resilience.navigate_and_verify", return_value=(True, ext_page, "ok")), \
+         patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("universal_agent.run_universal_react_agent", side_effect=fake_react_tg), \
+         patch("telegram_sender.load_telegram_contacts_cache", return_value=cached_restricted), \
+         patch("db.add_to_multichannel_queue") as mock_add_q, \
+         patch("db.mark_queue_item_status") as mock_mark, \
+         patch("ats_handler.log_application") as mock_log_app, \
+         patch("error_reporter.report_failure_incident") as mock_report_ats:
+        sent_cnt = ats_handler._run_ats_queue_internal(
+            streamer=MagicMock(),
+            playwright_instance=MagicMock(),
+            is_headless=True,
+            candidate_cfg={},
+            qa_cfg={},
+            source="hirify",
+            item_id=212,
+        )
+
+    assert sent_cnt == 0
+    mock_add_q.assert_not_called()
+    mock_mark.assert_called_once()
+    assert mock_mark.call_args.args[0] == 212
+    assert mock_mark.call_args.args[1] == "dismissed"
+    mock_log_app.assert_called_once()
+    assert mock_log_app.call_args.kwargs["status"] == "ПРОПУЩЕНО"
+    mock_report_ats.assert_not_called()
+    print("✓ test_restricted_telegram_skips_without_error_incident_and_dismisses_ats_queue")
+
+
+if __name__ == "__main__":
+    test_detect_platform_and_profiles()
+    test_known_platform_auth_required_blocks_react_fallback()
+    test_mandatory_rescore_rejects_low_score_even_with_initial_high_score()
+    test_llm_error_keeps_pending_status()
+    test_known_platform_adapters_called_instead_of_react()
+    test_redirect_switches_to_native_profile()
+    test_settled_history_skips_duplicate()
+    test_hirify_clicks_contacts_button_and_routes_extracted_link()
+    test_hirify_deferred_mode_enqueues_instead_of_immediate_apply()
+    test_habr_and_hh_deferred_external_queues_instead_of_running_react()
+    test_redirect_to_hh_with_403_switches_to_native_profile()
+    test_mid_react_redirect_hands_off_to_known_platform()
+    test_archived_habr_vacancy_skips_rescore_and_dismisses_queue_item()
+    test_prescored_external_form_trusts_existing_score()
+    test_known_platform_layout_failure_rescued_by_react()
+    test_navigation_failure_preserves_target_url_over_chrome_error()
+    test_external_registration_wall_returns_skipped_auth_and_marks_queue()
+    test_habr_external_registration_wall_skips_react_rescue()
+    test_linkedin_post_prescored_keeps_cover_letter_queues_links_and_comments()
+    test_linkedin_post_skips_duplicate_comment_on_page_and_in_db()
+    test_linkedin_job_prescored_low_rescore_extracts_nested_link_to_queue()
+    test_linkedin_post_comments_disabled_routes_links()
+    test_mid_react_mailto_and_telegram_deferred_in_ats_mode()
+    test_restricted_telegram_skips_without_error_incident_and_dismisses_ats_queue()
+    print("\n🎉 ALL PLATFORM ROUTER TESTS PASSED!")

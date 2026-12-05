@@ -1,21 +1,67 @@
+#!/Users/aleksandrlindemann/Desktop/hh-job-agent/.venv/bin/python
 import os
 import sys
+
+PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+os.chdir(PROJECT_DIR)
+if PROJECT_DIR not in sys.path:
+    sys.path.insert(0, PROJECT_DIR)
+
 import re
 import json
 import time
 import urllib.parse
 from datetime import datetime
+from typing import Optional
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
 from llm import get_llm_client, analyze_vacancy, answer_screening_question
 from logger import log_application
 from ats_handler import apply_to_external_site
-from captcha_solver import check_and_solve_captcha
+from captcha_solver import check_and_solve_captcha, is_any_captcha_on_page
+from vision_inspector import audit_submission_visual_proof
+from form_auditor import neural_select_job_apply_button
+from browser_streamer import BrowserStreamer, update_stream
+import db
 
 CONFIG_PATH = os.path.abspath("./config.json")
 QA_PATH = os.path.abspath("./qa_answers.json")
-HISTORY_PATH = os.path.abspath("./applied_history.json")
 HABR_USER_DATA_DIR = os.path.abspath("./habr_browser_data")
+
+def cleanup_stale_singleton_lock(data_dir):
+    lock_file = os.path.join(data_dir, "SingletonLock")
+    if os.path.exists(lock_file) or os.path.islink(lock_file):
+        try:
+            os.remove(lock_file)
+        except Exception:
+            pass
+
+def ensure_active_page(context, page=None):
+    """Гарантирует наличие живой активной страницы, восстанавливая или создавая новую при закрытии."""
+    try:
+        if page and not page.is_closed():
+            return page
+    except Exception:
+        pass
+
+    try:
+        if context:
+            for tab in context.pages:
+                try:
+                    if not tab.is_closed():
+                        return tab
+                except Exception:
+                    pass
+
+            new_p = context.new_page()
+            try:
+                Stealth().apply_stealth_sync(new_p)
+            except Exception:
+                pass
+            return new_p
+    except Exception as e:
+        print(f"⚠️ [ensure_active_page] Ошибка восстановления страницы: {e}")
+    return None
 
 def notify_user_macos(title, message):
     try:
@@ -38,6 +84,9 @@ def load_json(path, default=None):
 def save_json(path, data):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+
+def load_config():
+    return load_json(CONFIG_PATH, {})
 
 def detect_language(text):
     cyrillic = len(re.findall(r'[а-яА-ЯёЁ]', text))
@@ -74,7 +123,7 @@ def attach_resume_file(page, lang="ru"):
     except Exception as e:
         print(f"⚠️ Ошибка прикрепления файла: {e}")
 
-def fill_habr_response(page, letter, candidate_cfg, lang="ru"):
+def fill_habr_response(page, letter, candidate_cfg, lang="ru", client=None, model_name=None, vision_model=None):
     # 1. Прикрепляем файл резюме, если есть поле загрузки
     attach_resume_file(page, lang)
 
@@ -109,16 +158,221 @@ def fill_habr_response(page, letter, candidate_cfg, lang="ru"):
             submit_btn.click()
             page.wait_for_timeout(3000)
 
+        # Нейросетевая проверка подтверждения отклика
+        if client:
+            is_sub, proof_quote, audit_reason = audit_submission_visual_proof(
+                page=page,
+                client=client,
+                vision_model=vision_model or "qwen2.5-vl-7b-instruct",
+                text_model=model_name or "qwen/qwen3.5-9b"
+            )
+            if is_sub:
+                print(f"🎉 ОТКЛИК НА ХАБР КАРЬЕРЕ УСПЕШНО ПОДТВЕРЖДЕН НЕЙРОСЕТЬЮ!\n   Доказательство: '{proof_quote}'")
+                print("⏳ Пауза безопасности 12 секунд перед следующим действием...")
+                time.sleep(12)
+                return True, f"Подтверждено нейросетью: {proof_quote}"
+            else:
+                print(f"⚠️ Отклик на Хабр Карьере не подтвержден нейросетью: {audit_reason}")
+                return False, audit_reason
+
         print("🎉 ОТКЛИК НА ХАБР КАРЬЕРЕ УСПЕШНО ОТПРАВЛЕН!")
         print("⏳ Пауза безопасности 12 секунд перед следующим действием...")
         time.sleep(12)
-        return True
-    return False
+        return True, "Внутренний отклик Хабр Карьеры"
+    return False, "Кнопка отправки отклика не найдена"
+
+
+def _resolve_habr_external_url(full_url: str, referer_url: str) -> str:
+    """Быстро раскрывает 302-редирект внешней ссылки Хабр Карьеры."""
+    import urllib.request
+    import urllib.error
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    target_site_url = full_url
+    try:
+        opener = urllib.request.build_opener(NoRedirect)
+        probe_req = urllib.request.Request(full_url, headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "Referer": referer_url
+        })
+        try:
+            with opener.open(probe_req, timeout=5) as probe_resp:
+                target_site_url = probe_resp.geturl()
+        except urllib.error.HTTPError as e_probe:
+            if e_probe.headers.get("Location"):
+                target_site_url = e_probe.headers.get("Location")
+    except Exception:
+        pass
+    return target_site_url
+
+
+def submit_habr_application_on_page(
+    page,
+    vacancy_title: str,
+    company: str,
+    chosen_letter: str,
+    pdf_path: str,
+    lang: str,
+    candidate_cfg: dict,
+    qa_cfg: Optional[dict],
+    cfg: dict,
+    llm_client,
+    playwright_instance=None,
+    external_apply_fn=None,
+    check_button_state: bool = False,
+    defer_external_fn=None
+) -> tuple[bool, str, str]:
+    """
+    Универсальный обработчик отклика на открытой странице вакансии Хабр Карьеры.
+    Возвращает (success: bool, reason: str, platform_tag: str),
+    где platform_tag: 'already_applied' | 'closed' | 'deferred_external' | 'Хабр Карьера' | 'Хабр Карьера (ATS)'.
+    """
+    context = page.context
+    streamer = None
+    try:
+        from browser_streamer import get_active_streamer
+        streamer = get_active_streamer()
+    except Exception:
+        pass
+
+    if check_button_state:
+        active_model = cfg.get("model_name", "qwen/qwen3.5-9b")
+        apply_btn, apply_type, sel_reason = neural_select_job_apply_button(
+            page=page,
+            llm_client=llm_client,
+            model_name=active_model
+        )
+        if apply_type == "already_applied":
+            return True, f"Вы уже откликались ранее ({sel_reason})", "already_applied"
+        if apply_type == "none" or not apply_btn:
+            return False, f"Кнопка отклика не найдена или вакансия закрыта ({sel_reason})", "closed"
+
+    ext_btn = page.query_selector('a[href*="/external_response"], a:has-text("Откликнуться у компании"), a:has-text("у компании")')
+    internal_btn = page.query_selector('a[href*="/responses/new"], button:has-text("Откликнуться"), a:has-text("Откликнуться")')
+
+    if ext_btn:
+        print("🌐 Вакансия помечена как внешний отклик на сайте компании.")
+        href = ext_btn.get_attribute("href") or ""
+        full_url = ("https://career.habr.com" + href) if href.startswith("/") else href
+        target_site_url = _resolve_habr_external_url(full_url, page.url)
+        print(f"🌐 Целевой сайт работодателя: {target_site_url}")
+
+        if defer_external_fn is not None:
+            ok_def, def_reason = defer_external_fn(target_site_url)
+            return ok_def, def_reason, "deferred_external"
+
+        initial_pages = set(context.pages)
+        target_page = None
+        nav_ok = False
+
+        try:
+            target_page = context.new_page()
+            Stealth().apply_stealth_sync(target_page)
+            print("🌐 Открываем форму отклика на сайте компании...")
+            nav_resp = target_page.goto(target_site_url, wait_until="domcontentloaded", timeout=15000)
+            if nav_resp and nav_resp.status >= 500:
+                print(f"⚠️ Сторонний сайт работодателя вернул HTTP {nav_resp.status}")
+            elif target_page.url and target_page.url != "about:blank":
+                nav_ok = True
+        except Exception as e_nav:
+            print(f"⚠️ Ошибка загрузки сайта работодателя ({target_site_url}): {e_nav}")
+
+        if not nav_ok:
+            if target_page and not target_page.is_closed():
+                try:
+                    target_page.close()
+                except Exception:
+                    pass
+            target_page = None
+            try:
+                with context.expect_page(timeout=5000) as ext_page_info:
+                    ext_btn.click()
+                target_page = ext_page_info.value
+                target_page.wait_for_load_state("domcontentloaded", timeout=10000)
+                if target_page.url and target_page.url != "about:blank":
+                    nav_ok = True
+            except Exception:
+                new_pages = [tab for tab in context.pages if tab not in initial_pages and not tab.is_closed()]
+                if new_pages:
+                    target_page = new_pages[-1]
+                    try:
+                        target_page.wait_for_load_state("domcontentloaded", timeout=7000)
+                        if target_page.url and target_page.url != "about:blank":
+                            nav_ok = True
+                    except Exception:
+                        pass
+
+        if not nav_ok or not target_page or target_page.is_closed() or target_page.url == "about:blank":
+            if target_page and not target_page.is_closed():
+                try:
+                    target_page.close()
+                except Exception:
+                    pass
+            page = ensure_active_page(context, page)
+            if streamer and page:
+                streamer.attach(page, context)
+            return False, "Сторонний сайт работодателя недоступен (таймаут сети или сбой на сервере компании)", "Хабр Карьера (ATS)"
+
+        print(f"🌐 Открылся сторонний сайт работодателя: {target_page.url}")
+        target_page.bring_to_front()
+        ext_runner = external_apply_fn or apply_to_external_site
+        import inspect
+        ext_meta = {}
+        ext_kwargs = dict(
+            page=target_page,
+            candidate_cfg=candidate_cfg,
+            cover_letter=chosen_letter,
+            pdf_path=pdf_path,
+            qa_cfg=qa_cfg,
+            vacancy_title=vacancy_title,
+            company=company,
+            playwright_instance=playwright_instance,
+        )
+        try:
+            sig = inspect.signature(ext_runner)
+            if "outcome_meta" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                ext_kwargs["outcome_meta"] = ext_meta
+        except Exception:
+            pass
+        ok, ats_reason = ext_runner(**ext_kwargs)
+        is_dry = load_config().get("dry_run", False)
+        if target_page != page and not is_dry:
+            try:
+                if not target_page.is_closed():
+                    target_page.close()
+            except Exception:
+                pass
+        page = ensure_active_page(context, page)
+        if streamer and page:
+            streamer.attach(page, context)
+        if not ok and ext_meta.get("status") == "skipped_auth":
+            return False, ats_reason, "skipped_auth"
+        return ok, ats_reason, "Хабр Карьера (ATS)"
+
+    if internal_btn:
+        internal_btn.click()
+        page.wait_for_timeout(2000)
+        success, habr_reason = fill_habr_response(
+            page,
+            chosen_letter,
+            candidate_cfg,
+            lang,
+            client=llm_client,
+            model_name=cfg.get("model_name"),
+            vision_model=cfg.get("vision_model", "qwen2.5-vl-7b-instruct")
+        )
+        return success, habr_reason, "Хабр Карьера"
+
+    return False, "Кнопка отклика ('Откликнуться' / 'у компании') не найдена", "Хабр Карьера"
 
 def build_habr_search_url(query, page_num=1):
     params = {
         "q": query,
         "type": "all",
+        "sort": "date",
         "page": page_num
     }
     return f"https://career.habr.com/vacancies?{urllib.parse.urlencode(params)}"
@@ -126,19 +380,39 @@ def build_habr_search_url(query, page_num=1):
 def main():
     cfg = load_json(CONFIG_PATH)
     qa_cfg = load_json(QA_PATH)
-    history = load_json(HISTORY_PATH, default=[])
-    applied_urls = set(item.get("url") for item in history)
+    history = db.get_all_vacancies()
+    settled, failed = db.get_settled_and_failed_urls()
+    if "--retry-failed" in sys.argv:
+        applied_urls = set(settled)
+    else:
+        applied_urls = set(settled) | set(failed)
 
     min_fit_score = cfg.get("min_fit_score", 7)
     queries = cfg.get("search_queries", ["Java Developer", "Java разработчик", "Java"])
     cover_letters = cfg.get("cover_letters", {})
     candidate_cfg = cfg.get("candidate", {})
 
+    habr_period = "7"
+    if "--period" in sys.argv:
+        try:
+            p_idx = sys.argv.index("--period")
+            habr_period = sys.argv[p_idx + 1]
+        except Exception:
+            pass
+
+    max_days = None
+    try:
+        if str(habr_period).isdigit() and int(habr_period) > 0:
+            max_days = int(habr_period)
+    except Exception:
+        pass
+
     print("=" * 70)
     print("🚀 Запуск агента поиска и откликов на ХАБР КАРЬЕРЕ (career.habr.com)")
     print(f"👤 Соискатель: {candidate_cfg.get('name', 'Александр Линдеманн')}")
     print(f"🎯 Поисковые запросы: {', '.join(queries)}")
-    print(f"⚡ Режим: Полный проход страниц поисковой выдачи")
+    print(f"⏱️ Период поиска: {habr_period} (дней/режим)")
+    print(f"⚡ Режим: Полный проход страниц поисковой выдачи (сортировка по дате)")
     print(f"📎 Файлы резюме: PDF готовы к прикреплению")
     print(f"⏱️  Интервал между откликами: >= 12 секунд (соблюдение лимитов Хабра)")
     print("=" * 70)
@@ -146,85 +420,223 @@ def main():
     llm_client = get_llm_client(cfg.get("lm_studio_url"))
     applications_count = 0
 
+    cleanup_stale_singleton_lock(HABR_USER_DATA_DIR)
+    is_headless = os.environ.get("AGENT_HEADLESS", "1") == "1"
+    habr_auth_state = os.path.join(HABR_USER_DATA_DIR, "auth_state.json")
+    if not os.path.exists(habr_auth_state):
+        habr_auth_state = os.path.abspath("./habr_auth_state.json")
+    storage_state_arg = habr_auth_state if os.path.exists(habr_auth_state) else None
+
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            user_data_dir=HABR_USER_DATA_DIR,
-            headless=False,
-            viewport={"width": 1280, "height": 900},
-            args=[
+        kwargs = {
+            "user_data_dir": HABR_USER_DATA_DIR,
+            "headless": is_headless,
+            "viewport": {"width": 1080, "height": 1920},
+            "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "chromium_sandbox": True,
+            "ignore_default_args": ["--enable-automation"],
+            "args": [
+                "--test-type",
                 "--disable-blink-features=AutomationControlled",
                 "--start-maximized"
             ]
-        )
+        }
+        context = p.chromium.launch_persistent_context(**kwargs)
+        if storage_state_arg and os.path.exists(storage_state_arg):
+            try:
+                with open(storage_state_arg, "r", encoding="utf-8") as f:
+                    state_data = json.load(f)
+                    if "cookies" in state_data:
+                        context.add_cookies(state_data["cookies"])
+            except Exception:
+                pass
+        context.add_init_script("""
+            // Prevent websites from opening separate popup windows with custom dimensions
+            const _origOpen = window.open;
+            window.open = function(url, target, features) {
+                return _origOpen.call(this, url, target || '_blank');
+            };
+        """)
         
-        page = context.new_page()
+        page = context.pages[0] if context.pages else context.new_page()
         Stealth().apply_stealth_sync(page)
 
+        streamer = BrowserStreamer(stage_name="Хабр Карьера")
+        streamer.attach(page, context)
+
         for query in queries:
+            page = ensure_active_page(context, page)
+            if streamer and page:
+                streamer.attach(page, context)
             print(f"\n🌐 Поиск вакансий на Хабре по запросу: '{query}'")
+            consecutive_history_pages = 0
+            stop_query_due_to_period = False
+
             for page_idx in range(1, 30):
+                if stop_query_due_to_period:
+                    break
+
+                page = ensure_active_page(context, page)
+                if streamer and page:
+                    streamer.attach(page, context)
+
                 search_url = build_habr_search_url(query, page_num=page_idx)
                 print(f"\n📄 [Хабр | '{query}'] Страница {page_idx}...")
                 print(f"🔗 URL: {search_url}")
 
                 try:
-                    page.goto(search_url, wait_until="domcontentloaded")
-                    page.wait_for_timeout(2500)
+                    resp = page.goto(search_url, wait_until="domcontentloaded")
+                    page.wait_for_timeout(1500)
+                    if resp and resp.status >= 500:
+                        print(f"⚠️ Хабр Карьера вернула HTTP {resp.status} для {search_url}. Пропускаем...")
+                        break
+                    elif resp and resp.status >= 400:
+                        print(f"⚠️ Хабр Карьера вернула HTTP {resp.status} для {search_url}.")
+                        break
                 except Exception as e:
                     print(f"⚠️ Ошибка загрузки страницы: {e}")
+                    page = ensure_active_page(context, page)
+                    if streamer and page:
+                        streamer.attach(page, context)
                     break
 
                 vacancy_links = []
-                links_elements = page.query_selector_all('a[href*="/vacancies/"]')
-                for el in links_elements:
-                    href = el.get_attribute("href")
-                    title = el.inner_text().strip()
-                    if href and title:
-                        match = re.search(r'/vacancies/(\d+)', href)
-                        if match:
-                            vacancy_id = match.group(1)
-                            clean_url = f"https://career.habr.com/vacancies/{vacancy_id}"
-                            if clean_url not in applied_urls and clean_url not in [item["url"] for item in vacancy_links]:
-                                vacancy_links.append({"title": title, "url": clean_url})
+                seen_on_page = set()
+                already_in_hist_count = 0
 
-                print(f"📋 Найдено вакансий на странице {page_idx}: {len(vacancy_links)}")
-                if len(vacancy_links) == 0:
-                    print(f"🏁 Вакансии по запросу '{query}' на Хабре подошли к концу.")
+                cards = page.query_selector_all('.vacancy-card')
+                if cards:
+                    for card in cards:
+                        v_id = card.get_attribute("data-vacancy-id")
+                        title_el = card.query_selector('.vacancy-card__title-link, .vacancy-card__title a')
+                        title = title_el.inner_text().strip() if title_el else ""
+                        if not title:
+                            backdrop = card.query_selector('.vacancy-card__backdrop-link')
+                            if backdrop:
+                                title = (backdrop.get_attribute("aria-label") or "").strip()
+
+                        href = title_el.get_attribute("href") if title_el else (f"/vacancies/{v_id}" if v_id else None)
+                        if not href and not v_id:
+                            continue
+
+                        match = re.search(r'/vacancies/(\d+)', href or "")
+                        vacancy_id = match.group(1) if match else v_id
+                        if not vacancy_id:
+                            continue
+
+                        clean_url = f"https://career.habr.com/vacancies/{vacancy_id}"
+                        if clean_url in seen_on_page:
+                            continue
+                        seen_on_page.add(clean_url)
+
+                        company_el = card.query_selector('.vacancy-card__company a')
+                        company_name = company_el.inner_text().strip() if company_el else ""
+
+                        # Проверяем дату публикации относительно max_days
+                        time_el = card.query_selector('time')
+                        if time_el and max_days:
+                            dt_raw = time_el.get_attribute("datetime")
+                            if dt_raw:
+                                try:
+                                    pub_dt = datetime.fromisoformat(dt_raw)
+                                    diff_days = (datetime.now(pub_dt.tzinfo) - pub_dt).total_seconds() / 86400.0
+                                    if diff_days > max_days:
+                                        print(f"⏱️ Достигнута граница периода поиска ({max_days} дн.): вакансия '{title}' опубликована {pub_dt.strftime('%d.%m.%Y')} ({diff_days:.1f} дн. назад). Завершаем поиск по запросу '{query}'.")
+                                        stop_query_due_to_period = True
+                                        break
+                                except Exception:
+                                    pass
+
+                        if clean_url in applied_urls:
+                            already_in_hist_count += 1
+                        else:
+                            if not title:
+                                title = f"Вакансия #{vacancy_id}"
+                            vacancy_links.append({"title": title, "url": clean_url, "company": company_name})
+
+                # Fallback если структура DOM изменилась
+                if not cards:
+                    links_elements = page.query_selector_all('a.vacancy-card__title-link, .vacancy-card__title a')
+                    if not links_elements:
+                        links_elements = page.query_selector_all('a[href*="/vacancies/"]')
+                    for el in links_elements:
+                        href = el.get_attribute("href") or ""
+                        match = re.search(r'/vacancies/(\d+)', href)
+                        if not match:
+                            continue
+                        clean_url = f"https://career.habr.com/vacancies/{match.group(1)}"
+                        if clean_url in seen_on_page:
+                            continue
+                        seen_on_page.add(clean_url)
+                        title = el.inner_text().strip() or (el.get_attribute("aria-label") or "").strip()
+                        if clean_url in applied_urls:
+                            already_in_hist_count += 1
+                        elif title:
+                            vacancy_links.append({"title": title, "url": clean_url, "company": ""})
+
+                total_on_page = len(seen_on_page)
+                print(f"📋 Всего вакансий на странице {page_idx}: {total_on_page} (новых для отклика: {len(vacancy_links)}, уже в истории: {already_in_hist_count})")
+
+                if total_on_page == 0:
+                    print(f"🏁 Вакансий на странице {page_idx} не найдено. Поиск по запросу '{query}' завершен.")
                     break
 
+                if len(vacancy_links) == 0:
+                    if total_on_page > 0:
+                        print(f"ℹ️ Все {total_on_page} вакансий на странице {page_idx} уже были обработаны ранее в вашей истории.")
+                    consecutive_history_pages += 1
+                    if consecutive_history_pages >= 3 or stop_query_due_to_period:
+                        print(f"🏁 Свежие вакансии по запросу '{query}' на Хабре проверены.")
+                        break
+                    else:
+                        print(f"🔎 Страница {page_idx} уже в истории. Проверяем страницу {page_idx + 1}...")
+                        continue
+                else:
+                    consecutive_history_pages = 0
+
                 for idx, item in enumerate(vacancy_links, start=1):
+                    page = ensure_active_page(context, page)
+                    if streamer and page:
+                        streamer.attach(page, context)
                     print("\n" + "-" * 70)
                     print(f"[{applications_count + 1}] 🎯 Вакансия: {item['title']}")
                     print(f"🔗 Ссылка: {item['url']}")
+                    update_stream(action=f"Открытие: {item['title'][:40]}", url=item["url"], title=item["title"])
 
                     try:
                         page.goto(item["url"], wait_until="domcontentloaded")
                         page.wait_for_timeout(1500)
 
-                        # 1. Проверяем, не откликались ли ранее
-                        page_html = page.content().lower()
-                        already_applied = page.query_selector('a:has-text("Посмотреть отклик")') or \
-                                          page.query_selector('button:has-text("Посмотреть отклик")') or \
-                                          "посмотреть отклик" in page_html or \
-                                          "вы откликнулись" in page_html or \
-                                          "отклик отправлен" in page_html
+                        # 1. Семантический AI-анализ доступности отклика и статуса через LLM
+                        active_model = cfg.get("model_name", "qwen/qwen3.5-9b")
+                        apply_btn, apply_type, sel_reason = neural_select_job_apply_button(
+                            page=page,
+                            llm_client=llm_client,
+                            model_name=active_model
+                        )
 
-                        if already_applied:
-                            print("⏭️  Вы уже откликались на эту вакансию ('Посмотреть отклик'). Сохраняем в историю и пропускаем.")
+                        if apply_type == "already_applied":
+                            print(f"⏭️  Нейросеть подтвердила, что вы уже откликались на эту вакансию ({sel_reason}). Сохраняем в историю и пропускаем.")
                             applied_urls.add(item["url"])
-                            history.append({
-                                "platform": "Хабр Карьера",
-                                "title": item["title"],
-                                "company": extract_habr_company(page),
-                                "url": item["url"],
-                                "score": 8,
-                                "status": "УЖЕ_ОТКЛИКНУЛИСЬ",
-                                "applied_at": datetime.now().isoformat()
-                            })
-                            save_json(HISTORY_PATH, history)
+                            log_application(
+                                platform="Хабр Карьера",
+                                title=item["title"],
+                                company=extract_habr_company(page),
+                                url=item["url"],
+                                score=8,
+                                status="УЖЕ_ОТКЛИКНУЛИСЬ",
+                                reason=sel_reason
+                            )
+                            continue
+
+                        if apply_type == "none" or not apply_btn:
+                            print(f"ℹ️ Кнопка отклика не найдена или вакансия закрыта ({sel_reason}). Пропускаем.")
+                            applied_urls.add(item["url"])
                             continue
 
                         company = extract_habr_company(page)
+                        if not company or company == "IT-компания":
+                            company = item.get("company") or company
                         desc_el = page.query_selector('.style-ugc, .vacancy-description')
                         desc_text = desc_el.inner_text().strip() if desc_el else page.inner_text("body")[:3500]
 
@@ -233,122 +645,124 @@ def main():
                         pdf_path = f"/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_{lang}.pdf"
                         print(f"🏢 Компания: {company} | Язык: {'🇬🇧 Английский' if lang == 'en' else '🇷🇺 Русский'}")
 
-                        # 2. Оценка соответствия через Qwen 27B
-                        print("⚡ Оценка соответствия через локальную Qwen 27B...")
+                        # 2. Оценка соответствия через LLM
+                        active_model = cfg.get("model_name", "qwen/qwen3.5-9b")
+                        print(f"⚡ Оценка соответствия через {active_model}...")
                         analysis = analyze_vacancy(
                             client=llm_client,
-                            model_name=cfg.get("model_name"),
+                            model_name=active_model,
                             vacancy_title=item["title"],
                             company_name=company,
                             vacancy_text=desc_text,
                             resume_text=cfg.get("resume", "")
                         )
 
-                        score = analysis.get("fit_score", 5)
+                        score = analysis.get("fit_score")
                         verdict = analysis.get("verdict", "")
                         stats = analysis.get("llm_stats", {})
 
+                        if analysis.get("is_error") or score is None:
+                            print(f"🛑 [Сбой нейросети] Вакансия '{item['title']}' не была проанализирована моделью: {verdict}")
+                            print("ℹ️ Согласно правилам проекта, автоматическая отбраковка без участия LLM запрещена. Вакансия пропускается без записи в историю отказов.")
+                            continue
+
                         print(f"⭐ Оценка: {score}/10 | Вердикт: {verdict}")
-                        if stats:
-                            print(f"🧠 [Qwen 27B] Время: {stats.get('time_sec', 0)}с | Скорость: {stats.get('speed_tok_s', 0)} ток/сек | Токены: {stats.get('prompt_tokens', 0)} вх. / {stats.get('completion_tokens', 0)} вых.")
 
                         if score >= min_fit_score:
                             print(f"✅ Оценка {score} >= {min_fit_score}. Отправляем отклик...")
                             
-                            apply_btn = page.query_selector('button:has-text("Откликнуться")') or \
-                                        page.query_selector('a:has-text("Откликнуться")') or \
-                                        page.query_selector('a[href*="/responses/new"]')
+                            ai_letter = analysis.get("cover_letter", "").strip()
+                            if ai_letter and len(ai_letter) > 25:
+                                chosen_letter = ai_letter
+                                print(f"📝 [Нейро-письмо] Сгенерировано персональное письмо под вакансию")
+                            
+                            ok, habr_reason, habr_platform = submit_habr_application_on_page(
+                                page=page,
+                                vacancy_title=item.get("title", ""),
+                                company=company,
+                                chosen_letter=chosen_letter,
+                                pdf_path=pdf_path,
+                                lang=lang,
+                                candidate_cfg=candidate_cfg,
+                                qa_cfg=qa_cfg,
+                                cfg=cfg,
+                                llm_client=llm_client,
+                                playwright_instance=p,
+                                check_button_state=False
+                            )
+                            page = ensure_active_page(context, page)
+                            if streamer and page:
+                                streamer.attach(page, context)
 
-                            if apply_btn:
-                                target_page = page
-                                is_external = False
-
+                            if not ok and habr_platform == "Хабр Карьера":
                                 try:
-                                    with context.expect_page(timeout=3000) as ext_page_info:
-                                        apply_btn.click()
-                                    target_page = ext_page_info.value
-                                    is_external = True
-                                    target_page.wait_for_load_state("domcontentloaded")
-                                    print(f"🌐 Вакансия открыла сторонний сайт работодателя: {target_page.url}")
+                                    import platform_router
+                                    ok, habr_reason = platform_router.rescue_with_universal_react(
+                                        page=page,
+                                        platform_key="habr",
+                                        target_url=item["url"],
+                                        failure_reason=habr_reason,
+                                        cfg=cfg,
+                                        candidate_cfg=candidate_cfg,
+                                        qa_cfg=qa_cfg,
+                                        vacancy_title=item.get("title", ""),
+                                        company=company,
+                                        cover_letter=chosen_letter,
+                                        pdf_path=pdf_path,
+                                        lang=lang,
+                                    )
                                 except Exception:
-                                    page.wait_for_timeout(2000)
-                                    if "career.habr.com" not in page.url:
-                                        is_external = True
-                                        print(f"🌐 Произошел переход на сторонний сайт: {page.url}")
+                                    pass
 
-                                if is_external:
-                                    print("🚀 Заполняем форму на внешнем сайте ATS компании...")
-                                    ok, ats_reason = apply_to_external_site(target_page, candidate_cfg, chosen_letter, pdf_path, qa_cfg)
-                                    if target_page != page:
-                                        target_page.close()
-
-                                    if ok:
-                                        print(f"🎉 ОТКЛИК НА ВНЕШНЕМ САЙТЕ УСПЕШНО ОТПРАВЛЕН! ({ats_reason})")
-                                        log_application("Хабр Карьера (ATS)", item["title"], company, item["url"], score, lang, "УСПЕШНО ОТПРАВЛЕНО", ats_reason)
-                                        history.append({
-                                            "platform": "Хабр Карьера (ATS)",
-                                            "title": item["title"],
-                                            "company": company,
-                                            "url": item["url"],
-                                            "score": score,
-                                            "lang": lang,
-                                            "verdict": verdict,
-                                            "applied_at": datetime.now().isoformat()
-                                        })
-                                        save_json(HISTORY_PATH, history)
-                                        applied_urls.add(item["url"])
-                                        applications_count += 1
-                                    else:
-                                        print(f"⚠️ Не удалось откликнуться на стороннем сайте: {ats_reason}")
-                                        log_application("Хабр Карьера (ATS)", item["title"], company, item["url"], score, lang, "НЕ УДАЛОСЬ ОТКЛИКНУТЬСЯ", ats_reason)
-
-                                else:
-                                    # Заполняем форму Хабра
-                                    success = fill_habr_response(page, chosen_letter, candidate_cfg, lang)
-                                    if success:
-                                        log_application(
-                                            platform="Хабр Карьера",
-                                            title=item["title"],
-                                            company=company,
-                                            url=item["url"],
-                                            score=score,
-                                            lang=lang,
-                                            status="УСПЕШНО ОТПРАВЛЕНО",
-                                            reason="Внутренний отклик Хабр Карьеры"
-                                        )
-                                        history.append({
-                                            "platform": "Хабр Карьера",
-                                            "title": item["title"],
-                                            "company": company,
-                                            "url": item["url"],
-                                            "score": score,
-                                            "lang": lang,
-                                            "verdict": verdict,
-                                            "cover_letter": chosen_letter,
-                                            "applied_at": datetime.now().isoformat()
-                                        })
-                                        save_json(HISTORY_PATH, history)
-                                        applied_urls.add(item["url"])
-                                        applications_count += 1
-                                    else:
-                                        log_application(
-                                            platform="Хабр Карьера",
-                                            title=item["title"],
-                                            company=company,
-                                            url=item["url"],
-                                            score=score,
-                                            lang=lang,
-                                            status="НЕ УДАЛОСЬ ОТКЛИКНУТЬСЯ",
-                                            reason="Форма отклика не отправилась или требует капчу"
-                                        )
-
+                            if ok:
+                                print(f"🎉 ОТКЛИК НА {habr_platform.upper()} УСПЕШНО ОТПРАВЛЕН! ({habr_reason})")
+                                log_application(
+                                    platform=habr_platform,
+                                    title=item["title"],
+                                    company=company,
+                                    url=item["url"],
+                                    score=score,
+                                    lang=lang,
+                                    status="УСПЕШНО ОТПРАВЛЕНО",
+                                    reason=f"Внешний ATS: {habr_reason}" if habr_platform == "Хабр Карьера (ATS)" else habr_reason,
+                                    verdict=verdict,
+                                    cover_letter=chosen_letter if habr_platform == "Хабр Карьера" else None
+                                )
+                                applied_urls.add(item["url"])
+                                applications_count += 1
+                            elif habr_platform == "skipped_auth":
+                                print(f"⏭️ Пропущено для ручного отклика (нужна регистрация/авторизация): {habr_reason}")
+                                applied_urls.add(item["url"])
+                                log_application(
+                                    platform="Хабр Карьера (ATS)",
+                                    title=item["title"],
+                                    company=company,
+                                    url=item["url"],
+                                    score=score,
+                                    lang=lang,
+                                    status="ПРОПУЩЕНО (Регистрация)",
+                                    reason=habr_reason,
+                                    verdict=verdict,
+                                    cover_letter=chosen_letter,
+                                )
                             else:
-                                reason_msg = "Кнопка прямого отклика не найдена"
-                                print(f"⚠️ {reason_msg}")
-                                log_application("Хабр Карьера", item["title"], company, item["url"], score, lang, "НЕ УДАЛОСЬ ОТКЛИКНУТЬСЯ", reason_msg)
+                                print(f"⚠️ Не удалось откликнуться ({habr_platform}): {habr_reason}")
+                                applied_urls.add(item["url"])
+                                log_application(
+                                    platform=habr_platform,
+                                    title=item["title"],
+                                    company=company,
+                                    url=item["url"],
+                                    score=score,
+                                    lang=lang,
+                                    status="НЕ УДАЛОСЬ ОТКЛИКНУТЬСЯ",
+                                    reason=habr_reason,
+                                    verdict=verdict
+                                )
 
                         else:
                             print(f"⏭️  Оценка {score} < {min_fit_score}. Пропускаем (не Java-стек).")
+                            applied_urls.add(item["url"])
                             log_application(
                                 platform="Хабр Карьера",
                                 title=item["title"],
@@ -357,17 +771,46 @@ def main():
                                 score=score,
                                 lang=lang,
                                 status="ПРОПУЩЕНО (не Java)",
-                                reason=verdict
+                                reason=verdict,
+                                verdict=verdict
                             )
 
                     except Exception as e:
                         print(f"⚠️ Ошибка при обработке вакансии: {e}")
                         continue
+                    finally:
+                        is_dry = load_config().get("dry_run", False)
+                        if not is_dry:
+                            # Гарантированно закрываем все открытые дочерние вкладки только в боевом режиме
+                            for tab in list(context.pages):
+                                if tab != page and not tab.is_closed():
+                                    try:
+                                        tab.close()
+                                    except Exception:
+                                        pass
+                        else:
+                            print("👁️ [DRY RUN] Вкладки сохранены открытыми для вашего анализа.")
 
         print("\n" + "=" * 70)
-        print(f"🏁 Завершено! Отправлено новых откликов на Хабре: {applications_count}")
-        print("📁 Журнал: applications_log.csv и applications_log.md")
+        if applications_count > 0:
+            print(f"🎉 Завершено! Успешно отправлено новых откликов на Хабре: {applications_count}")
+        else:
+            print(f"ℹ️ Все доступные вакансии по вашим поисковым запросам на Хабр Карьере уже были обработаны ранее в истории. Новых откликов: 0")
+        print("📁 База данных: job_agent.db")
         print("=" * 70)
+        if load_config().get("dry_run", False) and "--headless" not in sys.argv:
+            print("\n" + "🛑 " * 25)
+            print("👁️ [DRY RUN] Браузер и вкладки сохранены для проверки!")
+            print("👉 Нажмите [Enter] для закрытия браузера...")
+            print("🛑 " * 25 + "\n")
+            try:
+                input("Нажмите [Enter] для закрытия браузера...")
+            except (EOFError, KeyboardInterrupt):
+                pass
+        try:
+            streamer.stop()
+        except Exception:
+            pass
         context.close()
 
 if __name__ == "__main__":

@@ -3,75 +3,59 @@ import sys
 import time
 from playwright.sync_api import sync_playwright
 
-HABR_USER_DATA_DIR = os.path.abspath("./habr_browser_data")
+from auth_verifier import (
+    launch_auth_browser,
+    smart_auth_login_watcher,
+    cleanup_stale_singleton_lock
+)
 
-def is_habr_logged_in(page):
-    try:
-        # Признаки авторизованного пользователя на Хабр Карьере
-        selectors = [
-            'a[href*="/resumes/mine"]',
-            'a[href*="/responses"]',
-            '.user-info',
-            'text="Мой профиль"',
-            'text="Мои отклики"'
-        ]
-        for sel in selectors:
-            if page.query_selector(sel):
-                return True
-        cookies = page.context.cookies()
-        cookie_names = [c["name"] for c in cookies]
-        if "connect.sid" in cookie_names or "_career_session" in cookie_names or "habr_uuid" in cookie_names:
-            if "/auth" not in page.url and "/login" not in page.url:
-                # Проверим наличие кнопки "Войти"
-                if not page.query_selector('text="Войти через Хабр Аккаунт"'):
-                    return True
-    except Exception:
-        pass
-    return False
+HABR_USER_DATA_DIR = os.path.abspath("./habr_browser_data")
 
 def run_habr_login():
     print("=" * 70)
     print("🚀 Запуск браузера для авторизации на Хабр Карьере...")
     print(f"📁 Сессия будет сохранена в: {HABR_USER_DATA_DIR}")
     print("=" * 70)
-    
+
+    cleanup_stale_singleton_lock(HABR_USER_DATA_DIR)
+    # Окно авторизации Хабр Карьеры по умолчанию ВСЕГДА открывается в отдельном видимом окне (headful)
+    is_headless = False
+    if "--headless" in sys.argv:
+        is_headless = True
+    elif "--headful" in sys.argv or "--no-headless" in sys.argv:
+        is_headless = False
+
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
+        context = launch_auth_browser(
+            p,
             user_data_dir=HABR_USER_DATA_DIR,
-            headless=False,
-            viewport={"width": 1280, "height": 900},
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--start-maximized"
-            ]
+            headless=is_headless,
+            viewport={"width": 1080, "height": 1920}
         )
-        
+
         page = context.new_page()
         print("🌐 Открываем страницу входа на Хабр Карьеру...")
-        page.goto("https://career.habr.com/users/auth/tmid", wait_until="domcontentloaded")
-        
-        print("\n" + "!" * 70)
-        print("👉 В открывшемся окне авторизуйтесь в вашем Хабр Аккаунте.")
-        print("👉 Скрипт сам автоматически заметит, когда вход будет выполнен!")
-        print("!" * 70 + "\n")
-        
-        logged_in = False
-        start_time = time.time()
-        
-        while time.time() - start_time < 300:
-            if is_habr_logged_in(page):
-                logged_in = True
-                break
-            time.sleep(2)
-            
-        if logged_in:
-            print("\n🎉 Успешная авторизация на Хабр Карьере обнаружена!")
-            page.wait_for_timeout(2000)
-            print("💾 Сессия сохранена в папку habr_browser_data.")
-        else:
-            print("\n⚠️ Время ожидания истекло.")
-            
-        context.close()
+        try:
+            page.goto("https://career.habr.com/users/auth/tmid", wait_until="domcontentloaded", timeout=45000)
+        except Exception as e:
+            print(f"⚠️ Загрузка: {e}")
+
+        # Запускаем интеллектуальный надзор за авторизацией с авто-подтверждением связки
+        success = smart_auth_login_watcher(
+            page=page,
+            context=context,
+            platform="habr",
+            user_data_dir=HABR_USER_DATA_DIR,
+            on_consent_auto_click=True,
+            timeout=300
+        )
+
+        try:
+            context.close()
+        except Exception:
+            pass
+
+        return success
 
 if __name__ == "__main__":
     run_habr_login()

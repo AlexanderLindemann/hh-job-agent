@@ -1,0 +1,665 @@
+"""
+Vision Inspector: Универсальный модуль компьютерного зрения на базе Qwen2.5-VL-7B-Instruct.
+Используется как визуальный диагност и аудитор (вариант Б):
+1. Обнаружение и снятие блокирующих оверлеев, cookie-баннеров и модальных окон без жестких списков селекторов.
+2. Строгий аудит и визуальное подтверждение факта отправки резюме (Proof of Submission) для исключения ложных срабатываний.
+"""
+
+import os
+import io
+import json
+import time
+import base64
+import re
+from typing import Tuple, Optional, Dict, Any, List
+from PIL import Image
+
+from llm import safe_chat_completion, parse_general_json
+
+def prepare_high_quality_screenshot_b64(raw_bytes: bytes, max_width: int = 1600, quality: int = 95) -> str:
+    """
+    Подготавливает скриншот высокого разрешения для Vision-модели (Qwen2.5-VL):
+    - Не делает 'кашу' из текста: сохраняет 100% оригинальный масштаб 1:1 для обычных экранов (<= 1600px).
+    - Для экранов сверхвысокого разрешения (Retina 2x / 4K) мягко масштабирует через Lanczos до 1600px.
+    - Использует quality=95 и subsampling=0 (4:4:4 full chroma), чтобы не было артефактов размытия
+      вокруг мелкого текста (10-12px) и красных рамок ошибок валидации.
+    """
+    try:
+        img = Image.open(io.BytesIO(raw_bytes))
+        if img.mode in ("RGBA", "P"):
+            img = img.convert("RGB")
+            
+        # Масштабируем только если ширина превышает 1600px (например, Retina 2x 2880px)
+        if img.width > max_width:
+            ratio = max_width / float(img.width)
+            new_height = int(float(img.height) * ratio)
+            img = img.resize((max_width, new_height), Image.Resampling.LANCZOS)
+            
+        buf = io.BytesIO()
+        # subsampling=0 отключает субдискретизацию цвета: текст и цветные границы идеально четкие
+        img.save(buf, format="JPEG", quality=quality, subsampling=0, optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("utf-8")
+    except Exception as e:
+        return base64.b64encode(raw_bytes).decode("utf-8")
+
+# Обратная совместимость для существующих вызовов
+compress_screenshot_b64 = prepare_high_quality_screenshot_b64
+
+
+def diagnose_and_unblock_overlay(
+    page,
+    client,
+    vision_model: Optional[str] = None,
+    logger=print
+) -> Tuple[bool, str]:
+    """
+    УНИВЕРСАЛЬНЫЙ ВИЗУАЛЬНЫЙ РАЗБЛОКИРОВЩИК:
+    Делает снимок страницы и с помощью Vision AI определяет:
+    - Есть ли всплывающее окно, баннер куки/GDPR, согласие с правилами или оверлей, блокирующий доступ к форме?
+    - Какой точный текст написан на кнопке согласия / закрытия / продолжения?
+    Находит и нажимает эту кнопку, снимая блокировку.
+    """
+    if not vision_model or vision_model.lower() == "auto":
+        from captcha_solver import resolve_vision_model
+        vision_model = resolve_vision_model(client=client)
+
+    if not client or not vision_model:
+        return False, "Клиент LLM или Vision-модель не инициализированы"
+
+    try:
+        # Делаем снимок безопасно (с паузой активного CDP Screencast) для максимальной четкости текста
+        from browser_streamer import capture_page_screenshot
+        screenshot_bytes = capture_page_screenshot(page, type="png")
+        if not screenshot_bytes:
+            return False, "Не удалось получить скриншот для Vision"
+        b64_img = prepare_high_quality_screenshot_b64(screenshot_bytes)
+    except Exception as e_ss:
+        return False, f"Не удалось сделать скриншот для Vision: {e_ss}"
+
+    prompt = """You are an expert autonomous web assistant with computer vision.
+Look at this screenshot of a job vacancy or career website where we are trying to apply.
+
+TASK:
+Analyze if there is ANY blocking dialog, overlay, cookie consent banner, data privacy popup, or warning message obstructing the page or requiring user confirmation to proceed:
+1. Cookie consent or GDPR banner ("Accept all", "Allow all cookies", "I agree", "Got it", "OK", "Consent", etc.).
+2. Privacy policy or terms of service confirmation requiring agreement to continue.
+3. Informational popup, applicant notice, or fraud warning disclaimer that must be acknowledged ("Understood", "Continue", "Close", "Proceed").
+4. A modal dialog on top of the form with a confirmation or next button.
+
+RULES:
+- If there is a blocking overlay that can be dismissed or accepted to reach the job application, set is_blocked=true, can_auto_dismiss=true, and identify the EXACT visible text on the button to click.
+- If there is an interactive CAPTCHA (selecting traffic lights, puzzle), set is_blocked=true, blocker_type="captcha", can_auto_dismiss=false.
+- If there is a mandatory login, sign-up, or account registration wall blocking the application (e.g. "Sign in / Create account to apply", "Войдите или зарегистрируйтесь для отклика"), set is_blocked=true, blocker_type="mandatory_login", can_auto_dismiss=false.
+- If the page is clean, with an open job application form or job description and NO blocking overlays, set is_blocked=false.
+
+Respond strictly in valid JSON:
+{
+  "is_blocked": true | false,
+  "blocker_type": "cookie_consent" | "privacy_agreement" | "info_disclaimer" | "captcha" | "mandatory_login" | "none",
+  "button_text": "<exact visible text on the button to accept or close, or null>",
+  "can_auto_dismiss": true | false,
+  "explanation": "<short explanation in Russian>"
+}
+"""
+
+    try:
+        resp = safe_chat_completion(
+            client=client,
+            model=vision_model,
+            messages=[
+                {"role": "system", "content": "You are an expert visual web inspector. Output strictly valid JSON."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}}
+                    ]
+                }
+            ],
+            temperature=0.1,
+            max_tokens=250,
+            retries=2,
+            task_name="overlay_vision_audit"
+        )
+
+        raw_content = resp.choices[0].message.content or ""
+        data = parse_general_json(raw_content)
+        if not data or not isinstance(data, dict):
+            return False, "Некорректный JSON от Vision-модели"
+
+        is_blocked = bool(data.get("is_blocked"))
+        blocker_type = data.get("blocker_type", "none")
+        btn_text = (data.get("button_text") or "").strip()
+        can_dismiss = bool(data.get("can_auto_dismiss"))
+        explanation = data.get("explanation", "")
+
+        if is_blocked and blocker_type == "mandatory_login" and not can_dismiss:
+            return False, f"[MANDATORY_LOGIN] {explanation}"
+
+        if not is_blocked or not can_dismiss or not btn_text:
+            return False, f"Блокировок не обнаружено ({explanation})"
+
+        logger(f"👁️ [Vision Unblocker] Распознана блокировка: {blocker_type} ('{explanation}')")
+        logger(f"👁️ [Vision Unblocker] Требуется нажать кнопку: '{btn_text}'")
+
+        # Ищем кнопку по тексту универсально на странице и во всех фреймах
+        clicked = False
+        target_frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
+
+        for fr in target_frames:
+            try:
+                # 1. Полнотекстовый или частичный поиск Playwright
+                loc = fr.locator(
+                    f'button:has-text("{btn_text}"), '
+                    f'[role="button"]:has-text("{btn_text}"), '
+                    f'a:has-text("{btn_text}"), '
+                    f'input[type="button"][value*="{btn_text}" i], '
+                    f'input[type="submit"][value*="{btn_text}" i]'
+                ).first
+
+                if loc.count() > 0 and loc.is_visible(timeout=1500):
+                    try:
+                        loc.scroll_into_view_if_needed(timeout=1500)
+                        loc.click(timeout=2000)
+                        clicked = True
+                    except Exception:
+                        try:
+                            loc.click(timeout=1500, force=True)
+                            clicked = True
+                        except Exception:
+                            loc.evaluate("el => el.click()")
+                            clicked = True
+
+                if clicked:
+                    break
+
+            except Exception:
+                continue
+
+        if not clicked:
+            # Fallback 2: JS поиск внутри document и Shadow DOM
+            try:
+                clicked = page.evaluate("""(targetText) => {
+                    const tLower = targetText.toLowerCase().trim();
+                    const candidates = Array.from(document.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"], div[onclick], span[onclick]'));
+                    for (const el of candidates) {
+                        const txt = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').toLowerCase().trim();
+                        if (txt === tLower || (tLower.length >= 4 && (txt.includes(tLower) || tLower.includes(txt)))) {
+                            if (el.offsetWidth > 0 || el.offsetHeight > 0) {
+                                el.scrollIntoView({block: 'center'});
+                                el.click();
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }""", btn_text)
+            except Exception:
+                pass
+
+        if clicked:
+            logger(f"✅ [Vision Unblocker] Успешно нажата кнопка '{btn_text}' для снятия блокировки!")
+            page.wait_for_timeout(1200)
+            return True, f"Снята блокировка '{blocker_type}': нажата кнопка '{btn_text}' ({explanation})"
+        else:
+            logger(f"⚠️ [Vision Unblocker] Кнопка '{btn_text}' не найдена в DOM или недоступна для клика")
+            return False, f"Кнопка '{btn_text}' не найдена в DOM"
+
+    except Exception as e:
+        logger(f"⚠️ [Vision Unblocker] Ошибка при визуальной диагностике: {e}")
+        return False, f"Ошибка Vision диагностики: {e}"
+
+
+class SubmissionAuditResult(tuple):
+    """
+    Результат нейросетевого аудита отправки отклика.
+    Является подклассом tuple для 100% обратной совместимости с существующим кодом:
+    is_confirmed, proof_quote, audit_reason = audit_submission_visual_proof(...)
+    Также предоставляет именованные поля:
+    - is_confirmed: bool
+    - proof_quote: str
+    - audit_reason: str
+    - is_captcha: bool
+    - captcha_type: str ('text_image', 'checkbox', 'image_select', 'slider', 'turnstile', 'none')
+    - confidence: int (1-10)
+    - has_validation_errors: bool
+    - error_details: str
+    - is_pending: bool (форма/кнопка сейчас в процессе отправки, напр. спиннер 'Отправляем...')
+    """
+    def __new__(
+        cls,
+        is_confirmed: bool,
+        proof_quote: str,
+        audit_reason: str,
+        is_captcha: bool = False,
+        captcha_type: str = "none",
+        confidence: int = 0,
+        has_validation_errors: bool = False,
+        error_details: str = "None",
+        is_pending: bool = False
+    ):
+        obj = super().__new__(cls, (is_confirmed, proof_quote, audit_reason))
+        obj.is_confirmed = is_confirmed
+        obj.proof_quote = proof_quote
+        obj.audit_reason = audit_reason
+        obj.is_captcha = is_captcha
+        obj.captcha_type = captcha_type
+        obj.confidence = confidence
+        obj.has_validation_errors = has_validation_errors
+        obj.error_details = error_details
+        obj.is_pending = is_pending
+        return obj
+
+    def __repr__(self):
+        return (
+            f"SubmissionAuditResult(is_confirmed={self.is_confirmed}, "
+            f"proof_quote='{self.proof_quote}', is_captcha={self.is_captcha}, "
+            f"captcha_type='{self.captcha_type}', confidence={self.confidence}, "
+            f"is_pending={self.is_pending}, audit_reason='{self.audit_reason}')"
+        )
+
+
+def _verify_captcha_against_dom(page, cap_type: str, logger=print) -> bool:
+    """
+    Сверяет срабатывание капчи от Vision/Text-модели с реальным DOM страницы.
+    Предотвращает ложные блокировки на обычных чекбоксах согласия на обработку данных.
+    """
+    if not page or not hasattr(page, "frames") or not hasattr(page, "query_selector"):
+        return True
+    try:
+        from captcha_solver import is_any_captcha_on_page
+        dom_has_captcha, dom_reason = is_any_captcha_on_page(page)
+        if not dom_has_captcha:
+            logger(f"ℹ️ [Visual Proof Audit] Отклонено ложное определение капчи ({cap_type}): активные виджеты капчи в DOM отсутствуют.")
+            return False
+        logger(f"🔒 [Visual Proof Audit] Капча подтверждена в DOM: {dom_reason}")
+        return True
+    except Exception:
+        return True
+
+
+def audit_submission_visual_proof(
+    page,
+    client,
+    vision_model: Optional[str] = None,
+    text_model: str = "qwen/qwen3.5-9b",
+    logger=print
+) -> SubmissionAuditResult:
+    """
+    МУЛЬТИМОДАЛЬНЫЙ НЕЙРОСЕТЕВОЙ АУДИТОР ПОДТВЕРЖДЕНИЯ ОТПРАВКИ:
+    Совмещает компьютерное зрение Vision AI и текст страницы:
+    - Не использует хрупкие списки ключевых слов. Нейросеть смыслово анализирует состояние
+      на любом языке (русский, английский, немецкий, польский, вьетнамский и т.д.).
+    - Строго исключает ложные успехи:
+      * Капчи любого вида (ввод двух слов с картинки, выбор картинок, чекбокс "не робот", пазл, Cloudflare).
+      * Висящие незакрытые модальные окна и активные формы отклика с полями ввода.
+      * Ошибки валидации (красные рамки, 'Required', 'Поле обязательно', 'Неверный формат').
+      * Предупреждения о видимости резюме или запросы согласия.
+    - Требует явного визуального или смыслового подтверждения успеха:
+      * 'Вы откликнулись' / бейдж уже отправленного отклика.
+      * 'Application submitted' / 'Application received' / 'Dziękujemy za aplikację' / 'Bewerbung eingegangen'.
+      * Номер заявки / реквизит отклика / экран 'Спасибо за отклик'.
+    - Возвращает SubmissionAuditResult(is_confirmed, proof_quote, audit_reason, is_captcha, ...).
+    """
+    if not vision_model or vision_model.lower() == "auto":
+        from captcha_solver import resolve_vision_model
+        vision_model = resolve_vision_model(client=client)
+
+    if not client:
+        return SubmissionAuditResult(False, "None", "LLM клиент не инициализирован")
+
+    try:
+        if hasattr(page, "wait_for_load_state"):
+            page.wait_for_load_state("domcontentloaded", timeout=3000)
+    except Exception:
+        pass
+
+    page_url = page.url if hasattr(page, "url") else ""
+    page_title = page.title() if hasattr(page, "title") else ""
+
+    # Извлекаем фрагмент текста со страницы и модальных окон
+    text_sample = ""
+    try:
+        body = (page.inner_text("body") or "").strip()
+        modal_text = ""
+        try:
+            modals = page.locator('[role="dialog"], .modal, [class*="modal" i], [class*="popup" i], [class*="overlay" i]')
+            if modals.count() > 0:
+                for mi in range(modals.count()):
+                    m = modals.nth(mi)
+                    if m.is_visible():
+                        modal_text += "\n[ACTIVE MODAL / OVERLAY]:\n" + (m.inner_text() or "")
+        except Exception:
+            pass
+        text_sample = (modal_text + "\n" + body)[:3000].replace('\n\n', '\n')
+    except Exception:
+        pass
+
+    # 1. Визуальный аудит через Qwen2.5-VL (Компьютерное зрение)
+    b64_img = None
+    if vision_model:
+        try:
+            # Если активно модальное окно или плашка подтверждения, центрируем в область видимости
+            try:
+                active_dialog = page.query_selector('[role="dialog"], .modal, [class*="modal" i], [class*="popup" i], [class*="overlay" i]')
+                if active_dialog and active_dialog.is_visible():
+                    active_dialog.scroll_into_view_if_needed(timeout=1000)
+            except Exception:
+                pass
+
+            from browser_streamer import capture_page_screenshot
+            screenshot_bytes = capture_page_screenshot(page, type="png")
+            if screenshot_bytes:
+                b64_img = prepare_high_quality_screenshot_b64(screenshot_bytes)
+        except Exception as e_ss:
+            logger(f"⚠️ [Visual Proof Audit] Не удалось сделать скриншот: {e_ss}")
+
+    if b64_img and vision_model:
+        v_prompt = f"""You are a strict, objective QA auditor verifying whether a job application was GENUINELY AND SUCCESSFULLY SUBMITTED.
+Examine this screenshot of the browser window and page details.
+
+PAGE URL: {page_url}
+PAGE TITLE: {page_title}
+PAGE TEXT EXCERPT:
+{text_sample[:1800]}
+
+YOUR TASK:
+Determine whether the application was genuinely registered and completed by the employer/platform, or if it is still unsubmitted, blocked by a CAPTCHA, or failed.
+
+CRITICAL EVALUATION RULES (LANGUAGE AGNOSTIC - WORKS FOR RU, EN, DE, PL, VN, ETC.):
+1. FALSE SUCCESS / BLOCKERS (MUST return is_genuinely_submitted=false):
+   - CAPTCHA / BOT CHALLENGE: Any genuine bot verification prompt asking to prove human identity, enter words/letters/numbers from an image ('Пройдите капчу', 'Текст с картинки', 'Enter characters from image', 'Enter two words'), select picture tiles (traffic lights, hydrants), puzzle slider, Cloudflare Turnstile, or reCAPTCHA 'I am not a robot' widget. If any captcha is present, you MUST set is_captcha_active=true and specify captcha_type ('text_image', 'checkbox', 'image_select', 'slider', 'turnstile'). IMPORTANT: Standard form consent/privacy checkboxes (e.g. 'Согласие на обработку персональных данных', 'I agree to the Privacy Policy', 'Terms of Service', newsletter opt-ins) are NOT CAPTCHAs — NEVER mark them as is_captcha_active=true!
+   - ACTIVE APPLICATION FORM: An application dialog, questionnaire, or form is still visibly displayed with input fields, textareas, file upload controls, or an active 'Submit'/'Send'/'Откликнуться'/'Отправить' button waiting to be sent. In this case, set is_genuinely_submitted=false, has_validation_errors=false, and error_details='None' (an unsubmitted form or active 'Откликнуться'/'Submit' button is NOT a validation error!). NOTE: Do NOT confuse an unsubmitted 'Apply'/'Откликнуться' button with a post-submission status button/link like 'Открыть отклик', 'Посмотреть отклик', 'Мой отклик', 'Open application', or 'View application' — those indicate the application HAS ALREADY BEEN SUBMITTED and can now be opened/viewed.
+   - VALIDATION ERRORS: ONLY set has_validation_errors=true if there are actual visible red borders, error tooltips, 'Required'/'Поле обязательно'/'Неверный формат', or 'Submission failed' notices.
+   - PENDING CONFIGURATION / IN-PROGRESS SUBMISSION: Dialogs asking to change resume visibility, consent checkboxes, or terms agreement before applying; OR a submission currently in progress (e.g. loading spinner, disabled button saying 'Sending, please do not close...' / 'Отправляем...'). If the submission is actively in progress/loading (no errors, no CAPTCHA), set is_submission_pending=true.
+2. GENUINE SUCCESS (ONLY return is_genuinely_submitted=true if):
+   - A clear, unambiguous confirmation indicator that the resume/application was successfully received, delivered, registered, or queued for the employer (e.g. 'Вы откликнулись', 'Отклик отправлен', 'Отклик был отправлен в ...', 'Отклик уйдёт рекрутёру...', 'Ваше резюме отправлено', 'Открыть отклик', 'Посмотреть отклик', 'Мой отклик', 'Application submitted', 'Thank you for applying', 'Application received', 'View application', 'Open application', 'Bewerbung eingegangen', 'Dziękujemy za aplikację', or equivalent checkmark badge / confirmation notice, with no open application form). An application or requisition tracking number is optional and NOT required.
+   - You MUST quote the visible text phrase proving submission in 'proof_evidence' (or describe the confirmation message). If there is definitely no confirmation, set proof_evidence='None' and is_genuinely_submitted=false.
+
+Respond strictly in valid JSON:
+{{
+  "is_genuinely_submitted": true | false,
+  "is_submission_pending": true | false,
+  "is_captcha_active": true | false,
+  "captcha_type": "text_image" | "checkbox" | "image_select" | "slider" | "turnstile" | "none",
+  "confidence": <integer 1 to 10>,
+  "proof_evidence": "<exact quote from the screen confirming submission, or 'None'>",
+  "has_validation_errors": true | false,
+  "error_details": "<description of errors or missing fields, or 'None'>",
+  "reason": "<clear explanation in Russian>"
+}}"""
+
+        try:
+            resp = safe_chat_completion(
+                client=client,
+                model=vision_model,
+                messages=[
+                    {"role": "system", "content": "You are a strict, objective visual auditor. Output strictly valid JSON."},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": v_prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}}
+                        ]
+                    }
+                ],
+                temperature=0.1,
+                max_tokens=500,
+                retries=2,
+                task_name="visual_proof_audit"
+            )
+            raw_content = resp.choices[0].message.content or ""
+            data = parse_general_json(raw_content)
+
+            if data and isinstance(data, dict):
+                is_sub = bool(data.get("is_genuinely_submitted"))
+                is_pend = bool(data.get("is_submission_pending"))
+                is_cap = bool(data.get("is_captcha_active"))
+                cap_type = str(data.get("captcha_type", "none")).strip().lower()
+                has_errs = bool(data.get("has_validation_errors"))
+                conf = int(data.get("confidence", 0))
+                proof = str(data.get("proof_evidence", "")).strip()
+                err_details = str(data.get("error_details", "")).strip()
+                reason = str(data.get("reason", "")).strip()
+
+                if is_cap or (cap_type and cap_type != "none"):
+                    if _verify_captcha_against_dom(page, cap_type, logger=logger):
+                        logger(f"🛑 [Visual Proof Audit] Qwen2.5-VL обнаружил капчу на экране ({cap_type})!\n   Причина: {reason}")
+                        return SubmissionAuditResult(
+                            is_confirmed=False,
+                            proof_quote="None",
+                            audit_reason=f"Капча на странице ({cap_type}): {reason}",
+                            is_captcha=True,
+                            captcha_type=cap_type if cap_type != "none" else "text_image",
+                            confidence=conf,
+                            has_validation_errors=has_errs,
+                            error_details=err_details
+                        )
+                    is_cap = False
+                    cap_type = "none"
+                    reason = "Форма/страница активна, виджетов капчи в DOM не обнаружено"
+
+                if has_errs:
+                    logger(f"⚠️ [Visual Proof Audit] Форма НЕ отправлена (обнаружены ошибки: {err_details})")
+                    return SubmissionAuditResult(
+                        is_confirmed=False,
+                        proof_quote="Validation Error",
+                        audit_reason=f"Ошибки валидации: {err_details} ({reason})",
+                        is_captcha=False,
+                        confidence=conf,
+                        has_validation_errors=True,
+                        error_details=err_details
+                    )
+
+                # Строго доверяем структурированному булеву вердикту модели (без эвристик по подстрокам в reason,
+                # чтобы фразы вроде "no application was submitted" не вызывали ложный успех).
+                effective_proof = proof if (proof and proof.lower() != "none" and len(proof) >= 3) else ""
+
+                if is_sub and not is_cap and not has_errs and (effective_proof or conf >= 7):
+                    logger(f"👁️ [Visual Proof Audit] УСПЕХ ПОДТВЕРЖДЕН Qwen2.5-VL (уверенность {conf or 9}/10)!\n   Доказательство: '{effective_proof}'\n   Причина: {reason}")
+                    return SubmissionAuditResult(
+                        is_confirmed=True,
+                        proof_quote=effective_proof or "Подтверждено визуальной моделью",
+                        audit_reason=reason,
+                        is_captcha=False,
+                        confidence=conf or 9
+                    )
+                else:
+                    logger(f"ℹ️ [Visual Proof Audit] Визуальное подтверждение отправки не найдено ({reason})")
+                    return SubmissionAuditResult(
+                        is_confirmed=False,
+                        proof_quote="None",
+                        audit_reason=reason,
+                        is_captcha=False,
+                        confidence=conf,
+                        is_pending=is_pend
+                    )
+
+        except Exception as e_v:
+            logger(f"⚠️ [Visual Proof Audit] Ошибка Vision-модели: {e_v}. Запускаем смысловой текстовый аудит...")
+
+    # 2. Текстовый / семантический аудит (через Qwen3.5-9B)
+    if text_model and len(text_sample) >= 20:
+        t_prompt = f"""You are a strict, objective QA auditor verifying whether a job application was GENUINELY AND SUCCESSFULLY SUBMITTED based on the website DOM and modal text state.
+
+PAGE URL: {page_url}
+PAGE TITLE: {page_title}
+PAGE TEXT CONTENT:
+{text_sample[:2500]}
+
+CRITICAL RULES (LANGUAGE AGNOSTIC):
+1. FALSE SUCCESS / BLOCKERS (MUST return is_genuinely_submitted=false):
+   - CAPTCHA / BOT CHALLENGE: Prompts asking to enter text from picture ('Пройдите капчу', 'Текст с картинки', 'Enter captcha'), solve puzzles, select images, or human verification checkboxes. If present, set is_captcha_active=true.
+   - FORM STILL ACTIVE: Dialog or form is still waiting for input, submission, or next step button click (note: post-submission status links/buttons like 'Открыть отклик', 'Посмотреть отклик', 'View application', 'Open application' mean ALREADY submitted, NOT an active unsubmitted form). If a button/spinner indicates submission is currently in progress (e.g. 'Sending...', 'Отправляем...'), set is_submission_pending=true.
+   - VALIDATION ERRORS: Missing required fields, error alerts.
+   - PROFILE SETTINGS: Requests to change resume visibility or accept policy.
+2. GENUINE SUCCESS (ONLY return is_genuinely_submitted=true if):
+   - Clear unambiguous confirmation phrase that the application/resume was received, registered, or sent (e.g. 'Вы откликнулись', 'Отклик отправлен', 'Открыть отклик', 'Посмотреть отклик', 'Мой отклик', 'Application submitted', 'Thank you for applying', 'View application', 'Open application', 'Bewerbung eingegangen').
+   - You MUST quote the exact text from the page in 'proof_evidence'. If there is no real quote, return 'None' and false.
+
+Respond strictly in valid JSON:
+{{
+  "is_genuinely_submitted": true | false,
+  "is_submission_pending": true | false,
+  "is_captcha_active": true | false,
+  "captcha_type": "text_image" | "checkbox" | "image_select" | "slider" | "turnstile" | "none",
+  "confidence": <integer 1 to 10>,
+  "proof_evidence": "<exact quote confirming submission, or 'None'>",
+  "has_validation_errors": true | false,
+  "reason": "<explanation in Russian>"
+}}"""
+
+        try:
+            t_resp = safe_chat_completion(
+                client=client,
+                model=text_model,
+                messages=[
+                    {"role": "system", "content": "You are a strict QA auditor. Output valid JSON only."},
+                    {"role": "user", "content": t_prompt}
+                ],
+                temperature=0.1,
+                max_tokens=500,
+                task_name="text_proof_audit"
+            )
+            t_data = parse_general_json(t_resp.choices[0].message.content)
+            if t_data and isinstance(t_data, dict):
+                is_sub = bool(t_data.get("is_genuinely_submitted"))
+                is_pend = bool(t_data.get("is_submission_pending"))
+                is_cap = bool(t_data.get("is_captcha_active"))
+                cap_type = str(t_data.get("captcha_type", "none")).strip().lower()
+                conf = int(t_data.get("confidence", 0))
+                proof = str(t_data.get("proof_evidence", "")).strip()
+                reason = str(t_data.get("reason", "")).strip()
+                has_errs = bool(t_data.get("has_validation_errors"))
+
+                if is_cap or (cap_type and cap_type != "none"):
+                    if _verify_captcha_against_dom(page, cap_type, logger=logger):
+                        logger(f"🛑 [Text Proof Audit] Семантический аудит обнаружил капчу ({cap_type})!\n   Причина: {reason}")
+                        return SubmissionAuditResult(
+                            is_confirmed=False,
+                            proof_quote="None",
+                            audit_reason=f"Капча на странице ({cap_type}): {reason}",
+                            is_captcha=True,
+                            captcha_type=cap_type if cap_type != "none" else "text_image",
+                            confidence=conf,
+                            has_validation_errors=has_errs
+                        )
+                    is_cap = False
+                    cap_type = "none"
+                    reason = "Форма/страница активна, виджетов капчи в DOM не обнаружено"
+
+                effective_proof = proof if (proof and proof.lower() != "none" and len(proof) >= 3) else ""
+
+                if is_sub and not is_cap and not has_errs and (effective_proof or conf >= 7):
+                    logger(f"📝 [Text Proof Audit] УСПЕХ ПОДТВЕРЖДЕН Qwen3.5 (уверенность {conf or 9}/10)!\n   Доказательство: '{effective_proof}'\n   Причина: {reason}")
+                    return SubmissionAuditResult(
+                        is_confirmed=True,
+                        proof_quote=effective_proof or "Подтверждено текстовой моделью",
+                        audit_reason=reason,
+                        is_captcha=False,
+                        confidence=conf or 9
+                    )
+
+                return SubmissionAuditResult(
+                    is_confirmed=False,
+                    proof_quote="None",
+                    audit_reason=reason,
+                    is_captcha=False,
+                    confidence=conf,
+                    has_validation_errors=has_errs,
+                    is_pending=is_pend
+                )
+
+        except Exception as e_t:
+            logger(f"⚠️ [Text Proof Audit] Ошибка: {e_t}")
+
+    return SubmissionAuditResult(
+        is_confirmed=False,
+        proof_quote="None",
+        audit_reason="Отсутствуют визуальные или семантические доказательства успешной отправки",
+        is_captcha=False,
+        confidence=0
+    )
+
+
+def advise_stuck_agent_visually(
+    page,
+    client,
+    vision_model: Optional[str] = None,
+    failed_context: str = "",
+    logger=print
+) -> str:
+    """
+    Визуальный советник для ReAct-агента при зацикливании (stagnation >= 2 шагов без прогресса):
+    делает снимок текущего экрана и с помощью Vision AI объясняет текстовой модели,
+    что визуально мешает на форме (открытый выпадающий список, скрытый чекбокс, ошибка валидации,
+    пустое обязательное поле, кнопка отправки) и какое конкретно действие нужно сделать дальше.
+    """
+    if not vision_model or vision_model.lower() == "auto":
+        from captcha_solver import resolve_vision_model
+        vision_model = resolve_vision_model(client=client)
+
+    if not client or not vision_model:
+        return ""
+
+    try:
+        from browser_streamer import capture_page_screenshot
+        use_full_page = False
+        try:
+            doc_h = int(page.evaluate(
+                "() => Math.max(document.body?.scrollHeight || 0, document.documentElement?.scrollHeight || 0)"
+            ) or 0)
+            use_full_page = 0 < doc_h <= 6000
+        except Exception:
+            use_full_page = False
+        screenshot_bytes = (
+            capture_page_screenshot(page, type="png", full_page=True)
+            if use_full_page
+            else capture_page_screenshot(page, type="png")
+        )
+        if not screenshot_bytes:
+            return ""
+        b64_img = prepare_high_quality_screenshot_b64(screenshot_bytes)
+    except Exception:
+        return ""
+
+    v_prompt = f"""You are a visual co-pilot advising a stuck web form automation agent.
+Recent failed/stagnant attempts by the agent:
+{failed_context or 'Multiple steps without progress.'}
+
+Look closely at the screenshot and concisely diagnose:
+1. Is an open dropdown/popup/modal covering the form or waiting for selection/Escape?
+2. Which required fields, dropdowns (e.g. phone country code), or consent checkboxes are still empty/unchecked?
+3. Are there visible validation error messages or disabled buttons?
+4. What exact next action should the agent take (in 2-3 clear sentences)?
+
+Reply with plain concise text (no markdown headers)."""
+
+    try:
+        resp = safe_chat_completion(
+            client=client,
+            model=vision_model,
+            messages=[
+                {"role": "system", "content": "You are an objective visual web debugging co-pilot."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": v_prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
+                    ],
+                },
+            ],
+            temperature=0.1,
+            max_tokens=1500,
+            retries=1,
+            task_name="stuck_agent_vision_advice",
+            reasoning_effort="low",
+        )
+        msg_adv = resp.choices[0].message
+        advice = (msg_adv.content or "").strip() or (getattr(msg_adv, "reasoning_content", "") or "").strip()
+        if advice:
+            logger(f"👁️ [Vision Advisor] Подсказка застрявшему агенту: {advice[:160]}")
+        return advice
+    except Exception as e_adv:
+        logger(f"⚠️ [Vision Advisor] Ошибка Vision-подсказки: {e_adv}")
+        return ""

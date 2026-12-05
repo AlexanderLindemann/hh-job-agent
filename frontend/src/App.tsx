@@ -1,0 +1,889 @@
+import { useState, useEffect, useRef } from 'react'
+import { PipelineOrchestrator, type Stage, type SubStage } from '@/components/PipelineOrchestrator'
+import { DeferredDetailsPanel } from '@/components/DeferredDetailsPanel'
+import { LiveTerminal, type LogEntry } from '@/components/LiveTerminal'
+import { InterviewsModal, type BotInterview } from '@/components/InterviewsModal'
+import { DailyStatsCarousel, type DayStat, type VacancyItem } from '@/components/DailyStatsCarousel'
+import { LlmStatusWidget, type LlmDetailedStatus, type LlmActivity, type LlmCheckStage } from '@/components/LlmStatusWidget'
+import { HorizontalWorkspaceLayout, type HorizontalWorkspaceLayoutHandle } from '@/components/HorizontalWorkspaceLayout'
+import { LiveBrowserView, type BrowserLiveState } from '@/components/LiveBrowserView'
+import { QuestionsAnswersView, type QaItem } from '@/components/QuestionsAnswersView'
+import { InterviewsView } from '@/components/InterviewsView'
+import { ConnectionStatusWidget } from '@/components/ConnectionStatusWidget'
+import { RecurringErrorsWidget } from '@/components/RecurringErrorsWidget'
+
+type RightPanelView = 'logs' | 'qa' | 'interviews'
+
+export default function App() {
+  const [stages, setStages] = useState<Stage[]>([])
+  const [isRunning, setIsRunning] = useState(false)
+  const [currentStage, setCurrentStage] = useState<string | null>(null)
+  const [stageStatuses, setStageStatuses] = useState<Record<string, string>>({})
+  const [logs, setLogs] = useState<LogEntry[]>([])
+  const [totalApplied, setTotalApplied] = useState(0)
+  const [interviews, setInterviews] = useState<BotInterview[]>([])
+  const [dailyStats, setDailyStats] = useState<DayStat[]>([])
+  const [qaItems, setQaItems] = useState<QaItem[]>([])
+  const [isInterviewsOpen, setIsInterviewsOpen] = useState(false)
+  const [llmStatus, setLlmStatus] = useState<LlmDetailedStatus | null>(null)
+  const [llmActivity, setLlmActivity] = useState<LlmActivity | null>(null)
+  const [isCheckingLlm, setIsCheckingLlm] = useState(false)
+  const [llmCheckStage, setLlmCheckStage] = useState<LlmCheckStage | null>(null)
+  const [rightView, setRightView] = useState<RightPanelView>('logs')
+  const [isConnected, setIsConnected] = useState(false)
+  const [activeWorkspaceView, setActiveWorkspaceView] = useState<'stats' | 'browser'>('stats')
+  const [browserState, setBrowserState] = useState<BrowserLiveState | null>(null)
+  const [showShutdownConfirm, setShowShutdownConfirm] = useState(false)
+  const [isShuttingDown, setIsShuttingDown] = useState(false)
+  const [isShutdownComplete, setIsShutdownComplete] = useState(false)
+  const [isStagesFlipped, setIsStagesFlipped] = useState(false)
+  const [deferredRefreshTick, setDeferredRefreshTick] = useState(0)
+  const [deferredCount, setDeferredCount] = useState(0)
+  const [deferredSubstagesOrder, setDeferredSubstagesOrder] = useState<string[]>(['telegram', 'email', 'ats'])
+
+  const wsRef = useRef<WebSocket | null>(null)
+  const layoutRef = useRef<HorizontalWorkspaceLayoutHandle | null>(null)
+
+  const applyStagesPayload = (payload: { stages?: Stage[]; deferred?: Stage | null }) => {
+    if (!payload || !Array.isArray(payload.stages)) return
+    const deferredStage = payload.deferred || payload.stages.find((s) => s.id === 'deferred')
+    setStages(payload.stages.filter((s) => s.id !== 'deferred'))
+    if (deferredStage) {
+      if (typeof deferredStage.queue_count === 'number') {
+        setDeferredCount(deferredStage.queue_count)
+      }
+      if (Array.isArray(deferredStage.substages) && deferredStage.substages.length > 0) {
+        setDeferredSubstagesOrder(
+          deferredStage.substages.map((sub) => sub.substage_id || sub.channel_type)
+        )
+      }
+    }
+  }
+
+  useEffect(() => {
+    fetch('/api/stages')
+      .then((res) => res.json())
+      .then((data) => {
+        applyStagesPayload(data)
+      })
+      .catch((err) => console.error('Ошибка загрузки этапов:', err))
+
+    fetch('/api/status')
+      .then((res) => res.json())
+      .then((data) => {
+        setIsRunning(data.is_running || false)
+        setCurrentStage(data.current_stage || null)
+        setStageStatuses(data.stage_statuses || {})
+        setTotalApplied(data.total_applications || 0)
+      })
+      .catch((err) => console.error('Ошибка загрузки статуса:', err))
+
+    fetch('/api/stats')
+      .then((res) => res.json())
+      .then((data) => {
+        setInterviews(data.interviews || [])
+        setDailyStats(data.daily_stats || [])
+        if (data.deferred && typeof data.deferred.total === 'number') {
+          setDeferredCount(data.deferred.total)
+        }
+      })
+      .catch((err) => console.error('Ошибка загрузки статистики:', err))
+
+    fetch('/api/qa')
+      .then((res) => res.json())
+      .then((data) => {
+        if (data && Array.isArray(data.answers)) {
+          setQaItems(data.answers)
+        }
+      })
+      .catch((err) => console.warn('Ошибка загрузки Q&A:', err))
+
+    fetch('/api/llm_status')
+      .then((res) => res.json())
+      .then((data) => {
+        setLlmStatus(data)
+        if (data.activity) setLlmActivity(data.activity)
+      })
+      .catch((err) => console.error('Ошибка загрузки статуса LLM:', err))
+
+    checkLlmHealth(false)
+
+    const stagesInterval = setInterval(() => {
+      fetch('/api/stages')
+        .then((res) => res.json())
+        .then((data) => {
+          applyStagesPayload(data)
+        })
+        .catch(() => {})
+    }, 4000)
+
+    return () => clearInterval(stagesInterval)
+  }, [])
+
+  useEffect(() => {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const wsUrl = `${protocol}//${window.location.host}/ws`
+
+    const connectWs = () => {
+      const ws = new WebSocket(wsUrl)
+      wsRef.current = ws
+
+      ws.onopen = () => {
+        setIsConnected(true)
+      }
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data)
+          if (msg.type === 'init') {
+            if (msg.logs) setLogs(msg.logs)
+            if (typeof msg.is_running === 'boolean') setIsRunning(msg.is_running)
+            if (msg.current_stage !== undefined) setCurrentStage(msg.current_stage)
+            if (msg.stage_statuses) setStageStatuses(msg.stage_statuses)
+            applyStagesPayload(msg)
+            if (msg.daily_stats) setDailyStats(msg.daily_stats)
+            if (typeof msg.total_applications === 'number') setTotalApplied(msg.total_applications)
+            if (msg.interviews) setInterviews(msg.interviews)
+            if (msg.qa_answers) setQaItems(msg.qa_answers)
+            if (msg.llm_status) {
+              setLlmStatus(msg.llm_status)
+              if (msg.llm_status.activity) setLlmActivity(msg.llm_status.activity)
+            }
+            if (msg.browser_state) {
+              setBrowserState(msg.browser_state)
+            }
+          } else if (msg.type === 'log') {
+            setLogs((prev) => [...prev, msg])
+            if (msg.text && (msg.text.includes('http://') || msg.text.includes('https://'))) {
+              const match = msg.text.match(/(https?:\/\/[^\s\)\'\"]+)/)
+              if (match && match[1]) {
+                setBrowserState((prev) => ({
+                  ...prev,
+                  url: match[1],
+                  action: msg.text.slice(0, 100),
+                  platform: msg.stage || prev?.platform
+                }))
+              }
+            }
+          } else if (msg.type === 'status') {
+            setIsRunning(msg.is_running)
+            setCurrentStage(msg.current_stage)
+            if (msg.stage_statuses) setStageStatuses(msg.stage_statuses)
+          } else if (msg.type === 'stages') {
+            if (msg.stages && Array.isArray(msg.stages)) {
+              applyStagesPayload(msg)
+              setDeferredRefreshTick((t) => t + 1)
+            }
+          } else if (msg.type === 'stats') {
+            if (msg.daily_stats) setDailyStats(msg.daily_stats)
+            if (typeof msg.total_applications === 'number') setTotalApplied(msg.total_applications)
+            if (msg.interviews) setInterviews(msg.interviews)
+            if (msg.deferred && typeof msg.deferred.total === 'number') {
+              setDeferredCount(msg.deferred.total)
+            }
+            setDeferredRefreshTick((t) => t + 1)
+          } else if (msg.type === 'llm_activity') {
+            if (msg.activity) {
+              setLlmActivity(msg.activity)
+            }
+          } else if (msg.type === 'browser_update' || msg.type === 'browser_frame') {
+            setBrowserState((prev) => ({
+              ...prev,
+              url: msg.url || prev?.url,
+              title: msg.title || prev?.title,
+              company: msg.company || prev?.company,
+              action: msg.action || prev?.action,
+              frame: msg.frame || prev?.frame,
+              screenshotUrl: msg.screenshot_url || prev?.screenshotUrl,
+              score: msg.score !== undefined ? msg.score : prev?.score,
+              platform: msg.platform || prev?.platform
+            }))
+          }
+        } catch (e) {
+          console.error('Ошибка WebSocket:', e)
+        }
+      }
+
+      ws.onclose = () => {
+        setIsConnected(false)
+        setTimeout(connectWs, 3000)
+      }
+
+      ws.onerror = () => {
+        setIsConnected(false)
+      }
+    }
+
+    connectWs()
+
+    return () => {
+      if (wsRef.current) wsRef.current.close()
+    }
+  }, [])
+
+  const checkLlmHealth = async (deep: boolean = false, target?: 'text' | 'vision') => {
+    setIsCheckingLlm(true)
+    if (deep) {
+      setLlmCheckStage({ stage: 'server', label: 'Связь с Bionic...', target })
+    }
+    try {
+      if (deep) {
+        const streamUrl = target
+          ? `/api/check_llm_stream?target=${target}`
+          : '/api/check_llm_stream'
+        const res = await fetch(streamUrl)
+        if (res.ok && res.body) {
+          const reader = res.body.getReader()
+          const decoder = new TextDecoder()
+          let buffer = ''
+          while (true) {
+            const { value, done } = await reader.read()
+            if (done) break
+            buffer += decoder.decode(value, { stream: true })
+            const lines = buffer.split('\n')
+            buffer = lines.pop() ?? ''
+            for (const rawLine of lines) {
+              const line = rawLine.trim()
+              if (!line) continue
+              try {
+                const evt = JSON.parse(line)
+                if (evt.type === 'stage') {
+                  setLlmCheckStage({ stage: evt.stage, label: evt.label, target })
+                } else if (evt.type === 'result' && evt.data) {
+                  setLlmStatus(evt.data)
+                  if (evt.data.activity) {
+                    setLlmActivity(evt.data.activity)
+                  }
+                }
+              } catch {
+                // ignore malformed chunk
+              }
+            }
+          }
+          return
+        }
+      }
+
+      const url = target
+        ? `/api/check_llm?deep=${deep}&target=${target}`
+        : `/api/check_llm?deep=${deep}`
+      const res = await fetch(url)
+      const data = await res.json()
+      setLlmStatus(data)
+      if (data.activity) {
+        setLlmActivity(data.activity)
+      }
+    } catch (e) {
+      console.error('Ошибка проверки LLM:', e)
+    } finally {
+      setLlmCheckStage(null)
+      setIsCheckingLlm(false)
+    }
+  }
+
+  const handleToggleStage = (id: string) => {
+    setStages((prev) => {
+      const updated = prev.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s))
+      fetch('/api/stages/order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stages: updated })
+      }).catch((e) => console.warn('Ошибка сохранения статуса этапов:', e))
+      return updated
+    })
+  }
+
+  const handleToggleAll = (enabled: boolean) => {
+    setStages((prev) => {
+      const updated = prev.map((s) => ({ ...s, enabled }))
+      fetch('/api/stages/order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stages: updated })
+      }).catch((e) => console.warn('Ошибка сохранения статуса этапов:', e))
+      return updated
+    })
+  }
+
+  const handleReorderStages = (newStages: Stage[]) => {
+    setStages(newStages)
+    fetch('/api/stages/order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stages: newStages })
+    }).catch((e) => console.warn('Ошибка сохранения порядка этапов:', e))
+  }
+
+  const handleChangePeriod = (stageId: string, period: string) => {
+    setStages((prev) => {
+      const updated = prev.map((s) => (s.id === stageId ? { ...s, period } : s))
+      fetch('/api/stages/order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stages: updated })
+      }).catch((e) => console.warn('Ошибка сохранения периода этапа:', e))
+      return updated
+    })
+  }
+
+  const handleToggleSubstage = (parentStageId: string, substageId: string) => {
+    setStages((prev) => {
+      const updated = prev.map((s) => {
+        if (s.id !== parentStageId || !s.substages) return s
+        const updatedSubs = s.substages.map((sub) =>
+          sub.id === substageId || sub.substage_id === substageId
+            ? { ...sub, enabled: !sub.enabled }
+            : sub
+        )
+        return { ...s, substages: updatedSubs }
+      })
+      fetch('/api/stages/order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stages: updated })
+      }).catch((e) => console.warn('Ошибка сохранения статуса подэтапа:', e))
+      return updated
+    })
+  }
+
+  const handleReorderSubstages = (parentStageId: string, newSubstages: SubStage[]) => {
+    setStages((prev) => {
+      const updated = prev.map((s) => {
+        if (s.id !== parentStageId) return s
+        return { ...s, substages: newSubstages }
+      })
+      fetch('/api/stages/order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stages: updated })
+      }).catch((e) => console.warn('Ошибка сохранения порядка подэтапов:', e))
+      return updated
+    })
+  }
+
+  const handleAddCustomStage = async (url: string) => {
+    try {
+      const res = await fetch('/api/stages/custom', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url })
+      })
+      if (res.ok) {
+        const data = await res.json()
+        if (data.stage) {
+          setStages((prev) => [...prev, data.stage])
+          setStageStatuses((prev) => ({ ...prev, [data.stage.id]: 'idle' }))
+        }
+      } else {
+        const err = await res.json().catch(() => ({}))
+        alert(`Не удалось добавить этап: ${err.detail || 'Ошибка сервера'}`)
+      }
+    } catch (e) {
+      // Offline fallback: create local stage
+      const localId = `custom_url_${Date.now()}`
+      const localStage: Stage = {
+        id: localId,
+        name: url,
+        url: url,
+        platform: 'Прямой URL',
+        description: `Отклик на вакансию по ссылке ${url}`,
+        login_command: null,
+        enabled: true,
+        is_custom: true
+      }
+      setStages((prev) => [...prev, localStage])
+      setStageStatuses((prev) => ({ ...prev, [localId]: 'idle' }))
+    }
+  }
+
+  const handleSendTerminalInput = (text: string) => {
+    // 1. Отправка через активный WebSocket
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      try {
+        wsRef.current.send(JSON.stringify({ type: 'input', text }))
+      } catch (e) {
+        console.warn('WS send input failed:', e)
+      }
+    }
+
+    // 2. Отправка через HTTP POST (сервер выполняет дедупликацию по таймстампу)
+    fetch('/api/terminal/input', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: text })
+    }).catch((err) => console.error('Ошибка отправки ввода в терминал:', err))
+  }
+
+  const handleDeleteStage = async (stageId: string) => {
+    setStages((prev) => prev.filter((s) => s.id !== stageId))
+    setStageStatuses((prev) => {
+      const next = { ...prev }
+      delete next[stageId]
+      return next
+    })
+    try {
+      await fetch(`/api/stages/custom/${stageId}`, {
+        method: 'DELETE'
+      })
+    } catch (e) {
+      console.warn('Ошибка удаления этапа:', e)
+    }
+  }
+
+  const handleAddTelegramSubstage = async (channel: string) => {
+    try {
+      const res = await fetch('/api/stages/telegram/substage', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel })
+      })
+      if (res.ok) {
+        const fetchRes = await fetch('/api/stages')
+        if (fetchRes.ok) {
+          const data = await fetchRes.json()
+          applyStagesPayload(data)
+        }
+      } else {
+        const err = await res.json().catch(() => ({}))
+        alert(`Не удалось добавить канал: ${err.detail || 'Ошибка сервера'}`)
+      }
+    } catch (e) {
+      console.warn('Ошибка добавления канала Telegram:', e)
+    }
+  }
+
+  const handleDeleteSubstage = async (parentStageId: string, substageId: string) => {
+    if (parentStageId === 'telegram') {
+      try {
+        await fetch(`/api/stages/telegram/substage/${substageId}`, {
+          method: 'DELETE'
+        })
+        const fetchRes = await fetch('/api/stages')
+        if (fetchRes.ok) {
+          const data = await fetchRes.json()
+          applyStagesPayload(data)
+        }
+      } catch (e) {
+        console.warn('Ошибка удаления канала Telegram:', e)
+      }
+    }
+  }
+
+  const handleRunPipeline = async () => {
+    if (isRunning) return
+    const activeStages = stages.filter((s) => s.enabled).map((s) => s.id)
+    if (activeStages.length === 0) {
+      alert('Выберите хотя бы один этап для запуска!')
+      return
+    }
+
+    try {
+      const res = await fetch('/api/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stages: activeStages })
+      })
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        alert(`Ошибка запуска: ${data.detail || res.statusText || 'Сервер отклонил запрос'}`)
+      }
+    } catch (err) {
+      alert(`Ошибка запуска: сервер 127.0.0.1:8000 недоступен (${err}). Убедитесь, что сервер запущен.`)
+    }
+  }
+
+  const handleRunSingle = async (stageId: string) => {
+    if (isRunning) return
+    try {
+      const res = await fetch('/api/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ single_stage: stageId })
+      })
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        alert(`Ошибка запуска этапа ${stageId}: ${data.detail || res.statusText || 'Сервер отклонил запрос'}`)
+      }
+    } catch (err) {
+      alert(`Ошибка запуска этапа ${stageId}: сервер 127.0.0.1:8000 недоступен (${err})`)
+    }
+  }
+
+  const handleLogin = async (stageId: string) => {
+    if (isRunning) return
+    try {
+      const res = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stage_id: stageId })
+      })
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        alert(`Ошибка авторизации: ${data.detail || res.statusText || 'Сервер отклонил запрос'}`)
+      }
+    } catch (err) {
+      alert(`Ошибка авторизации: сервер 127.0.0.1:8000 недоступен (${err})`)
+    }
+  }
+
+  const handleStop = async () => {
+    try {
+      await fetch('/api/stop', { method: 'POST' })
+    } catch (err) {
+      console.error('Ошибка остановки:', err)
+    }
+  }
+
+  const handleOpenShutdownDialog = () => {
+    setShowShutdownConfirm(true)
+  }
+
+  const handleExecuteShutdown = async () => {
+    setIsShuttingDown(true)
+    try {
+      await fetch('/api/shutdown', { method: 'POST' })
+    } catch {
+      // Игнорируем сетевую ошибку, так как сервер завершается немедленно
+    }
+    setIsShutdownComplete(true)
+    setShowShutdownConfirm(false)
+    window.close()
+  }
+
+  const handleManualApply = async (url: string, platform: string, vacancy: VacancyItem) => {
+    const res = await fetch('/api/vacancies/mark_manual', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url,
+        title: vacancy.title,
+        company: vacancy.company,
+        platform,
+        date: vacancy.date_time ? vacancy.date_time.slice(0, 10) : undefined
+      })
+    })
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}))
+      throw new Error(data.detail || 'Ошибка сохранения')
+    }
+    const data = await res.json()
+    if (data.daily_stats) {
+      setDailyStats(data.daily_stats)
+    }
+    if (typeof data.total_applied === 'number') {
+      setTotalApplied(data.total_applied)
+    }
+  }
+
+  const handleVacancyLogSelect = (v: VacancyItem, platform: string) => {
+    const timestamp = v.time || new Date().toLocaleTimeString()
+    const logParts = [
+      `=== ЛОГИ ВАКАНСИИ [${platform}] ===`,
+      `Вакансия: ${v.title}`,
+      `Компания: ${v.company}`,
+      `URL: ${v.url}`,
+      `Оценка: ${v.score || '-'}`,
+      `Язык: ${v.lang || '-'}`,
+      `Статус: ${v.status || (v.is_successful ? 'УСПЕШНО' : 'ОТКЛОНЕНО')}`,
+      v.reason ? `Причина: ${v.reason}` : '',
+      v.verdict ? `Размышления / Вердикт нейросети:\n${v.verdict}` : '',
+      v.details ? `Детали выполнения шагов:\n${v.details}` : '',
+      v.cover_letter ? `Сопроводительное письмо:\n${v.cover_letter}` : ''
+    ].filter(Boolean).join('\n')
+
+    const logEntry: LogEntry = {
+      type: 'log',
+      text: logParts,
+      level: v.is_successful ? 'success' : v.is_error ? 'error' : 'info',
+      timestamp: timestamp,
+      stage: platform
+    }
+    setLogs((prev) => [...prev, logEntry])
+  }
+
+  const isDeferredRunning =
+    currentStage === 'deferred' || Boolean(currentStage && currentStage.startsWith('deferred_'))
+
+  return (
+    <div className="h-screen w-screen bg-neutral-950 text-neutral-100 font-sans p-4 lg:p-6 flex flex-col overflow-hidden">
+      {/* Header Bar (Sharp, Grayscale, No Borders, No Icons) */}
+      <header className="relative z-40 flex items-center justify-between gap-3 pb-4 border-b border-neutral-900 shrink-0 min-w-0 flex-nowrap">
+        <div className="flex items-center gap-3 min-w-0 overflow-x-clip flex-nowrap">
+          <h1 className="font-bold text-lg tracking-tight text-white uppercase shrink-0 whitespace-nowrap">
+            JOB AGENT
+          </h1>
+
+          {/* Connection Status Dropdown Widget */}
+          <ConnectionStatusWidget isConnected={isConnected} onShutdown={handleOpenShutdownDialog} />
+
+          {/* LLM Dual-Network Status & Real-Time Activity Widget */}
+          <LlmStatusWidget
+            status={llmStatus}
+            activity={llmActivity}
+            onRefresh={checkLlmHealth}
+            isChecking={isCheckingLlm}
+            checkStage={llmCheckStage}
+          />
+        </div>
+
+        {/* Кнопка повторяющихся ошибок (слева) и кнопка "Завершить" справа сверху */}
+        <div className="flex items-center gap-2 shrink-0 ml-2">
+          <RecurringErrorsWidget isRunning={isRunning} />
+          <button
+            type="button"
+            onClick={handleOpenShutdownDialog}
+            className="h-[30px] px-3.5 text-xs font-bold uppercase tracking-wider text-neutral-300 hover:text-white bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 hover:border-neutral-700 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            Завершить
+          </button>
+        </div>
+      </header>
+
+      {/* Main Sharp Single-Plane Workspace with Dynamic Resizer */}
+      <main className="w-full flex-1 min-h-0 pt-4 overflow-hidden">
+        <HorizontalWorkspaceLayout
+          ref={layoutRef}
+          activeView={activeWorkspaceView}
+          onViewChange={setActiveWorkspaceView}
+          isRunning={isRunning}
+          isBrowserActive={isRunning || Boolean(browserState?.url) || Boolean(browserState?.frame)}
+          statsPanel={
+            <div className="w-full h-full flex flex-col min-h-0 overflow-hidden gap-3">
+              {/* Daily Stats Swipeable Carousel */}
+              <div className="shrink-0">
+                <DailyStatsCarousel
+                  stats={dailyStats}
+                  onVacancyLogSelect={handleVacancyLogSelect}
+                  onManualApply={handleManualApply}
+                  totalApplied={totalApplied}
+                />
+              </div>
+
+              {/* Main Run / Stop Pipeline Button */}
+              <div className="shrink-0">
+                {isRunning ? (
+                  <button
+                    type="button"
+                    onClick={handleStop}
+                    className="w-full py-2.5 bg-neutral-200 hover:bg-white text-neutral-950 text-xs font-bold uppercase tracking-wider transition-colors cursor-pointer rounded-none"
+                  >
+                    Остановить
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleRunPipeline}
+                    className="w-full py-2.5 bg-white hover:bg-neutral-200 text-neutral-950 text-xs font-bold uppercase tracking-wider transition-colors cursor-pointer rounded-none shadow"
+                  >
+                    Запустить выбранные ({stages.filter((s) => s.enabled).length})
+                  </button>
+                )}
+              </div>
+
+              {/* Pipeline Stages Flip Container (Front: Stages, Back: White Deferred Details) */}
+              <div className="flex-1 min-h-0 perspective-1400">
+                <div
+                  className={`relative w-full h-full transition-transform duration-500 transform-style-3d flip-card-motion ${
+                    isStagesFlipped ? 'rotate-y-180' : 'rotate-y-0'
+                  }`}
+                >
+                  {/* Front Side: Этапы выполнения */}
+                  <div
+                    className={`absolute inset-0 backface-hidden rotate-y-0 ${
+                      isStagesFlipped ? 'pointer-events-none' : 'pointer-events-auto'
+                    }`}
+                    aria-hidden={isStagesFlipped}
+                    {...(isStagesFlipped ? { inert: true } : {})}
+                  >
+                    <PipelineOrchestrator
+                      stages={stages}
+                      onReorder={handleReorderStages}
+                      onToggle={handleToggleStage}
+                      onToggleAll={handleToggleAll}
+                      onRunSingle={handleRunSingle}
+                      onLogin={handleLogin}
+                      onAddCustomStage={handleAddCustomStage}
+                      onDeleteStage={handleDeleteStage}
+                      onChangePeriod={handleChangePeriod}
+                      onToggleSubstage={handleToggleSubstage}
+                      onReorderSubstages={handleReorderSubstages}
+                      onAddTelegramSubstage={handleAddTelegramSubstage}
+                      onDeleteSubstage={handleDeleteSubstage}
+                      onOpenDeferredDetails={() => setIsStagesFlipped(true)}
+                      deferredCount={deferredCount}
+                      isDeferredRunning={isDeferredRunning}
+                      currentStage={currentStage}
+                      stageStatuses={stageStatuses}
+                      isRunning={isRunning}
+                    />
+                  </div>
+
+                  {/* Back Side: Белая панель отложенных сообщений */}
+                  <div
+                    className={`absolute inset-0 backface-hidden rotate-y-180 ${
+                      isStagesFlipped ? 'pointer-events-auto' : 'pointer-events-none'
+                    }`}
+                    aria-hidden={!isStagesFlipped}
+                    {...(!isStagesFlipped ? { inert: true } : {})}
+                  >
+                    <DeferredDetailsPanel
+                      isFlipped={isStagesFlipped}
+                      onBack={() => setIsStagesFlipped(false)}
+                      onRunSingle={handleRunSingle}
+                      onStatsUpdate={(updatedDailyStats, updatedTotal) => {
+                        setDailyStats(updatedDailyStats)
+                        if (typeof updatedTotal === 'number') {
+                          setTotalApplied(updatedTotal)
+                        }
+                      }}
+                      onCountChange={setDeferredCount}
+                      deferredCount={deferredCount}
+                      isDeferredRunning={isDeferredRunning}
+                      isRunning={isRunning}
+                      currentStage={currentStage}
+                      substagesOrder={deferredSubstagesOrder}
+                      refreshTrigger={deferredRefreshTick}
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+          }
+          logsPanel={
+            <div className="w-full flex flex-col h-full min-h-0 space-y-1.5 overflow-hidden">
+              {/* Dynamic Right Side View Switcher directly above console/terminal */}
+              <div className="w-full flex items-center justify-center bg-neutral-900 px-1 py-0.5 shrink-0 min-h-[34px] h-[34px]">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setRightView('logs')}
+                    className={`px-3 py-1 text-xs font-semibold rounded-none transition-colors cursor-pointer ${
+                      rightView === 'logs'
+                        ? 'bg-white text-neutral-950 font-bold shadow'
+                        : 'bg-transparent text-neutral-400 hover:text-white'
+                    }`}
+                  >
+                    Логи
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightView('qa')}
+                    className={`px-3 py-1 text-xs font-semibold rounded-none transition-colors cursor-pointer ${
+                      rightView === 'qa'
+                        ? 'bg-white text-neutral-950 font-bold shadow'
+                        : 'bg-transparent text-neutral-400 hover:text-white'
+                    }`}
+                  >
+                    Вопросы и ответы
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightView('interviews')}
+                    className={`px-3 py-1 text-xs font-semibold rounded-none transition-colors cursor-pointer flex items-center gap-1.5 ${
+                      rightView === 'interviews'
+                        ? 'bg-white text-neutral-950 font-bold shadow'
+                        : 'bg-transparent text-neutral-400 hover:text-white'
+                    }`}
+                  >
+                    <span>Интервью</span>
+                    {interviews.length > 0 && (
+                      <span
+                        className={`px-1.5 py-0.2 text-[10px] font-mono font-bold ${
+                          rightView === 'interviews'
+                            ? 'bg-neutral-900 text-white'
+                            : 'bg-neutral-800 text-neutral-300'
+                        }`}
+                      >
+                        {interviews.length}
+                      </span>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {/* View Content */}
+              <div className="w-full flex-1 min-h-0 h-full overflow-hidden">
+                {rightView === 'logs' ? (
+                  <LiveTerminal
+                    logs={logs}
+                    stages={stages}
+                    onClear={() => setLogs([])}
+                    isRunning={isRunning}
+                    currentStage={currentStage}
+                    onSendInput={handleSendTerminalInput}
+                  />
+                ) : rightView === 'qa' ? (
+                  <QuestionsAnswersView
+                    initialItems={qaItems}
+                    onUpdateItems={setQaItems}
+                  />
+                ) : (
+                  <InterviewsView
+                    interviews={interviews}
+                    onUpdateInterviews={setInterviews}
+                  />
+                )}
+              </div>
+            </div>
+          }
+          browserPanel={
+            <LiveBrowserView
+              isRunning={isRunning}
+              currentStage={currentStage}
+              browserState={browserState}
+            />
+          }
+        />
+      </main>
+
+      {/* Bot Interviews Modal */}
+      <InterviewsModal
+        interviews={interviews}
+        isOpen={isInterviewsOpen}
+        onClose={() => setIsInterviewsOpen(false)}
+      />
+
+      {/* Минималистичное подтверждение завершения работы */}
+      {showShutdownConfirm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70">
+          <div className="bg-neutral-900 border border-neutral-800 p-6 max-w-sm w-full mx-4 shadow-2xl">
+            <div className="text-sm text-neutral-100 font-medium text-center mb-6">
+              Вы действительно хотите завершить?
+            </div>
+            <div className="flex items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => setShowShutdownConfirm(false)}
+                className="px-5 py-2 text-xs font-bold uppercase tracking-wider text-neutral-300 hover:text-white bg-neutral-800 hover:bg-neutral-700 transition-colors cursor-pointer"
+              >
+                Нет
+              </button>
+              <button
+                type="button"
+                onClick={handleExecuteShutdown}
+                disabled={isShuttingDown}
+                className="px-5 py-2 text-xs font-bold uppercase tracking-wider text-white bg-red-700 hover:bg-red-600 transition-colors cursor-pointer"
+              >
+                {isShuttingDown ? 'Завершение...' : 'Да'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Экран завершения работы после выгрузки */}
+      {isShutdownComplete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-neutral-950 text-neutral-300">
+          <div className="text-center space-y-2 p-6">
+            <div className="text-base font-bold uppercase tracking-wider text-white">
+              Работа завершена
+            </div>
+            <div className="text-xs text-neutral-400">
+              Все процессы остановлены, память освобождена. Теперь можно закрыть окно.
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

@@ -1,0 +1,2405 @@
+#!/usr/bin/env python3
+"""
+HH Job Agent Studio - Backend Server
+FastAPI + WebSocket server for managing the job agent pipeline,
+streaming live logs, reordering stages, executing single stages,
+and handling logins safely.
+"""
+
+import os
+import sys
+import json
+import csv
+import time
+import re
+import asyncio
+import signal
+import subprocess
+import gc
+from typing import List, Optional, Dict, Any
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel
+from logger import _matches_url, update_application_log
+import browser_resilience
+import db
+
+PROJECT_DIR = Path(__file__).resolve().parent
+os.chdir(PROJECT_DIR)
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
+
+PYTHON_EXEC = str(PROJECT_DIR / ".venv" / "bin" / "python")
+EXECUTION_LOG_PATH = PROJECT_DIR / "pipeline_execution.log"
+LAUNCH_LOG_PATH = PROJECT_DIR / "app_launch.log"
+SERVER_START_TIME = time.time()
+
+NO_CACHE_HEADERS = {
+    "Cache-Control": "no-cache, no-store, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+    "Expires": "0"
+}
+
+# Определение этапов
+STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
+    "retry_failed": {
+        "id": "retry_failed",
+        "name": "Повтор неуспешных откликов",
+        "platform": "Smart Retry",
+        "description": "Анализ откликов за последние 24ч через LLM и повторная отправка",
+        "command": [PYTHON_EXEC, "-u", "retry_failed_agent.py"],
+        "login_command": None,
+        "enabled": True,
+        "period": "1",
+        "icon": "RotateCcw",
+        "color": "#a855f7"
+    },
+    "hh_chats": {
+        "id": "hh_chats",
+        "name": "Чаты HeadHunter (hh.ru)",
+        "platform": "HeadHunter",
+        "description": "Проверка входящих диалогов, отказов и ответов рекрутерам через LLM",
+        "command": [PYTHON_EXEC, "-u", "hh_messages.py"],
+        "login_command": [PYTHON_EXEC, "-u", "login.py", "--headful"],
+        "enabled": True,
+        "period": "3",
+        "icon": "MessageSquare",
+        "color": "#f43f5e"
+    },
+    "hh": {
+        "id": "hh",
+        "name": "HeadHunter (hh.ru)",
+        "platform": "HeadHunter",
+        "description": "Поиск вакансий и отправка резюме с сопроводительными письмами",
+        "command": [PYTHON_EXEC, "-u", "search_and_apply.py", "--no-retry", "--no-chats"],
+        "login_command": [PYTHON_EXEC, "-u", "login.py", "--headful"],
+        "enabled": True,
+        "period": "3",
+        "icon": "Briefcase",
+        "color": "#ef4444"
+    },
+    "habr": {
+        "id": "habr",
+        "name": "Хабр Карьера",
+        "platform": "Habr Career",
+        "description": "Поиск и авто-отклики на career.habr.com",
+        "command": [PYTHON_EXEC, "-u", "habr_agent.py"],
+        "login_command": [PYTHON_EXEC, "-u", "habr_login.py", "--headful"],
+        "enabled": True,
+        "period": "7",
+        "icon": "Code2",
+        "color": "#3b82f6"
+    },
+    "getmatch": {
+        "id": "getmatch",
+        "name": "GetMatch",
+        "platform": "GetMatch",
+        "description": "Поиск и авто-отклики на платформе GetMatch",
+        "command": [PYTHON_EXEC, "-u", "getmatch_agent.py"],
+        "login_command": [PYTHON_EXEC, "-u", "getmatch_login.py", "--headful"],
+        "enabled": True,
+        "period": "7",
+        "icon": "Layers",
+        "color": "#10b981"
+    },
+    "hirify": {
+        "id": "hirify",
+        "name": "Hirify.me",
+        "platform": "Hirify",
+        "description": "Сбор свежих IT-вакансий и контактов с Hirify.me в очередь отложенных сообщений",
+        "command": [PYTHON_EXEC, "-u", "hirify_agent.py"],
+        "login_command": [PYTHON_EXEC, "-u", "hirify_login.py", "--headful"],
+        "enabled": True,
+        "period": "1",
+        "icon": "Zap",
+        "color": "#f59e0b"
+    },
+    "telegram": {
+        "id": "telegram",
+        "name": "Telegram каналы",
+        "platform": "Telegram",
+        "description": "Парсинг каналов вакансий и отправка откликов",
+        "command": [PYTHON_EXEC, "-u", "telegram_job_agent.py"],
+        "login_command": [PYTHON_EXEC, "-u", "telegram_login.py", "--headful"],
+        "enabled": True,
+        "period": "3",
+        "icon": "Send",
+        "color": "#06b6d4",
+        "substages": [
+            {
+                "id": "tg_alljvmjobs",
+                "substage_id": "alljvmjobs",
+                "name": "Geekjob (@alljvmjobs)",
+                "channel_type": "telegram",
+                "channel_target": "alljvmjobs",
+                "icon": "Send",
+                "enabled": True,
+                "is_custom": False,
+                "description": "Все вакансии Java, Scala, Clojure (@alljvmjobs)"
+            },
+            {
+                "id": "tg_job_javadevs",
+                "substage_id": "job_javadevs",
+                "name": "Java Job | Вакансии (@job_javadevs)",
+                "channel_type": "telegram",
+                "channel_target": "job_javadevs",
+                "icon": "Send",
+                "enabled": True,
+                "is_custom": False,
+                "description": "Вакансии Java разработчиков (@job_javadevs)"
+            },
+            {
+                "id": "tg_getit_jobs",
+                "substage_id": "getit_jobs",
+                "name": "GetIT Jobs (@getit_jobs)",
+                "channel_type": "telegram",
+                "channel_target": "getit_jobs",
+                "icon": "Send",
+                "enabled": True,
+                "is_custom": False,
+                "description": "Вакансии GetIT (@getit_jobs)"
+            },
+            {
+                "id": "tg_javist_jobs",
+                "substage_id": "Javist_Jobs",
+                "name": "Java Jobs (@Javist_Jobs)",
+                "channel_type": "telegram",
+                "channel_target": "Javist_Jobs",
+                "icon": "Send",
+                "enabled": True,
+                "is_custom": False,
+                "description": "Канал вакансий Java Jobs (@Javist_Jobs)"
+            }
+        ]
+    },
+    "gmail": {
+        "id": "gmail",
+        "name": "Gmail Inbox",
+        "platform": "Gmail",
+        "description": "Проверка отказов, приглашений и новых сообщений от рекрутеров",
+        "command": [PYTHON_EXEC, "-u", "gmail_inbox_agent.py"],
+        "login_command": [PYTHON_EXEC, "-u", "gmail_login.py", "--headful"],
+        "enabled": True,
+        "period": "all",
+        "icon": "Mail",
+        "color": "#ea580c"
+    },
+    "linkedin": {
+        "id": "linkedin",
+        "name": "LinkedIn (Easy Apply)",
+        "platform": "LinkedIn",
+        "description": "Поиск вакансий и автозаполнение нативных форм Easy Apply",
+        "command": [PYTHON_EXEC, "-u", "linkedin_agent.py"],
+        "login_command": [PYTHON_EXEC, "-u", "linkedin_login.py", "--headful"],
+        "enabled": True,
+        "period": "1",
+        "icon": "Globe",
+        "color": "#0284c7"
+    },
+    "deferred": {
+        "id": "deferred",
+        "name": "Отложенные сообщения",
+        "platform": "Multichannel",
+        "description": "Пакетная отправка накопленных сообщений (Telegram, Gmail, сторонние сайты ATS)",
+        "command": [PYTHON_EXEC, "-u", "deferred_agent.py", "--channel", "all"],
+        "login_command": None,
+        "enabled": False,
+        "is_manual_only": True,
+        "period": "all",
+        "icon": "Clock",
+        "color": "#8b5cf6",
+        "substages": [
+            {
+                "id": "deferred_telegram",
+                "substage_id": "telegram",
+                "name": "Отправка в Telegram",
+                "channel_type": "telegram",
+                "icon": "Send",
+                "enabled": True,
+                "description": "Рассылка персональных сообщений и резюме по найденным Telegram-контактам"
+            },
+            {
+                "id": "deferred_email",
+                "substage_id": "email",
+                "name": "Отправка в Gmail",
+                "channel_type": "email",
+                "icon": "Mail",
+                "enabled": True,
+                "description": "Рассылка писем с PDF-резюме по найденным адресам электронной почты"
+            },
+            {
+                "id": "deferred_ats",
+                "substage_id": "ats",
+                "name": "Сторонние сайты (ATS)",
+                "channel_type": "ats",
+                "icon": "Globe",
+                "enabled": True,
+                "description": "Автоматический переход и заполнение форм на карьерных сайтах компаний"
+            }
+        ]
+    },
+    "deferred_telegram": {
+        "id": "deferred_telegram",
+        "name": "Отложенные: Отправка в Telegram",
+        "platform": "Telegram",
+        "description": "Рассылка накопленных персональных сообщений и резюме в Telegram",
+        "command": [PYTHON_EXEC, "-u", "deferred_agent.py", "--channel", "telegram"],
+        "login_command": [PYTHON_EXEC, "-u", "telegram_login.py", "--headful"],
+        "enabled": True,
+        "is_substage": True,
+        "parent_stage_id": "deferred",
+        "icon": "Send",
+        "color": "#06b6d4"
+    },
+    "deferred_email": {
+        "id": "deferred_email",
+        "name": "Отложенные: Отправка в Gmail",
+        "platform": "Gmail",
+        "description": "Рассылка накопленных писем с PDF-резюме по найденным адресам электронной почты",
+        "command": [PYTHON_EXEC, "-u", "deferred_agent.py", "--channel", "email"],
+        "login_command": [PYTHON_EXEC, "-u", "gmail_login.py", "--headful"],
+        "enabled": True,
+        "is_substage": True,
+        "parent_stage_id": "deferred",
+        "icon": "Mail",
+        "color": "#f43f5e"
+    },
+    "deferred_ats": {
+        "id": "deferred_ats",
+        "name": "Отложенные: Сторонние сайты (ATS)",
+        "platform": "ATS",
+        "description": "Подача резюме на накопленных сторонних карьерных сайтах компаний",
+        "command": [PYTHON_EXEC, "-u", "deferred_agent.py", "--channel", "ats"],
+        "login_command": None,
+        "enabled": True,
+        "is_substage": True,
+        "parent_stage_id": "deferred",
+        "icon": "Globe",
+        "color": "#3b82f6"
+    }
+}
+
+DEFAULT_STAGE_ORDER = [
+    "retry_failed", "hh_chats", "hh", "habr", "getmatch", "hirify", "telegram", "gmail", "linkedin"
+]
+
+CUSTOM_STAGES_PATH = PROJECT_DIR / "custom_stages.json"
+STAGES_ORDER_PATH = PROJECT_DIR / "stages_order.json"
+STAGES_SETTINGS_PATH = PROJECT_DIR / "stages_settings.json"
+
+def cleanup_browser_processes():
+    """Безопасно очищает ТОЛЬКО устаревшие файлы блокировок браузеров от завершившихся процессов."""
+    for p in PROJECT_DIR.glob("*browser_data"):
+        lock_f = p / "SingletonLock"
+        if lock_f.is_symlink():
+            try:
+                target = os.readlink(str(lock_f))
+                parts = target.split("-")
+                if len(parts) >= 2 and parts[-1].isdigit():
+                    pid = int(parts[-1])
+                    os.kill(pid, 0)
+                    # Процесс браузера еще работает! Не трогаем его блокировки!
+                    continue
+            except OSError:
+                pass
+        for fname in ["SingletonLock", "SingletonCookie", "SingletonSocket"]:
+            f = p / fname
+            if f.exists() or f.is_symlink():
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
+
+def release_all_system_resources():
+    """
+    Полное освобождение системных ресурсов при выходе/завершении работы:
+    1. Принудительно завершает процессы браузеров Chromium/Playwright, привязанные к профилям проекта.
+    2. Очищает все файлы блокировок SingletonLock, SingletonCookie, SingletonSocket.
+    3. Выгружает все локальные модели нейросетей из оперативной / видеопамяти (lms unload --all).
+    4. Останавливает локальный сервер инференса LM Studio (lms server stop).
+    5. Запускает сборщик мусора Python (gc.collect()).
+    """
+    # 1. Завершение активных процессов браузеров
+    for p in PROJECT_DIR.glob("*browser_data"):
+        lock_f = p / "SingletonLock"
+        if lock_f.is_symlink():
+            try:
+                target = os.readlink(str(lock_f))
+                parts = target.split("-")
+                if len(parts) >= 2 and parts[-1].isdigit():
+                    pid = int(parts[-1])
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+            except Exception:
+                pass
+        for fname in ["SingletonLock", "SingletonCookie", "SingletonSocket"]:
+            f = p / fname
+            if f.exists() or f.is_symlink():
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
+
+    # 2. Выгрузка локальных нейросетей из оперативной/видеопамяти и остановка сервера инференса
+    lms_bin = os.path.expanduser("~/.lmstudio/bin/lms")
+    if os.path.exists(lms_bin):
+        try:
+            subprocess.run([lms_bin, "unload", "--all"], capture_output=True, text=True, timeout=15)
+        except Exception:
+            pass
+        try:
+            res = subprocess.run([lms_bin, "ps", "--json"], capture_output=True, text=True, timeout=5)
+            if res.returncode == 0 and res.stdout.strip():
+                items = json.loads(res.stdout)
+                for item in items:
+                    mid = item.get("identifier") or item.get("modelKey")
+                    if mid:
+                        subprocess.run([lms_bin, "unload", str(mid)], capture_output=True, text=True, timeout=10)
+        except Exception:
+            pass
+        try:
+            subprocess.run([lms_bin, "server", "stop"], capture_output=True, text=True, timeout=10)
+        except Exception:
+            pass
+
+    # 3. Сборка мусора Python
+    gc.collect()
+
+def load_json_file(file_path: Path, default=None):
+    if default is None:
+        default = []
+    if not file_path.exists():
+        return default
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+def save_json_file(file_path: Path, data: Any):
+    try:
+        with open(file_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"⚠️ Ошибка сохранения {file_path}: {e}")
+
+def apply_saved_stages_settings():
+    """Применяет сохраненные пользовательские настройки (enabled, period, substages) для всех этапов."""
+    settings = load_json_file(STAGES_SETTINGS_PATH, {})
+    if isinstance(settings, dict):
+        for sid, s_set in settings.items():
+            if sid in STAGES_CONFIG and isinstance(s_set, dict):
+                if "enabled" in s_set:
+                    STAGES_CONFIG[sid]["enabled"] = s_set["enabled"]
+                if "period" in s_set:
+                    STAGES_CONFIG[sid]["period"] = str(s_set["period"])
+                if "substages" in s_set and isinstance(s_set["substages"], list):
+                    clean_subs = [s for s in s_set["substages"] if s.get("id") != "telegram_ats" and s.get("channel_type") != "ats"] if sid == "telegram" else s_set["substages"]
+                    STAGES_CONFIG[sid]["substages"] = clean_subs
+                    if sid == "telegram":
+                        for sub in clean_subs:
+                            sub_id = sub.get("id")
+                            target = sub.get("channel_target") or sub.get("substage_id") or sub_id
+                            if sub_id:
+                                STAGES_CONFIG[sub_id] = {
+                                    "id": sub_id,
+                                    "name": f"Telegram: {sub.get('name', sub_id)}",
+                                    "platform": "Telegram",
+                                    "description": sub.get("description") or f"Поиск вакансий в канале {sub.get('name', sub_id)}",
+                                    "command": [PYTHON_EXEC, "-u", "telegram_job_agent.py", "--channel", target],
+                                    "login_command": [PYTHON_EXEC, "-u", "telegram_login.py", "--headful"],
+                                    "enabled": sub.get("enabled", True),
+                                    "is_substage": True,
+                                    "parent_stage_id": "telegram",
+                                    "icon": "Send",
+                                    "color": "#06b6d4"
+                                }
+                    elif sid == "deferred":
+                        for sub in clean_subs:
+                            sub_id = sub.get("id")
+                            target = (sub.get("substage_id") or sub.get("channel_type") or "").lower().replace("deferred_", "")
+                            if sub_id:
+                                if target == "ats" or sub.get("channel_type") == "ats":
+                                    cmd = [PYTHON_EXEC, "-u", "deferred_agent.py", "--channel", "ats"]
+                                    l_cmd = None
+                                    plat = "ATS"
+                                    ic = "Globe"
+                                    col = "#3b82f6"
+                                elif target == "email" or sub.get("channel_type") == "email":
+                                    cmd = [PYTHON_EXEC, "-u", "deferred_agent.py", "--channel", "email"]
+                                    l_cmd = [PYTHON_EXEC, "-u", "gmail_login.py", "--headful"]
+                                    plat = "Gmail"
+                                    ic = "Mail"
+                                    col = "#f43f5e"
+                                else:
+                                    cmd = [PYTHON_EXEC, "-u", "deferred_agent.py", "--channel", "telegram"]
+                                    l_cmd = [PYTHON_EXEC, "-u", "telegram_login.py", "--headful"]
+                                    plat = "Telegram"
+                                    ic = "Send"
+                                    col = "#06b6d4"
+                                STAGES_CONFIG[sub_id] = {
+                                    "id": sub_id,
+                                    "name": sub.get("name", sub_id),
+                                    "platform": plat,
+                                    "description": sub.get("description", ""),
+                                    "command": cmd,
+                                    "login_command": l_cmd,
+                                    "enabled": sub.get("enabled", True),
+                                    "is_substage": True,
+                                    "parent_stage_id": "deferred",
+                                    "icon": ic,
+                                    "color": col
+                                }
+                else:
+                    if "substages" in STAGES_CONFIG[sid]:
+                        del STAGES_CONFIG[sid]["substages"]
+
+apply_saved_stages_settings()
+
+def load_custom_stages() -> List[Dict[str, Any]]:
+    return load_json_file(CUSTOM_STAGES_PATH, [])
+
+def register_custom_stage(stage_dict: Dict[str, Any]):
+    stage_id = stage_dict["id"]
+    raw_url = stage_dict.get("url", "")
+    name = stage_dict.get("name") or raw_url
+    STAGES_CONFIG[stage_id] = {
+        "id": stage_id,
+        "name": name,
+        "platform": stage_dict.get("platform", "Прямой URL"),
+        "description": stage_dict.get("description", f"Прямой отклик по ссылке {raw_url}"),
+        "command": [PYTHON_EXEC, "-u", "custom_url_agent.py", "--url", raw_url],
+        "login_command": None,
+        "enabled": stage_dict.get("enabled", True),
+        "period": stage_dict.get("period", "all"),
+        "is_custom": True,
+        "url": raw_url,
+        "icon": "Globe",
+        "color": "#06b6d4"
+    }
+
+EMOJI_PATTERN = re.compile(
+    r"["
+    r"\U00010000-\U0010ffff"
+    r"\u200d\ufe0e\ufe0f"
+    r"\u2300-\u23ff"
+    r"\u2460-\u24ff"
+    r"\u25a0-\u25ff"
+    r"\u2600-\u27bf"
+    r"\u2b00-\u2bff"
+    r"]+",
+    flags=re.UNICODE
+)
+
+def strip_emojis(text: str) -> str:
+    if not text:
+        return ""
+    clean = EMOJI_PATTERN.sub("", text)
+    clean = re.sub(r" +", " ", clean).strip()
+    return clean
+
+def is_separator_line(text: str) -> bool:
+    if not text:
+        return True
+    t = text.strip()
+    return len(t) >= 3 and bool(re.match(r"^[-=_~*─—]+$", t))
+
+class PipelineManager:
+    def __init__(self):
+        self.is_running = False
+        self.current_stage: Optional[str] = None
+        self.current_process: Optional[asyncio.subprocess.Process] = None
+        self.stop_requested = False
+        self.logs_buffer: List[Dict[str, Any]] = []
+        self.max_buffer_size = 2000
+        self._last_input_time = 0.0
+        self._last_input_text = ""
+        self.stats_task: Optional[asyncio.Task] = None
+        # Инициализация буфера логами запуска и последними строками выполнения
+        if LAUNCH_LOG_PATH.exists():
+            try:
+                with open(LAUNCH_LOG_PATH, "r", encoding="utf-8") as f_launch:
+                    for line in f_launch.readlines()[-30:]:
+                        clean_line = strip_emojis(line.rstrip())
+                        if clean_line and not clean_line.startswith("===") and not is_separator_line(clean_line):
+                            lvl = "info"
+                            if "ошибка" in clean_line.lower() or "error" in clean_line.lower():
+                                lvl = "error"
+                            elif "внимание" in clean_line.lower() or "warning" in clean_line.lower():
+                                lvl = "warning"
+                            elif "успешно" in clean_line.lower() or "success" in clean_line.lower():
+                                lvl = "success"
+                            self.logs_buffer.append({
+                                "type": "log",
+                                "text": clean_line,
+                                "stage": "STARTUP",
+                                "level": lvl,
+                                "timestamp": clean_line[1:9] if clean_line.startswith("[") and len(clean_line) >= 9 else time.strftime("%H:%M:%S")
+                            })
+            except Exception:
+                pass
+
+        if EXECUTION_LOG_PATH.exists():
+            try:
+                with open(EXECUTION_LOG_PATH, "r", encoding="utf-8") as f_init:
+                    tail_lines = f_init.readlines()[-200:]
+                    for tl in tail_lines:
+                        clean_tl = tl.rstrip()
+                        if clean_tl:
+                            m = re.match(r"^\[\d{4}-\d{2}-\d{2}\s+(\d{2}:\d{2}:\d{2})\]\s*(?:\[([^\]]+)\]\s*)?(?:\[([A-Z]+)\]\s*)?(.*)$", clean_tl)
+                            if m:
+                                ts_str = m.group(1)
+                                stage_raw = m.group(2)
+                                lvl_raw = (m.group(3) or "INFO").lower()
+                                msg_text = strip_emojis(m.group(4))
+                                if not msg_text or is_separator_line(msg_text):
+                                    continue
+                                self.logs_buffer.append({
+                                    "type": "log",
+                                    "text": msg_text,
+                                    "stage": stage_raw if stage_raw and stage_raw != "PIPELINE" else None,
+                                    "level": "warning" if lvl_raw in ["warning", "warn"] else "error" if lvl_raw == "error" else "success" if lvl_raw == "success" else "info",
+                                    "timestamp": ts_str
+                                })
+                            else:
+                                stripped = strip_emojis(clean_tl)
+                                if stripped and not is_separator_line(stripped):
+                                    self.logs_buffer.append({
+                                        "type": "log",
+                                        "text": stripped,
+                                        "stage": "LOGS",
+                                        "level": "info",
+                                        "timestamp": time.strftime("%H:%M:%S")
+                                    })
+            except Exception:
+                pass
+                pass
+        self.connected_websockets: List[WebSocket] = []
+        self.run_task: Optional[asyncio.Task] = None
+        self.stats_task: Optional[asyncio.Task] = None
+        self.stage_statuses: Dict[str, str] = {
+            s: "idle" for s in (DEFAULT_STAGE_ORDER + ["deferred", "deferred_telegram", "deferred_email", "deferred_ats"])
+        }
+        self.current_browser_state: Dict[str, Any] = {
+            "url": "",
+            "title": "",
+            "company": "",
+            "action": "Ожидание запуска",
+            "frame": None,
+            "score": None,
+            "platform": None,
+            "timestamp": time.time()
+        }
+        self.pending_interactions: List[Dict[str, Any]] = []
+        self.interactions_lock = asyncio.Lock()
+
+    async def add_interaction(self, item: Dict[str, Any]):
+        async with self.interactions_lock:
+            self.pending_interactions.append(item)
+
+    async def pop_interactions(self) -> List[Dict[str, Any]]:
+        async with self.interactions_lock:
+            if not self.pending_interactions:
+                return []
+            items = list(self.pending_interactions)
+            self.pending_interactions.clear()
+            return items
+
+    async def broadcast_browser_state(self, state_data: Optional[Dict[str, Any]] = None):
+        if state_data:
+            self.current_browser_state.update(state_data)
+        msg = {
+            "type": "browser_update",
+            **self.current_browser_state
+        }
+        dead_ws = []
+        for ws in self.connected_websockets:
+            try:
+                await ws.send_json(msg)
+            except Exception:
+                dead_ws.append(ws)
+        for ws in dead_ws:
+            if ws in self.connected_websockets:
+                self.connected_websockets.remove(ws)
+
+    async def broadcast_log(self, text: str, stage: Optional[str] = None, level: str = "info"):
+        clean_text = strip_emojis(text)
+        if not clean_text or is_separator_line(clean_text):
+            return
+        timestamp_str = time.strftime("%H:%M:%S")
+        log_entry = {
+            "type": "log",
+            "text": clean_text,
+            "stage": stage,
+            "level": level,
+            "timestamp": timestamp_str
+        }
+        self.logs_buffer.append(log_entry)
+        if len(self.logs_buffer) > self.max_buffer_size:
+            self.logs_buffer.pop(0)
+
+        # Полное сохранение каждого шага, пути и размышлений нейросетей в лог-файл на диске
+        try:
+            full_date_str = time.strftime("%Y-%m-%d %H:%M:%S")
+            with open(EXECUTION_LOG_PATH, "a", encoding="utf-8") as f_log:
+                f_log.write(f"[{full_date_str}] [{stage or 'PIPELINE'}] [{level.upper()}] {text}\n")
+        except Exception:
+            pass
+
+        dead_ws = []
+        for ws in self.connected_websockets:
+            try:
+                await ws.send_json(log_entry)
+            except Exception:
+                dead_ws.append(ws)
+        for ws in dead_ws:
+            if ws in self.connected_websockets:
+                self.connected_websockets.remove(ws)
+
+    async def broadcast_status(self):
+        status_data = {
+            "type": "status",
+            "is_running": self.is_running,
+            "current_stage": self.current_stage,
+            "stage_statuses": self.stage_statuses
+        }
+        dead_ws = []
+        for ws in self.connected_websockets:
+            try:
+                await ws.send_json(status_data)
+            except Exception:
+                dead_ws.append(ws)
+        for ws in dead_ws:
+            if ws in self.connected_websockets:
+                self.connected_websockets.remove(ws)
+
+    async def broadcast_stats(self):
+        try:
+            stats = compute_daily_stats()
+            total_apps = db.get_vacancies_count()
+            bot_interviews = db.get_bot_interviews()
+            deferred_counts = db.get_queue_counts()
+            stats_data = {
+                "type": "stats",
+                "daily_stats": stats,
+                "total_applications": total_apps,
+                "interviews": bot_interviews,
+                "deferred": {
+                    "total": sum(deferred_counts.values()),
+                    "counts": deferred_counts
+                }
+            }
+            dead_ws = []
+            for ws in self.connected_websockets:
+                try:
+                    await ws.send_json(stats_data)
+                except Exception:
+                    dead_ws.append(ws)
+            for ws in dead_ws:
+                if ws in self.connected_websockets:
+                    self.connected_websockets.remove(ws)
+        except Exception as e:
+            print(f"Ошибка broadcast_stats: {e}")
+
+    async def broadcast_stages(self):
+        try:
+            stages_res = get_stages()
+            stages_list = stages_res.get("stages", [])
+            msg = {
+                "type": "stages",
+                "stages": stages_list,
+                "deferred": stages_res.get("deferred")
+            }
+            dead_ws = []
+            for ws in self.connected_websockets:
+                try:
+                    await ws.send_json(msg)
+                except Exception:
+                    dead_ws.append(ws)
+            for ws in dead_ws:
+                if ws in self.connected_websockets:
+                    self.connected_websockets.remove(ws)
+        except Exception as e:
+            print(f"Ошибка broadcast_stages: {e}")
+
+    async def broadcast_llm_activity(self):
+        try:
+            import llm_tracker
+            activity = llm_tracker.get_runtime_state()
+            msg = {
+                "type": "llm_activity",
+                "activity": activity
+            }
+            dead_ws = []
+            for ws in self.connected_websockets:
+                try:
+                    await ws.send_json(msg)
+                except Exception:
+                    dead_ws.append(ws)
+            for ws in dead_ws:
+                if ws in self.connected_websockets:
+                    self.connected_websockets.remove(ws)
+        except Exception:
+            pass
+
+    async def _stats_monitor_loop(self):
+        last_db_mtime = 0
+        last_llm_mtime = 0
+        llm_file = PROJECT_DIR / "llm_runtime_state.json"
+        while self.is_running:
+            try:
+                db_mtime = db.get_db_mtime()
+                llm_mtime = llm_file.stat().st_mtime if llm_file.exists() else 0
+
+                if db_mtime != last_db_mtime:
+                    last_db_mtime = db_mtime
+                    await self.broadcast_stats()
+
+                if llm_mtime != last_llm_mtime:
+                    last_llm_mtime = llm_mtime
+                    await self.broadcast_llm_activity()
+            except Exception:
+                pass
+            await asyncio.sleep(1.0)
+
+    async def run_single_stage_process(self, stage_id: str, command: List[str], is_login: bool = False) -> bool:
+        self.current_stage = f"login_{stage_id}" if is_login else stage_id
+        self.stage_statuses[stage_id] = "running"
+        stage_info = STAGES_CONFIG.get(stage_id, {})
+        action_text = (
+            f"🔑 Открытие отдельного окна для авторизации в {stage_info.get('name', stage_id)}..."
+            if is_login else
+            f"Запуск браузера для этапа {stage_info.get('name', stage_id)}..."
+        )
+        self.current_browser_state = {
+            "url": "",
+            "title": "",
+            "company": "",
+            "action": action_text,
+            "frame": None,
+            "score": None,
+            "platform": stage_info.get("platform", stage_id),
+            "timestamp": time.time()
+        }
+        await self.broadcast_browser_state()
+        await self.broadcast_status()
+        stage_period = stage_info.get("period", "all")
+        period_label = f" [период: {stage_period} дн.]" if str(stage_period).isdigit() else f" [период: {stage_period}]"
+        log_msg = (
+            f"🔑 Запуск отдельного окна браузера для авторизации: {stage_info.get('name', stage_id)}"
+            if is_login else
+            f"▶️ Начало этапа: {stage_info.get('name', stage_id)}{period_label}"
+        )
+        await self.broadcast_log(log_msg, stage_id, "info" if is_login else "stage_start")
+
+        try:
+            env = dict(
+                os.environ,
+                PYTHONUNBUFFERED="1",
+                AGENT_HEADLESS="0" if is_login else os.environ.get("AGENT_HEADLESS", "1"),
+                BROWSER_STREAM="1"
+            )
+            cmd_to_run = list(command)
+            if is_login:
+                if "--headful" not in cmd_to_run and "--no-headless" not in cmd_to_run:
+                    cmd_to_run.append("--headful")
+            else:
+                if "--period" not in cmd_to_run:
+                    cmd_to_run.extend(["--period", str(stage_period)])
+
+            self.current_process = await asyncio.create_subprocess_exec(
+                *cmd_to_run,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                cwd=str(PROJECT_DIR),
+                env=env
+            )
+
+            last_stats_broadcast = time.time()
+            while True:
+                line = await self.current_process.stdout.readline()
+                if not line:
+                    break
+                decoded = line.decode("utf-8", errors="replace").rstrip()
+                if decoded:
+                    level = "info"
+                    lower = decoded.lower()
+                    if "error" in lower or "ошибка" in lower or "failed" in lower or "exception" in lower:
+                        level = "error"
+                    elif "warning" in lower or "внимание" in lower or "⚠️" in decoded:
+                        level = "warning"
+                    elif ("успешно" in lower or "success" in lower or "отправлен отклик" in lower or "резюме отправлено" in lower or "письмо отправлено" in lower) and "напоминать рано" not in lower and "рано" not in lower:
+                        level = "success"
+                    if "[LLM_LIVE_START]" in decoded or "[LLM_LIVE_END]" in decoded:
+                        asyncio.create_task(self.broadcast_llm_activity())
+
+                    # Распознавание действий браузера для стриминга в правое окно
+                    url_m = re.search(r'(https?://[^\s\)\'\"]+)', decoded)
+                    state_changed = False
+                    if url_m:
+                        self.current_browser_state["url"] = url_m.group(1).rstrip('.,;:')
+                        state_changed = True
+                    if stage_id in STAGES_CONFIG:
+                        self.current_browser_state["platform"] = STAGES_CONFIG[stage_id].get("platform", stage_id)
+                    if any(k in lower for k in ["ваканси", "открыта", "отклик", "шаг", "письмо", "форма", "поиск", "капча", "опросник", "score"]):
+                        self.current_browser_state["action"] = decoded[:120]
+                        self.current_browser_state["timestamp"] = time.time()
+                        state_changed = True
+                    if "score:" in lower or "оценка" in lower:
+                        score_m = re.search(r'(?:score|оценка)[\s:]*([0-9]+(?:\.[0-9]+)?)', decoded, re.IGNORECASE)
+                        if score_m:
+                            try:
+                                self.current_browser_state["score"] = float(score_m.group(1))
+                                state_changed = True
+                            except ValueError:
+                                pass
+                    if state_changed:
+                        asyncio.create_task(self.broadcast_browser_state())
+
+                    await self.broadcast_log(decoded, stage_id, level)
+
+                    # Если строка сигнализирует о действии с вакансией или прошло 2 сек, обновляем статистику
+                    now = time.time()
+                    if any(k in lower for k in ["лог", "отклик", "успешно", "ваканси", "отправлен", "пропущ", "score", "очередь"]):
+                        last_stats_broadcast = now
+                        asyncio.create_task(self.broadcast_stats())
+                        if any(k in lower for k in ["очередь", "пакетн", "контакт"]):
+                            asyncio.create_task(self.broadcast_stages())
+
+            await self.current_process.wait()
+            ret_code = self.current_process.returncode
+
+            if self.stop_requested:
+                self.stage_statuses[stage_id] = "stopped"
+                await self.broadcast_log(f"⏹️ Этап остановлен пользователем: {stage_id}", stage_id, "warning")
+                await self.broadcast_stats()
+                await self.broadcast_stages()
+                return False
+
+            if ret_code == 0:
+                self.stage_statuses[stage_id] = "success"
+                success_msg = f"✅ Авторизация успешно сохранена: {STAGES_CONFIG[stage_id]['name']}" if is_login else f"✅ Этап завершен успешно: {STAGES_CONFIG[stage_id]['name']}"
+                await self.broadcast_log(success_msg, stage_id, "success")
+                await self.broadcast_stats()
+                await self.broadcast_stages()
+                return True
+            else:
+                self.stage_statuses[stage_id] = "error"
+                fail_msg = f"❌ Окно авторизации закрыто или завершилось с кодом {ret_code}: {stage_id}" if is_login else f"❌ Этап завершился с кодом ошибки {ret_code}: {stage_id}"
+                await self.broadcast_log(fail_msg, stage_id, "error")
+                await self.broadcast_stats()
+                await self.broadcast_stages()
+                return False
+
+        except Exception as e:
+            self.stage_statuses[stage_id] = "error"
+            await self.broadcast_log(f"💥 Исключение при выполнении этапа {stage_id}: {e}", stage_id, "error")
+            await self.broadcast_stats()
+            await self.broadcast_stages()
+            return False
+        finally:
+            self.current_process = None
+            try:
+                import llm_tracker
+                s = llm_tracker.load_state()
+                if s.get("is_active"):
+                    s["is_active"] = False
+                    llm_tracker.save_state(s)
+                    asyncio.create_task(self.broadcast_llm_activity())
+            except Exception:
+                pass
+            cleanup_browser_processes()
+            await asyncio.sleep(1)
+
+    async def execute_pipeline(self, stage_ids: List[str], custom_commands: Optional[Dict[str, List[str]]] = None):
+        try:
+            self.is_running = True
+            self.stop_requested = False
+            for s in STAGES_CONFIG:
+                self.stage_statuses[s] = "idle"
+
+            await self.broadcast_status()
+            await self.broadcast_stats()
+            await self.broadcast_log("🚀 Запуск цепочки автопилота...", None, "info")
+            cleanup_browser_processes()
+            await asyncio.sleep(1)
+
+            # Автоматическая проверка и запуск локального сервера нейросетей перед стартом
+            await self.broadcast_log("🧠 Проверка локальных нейросетей (LM Studio)...", None, "info")
+            try:
+                from check_llm_status import get_llm_detailed_status
+                llm_stat = await asyncio.to_thread(get_llm_detailed_status, auto_fix=True, run_inference=False)
+                if llm_stat.get("server_online"):
+                    await self.broadcast_log("✅ Локальный сервер нейросетей активен (порт 1235)", None, "success")
+                else:
+                    await self.broadcast_log("⚠️ Сервер LM Studio недоступен. Запустите LM Studio на порту 1235.", None, "warning")
+            except Exception as e_llm:
+                await self.broadcast_log(f"⚠️ Ошибка проверки LLM: {e_llm}", None, "warning")
+
+            self.stats_task = asyncio.create_task(self._stats_monitor_loop())
+
+            for stage_id in stage_ids:
+                if self.stop_requested:
+                    break
+                if stage_id not in STAGES_CONFIG:
+                    continue
+
+                cmd_to_exec = (custom_commands or {}).get(stage_id) or STAGES_CONFIG[stage_id]["command"]
+                success = await self.run_single_stage_process(stage_id, cmd_to_exec)
+                if not success and self.stop_requested:
+                    break
+                # Небольшая пауза между этапами
+                await asyncio.sleep(2)
+
+        except asyncio.CancelledError:
+            await self.broadcast_log("⏹️ Пайплайн был отменен", None, "warning")
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            await self.broadcast_log(f"💥 Ошибка выполнения пайплайна: {e}", None, "error")
+        finally:
+            if hasattr(self, "stats_task") and self.stats_task and not self.stats_task.done():
+                self.stats_task.cancel()
+            self.is_running = False
+            self.current_stage = None
+            self.stop_requested = False
+            cleanup_browser_processes()
+            await self.broadcast_status()
+            await self.broadcast_stats()
+            await self.broadcast_log("🏁 Работа пайплайна полностью завершена.", None, "info")
+
+    def start_pipeline(self, stage_ids: List[str]):
+        if self.is_running:
+            raise HTTPException(status_code=400, detail="Пайплайн уже запущен")
+        self.run_task = asyncio.create_task(self.execute_pipeline(stage_ids))
+
+    def start_single_stage(self, stage_id: str):
+        if self.is_running:
+            raise HTTPException(status_code=400, detail="Пайплайн уже запущен")
+        if stage_id not in STAGES_CONFIG:
+            raise HTTPException(status_code=404, detail="Этап не найден")
+        self.run_task = asyncio.create_task(self.execute_pipeline([stage_id]))
+
+    def start_single_stage_with_command(self, stage_id: str, command: List[str]):
+        if self.is_running:
+            raise HTTPException(status_code=400, detail="Пайплайн уже запущен")
+        if stage_id not in STAGES_CONFIG:
+            raise HTTPException(status_code=404, detail="Этап не найден")
+        self.run_task = asyncio.create_task(
+            self.execute_pipeline([stage_id], custom_commands={stage_id: command})
+        )
+
+    async def run_login_flow(self, stage_id: str):
+        if self.is_running:
+            raise HTTPException(status_code=400, detail="Пайплайн занят другой задачей")
+        stage = STAGES_CONFIG.get(stage_id)
+        if not stage or not stage.get("login_command"):
+            raise HTTPException(status_code=400, detail="У этого сервиса нет отдельного скрипта авторизации")
+
+        self.is_running = True
+        self.current_stage = f"login_{stage_id}"
+        await self.broadcast_status()
+        await self.broadcast_log(f"🔑 Запуск окна авторизации для {stage['name']}...", stage_id, "info")
+
+        try:
+            await self.run_single_stage_process(stage_id, stage["login_command"], is_login=True)
+        finally:
+            self.is_running = False
+            self.current_stage = None
+            await self.broadcast_status()
+
+    async def send_input(self, text: str) -> bool:
+        """Отправляет пользовательский ввод (текст капчи, ответ, подтверждение) в stdin активного процесса и стример браузера."""
+        cleaned_text = (text or "").strip()
+        now = time.time()
+        # Дедупликация повторных отправок (WS + HTTP fallback) в пределах 1 секунды
+        if cleaned_text and cleaned_text == self._last_input_text and (now - self._last_input_time < 1.0):
+            return True
+        self._last_input_time = now
+        self._last_input_text = cleaned_text
+
+        display_text = f"> {text}" if cleaned_text else "> [Enter]"
+
+        # 1. Отправляем в очередь взаимодействия браузера (streamer)
+        if cleaned_text:
+            await self.add_interaction({"type": "captcha_text", "text": cleaned_text})
+        else:
+            await self.add_interaction({"type": "key", "key": "Enter"})
+
+        # 2. Отправляем в stdin активного процесса (если запущен)
+        sent_stdin = False
+        if self.current_process and self.current_process.stdin and not self.current_process.stdin.is_closing():
+            try:
+                line = text if text.endswith("\n") else text + "\n"
+                self.current_process.stdin.write(line.encode("utf-8"))
+                await self.current_process.stdin.drain()
+                sent_stdin = True
+            except Exception as e:
+                await self.broadcast_log(f"⚠️ Ошибка отправки ввода в stdin: {e}", "SYSTEM", "error")
+
+        stage_label = self.current_stage or "TERMINAL"
+        if not sent_stdin and not self.is_running:
+            await self.broadcast_log(f"{display_text} (процесс не запущен)", stage_label, "warning")
+            return False
+
+        await self.broadcast_log(display_text, stage_label, "info")
+        return True
+
+    async def stop(self):
+        self.stop_requested = True
+        if self.current_process and self.current_process.stdin and not self.current_process.stdin.is_closing():
+            try:
+                self.current_process.stdin.close()
+            except Exception:
+                pass
+        if self.current_process and self.current_process.returncode is None:
+            try:
+                self.current_process.send_signal(signal.SIGINT)
+                await asyncio.sleep(1)
+                if self.current_process.returncode is None:
+                    self.current_process.terminate()
+            except Exception:
+                pass
+        if self.run_task and not self.run_task.done():
+            self.run_task.cancel()
+        cleanup_browser_processes()
+        self.is_running = False
+        self.current_stage = None
+        await self.broadcast_status()
+        await self.broadcast_log("⏹️ Все процессы остановлены и профили браузеров очищены.", None, "warning")
+
+pipeline_mgr = PipelineManager()
+
+# Загрузка и регистрация всех сохраненных кастомных этапов
+for _cs in load_custom_stages():
+    register_custom_stage(_cs)
+    pipeline_mgr.stage_statuses[_cs["id"]] = "idle"
+
+async def idle_shutdown_monitor():
+    """
+    Автоматически завершает работу сервера, когда окно Studio закрыто:
+    если нет активных WebSocket-клиентов (вкладок/окон) более IDLE_TIMEOUT_SECONDS
+    и пайплайн не запущен — сервер штатно выключается для освобождения ресурсов.
+    """
+    IDLE_TIMEOUT_SECONDS = 30
+    INITIAL_GRACE_PERIOD = 60
+    server_started_at = time.time()
+    no_clients_since = None
+
+    while True:
+        await asyncio.sleep(3)
+        now = time.time()
+
+        # Если поиск в процессе выполнения — не выключаем сервер
+        if pipeline_mgr.is_running:
+            no_clients_since = None
+            continue
+
+        active_clients = len(pipeline_mgr.connected_websockets)
+        if active_clients > 0:
+            no_clients_since = None
+            continue
+
+        # Начальный льготный период при запуске сервера
+        if now - server_started_at < INITIAL_GRACE_PERIOD:
+            continue
+
+        if no_clients_since is None:
+            no_clients_since = now
+            continue
+
+        idle_duration = now - no_clients_since
+        if idle_duration >= IDLE_TIMEOUT_SECONDS:
+            print(f"💤 Нет открытых окон интерфейса ({int(idle_duration)} сек.) и пайплайн не активен.")
+            print("💤 Автоматическое завершение сервера для освобождения памяти и порта 8000.")
+            try:
+                cleanup_browser_processes()
+            except Exception:
+                pass
+            os.kill(os.getpid(), signal.SIGTERM)
+            break
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    task = asyncio.create_task(idle_shutdown_monitor())
+    yield
+    task.cancel()
+
+# FastAPI App
+app = FastAPI(title="HH Job Agent Studio API", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+class RunRequest(BaseModel):
+    stages: Optional[List[str]] = None
+    single_stage: Optional[str] = None
+
+class LoginRequest(BaseModel):
+    stage_id: str
+
+class OpenUrlRequest(BaseModel):
+    url: str
+
+class CustomStageRequest(BaseModel):
+    url: str
+    name: Optional[str] = None
+    enabled: Optional[bool] = True
+
+class SaveOrderRequest(BaseModel):
+    stages: List[Any]
+
+class QaUpdateRequest(BaseModel):
+    index: Optional[int] = None
+    keywords: List[str]
+    answer: str
+    auto_learned: Optional[bool] = False
+    source_questions: Optional[List[str]] = None
+
+class QaDeleteRequest(BaseModel):
+    index: int
+
+class InterviewDeleteRequest(BaseModel):
+    index: Optional[int] = None
+    url: Optional[str] = None
+    company: Optional[str] = None
+    vacancy: Optional[str] = None
+    timestamp: Optional[str] = None
+
+class MarkManualApplicationRequest(BaseModel):
+    url: str
+    title: Optional[str] = None
+    company: Optional[str] = None
+    platform: Optional[str] = None
+    date: Optional[str] = None
+
+class DeferredManualToggleRequest(BaseModel):
+    is_manual: bool = True
+
+class ResolveRecurringErrorRequest(BaseModel):
+    error_signature: str
+    resolution_note: str = ""
+
+class DismissRecurringErrorRequest(BaseModel):
+    error_signature: str
+
+@app.get("/api/qa")
+def get_qa_answers():
+    qa_path = PROJECT_DIR / "qa_answers.json"
+    data = load_json_file(qa_path, {"answers": [], "default_fallback": "Имею более 5 лет опыта Senior Java разработки."})
+    return data
+
+@app.post("/api/qa/update")
+def update_qa_answer(req: QaUpdateRequest):
+    qa_path = PROJECT_DIR / "qa_answers.json"
+    data = load_json_file(qa_path, {"answers": [], "default_fallback": "Имею более 5 лет опыта Senior Java разработки."})
+    answers = data.setdefault("answers", [])
+    
+    clean_kw = [k.strip() for k in req.keywords if k.strip()]
+    if not clean_kw:
+        clean_kw = ["вопрос"]
+    clean_ans = req.answer.strip()
+    
+    if req.index is not None and 0 <= req.index < len(answers):
+        existing = answers[req.index] if isinstance(answers[req.index], dict) else {}
+        src_qs = req.source_questions if req.source_questions is not None else existing.get("source_questions", [])
+        answers[req.index] = {
+            "keywords": clean_kw,
+            "answer": clean_ans,
+            "auto_learned": bool(req.auto_learned),
+            "source_questions": src_qs,
+        }
+    else:
+        answers.append({
+            "keywords": clean_kw,
+            "answer": clean_ans,
+            "auto_learned": bool(req.auto_learned),
+            "source_questions": req.source_questions or [],
+        })
+        
+    with open(qa_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        
+    try:
+        import llm
+        llm._QA_ANSWERS_CACHE = None
+        llm._QA_ANSWERS_MTIME = 0
+    except Exception:
+        pass
+        
+    return {"status": "ok", "answers": answers}
+
+@app.post("/api/qa/delete")
+def delete_qa_answer(req: QaDeleteRequest):
+    qa_path = PROJECT_DIR / "qa_answers.json"
+    data = load_json_file(qa_path, {"answers": [], "default_fallback": "Имею более 5 лет опыта Senior Java разработки."})
+    answers = data.setdefault("answers", [])
+    
+    if 0 <= req.index < len(answers):
+        answers.pop(req.index)
+        with open(qa_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        try:
+            import llm
+            llm._QA_ANSWERS_CACHE = None
+            llm._QA_ANSWERS_MTIME = 0
+        except Exception:
+            pass
+        return {"status": "ok", "answers": answers}
+    return {"status": "error", "message": "Index out of range"}
+
+@app.post("/api/open_url")
+def open_url(req: OpenUrlRequest):
+    import subprocess
+    import webbrowser
+    url = req.url.strip()
+    if url.startswith(("http://", "https://", "tg://", "mailto:")):
+        try:
+            subprocess.Popen(["open", url])
+            return {"status": "ok"}
+        except Exception:
+            webbrowser.open(url)
+            return {"status": "ok"}
+    return {"status": "invalid_url"}
+
+@app.get("/api/interviews")
+def get_interviews():
+    return {"status": "ok", "interviews": db.get_bot_interviews()}
+
+@app.post("/api/interviews/delete")
+async def delete_interview(req: InterviewDeleteRequest):
+    if req.url:
+        db.delete_bot_interview(req.url)
+    elif req.index is not None:
+        db.delete_bot_interview(req.index)
+    try:
+        await pipeline_mgr.broadcast_stats()
+    except Exception as e:
+        print(f"⚠️ Ошибка broadcast_stats после удаления интервью: {e}")
+    return {"status": "ok", "interviews": db.get_bot_interviews()}
+
+@app.post("/api/interviews/clear")
+async def clear_all_interviews():
+    db.clear_bot_interviews()
+    try:
+        await pipeline_mgr.broadcast_stats()
+    except Exception as e:
+        print(f"⚠️ Ошибка broadcast_stats после очистки интервью: {e}")
+    return {"status": "ok", "interviews": []}
+
+@app.get("/api/stages")
+def get_stages():
+    # Регистрируем все кастомные этапы
+    custom_list = load_custom_stages()
+    for cs in custom_list:
+        register_custom_stage(cs)
+        if cs["id"] not in pipeline_mgr.stage_statuses:
+            pipeline_mgr.stage_statuses[cs["id"]] = "idle"
+
+    apply_saved_stages_settings()
+
+    def enrich_stage(st: Dict[str, Any]) -> Dict[str, Any]:
+        d = dict(st)
+        import db
+        if d.get("substages"):
+            stage_period = d.get("period")
+            counts = db.get_queue_counts(d["id"], period=stage_period)
+            all_counts = db.get_queue_counts(period=stage_period)
+            enriched_sub = []
+            for sub in d["substages"]:
+                sub_copy = dict(sub)
+                c_type = sub_copy.get("channel_type", "")
+                if d["id"] == "deferred":
+                    sub_copy["queue_count"] = all_counts.get(c_type, 0)
+                elif c_type == "ats":
+                    # ATS-подэтап обрабатывает общую очередь ATS вакансий (Hirify + Telegram и т.д.)
+                    sub_copy["queue_count"] = all_counts.get("ats", 0)
+                elif c_type:
+                    sub_copy["queue_count"] = counts.get(c_type, 0)
+                else:
+                    sub_copy["queue_count"] = 0
+                enriched_sub.append(sub_copy)
+            d["substages"] = enriched_sub
+            if d["id"] == "deferred":
+                d["queue_count"] = sum(all_counts.values())
+        return d
+
+    deferred_info = enrich_stage(STAGES_CONFIG["deferred"]) if "deferred" in STAGES_CONFIG else None
+
+    saved_order = load_json_file(STAGES_ORDER_PATH, None)
+    if saved_order and isinstance(saved_order, list):
+        ordered = []
+        for sid in saved_order:
+            if sid in STAGES_CONFIG and not STAGES_CONFIG[sid].get("is_substage") and not STAGES_CONFIG[sid].get("is_manual_only"):
+                ordered.append(enrich_stage(STAGES_CONFIG[sid]))
+        for sid, s in STAGES_CONFIG.items():
+            if sid not in saved_order and not s.get("is_substage") and not s.get("is_manual_only") and s not in ordered:
+                ordered.append(enrich_stage(s))
+        return {
+            "stages": ordered,
+            "default_order": DEFAULT_STAGE_ORDER,
+            "deferred": deferred_info
+        }
+
+    # По умолчанию: дефолтные этапы в начале, затем кастомные в конце
+    ordered = []
+    for sid in DEFAULT_STAGE_ORDER:
+        if sid in STAGES_CONFIG and not STAGES_CONFIG[sid].get("is_substage") and not STAGES_CONFIG[sid].get("is_manual_only"):
+            ordered.append(enrich_stage(STAGES_CONFIG[sid]))
+    for cs in custom_list:
+        if cs["id"] in STAGES_CONFIG and not STAGES_CONFIG[cs["id"]].get("is_substage") and not STAGES_CONFIG[cs["id"]].get("is_manual_only") and STAGES_CONFIG[cs["id"]] not in ordered:
+            ordered.append(enrich_stage(STAGES_CONFIG[cs["id"]]))
+    return {
+        "stages": ordered,
+        "default_order": DEFAULT_STAGE_ORDER,
+        "deferred": deferred_info
+    }
+
+@app.post("/api/stages/custom")
+def add_custom_stage(req: CustomStageRequest):
+    raw_url = req.url.strip()
+    if not raw_url:
+        raise HTTPException(status_code=400, detail="URL не может быть пустым")
+    if not (raw_url.startswith("http://") or raw_url.startswith("https://")):
+        raw_url = "https://" + raw_url
+
+    stage_id = f"custom_url_{int(time.time() * 1000)}"
+    stage_obj = {
+        "id": stage_id,
+        "name": req.name or raw_url,
+        "url": raw_url,
+        "platform": "Прямой URL",
+        "description": f"Прямой отклик по ссылке {raw_url}",
+        "command": [PYTHON_EXEC, "-u", "custom_url_agent.py", "--url", raw_url],
+        "login_command": None,
+        "enabled": True if req.enabled is None else req.enabled,
+        "is_custom": True,
+        "icon": "Globe",
+        "color": "#06b6d4"
+    }
+
+    current_customs = load_custom_stages()
+    current_customs.append(stage_obj)
+    save_json_file(CUSTOM_STAGES_PATH, current_customs)
+
+    register_custom_stage(stage_obj)
+    pipeline_mgr.stage_statuses[stage_id] = "idle"
+
+    # Обновляем сохраненный порядок: новый этап встает в конец списка!
+    saved_order = load_json_file(STAGES_ORDER_PATH, None)
+    if saved_order and isinstance(saved_order, list):
+        new_order = [sid for sid in saved_order if sid != stage_id] + [stage_id]
+        save_json_file(STAGES_ORDER_PATH, new_order)
+    else:
+        new_order = DEFAULT_STAGE_ORDER + [c["id"] for c in current_customs if c["id"] != stage_id] + [stage_id]
+        save_json_file(STAGES_ORDER_PATH, new_order)
+
+    return {"status": "ok", "stage": stage_obj}
+
+@app.delete("/api/stages/custom/{stage_id}")
+def delete_custom_stage(stage_id: str):
+    current_customs = load_custom_stages()
+    current_customs = [c for c in current_customs if c.get("id") != stage_id]
+    save_json_file(CUSTOM_STAGES_PATH, current_customs)
+
+    if stage_id in STAGES_CONFIG:
+        del STAGES_CONFIG[stage_id]
+    if stage_id in pipeline_mgr.stage_statuses:
+        del pipeline_mgr.stage_statuses[stage_id]
+
+    saved_order = load_json_file(STAGES_ORDER_PATH, None)
+    if saved_order and isinstance(saved_order, list):
+        new_order = [sid for sid in saved_order if sid != stage_id]
+        save_json_file(STAGES_ORDER_PATH, new_order)
+
+    return {"status": "ok", "deleted": stage_id}
+
+def parse_telegram_target_info(raw: str) -> Dict[str, str]:
+    """Универсальный парсер ссылок, адресов и названий Telegram каналов и групп."""
+    s = (raw or "").strip().strip("\"' ")
+    if not s:
+        return {}
+
+    target = ""
+    display_name = ""
+
+    # 1. Приватная ссылка-приглашение (t.me/+..., t.me/joinchat/..., web.telegram.org/k/#+...)
+    inv_m = re.search(r'(?:t\.me/(?:\+|joinchat/)|telegram\.me/(?:\+|joinchat/)|web\.telegram\.org/[ka]/#\+)([a-zA-Z0-9_\-]+)', s)
+    if inv_m:
+        h = inv_m.group(1)
+        target = f"+{h}"
+        display_name = f"Группа (+{h[:6]}...)"
+    elif s.startswith("+"):
+        h = s.lstrip("+").strip()
+        target = f"+{h}"
+        display_name = f"Группа (+{h[:6]}...)"
+    elif "web.telegram.org" in s and "#@" in s:
+        # web.telegram.org/k/#@username
+        u_m = re.search(r'#@([a-zA-Z0-9_]+)', s)
+        if u_m:
+            target = u_m.group(1)
+            display_name = f"@{target}"
+    elif "tgaddr=" in s:
+        import urllib.parse
+        parsed_url = urllib.parse.urlparse(s)
+        qs = urllib.parse.parse_qs(parsed_url.fragment or parsed_url.query)
+        tgaddr = qs.get("tgaddr", [""])[0]
+        unquoted = urllib.parse.unquote(tgaddr)
+        d_m = re.search(r'domain=([a-zA-Z0-9_]+)', unquoted)
+        if d_m:
+            target = d_m.group(1)
+            display_name = f"@{target}"
+    elif "t.me/" in s or "telegram.me/" in s:
+        # https://t.me/channel_name/123?param=val
+        clean = re.sub(r'^https?://(?:www\.)?(?:t\.me|telegram\.me)/', '', s)
+        clean = clean.split("?")[0].split("/")[0].strip().lstrip("@")
+        if clean:
+            target = clean
+            display_name = f"@{clean}"
+    else:
+        # Введен username с @ или без
+        clean = s.lstrip("@").strip()
+        if "/" in clean:
+            clean = clean.split("?")[0].split("/")[0].strip()
+        clean = re.sub(r'[^a-zA-Z0-9_]', '', clean)
+        if clean:
+            target = clean
+            display_name = f"@{clean}"
+
+    if not target:
+        return {}
+
+    sub_id = f"tg_{target.lstrip('+').lower()}"
+    return {
+        "id": sub_id,
+        "substage_id": target,
+        "name": display_name,
+        "channel_target": target
+    }
+
+class TelegramSubstageRequest(BaseModel):
+    channel: str
+
+@app.post("/api/stages/telegram/substage")
+def add_telegram_substage(req: TelegramSubstageRequest):
+    info = parse_telegram_target_info(req.channel)
+    if not info or not info.get("channel_target"):
+        raise HTTPException(status_code=400, detail="Не удалось распознать канал или ссылку Telegram")
+
+    sub_id = info["id"]
+    target = info["channel_target"]
+    display_name = info["name"]
+
+    new_sub = {
+        "id": sub_id,
+        "substage_id": target,
+        "name": display_name,
+        "channel_type": "telegram",
+        "channel_target": target,
+        "icon": "Send",
+        "enabled": True,
+        "is_custom": True,
+        "description": f"Поиск и отклик в {display_name}"
+    }
+
+    settings = load_json_file(STAGES_SETTINGS_PATH, {})
+    if not isinstance(settings, dict):
+        settings = {}
+    if "telegram" not in settings or not isinstance(settings["telegram"], dict):
+        settings["telegram"] = {"enabled": True, "period": "3"}
+    subs = settings["telegram"].get("substages", [])
+    if not isinstance(subs, list):
+        subs = []
+    for s in subs:
+        if s.get("id") == sub_id or (s.get("channel_target") or "").lower() == target.lower():
+            raise HTTPException(status_code=400, detail="Этот канал уже есть в списке")
+
+    # Вставляем прямо перед последним этапом отправки сообщений в сторонние сайты (ATS)
+    ats_idx = next((i for i, s in enumerate(subs) if s.get("id") == "telegram_ats" or s.get("channel_type") == "ats"), -1)
+    if ats_idx != -1:
+        subs.insert(ats_idx, new_sub)
+    else:
+        subs.append(new_sub)
+
+    settings["telegram"]["substages"] = subs
+    settings["telegram"]["substages_order"] = [s.get("substage_id") or s.get("id") for s in subs]
+    save_json_file(STAGES_SETTINGS_PATH, settings)
+
+    apply_saved_stages_settings()
+    pipeline_mgr.stage_statuses[sub_id] = "idle"
+    return {"status": "ok", "substage": new_sub}
+
+@app.delete("/api/stages/telegram/substage/{substage_id}")
+def delete_telegram_substage(substage_id: str):
+    if substage_id in ["telegram_ats", "ats"] or substage_id == "tg_ats":
+        raise HTTPException(status_code=400, detail="Нельзя удалить встроенный этап ATS")
+
+    settings = load_json_file(STAGES_SETTINGS_PATH, {})
+    if isinstance(settings, dict) and "telegram" in settings and isinstance(settings["telegram"].get("substages"), list):
+        subs = [s for s in settings["telegram"]["substages"] if s.get("id") != substage_id and s.get("substage_id") != substage_id]
+        settings["telegram"]["substages"] = subs
+        settings["telegram"]["substages_order"] = [s.get("substage_id") or s.get("id") for s in subs]
+        save_json_file(STAGES_SETTINGS_PATH, settings)
+
+    if substage_id in STAGES_CONFIG:
+        del STAGES_CONFIG[substage_id]
+    if substage_id in pipeline_mgr.stage_statuses:
+        del pipeline_mgr.stage_statuses[substage_id]
+
+    apply_saved_stages_settings()
+    return {"status": "ok", "deleted": substage_id}
+
+@app.post("/api/stages/order")
+def save_stage_order(req: SaveOrderRequest):
+    order_ids = []
+    settings = load_json_file(STAGES_SETTINGS_PATH, {})
+    if not isinstance(settings, dict):
+        settings = {}
+
+    for s in req.stages:
+        if isinstance(s, dict):
+            sid = s.get("id")
+            if sid and sid != "deferred":
+                order_ids.append(sid)
+                if sid not in settings:
+                    settings[sid] = {}
+                if "enabled" in s:
+                    if sid in STAGES_CONFIG:
+                        STAGES_CONFIG[sid]["enabled"] = s["enabled"]
+                    settings[sid]["enabled"] = s["enabled"]
+                if "period" in s:
+                    p_val = str(s["period"])
+                    if sid in STAGES_CONFIG:
+                        STAGES_CONFIG[sid]["period"] = p_val
+                    settings[sid]["period"] = p_val
+                if "substages" in s and isinstance(s["substages"], list):
+                    if sid in STAGES_CONFIG:
+                        STAGES_CONFIG[sid]["substages"] = s["substages"]
+                    settings[sid]["substages"] = s["substages"]
+                    settings[sid]["substages_order"] = [sub.get("substage_id") or sub.get("id") for sub in s["substages"]]
+        elif isinstance(s, str) and s != "deferred":
+            order_ids.append(s)
+
+    save_json_file(STAGES_ORDER_PATH, order_ids)
+    save_json_file(STAGES_SETTINGS_PATH, settings)
+
+    # Обновляем флаги enabled в custom_stages.json если они изменились
+    custom_list = load_custom_stages()
+    custom_modified = False
+    for cs in custom_list:
+        cs_id = cs["id"]
+        for s in req.stages:
+            if isinstance(s, dict) and s.get("id") == cs_id and "enabled" in s:
+                if cs.get("enabled") != s["enabled"]:
+                    cs["enabled"] = s["enabled"]
+                    custom_modified = True
+    if custom_modified:
+        save_json_file(CUSTOM_STAGES_PATH, custom_list)
+
+    return {"status": "ok", "order": order_ids}
+
+@app.get("/api/status")
+def get_status():
+    total_applications = db.get_vacancies_count()
+    bot_interviews = db.get_bot_interviews()
+    config = load_json_file(PROJECT_DIR / "config.json", {})
+
+    return {
+        "is_running": pipeline_mgr.is_running,
+        "current_stage": pipeline_mgr.current_stage,
+        "stage_statuses": pipeline_mgr.stage_statuses,
+        "total_applications": total_applications,
+        "total_interviews": len(bot_interviews),
+        "config_summary": {
+            "target_query": config.get("target_query", "Не указано"),
+            "only_remote": config.get("only_remote", False),
+            "min_salary": config.get("min_salary", None)
+        }
+    }
+
+def compute_daily_stats():
+    from collections import defaultdict
+
+    def simplify_plat(p):
+        p_lower = str(p).lower()
+        if "headhunter" in p_lower or "hh.ru" in p_lower or "hh" in p_lower:
+            return "HeadHunter"
+        if "habr" in p_lower or "хабр" in p_lower:
+            return "Хабр"
+        if "linkedin" in p_lower:
+            return "LinkedIn"
+        if "getmatch" in p_lower:
+            return "GetMatch"
+        if "hirify" in p_lower:
+            return "Hirify"
+        if "telegram" in p_lower or "tg" in p_lower or "t.me" in p_lower:
+            return "Telegram"
+        if "gmail" in p_lower or "почта" in p_lower:
+            return "Gmail"
+        return "Другое"
+
+    days = defaultdict(lambda: {
+        "applied": 0,
+        "scanned": 0,
+        "platforms": defaultdict(lambda: {
+            "applied": 0,
+            "scanned": 0,
+            "vacancies": []
+        })
+    })
+
+    vacancies = db.get_all_vacancies()
+    for item in vacancies:
+        raw_dt = item.get("applied_at", "")
+        if not raw_dt:
+            continue
+        d = raw_dt[:10]
+        if not d or len(d) != 10:
+            continue
+        plat = simplify_plat(item.get("platform") or item.get("url") or "")
+        status_raw = str(item.get("status") or "").strip()
+        status_upper = status_raw.upper()
+        reason_raw = str(item.get("reason") or "").strip()
+        vac_url = (item.get("url") or "").strip()
+
+        verdict_val = item.get("verdict") or ""
+        cover_letter_val = item.get("cover_letter") or ""
+        details_val = item.get("details") or ""
+        if isinstance(details_val, list):
+            details_val = "\n".join(str(s) for s in details_val)
+
+        is_manual = "ВРУЧНУЮ" in status_upper or bool(item.get("is_manual") or item.get("manual"))
+        is_applied = is_manual or "УСПЕШНО" in status_upper or "ОТПРАВЛЕН" in status_upper
+        is_error = not is_applied and ("ОШИБК" in status_upper or "НЕ УДАЛОСЬ" in status_upper or "FAIL" in status_upper or "ERROR" in status_upper or "ОШИБК" in reason_raw.upper())
+
+        days[d]["scanned"] += 1
+        days[d]["platforms"][plat]["scanned"] += 1
+        if is_applied:
+            days[d]["applied"] += 1
+            days[d]["platforms"][plat]["applied"] += 1
+
+        time_str = raw_dt[11:16] if len(raw_dt) >= 16 else ""
+
+        days[d]["platforms"][plat]["vacancies"].append({
+            "title": item.get("title") or "Вакансия",
+            "company": item.get("company") or "Компания",
+            "url": vac_url,
+            "time": time_str,
+            "date_time": raw_dt,
+            "is_successful": is_applied,
+            "is_error": is_error,
+            "is_manual": is_manual,
+            "score": str(item.get("score") or ""),
+            "lang": item.get("lang") or "",
+            "status": status_raw,
+            "reason": reason_raw,
+            "verdict": verdict_val,
+            "cover_letter": cover_letter_val,
+            "details": details_val
+        })
+
+    result = []
+    # Ограничиваем историю последними 14 днями для мгновенной передачи в веб-интерфейс без переполнения WebSocket
+    sorted_days = sorted(days.keys(), reverse=True)[:14]
+    for idx, d in enumerate(sorted_days):
+        plat_dict = {}
+        for plat_name, counts in days[d]["platforms"].items():
+            v_list = counts.get("vacancies", [])
+            # Сортировка: сначала успешно отправленные (is_successful / is_manual), затем ошибки, затем остальные.
+            # Внутри каждой категории — по убыванию даты и времени (самые свежие сверху).
+            def get_sort_prio(v):
+                if v.get("is_successful") or v.get("is_manual"):
+                    return 0
+                if v.get("is_error"):
+                    return 1
+                return 2
+
+            v_list_sorted = sorted(
+                v_list,
+                key=lambda x: x.get("date_time") or x.get("time") or "",
+                reverse=True
+            )
+            v_list_sorted.sort(key=get_sort_prio)
+
+            clean_vacancies = []
+            for v in v_list_sorted:
+                clean_vacancies.append({
+                    "title": (v.get("title") or "Вакансия")[:100],
+                    "company": (v.get("company") or "Компания")[:80],
+                    "url": v.get("url") or "",
+                    "time": v.get("time") or "",
+                    "date_time": v.get("date_time") or "",
+                    "is_successful": v.get("is_successful", False),
+                    "is_error": v.get("is_error", False),
+                    "is_manual": v.get("is_manual", False),
+                    "score": str(v.get("score") or ""),
+                    "lang": v.get("lang") or "",
+                    "status": v.get("status") or "",
+                    "reason": (v.get("reason") or "")[:120],
+                    "verdict": (v.get("verdict") or "")[:250],
+                    "cover_letter": (v.get("cover_letter") or "")[:250],
+                    "details": (v.get("details") or "")[:250]
+                })
+            plat_dict[plat_name] = {
+                "applied": counts["applied"],
+                "scanned": counts["scanned"],
+                "vacancies": clean_vacancies
+            }
+
+        # Добавляем данные об отложенных сообщениях (Telegram, Gmail, ATS)
+        deferred_counts = db.get_queue_counts()
+        deferred_pending_items = db.get_pending_queue_items()
+        clean_deferred_items = []
+        for it in deferred_pending_items:
+            clean_deferred_items.append({
+                "id": it["id"],
+                "source": it.get("source") or "",
+                "channel_type": it.get("channel_type") or "",
+                "target": it.get("target") or "",
+                "vac_url": it.get("vac_url") or "",
+                "title": it.get("title") or "Вакансия",
+                "company": it.get("company") or "Компания",
+                "score": str(it.get("score") or ""),
+                "lang": it.get("lang") or "",
+                "cover_letter": (it.get("cover_letter") or "")[:300],
+                "created_at": it.get("created_at") or ""
+            })
+
+        day_stat_entry = {
+            "date": d,
+            "applied": days[d]["applied"],
+            "scanned": days[d]["scanned"],
+            "platforms": plat_dict
+        }
+        # Плашка "Отложенные сообщения" доступна для текущего дня
+        if idx == 0:
+            day_stat_entry["deferred"] = {
+                "total": sum(deferred_counts.values()),
+                "counts": deferred_counts,
+                "items": clean_deferred_items
+            }
+
+        result.append(day_stat_entry)
+    return result
+
+@app.get("/api/deferred_messages")
+def get_deferred_messages(include_manual: bool = True, period: Optional[str] = None):
+    if period is None:
+        apply_saved_stages_settings()
+        period = STAGES_CONFIG.get("deferred", {}).get("period", "all")
+
+    counts = db.get_queue_counts(period=period, status="pending")
+    manual_counts = db.get_queue_counts(period=period, status="manual")
+    items = db.get_deferred_queue_items(period=period, include_manual=include_manual)
+    clean_items = []
+    for it in items:
+        item_status = it.get("status") or "pending"
+        clean_items.append({
+            "id": it["id"],
+            "source": it.get("source") or "",
+            "channel_type": it.get("channel_type") or "",
+            "target": it.get("target") or "",
+            "vac_url": it.get("vac_url") or "",
+            "title": it.get("title") or "Вакансия",
+            "company": it.get("company") or "Компания",
+            "score": str(it.get("score") or ""),
+            "lang": it.get("lang") or "",
+            "cover_letter": it.get("cover_letter") or "",
+            "status": item_status,
+            "is_manual": item_status == "manual",
+            "created_at": it.get("created_at") or "",
+            "updated_at": it.get("updated_at") or ""
+        })
+    return {
+        "total": sum(counts.values()),
+        "counts": counts,
+        "manual_counts": manual_counts,
+        "manual_total": sum(manual_counts.values()),
+        "items": clean_items
+    }
+
+@app.post("/api/deferred_messages/{item_id}/manual")
+async def toggle_deferred_message_manual(item_id: int, req: DeferredManualToggleRequest):
+    updated = db.set_queue_item_manual(item_id, is_manual=req.is_manual)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Отложенное сообщение не найдено")
+
+    channel_type = (updated.get("channel_type") or "").lower()
+    source_name = (updated.get("source") or "Отложенные").strip() or "Отложенные"
+    channel_label = "Telegram" if channel_type == "telegram" else ("Email" if channel_type == "email" else "ATS")
+    platform_label = f"{source_name.title()} ({channel_label})"
+    vac_url = (updated.get("vac_url") or "").strip()
+    target = (updated.get("target") or "").strip()
+
+    track_url = vac_url or target
+    if not vac_url and channel_type == "telegram" and target and not target.startswith("http"):
+        clean_tg = target.lstrip("@")
+        if clean_tg:
+            track_url = f"https://t.me/{clean_tg}"
+
+    if req.is_manual and track_url:
+        try:
+            raw_score = updated.get("score")
+            parsed_score = int(raw_score) if raw_score is not None and str(raw_score).isdigit() and int(raw_score) > 0 else None
+            db.mark_vacancy_manual(
+                url=track_url,
+                title=updated.get("title") or "Вакансия",
+                company=updated.get("company") or "Компания",
+                platform=platform_label,
+                score=parsed_score,
+                cover_letter=updated.get("cover_letter") or ""
+            )
+        except Exception as e:
+            print(f"⚠️ Ошибка фиксации ручного отклика для элемента очереди #{item_id}: {e}")
+    elif not req.is_manual and track_url:
+        try:
+            db.revert_manual_vacancy_if_created(track_url)
+        except Exception as e:
+            print(f"⚠️ Ошибка отката ручного отклика для элемента очереди #{item_id}: {e}")
+
+    await pipeline_mgr.broadcast_stats()
+    await pipeline_mgr.broadcast_stages()
+
+    if req.is_manual:
+        label = updated.get("title") or target or f"#{item_id}"
+        await pipeline_mgr.broadcast_log(
+            f"✅ Отмечен ручной отклик [{channel_label}]: {label}",
+            stage="MANUAL",
+            level="success"
+        )
+
+    apply_saved_stages_settings()
+    period = STAGES_CONFIG.get("deferred", {}).get("period", "all")
+    counts = db.get_queue_counts(period=period, status="pending")
+    manual_counts = db.get_queue_counts(period=period, status="manual")
+    updated_daily_stats = compute_daily_stats()
+    total_apps = db.get_vacancies_count()
+    item_status = updated.get("status") or "pending"
+    return {
+        "status": "ok",
+        "item": {
+            "id": updated["id"],
+            "source": updated.get("source") or "",
+            "channel_type": updated.get("channel_type") or "",
+            "target": updated.get("target") or "",
+            "vac_url": updated.get("vac_url") or "",
+            "title": updated.get("title") or "Вакансия",
+            "company": updated.get("company") or "Компания",
+            "score": str(updated.get("score") or ""),
+            "lang": updated.get("lang") or "",
+            "cover_letter": updated.get("cover_letter") or "",
+            "status": item_status,
+            "is_manual": item_status == "manual",
+            "created_at": updated.get("created_at") or "",
+            "updated_at": updated.get("updated_at") or ""
+        },
+        "total": sum(counts.values()),
+        "counts": counts,
+        "manual_counts": manual_counts,
+        "manual_total": sum(manual_counts.values()),
+        "daily_stats": updated_daily_stats,
+        "total_applied": total_apps
+    }
+
+@app.post("/api/deferred_messages/{item_id}/run")
+async def run_single_deferred_message(item_id: int):
+    if pipeline_mgr.is_running:
+        raise HTTPException(status_code=400, detail="Пайплайн уже запущен")
+    item = db.get_queue_item_by_id(item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Отложенное сообщение не найдено")
+
+    ch = (item.get("channel_type") or "ats").lower()
+    if ch not in ("telegram", "email", "ats"):
+        raise HTTPException(status_code=400, detail=f"Неподдерживаемый канал: {ch}")
+
+    stage_id = f"deferred_{ch}"
+    cmd = [PYTHON_EXEC, "-u", "deferred_agent.py", "--channel", ch, "--item-id", str(item_id)]
+    pipeline_mgr.start_single_stage_with_command(stage_id, cmd)
+    return {"status": "started", "item_id": item_id, "stage": stage_id, "channel_type": ch}
+
+@app.delete("/api/deferred_messages/{item_id}")
+async def delete_deferred_message(item_id: int):
+    removed = db.dismiss_queue_item(item_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Отложенное сообщение не найдено")
+
+    await pipeline_mgr.broadcast_stats()
+    await pipeline_mgr.broadcast_stages()
+    label = removed.get("title") or removed.get("target") or f"#{item_id}"
+    await pipeline_mgr.broadcast_log(
+        f"🗑️ Ссылка удалена из очереди отложенных сообщений: {label}",
+        stage="DEFERRED",
+        level="info"
+    )
+
+    apply_saved_stages_settings()
+    period = STAGES_CONFIG.get("deferred", {}).get("period", "all")
+    counts = db.get_queue_counts(period=period, status="pending")
+    manual_counts = db.get_queue_counts(period=period, status="manual")
+    return {
+        "status": "ok",
+        "deleted_id": item_id,
+        "total": sum(counts.values()),
+        "counts": counts,
+        "manual_counts": manual_counts,
+        "manual_total": sum(manual_counts.values())
+    }
+
+
+@app.get("/api/recurring_errors")
+def get_recurring_errors(min_count: int = 2):
+    import error_reporter
+    return error_reporter.get_recurring_errors_payload(min_occurrences=max(1, int(min_count)))
+
+
+@app.post("/api/recurring_errors/resolve")
+def resolve_recurring_error(req: ResolveRecurringErrorRequest):
+    import re
+    import error_reporter
+    sig = (req.error_signature or "").strip()
+    if not sig:
+        raise HTTPException(status_code=400, detail="error_signature обязателен")
+    note = re.sub(r"^(?:FIX_SUMMARY\s*:?\s*)+", "", (req.resolution_note or "").strip(), flags=re.IGNORECASE).strip()
+    if len(note) < 10:
+        raise HTTPException(
+            status_code=400,
+            detail="Вставьте краткий отчёт от нейросети (FIX_SUMMARY) о том, что было исправлено (минимум 10 символов)",
+        )
+    ok = db.resolve_error_incident(sig, resolution_note=note)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Инцидент ошибки не найден")
+    error_reporter.generate_recurring_error_report(min_occurrences=2)
+    return {"status": "ok", "resolved": sig, **error_reporter.get_recurring_errors_payload(min_occurrences=2)}
+
+
+@app.post("/api/recurring_errors/dismiss")
+def dismiss_recurring_error(req: DismissRecurringErrorRequest):
+    import error_reporter
+    sig = (req.error_signature or "").strip()
+    if not sig:
+        raise HTTPException(status_code=400, detail="error_signature обязателен")
+    ok = db.dismiss_error_incident(sig)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Инцидент ошибки не найден")
+    return {"status": "ok", "dismissed": sig, **error_reporter.get_recurring_errors_payload(min_occurrences=2)}
+
+@app.get("/api/stats")
+def get_stats():
+    total_applied = db.get_vacancies_count()
+    bot_interviews = db.get_bot_interviews()
+    daily_stats = compute_daily_stats()
+    deferred_counts = db.get_queue_counts()
+    
+    recent_vacancies = db.get_all_vacancies()
+    recent_applications = recent_vacancies[-15:] if len(recent_vacancies) >= 15 else recent_vacancies
+
+    return {
+        "total_applied": total_applied,
+        "interviews_count": len(bot_interviews),
+        "interviews": bot_interviews,
+        "recent_applications": recent_applications,
+        "daily_stats": daily_stats,
+        "deferred": {
+            "total": sum(deferred_counts.values()),
+            "counts": deferred_counts
+        }
+    }
+
+@app.post("/api/vacancies/mark_manual")
+async def mark_manual_application(req: MarkManualApplicationRequest):
+    url = (req.url or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="URL вакансии обязателен")
+
+    from datetime import datetime
+    now_dt = datetime.now()
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    manual_status = "УСПЕШНО (ВРУЧНУЮ)"
+    manual_reason = "Отклик успешно отправлен вручную пользователем"
+
+    # 1. Обновляем в SQLite базе данных (job_agent.db)
+    db.mark_vacancy_manual(
+        url=url,
+        title=req.title or "Вакансия",
+        company=req.company or "Компания",
+        platform=req.platform or "Другое"
+    )
+
+    # 2. Легковесный аудит через logger.py
+    try:
+        fallback_dt = f"{req.date} {now_dt.strftime('%H:%M:%S')}" if req.date else now_str
+        update_application_log(
+            url=url,
+            status=manual_status,
+            reason=manual_reason,
+            platform=req.platform,
+            company=req.company,
+            title=req.title,
+            fallback_date=fallback_dt
+        )
+    except Exception as e:
+        print(f"⚠️ Ошибка вызова update_application_log: {e}")
+
+    # 3. Пересчитываем статистику и рассылаем клиентам по WebSocket
+    updated_daily_stats = compute_daily_stats()
+    total_apps = db.get_vacancies_count()
+
+    await pipeline_mgr.broadcast_stats()
+    vac_label = req.title or url
+    if req.company:
+        vac_label = f"{vac_label} ({req.company})"
+    await pipeline_mgr.broadcast_log(f"✅ Отмечен ручной отклик на вакансию: {vac_label}", stage="MANUAL", level="success")
+
+    return {
+        "status": "ok",
+        "url": url,
+        "daily_stats": updated_daily_stats,
+        "total_applied": total_apps
+    }
+
+@app.get("/api/check_llm")
+def check_llm(deep: bool = False, target: Optional[str] = None):
+    try:
+        import importlib
+        import check_llm_status
+        importlib.reload(check_llm_status)
+        import llm_tracker
+        res = check_llm_status.get_llm_detailed_status(auto_fix=deep, run_inference=deep, target_model=target)
+        res["activity"] = llm_tracker.get_runtime_state()
+        res["message"] = (
+            "Обе нейросети готовы (Text + Vision)"
+            if res.get("both_ready")
+            else ("Текстовая LLM готова" if res.get("ready") else "Нейросети недоступны (проверьте LM Studio)")
+        )
+        return res
+    except Exception as e:
+        return {"ready": False, "both_ready": False, "server_online": False, "message": str(e)}
+
+@app.get("/api/check_llm_stream")
+async def check_llm_stream(target: Optional[str] = None):
+    """Потоковая проверка Bionic / LM Studio с трансляцией этапов в реальном времени."""
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    def progress_cb(stage: str, label: str):
+        loop.call_soon_threadsafe(
+            queue.put_nowait,
+            json.dumps({"type": "stage", "stage": stage, "label": label}, ensure_ascii=False) + "\n"
+        )
+
+    def _run_check():
+        try:
+            import importlib
+            import check_llm_status
+            importlib.reload(check_llm_status)
+            import llm_tracker
+            res = check_llm_status.get_llm_detailed_status(
+                auto_fix=True,
+                run_inference=True,
+                target_model=target,
+                progress_cb=progress_cb
+            )
+            res["activity"] = llm_tracker.get_runtime_state()
+            res["message"] = (
+                "Обе нейросети готовы (Text + Vision)"
+                if res.get("both_ready")
+                else ("Текстовая LLM готова" if res.get("ready") else "Нейросети недоступны (проверьте LM Studio)")
+            )
+            loop.call_soon_threadsafe(
+                queue.put_nowait,
+                json.dumps({"type": "result", "data": res}, ensure_ascii=False) + "\n"
+            )
+        except Exception as e:
+            err_res = {"ready": False, "both_ready": False, "server_online": False, "bionic_online": False, "message": str(e)}
+            loop.call_soon_threadsafe(
+                queue.put_nowait,
+                json.dumps({"type": "result", "data": err_res}, ensure_ascii=False) + "\n"
+            )
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    async def event_generator():
+        task = asyncio.create_task(asyncio.to_thread(_run_check))
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield item
+        finally:
+            if not task.done():
+                await task
+            await pipeline_mgr.broadcast_llm_activity()
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="application/x-ndjson",
+        headers=NO_CACHE_HEADERS
+    )
+
+@app.get("/api/llm_status")
+def get_llm_status():
+    try:
+        import importlib
+        import check_llm_status
+        importlib.reload(check_llm_status)
+        import llm_tracker
+        res = check_llm_status.get_llm_detailed_status(auto_fix=False, run_inference=False)
+        res["activity"] = llm_tracker.get_runtime_state()
+        return res
+    except Exception as e:
+        return {"error": str(e)}
+
+@app.post("/api/run")
+async def run_pipeline(req: RunRequest):
+    for cs in load_custom_stages():
+        register_custom_stage(cs)
+        if cs["id"] not in pipeline_mgr.stage_statuses:
+            pipeline_mgr.stage_statuses[cs["id"]] = "idle"
+
+    if req.single_stage:
+        pipeline_mgr.start_single_stage(req.single_stage)
+        return {"status": "started", "mode": "single", "stage": req.single_stage}
+    else:
+        raw_stages = req.stages or DEFAULT_STAGE_ORDER
+        stages_to_run = [sid for sid in raw_stages if sid != "deferred"]
+        pipeline_mgr.start_pipeline(stages_to_run)
+        return {"status": "started", "mode": "pipeline", "stages": stages_to_run}
+
+@app.post("/api/stop")
+async def stop_pipeline():
+    await pipeline_mgr.stop()
+    return {"status": "stopped"}
+
+@app.post("/api/shutdown")
+async def shutdown_server():
+    """Мгновенно останавливает пайплайн, выгружает модели нейросетей из памяти, закрывает браузеры и завершает работу сервера."""
+    if pipeline_mgr.is_running:
+        await pipeline_mgr.stop()
+    release_all_system_resources()
+    loop = asyncio.get_running_loop()
+    loop.call_later(0.5, lambda: os.kill(os.getpid(), signal.SIGTERM))
+    return {"status": "shutting_down", "message": "Сервер останавливается, память освобождена"}
+
+@app.post("/api/cleanup")
+def force_cleanup():
+    cleanup_browser_processes()
+    return {"status": "cleaned"}
+
+@app.post("/api/login")
+async def launch_login(req: LoginRequest):
+    asyncio.create_task(pipeline_mgr.run_login_flow(req.stage_id))
+    return {"status": "login_started", "stage": req.stage_id}
+
+class TerminalInputPayload(BaseModel):
+    input: str
+
+@app.post("/api/terminal/input")
+async def terminal_input(payload: TerminalInputPayload):
+    """Принимает ввод из веб-терминала и отправляет в stdin запущенного процесса."""
+    ok = await pipeline_mgr.send_input(payload.input)
+    return {"status": "ok" if ok else "process_not_running"}
+
+class BrowserFrameInput(BaseModel):
+    frame: Optional[str] = None
+    url: Optional[str] = None
+    title: Optional[str] = None
+    company: Optional[str] = None
+    action: Optional[str] = None
+    score: Optional[float] = None
+    platform: Optional[str] = None
+
+@app.get("/api/browser/state")
+async def get_browser_state():
+    return pipeline_mgr.current_browser_state
+
+@app.post("/api/browser/frame")
+async def post_browser_frame(payload: BrowserFrameInput):
+    data = {k: v for k, v in payload.dict().items() if v is not None}
+    await pipeline_mgr.broadcast_browser_state(data)
+    pending = await pipeline_mgr.pop_interactions()
+    return {"status": "ok", "interactions": pending}
+
+class BrowserInteractPayload(BaseModel):
+    type: str = "click"
+    x: Optional[int] = None
+    y: Optional[int] = None
+    text: Optional[str] = None
+    key: Optional[str] = None
+    deltaX: Optional[float] = None
+    deltaY: Optional[float] = None
+
+@app.post("/api/browser/interact")
+async def handle_browser_interact(payload: BrowserInteractPayload):
+    """Принимает клик, прокрутку или ввод клавиш от пользователя и сохраняет в очередь для активного браузера."""
+    try:
+        await pipeline_mgr.add_interaction(payload.dict())
+        return {"status": "ok", "enqueued": True}
+    except Exception as e:
+        return {"status": "error", "detail": str(e)}
+
+@app.get("/api/browser/latest_screenshot")
+async def get_latest_screenshot():
+    """Возвращает самый свежий снимок экрана отклика или формы из текущей сессии."""
+    try:
+        frame_b64 = pipeline_mgr.current_browser_state.get("frame")
+        if frame_b64:
+            import base64
+            from fastapi import Response
+            img_bytes = base64.b64decode(frame_b64)
+            return Response(content=img_bytes, media_type="image/jpeg", headers=NO_CACHE_HEADERS)
+    except Exception:
+        pass
+    raise HTTPException(status_code=404, detail="Скриншот еще не сформирован")
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    await websocket.accept()
+    pipeline_mgr.connected_websockets.append(websocket)
+    try:
+        # Отправляем последние сохраненные логи, текущий статус и актуальную статистику
+        total_applications = db.get_vacancies_count()
+        bot_interviews = db.get_bot_interviews()
+        qa_data = load_json_file(PROJECT_DIR / "qa_answers.json", {"answers": []})
+
+        llm_stat = {}
+        try:
+            import importlib
+            import check_llm_status
+            importlib.reload(check_llm_status)
+            import llm_tracker
+            llm_stat = check_llm_status.get_llm_detailed_status(auto_fix=False, run_inference=False)
+            llm_stat["activity"] = llm_tracker.get_runtime_state()
+        except Exception:
+            pass
+
+        stages_payload = get_stages()
+        await websocket.send_json({
+            "type": "init",
+            "logs": pipeline_mgr.logs_buffer[-200:],
+            "is_running": pipeline_mgr.is_running,
+            "current_stage": pipeline_mgr.current_stage,
+            "stage_statuses": pipeline_mgr.stage_statuses,
+            "stages": stages_payload.get("stages", []),
+            "deferred": stages_payload.get("deferred"),
+            "daily_stats": compute_daily_stats(),
+            "total_applications": total_applications,
+            "interviews": bot_interviews,
+            "qa_answers": qa_data.get("answers", []),
+            "llm_status": llm_stat,
+            "browser_state": pipeline_mgr.current_browser_state
+        })
+        while True:
+            # Читаем клиентские пинги и команды терминала
+            data = await websocket.receive_text()
+            if data == "ping":
+                await websocket.send_text("pong")
+            else:
+                try:
+                    msg = json.loads(data)
+                    if isinstance(msg, dict) and msg.get("type") == "input":
+                        await pipeline_mgr.send_input(msg.get("text", ""))
+                except Exception:
+                    pass
+    except WebSocketDisconnect:
+        if websocket in pipeline_mgr.connected_websockets:
+            pipeline_mgr.connected_websockets.remove(websocket)
+    except Exception:
+        if websocket in pipeline_mgr.connected_websockets:
+            pipeline_mgr.connected_websockets.remove(websocket)
+
+@app.get("/api/diagnostics")
+async def get_diagnostics():
+    """Возвращает информацию о состоянии системы, процессах и логах запуска."""
+    launch_logs = []
+    if LAUNCH_LOG_PATH.exists():
+        try:
+            with open(LAUNCH_LOG_PATH, "r", encoding="utf-8") as f:
+                launch_logs = [line.strip() for line in f.readlines()[-40:] if line.strip()]
+        except Exception:
+            pass
+
+    server_log_file = PROJECT_DIR / "studio_server.log"
+    server_errors = []
+    if server_log_file.exists():
+        try:
+            with open(server_log_file, "r", encoding="utf-8") as f:
+                lines = f.readlines()[-30:]
+                server_errors = [l.strip() for l in lines if any(k in l.lower() for k in ["error", "exception", "failed", "errno", "traceback"])]
+        except Exception:
+            pass
+
+    dist_index = dist_path / "index.html"
+    dist_mtime = dist_index.stat().st_mtime if dist_index.exists() else 0
+
+    return {
+        "status": "ok",
+        "pid": os.getpid(),
+        "port": int(os.environ.get("PORT", 8000)),
+        "python": sys.executable,
+        "python_version": sys.version.split()[0],
+        "uptime_seconds": round(time.time() - SERVER_START_TIME, 1),
+        "frontend_build_time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(dist_mtime)) if dist_mtime else None,
+        "launch_logs": launch_logs,
+        "recent_server_errors": server_errors
+    }
+
+@app.post("/api/rebuild_frontend")
+async def rebuild_frontend():
+    """Запускает компиляцию фронтенда через npm run build."""
+    frontend_dir = PROJECT_DIR / "frontend"
+    if not frontend_dir.exists():
+        raise HTTPException(status_code=404, detail="Папка frontend не найдена")
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "npm", "run", "build",
+            cwd=str(frontend_dir),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT
+        )
+        stdout, _ = await proc.communicate()
+        output = stdout.decode("utf-8", errors="replace")
+        if proc.returncode == 0:
+            await pipeline_mgr.broadcast_log("✅ Фронтенд успешно пересобран (npm run build)", "STUDIO", "success")
+            return {"status": "success", "output": output}
+        else:
+            await pipeline_mgr.broadcast_log(f"⚠️ Ошибка сборки фронтенда:\n{output}", "STUDIO", "error")
+            return {"status": "error", "output": output}
+    except Exception as e:
+        return {"status": "error", "detail": str(e)}
+
+# Статика фронтенда (если скомпилирована в frontend/dist)
+dist_path = PROJECT_DIR / "frontend" / "dist"
+if dist_path.exists():
+    app.mount("/assets", StaticFiles(directory=str(dist_path / "assets")), name="assets")
+
+    @app.get("/{full_path:path}")
+    async def serve_spa(full_path: str):
+        file = dist_path / full_path
+        if file.exists() and file.is_file():
+            if file.suffix in [".html", ".htm"]:
+                return FileResponse(file, headers=NO_CACHE_HEADERS)
+            return FileResponse(file)
+        return FileResponse(dist_path / "index.html", headers=NO_CACHE_HEADERS)
+
+if __name__ == "__main__":
+    import uvicorn
+    port = int(os.environ.get("PORT", 8000))
+    print(f"🚀 Запуск HH Job Agent Studio на http://localhost:{port}")
+    uvicorn.run("app_server:app", host="127.0.0.1", port=port, reload=False)

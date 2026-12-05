@@ -4,137 +4,113 @@ import json
 import time
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
-from llm import get_llm_client, answer_screening_question
+from llm import get_llm_client
+from hh_chats_processor import process_all_unread_chats, load_json
+from browser_streamer import BrowserStreamer
+import db
 
 CONFIG_PATH = os.path.abspath("./config.json")
 QA_PATH = os.path.abspath("./qa_answers.json")
-QUESTIONS_QUEUE_PATH = os.path.abspath("./questions_from_employers.json")
 USER_DATA_DIR = os.path.abspath("./browser_data")
 
-def notify_user_macos(title, message):
-    try:
-        os.system(f'osascript -e \'display notification "{message}" with title "{title}"\'')
-        os.system('osascript -e "beep 1"')
-    except Exception:
-        pass
-
-def load_json(path, default=None):
-    if default is None:
-        default = {}
-    if not os.path.exists(path):
-        return default
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return default
-
-def save_json(path, data):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-
-def add_new_qa_answer(keywords, answer):
-    """Сохраняет новый ответ в общую базу знаний qa_answers.json"""
-    qa = load_json(QA_PATH, default={"answers": []})
-    qa.setdefault("answers", []).append({
-        "keywords": keywords,
-        "answer": answer
-    })
-    save_json(QA_PATH, qa)
-    print(f"💾 Новый ответ сохранен в qa_answers.json: '{answer[:60]}...'")
+def cleanup_stale_singleton_lock(data_dir):
+    lock_file = os.path.join(data_dir, "SingletonLock")
+    if os.path.exists(lock_file) or os.path.islink(lock_file):
+        try:
+            os.remove(lock_file)
+        except Exception:
+            pass
 
 def process_hh_negotiations():
     cfg = load_json(CONFIG_PATH)
     qa_cfg = load_json(QA_PATH)
+    settled, _ = db.get_settled_and_failed_urls()
+    applied_urls = set(settled)
     llm_client = get_llm_client(cfg.get("lm_studio_url"))
 
     print("=" * 70)
-    print("📬 Проверка сообщений и откликов на hh.ru")
+    print("📬 Проверка сообщений и откликов на hh.ru (Нейросеть + Stealth)")
+    hh_chat_period = "3"
+    if "--period" in sys.argv:
+        try:
+            p_idx = sys.argv.index("--period")
+            hh_chat_period = sys.argv[p_idx + 1]
+        except Exception:
+            pass
+    print(f"⏱️ Период проверки диалогов: {hh_chat_period} (дней/режим)")
     print("=" * 70)
 
+    cleanup_stale_singleton_lock(USER_DATA_DIR)
+    is_headless = os.environ.get("AGENT_HEADLESS", "1") == "1"
+    if "--headless" in sys.argv:
+        is_headless = True
+    elif "--no-headless" in sys.argv or "--headful" in sys.argv:
+        is_headless = False
+
+    hh_auth_state = os.path.join(USER_DATA_DIR, "auth_state.json")
+    if not os.path.exists(hh_auth_state):
+        hh_auth_state = os.path.abspath("./hh_auth_state.json")
+    storage_state_arg = hh_auth_state if os.path.exists(hh_auth_state) else None
+
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            user_data_dir=USER_DATA_DIR,
-            headless=False,
-            viewport={"width": 1280, "height": 900},
-            args=["--disable-blink-features=AutomationControlled"]
-        )
-        
-        page = context.new_page()
+        kwargs = {
+            "user_data_dir": USER_DATA_DIR,
+            "headless": is_headless,
+            "chromium_sandbox": True,
+            "viewport": {"width": 1080, "height": 1920},
+            "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "ignore_default_args": ["--enable-automation"],
+            "args": [
+                "--test-type",
+                "--disable-blink-features=AutomationControlled",
+                "--start-maximized",
+                "--no-default-browser-check",
+                "--no-first-run",
+                "--disable-dev-shm-usage",
+                "--disable-gpu"
+            ]
+        }
+        context = p.chromium.launch_persistent_context(**kwargs)
+        if storage_state_arg and os.path.exists(storage_state_arg):
+            try:
+                with open(storage_state_arg, "r", encoding="utf-8") as f:
+                    state_data = json.load(f)
+                    if "cookies" in state_data:
+                        context.add_cookies(state_data["cookies"])
+            except Exception:
+                pass
+        context.add_init_script("""
+            const _origOpen = window.open;
+            window.open = function(url, target, features) {
+                return _origOpen.call(this, url, target || '_blank');
+            };
+            window.close = function() {
+                console.log('[Autopilot] Intercepted window.close() call');
+            };
+        """)
+
+        page = context.pages[0] if (context.pages and not context.pages[0].is_closed()) else context.new_page()
         Stealth().apply_stealth_sync(page)
 
-        print("🌐 Открываем раздел 'Отклики и сообщения' на hh.ru...")
-        page.goto("https://hh.ru/applicant/negotiations", wait_until="domcontentloaded")
-        page.wait_for_timeout(3000)
+        streamer = BrowserStreamer(stage_name="Чаты HeadHunter")
+        streamer.attach(page, context)
 
-        # 1. Проверяем отказы с непрочитанными метками и кликаем их для сброса бейджа
-        discard_items = page.query_selector_all('[data-qa="negotiations-item-status_discard"], text="Отказ"')
-        if discard_items:
-            print(f"🗑️ Найдено отказов: {len(discard_items)}. Просматриваем, чтобы сбросить индикатор...")
-            for disc in discard_items[:5]:
-                try:
-                    disc.click()
-                    page.wait_for_timeout(1000)
-                except Exception:
-                    pass
-
-        # 2. Ищем диалоги и чаты с новыми сообщениями от работодателей
-        chat_links = page.query_selector_all('a[data-qa="negotiations-item-chat"], a[href*="/applicant/negotiations/"]')
-        print(f"💬 Активных диалогов найдено: {len(chat_links)}")
-
-        for link in chat_links[:5]:
+        try:
+            process_all_unread_chats(
+                page=page,
+                llm_client=llm_client,
+                model_name=cfg.get("model_name"),
+                resume_text=cfg.get("resume", ""),
+                qa_cfg=qa_cfg,
+                applied_urls=applied_urls
+            )
+        except Exception as e:
+            print(f"⚠️ Ошибка обработки сообщений в чатах: {e}")
+        finally:
             try:
-                href = link.get_attribute("href")
-                if not href:
-                    continue
-
-                full_url = f"https://hh.ru{href}" if href.startswith("/") else href
-                page.goto(full_url, wait_until="domcontentloaded")
-                page.wait_for_timeout(2000)
-
-                # Читаем последнее входящее сообщение
-                messages = page.query_selector_all('[data-qa="chat-message-in"], .chat-message_in')
-                if not messages:
-                    continue
-
-                last_msg = messages[-1].inner_text().strip()
-                print(f"\n📩 Новое входящее сообщение: '{last_msg[:100]}...'")
-
-                # Проверяем, есть ли готовый ответ в базе
-                answer = answer_screening_question(
-                    client=llm_client,
-                    model_name=cfg.get("model_name"),
-                    question_text=last_msg,
-                    resume_text=cfg.get("resume", ""),
-                    qa_cfg=qa_cfg
-                )
-
-                # Если это не дефолтная отписка, предлагаем отправить
-                if "Не удалось распарсить" not in answer:
-                    print(f"💡 Предлагаемый ответ из базы/модели: '{answer}'")
-                    # Проверяем поле ввода в чате
-                    chat_input = page.query_selector('textarea[data-qa="chat-input"]') or page.query_selector('textarea')
-                    if chat_input:
-                        chat_input.fill(answer)
-                        print("✍️ Ответ подставлен в поле чата.")
-                else:
-                    print("❓ В вопросе есть детали, которых нет в резюме.")
-                    notify_user_macos("Новый вопрос в чате HH!", f"{last_msg[:80]}")
-                    
-                    # Сохраняем в очередь нерешенных вопросов
-                    queue = load_json(QUESTIONS_QUEUE_PATH, default=[])
-                    queue.append({
-                        "url": full_url,
-                        "question": last_msg,
-                        "received_at": time.strftime("%Y-%m-%d %H:%M:%S")
-                    })
-                    save_json(QUESTIONS_QUEUE_PATH, queue)
-
-            except Exception as e:
-                print(f"⚠️ Ошибка обработки диалога: {e}")
-
-        print("\n✅ Проверка переписок завершена.")
-        context.close()
+                context.close()
+            except Exception:
+                pass
 
 if __name__ == "__main__":
     process_hh_negotiations()

@@ -6,14 +6,52 @@ __pycache__/
 venv/
 ENV/
 
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+.vite/
+
 # Browser profiles (contain private cookies, sessions, cache)
+*browser_data/
 browser_data/
 habr_browser_data/
 getmatch_browser_data/
 hirify_browser_data/
 telegram_browser_data/
+linkedin_browser_data/
+gmail_browser_data/
+
+# Logs, screenshots & temp files
+*.log
+dry_run_*.png
+scratch/
+
+# SQLite database (all runtime data lives here, never in git)
+*.db
+
+# Browser auth/session states (private cookies & tokens)
+*_auth_state.json
+
+# Runtime state & generated reports
+llm_runtime_state.json
+reports/
+
+# Legacy file logs (data lives in SQLite job_agent.db)
+applications_log.csv
+applications_log.md
+extracted_titles.txt
+ai_agent_titles_unique.txt
+*.db-wal
+*.db-shm
+data_backups/
+
+# Generated macOS App
+*.app/
 
 # OS files
 .DS_Store
 *.swp
 *.tmp
+
+*.tsbuildinfo

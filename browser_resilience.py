@@ -1,0 +1,484 @@
+"""
+Модуль глобальной устойчивости сессий Playwright к навигациям и смене Execution Context.
+Автоматически перехватывает и самовосстанавливает ошибки вида:
+- 'Page.query_selector: Execution context was destroyed, most likely because of a navigation'
+- 'ElementHandle.is_visible: Execution context was destroyed...'
+- 'Target closed', 'Frame was detached', 'Element is not attached to the DOM'
+"""
+
+import re
+import time
+import functools
+from typing import Any, Callable, Optional, Tuple, Union
+from playwright.sync_api import Page, ElementHandle, Locator
+
+_IS_PATCHED = False
+
+TRANSIENT_NETWORK_ERRORS = (
+    "err_name_not_resolved",
+    "err_internet_disconnected",
+    "err_network_changed",
+    "err_connection_reset",
+    "err_connection_aborted",
+    "err_connection_timed_out",
+    "err_timed_out",
+    "net::err_",
+    "timeout",
+)
+
+def _is_target_closed_error(err: Exception) -> bool:
+    """Проверяет, означает ли ошибка закрытие страницы, контекста или процесса браузера."""
+    err_str = str(err).lower()
+    err_name = type(err).__name__.lower()
+    return "targetclosed" in err_name or any(phrase in err_str for phrase in [
+        "target closed",
+        "has been closed",
+        "target page, context or browser",
+        "session closed",
+    ])
+
+def is_navigation_or_stale_error(err: Exception) -> bool:
+    """Проверяет, вызвана ли ошибка сбросом контекста выполнения, навигацией или устареванием DOM-элемента."""
+    if _is_target_closed_error(err):
+        return True
+    err_str = str(err).lower()
+    return any(phrase in err_str for phrase in [
+        "execution context was destroyed",
+        "context with specified id",
+        "frame was detached",
+        "element is not attached",
+        "cannot find context",
+        "navigation"
+    ])
+
+def is_transient_network_error(err: Exception) -> bool:
+    """Проверяет, вызвана ли ошибка временным сетевым/DNS-сбоем или таймаутом загрузки."""
+    err_str = str(err).lower()
+    return any(k in err_str for k in TRANSIENT_NETWORK_ERRORS)
+
+def is_page_loaded(page, min_text_len: int = 50, check_spinners: bool = True) -> Tuple[bool, str]:
+    """
+    Универсально определяет, загрузилась ли страница и готова ли она к работе:
+    - страница открыта и не на chrome-error:// / about:blank
+    - document.readyState == 'interactive' | 'complete'
+    - отсутствуют системные страницы ошибок (net::ERR_*, 403/404/502/503)
+    - при check_spinners=True отсутствуют активные индикаторы загрузки SPA
+    - длина видимого текста body >= min_text_len
+    Возвращает (is_loaded: bool, reason: str).
+    """
+    if not page:
+        return False, "Страница отсутствует (None)"
+    try:
+        if hasattr(page, "is_closed") and page.is_closed():
+            return False, "Страница закрыта"
+    except Exception:
+        return False, "Страница недоступна"
+
+    try:
+        url_low = (getattr(page, "url", "") or "").strip().lower()
+    except Exception:
+        url_low = ""
+
+    if not url_low or url_low == "about:blank":
+        return False, "Пустая страница (about:blank)"
+    if url_low.startswith("chrome-error://"):
+        return False, f"Системная ошибка загрузки браузера ({url_low})"
+
+    try:
+        state = page.evaluate("""() => {
+            const rs = document.readyState || '';
+            const title = (document.title || '').trim();
+            const bodyText = document.body ? (document.body.innerText || '').trim() : '';
+            const hasBusy = Boolean(
+                document.querySelector('[aria-busy="true"], .spinner, .loading, .fd-busy-indicator, [data-automation-id="loadingBar"]')
+            );
+            return { readyState: rs, title, bodyText: bodyText.slice(0, 1500), bodyLen: bodyText.length, hasBusy };
+        }""")
+    except Exception as e:
+        return False, f"Ошибка проверки DOM: {e}"
+
+    if not isinstance(state, dict):
+        return False, "DOM не вернул состояние готовности"
+
+    rs = (state.get("readyState") or "").lower()
+    if rs not in ("interactive", "complete"):
+        return False, f"Документ ещё не готов (readyState={rs or 'unknown'})"
+
+    title_low = (state.get("title") or "").lower()
+    body_low = (state.get("bodyText") or "").lower()
+    body_len = int(state.get("bodyLen") or 0)
+
+    if any(b in title_low for b in ["403 forbidden", "403 - forbidden", "access denied", "404 not found", "error 403", "error 404", "502 bad gateway", "503 service unavailable"]):
+        return False, f"HTTP ошибка в заголовке ({state.get('title')})"
+    if "net::err_" in body_low or "err_connection_reset" in body_low or "err_name_not_resolved" in body_low:
+        return False, "Сетевая ошибка в содержимом страницы"
+    if body_len < 600 and "403 forbidden" in body_low:
+        return False, "Доступ запрещен (403 Forbidden)"
+
+    if check_spinners:
+        has_loading_text = body_len < 500 and any(w in body_low for w in ["loading...", "please wait", "загрузка..."])
+        if has_loading_text or state.get("hasBusy"):
+            return False, "Идёт гидратация / загрузка SPA (спиннер активен)"
+
+    if min_text_len > 0 and body_len < min_text_len:
+        return False, f"Недостаточно контента на странице ({body_len} < {min_text_len} симв.)"
+
+    return True, "ok"
+
+def wait_for_page_stability(page, timeout_ms: int = 4000):
+    """
+    Безопасно ожидает завершения навигации и готовности DOM.
+    Не выбрасывает исключений при закрытии страницы или таймауте.
+    """
+    if not page:
+        return
+    try:
+        if hasattr(page, "is_closed") and page.is_closed():
+            return
+        if hasattr(page, "wait_for_load_state"):
+            page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+            time.sleep(0.2)
+    except Exception:
+        pass
+
+def wait_for_page_ready(
+    page,
+    timeout_sec: float = 8.0,
+    min_text_len: int = 300,
+    wait_selector: Optional[str] = None,
+    poll_interval_ms: int = 800
+) -> Tuple[bool, str]:
+    """
+    Единое ожидание полной готовности и гидратации страницы (SPA-спиннеры, DOM readyState, опциональный селектор).
+    Заменяет разрозненные реализации wait_for_page_hydration / ожиданий готовности.
+    """
+    if not page:
+        return False, "Страница отсутствует (None)"
+
+    wait_for_page_stability(page, timeout_ms=min(int(timeout_sec * 1000), 5000))
+
+    if wait_selector:
+        try:
+            page.wait_for_selector(wait_selector, timeout=int(timeout_sec * 1000))
+        except Exception:
+            pass
+
+    start = time.time()
+    last_reason = "таймаут ожидания готовности страницы"
+    while time.time() - start < timeout_sec:
+        ok, reason = is_page_loaded(page, min_text_len=min_text_len, check_spinners=True)
+        if ok:
+            return True, "ok"
+        last_reason = reason
+        # На системной странице ошибки или HTTP 403/404 ждать гидратации бессмысленно
+        if any(k in reason.lower() for k in ["chrome-error", "http ошибка", "сетевая ошибка", "403 forbidden", "закрыта"]):
+            return False, reason
+        try:
+            page.wait_for_timeout(poll_interval_ms)
+        except Exception:
+            time.sleep(poll_interval_ms / 1000.0)
+
+    # Финальная мягкая проверка: если спиннер исчез, но текста меньше порога — возвращаем факт состояния
+    ok_final, final_reason = is_page_loaded(page, min_text_len=0, check_spinners=True)
+    return (ok_final, final_reason if not ok_final else "ok") if min_text_len == 0 else (False, last_reason)
+
+def navigate_and_verify(
+    page_or_getter: Union[Any, Callable[[], Any]],
+    url: str,
+    *,
+    max_attempts: int = 3,
+    timeout_ms: int = 30000,
+    wait_until: str = "domcontentloaded",
+    commit_fallback: bool = True,
+    min_text_len: int = 0,
+    hydration_timeout_sec: float = 0.0,
+    wait_selector: Optional[str] = None,
+    label: str = "страницы"
+) -> Tuple[bool, Any, str]:
+    """
+    Универсальная загрузка URL с повторами при сетевых/DNS-сбоях, восстановлением вкладки,
+    фолбэком на wait_until='commit' при таймауте и проверкой фактической загрузки через is_page_loaded().
+    Возвращает (success: bool, page, reason: str).
+    """
+    def resolve_page():
+        if callable(page_or_getter) and not hasattr(page_or_getter, "goto"):
+            return page_or_getter()
+        return page_or_getter
+
+    last_reason = "Неизвестная ошибка загрузки"
+    cur_page = resolve_page()
+
+    for attempt in range(1, max_attempts + 1):
+        cur_page = resolve_page()
+        if not cur_page:
+            return False, None, "Страница браузера недоступна"
+
+        try:
+            resp = cur_page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+            resp_status = getattr(resp, "status", None) if resp is not None else None
+            if isinstance(resp_status, int) and resp_status >= 400:
+                last_reason = f"HTTP {resp_status}"
+                if resp_status in (403, 404, 410):
+                    return False, cur_page, f"Страница недоступна ({last_reason})"
+                if attempt < max_attempts:
+                    wait_sec = 3 * attempt
+                    print(f"⚠️ Ответ {last_reason} при загрузке {label} {url} (попытка {attempt}/{max_attempts}). Повтор через {wait_sec}с...")
+                    time.sleep(wait_sec)
+                    continue
+                return False, cur_page, last_reason
+
+            if hydration_timeout_sec > 0 or wait_selector:
+                ok_ready, ready_reason = wait_for_page_ready(
+                    cur_page,
+                    timeout_sec=max(hydration_timeout_sec, 2.0),
+                    min_text_len=min_text_len,
+                    wait_selector=wait_selector
+                )
+            else:
+                ok_ready, ready_reason = is_page_loaded(cur_page, min_text_len=min_text_len, check_spinners=False)
+
+            if ok_ready:
+                return True, cur_page, "ok"
+
+            last_reason = ready_reason
+            if any(k in ready_reason.lower() for k in ["chrome-error", "сетевая ошибка", "пустая страница"]):
+                if attempt < max_attempts:
+                    wait_sec = 5 * attempt
+                    print(f"⚠️ {label.capitalize()} не загрузилась ({ready_reason}) {url} (попытка {attempt}/{max_attempts}). Повтор через {wait_sec}с...")
+                    time.sleep(wait_sec)
+                    continue
+            return False, cur_page, ready_reason
+
+        except Exception as e:
+            err_str = str(e)
+            err_low = err_str.lower()
+            last_reason = err_str
+
+            if commit_fallback and "timeout" in err_low and wait_until != "commit":
+                try:
+                    print(f"⏱️ Таймаут {wait_until} для {url}, пробуем загрузку по commit...")
+                    cur_page.goto(url, wait_until="commit", timeout=timeout_ms)
+                    wait_for_page_stability(cur_page, timeout_ms=4000)
+                    ok_c, reason_c = is_page_loaded(cur_page, min_text_len=min_text_len, check_spinners=False)
+                    if ok_c:
+                        return True, cur_page, "ok"
+                    last_reason = reason_c
+                except Exception as e_commit:
+                    last_reason = str(e_commit)
+
+            is_net = is_transient_network_error(e)
+            is_stale = is_navigation_or_stale_error(e) or "closed" in err_low or "target" in err_low
+            if attempt < max_attempts and (is_net or is_stale):
+                wait_sec = 5 * attempt if is_net else 2
+                print(f"⚠️ Ошибка загрузки {label} {url} (попытка {attempt}/{max_attempts}): {e}. Повтор через {wait_sec}с...")
+                time.sleep(wait_sec)
+                continue
+
+            print(f"⚠️ Ошибка загрузки {label} {url}: {last_reason}")
+            return False, resolve_page(), last_reason
+
+    return False, cur_page, last_reason
+
+def patch_playwright_resilience():
+    """
+    Устанавливает глобальную защиту Playwright (Page, ElementHandle, Locator)
+    от ошибок сброса execution context и фоновых навигаций.
+    """
+    global _IS_PATCHED
+    if _IS_PATCHED:
+        return
+
+    # --- 1. Патчим Page ---
+    _orig_page_query_selector = Page.query_selector
+    _orig_page_query_selector_all = Page.query_selector_all
+    _orig_page_inner_text = Page.inner_text
+    _orig_page_content = Page.content
+    _orig_page_evaluate = Page.evaluate
+    _orig_page_wait_for_timeout = Page.wait_for_timeout
+
+    @functools.wraps(_orig_page_wait_for_timeout)
+    def resilient_page_wait_for_timeout(self, timeout_ms, *args, **kwargs):
+        try:
+            if hasattr(self, "is_closed") and self.is_closed():
+                time.sleep(timeout_ms / 1000.0)
+                return
+            return _orig_page_wait_for_timeout(self, timeout_ms, *args, **kwargs)
+        except Exception as e:
+            if is_navigation_or_stale_error(e) or "target" in str(e).lower() or "closed" in str(e).lower():
+                time.sleep(timeout_ms / 1000.0)
+                return
+            raise
+
+    def _call_page_with_resilience(page, fn, default_value):
+        for attempt in range(3):
+            try:
+                if page.is_closed():
+                    return default_value
+                return fn()
+            except Exception as e:
+                if _is_target_closed_error(e) or page.is_closed():
+                    return default_value
+                if is_navigation_or_stale_error(e):
+                    wait_for_page_stability(page)
+                    if attempt == 2:
+                        return default_value
+                else:
+                    raise
+
+    @functools.wraps(_orig_page_query_selector)
+    def resilient_page_query_selector(self, selector, *args, **kwargs):
+        return _call_page_with_resilience(
+            self, lambda: _orig_page_query_selector(self, selector, *args, **kwargs), None
+        )
+
+    @functools.wraps(_orig_page_query_selector_all)
+    def resilient_page_query_selector_all(self, selector, *args, **kwargs):
+        return _call_page_with_resilience(
+            self, lambda: _orig_page_query_selector_all(self, selector, *args, **kwargs), []
+        )
+
+    @functools.wraps(_orig_page_inner_text)
+    def resilient_page_inner_text(self, selector, *args, **kwargs):
+        return _call_page_with_resilience(
+            self, lambda: _orig_page_inner_text(self, selector, *args, **kwargs), ""
+        )
+
+    @functools.wraps(_orig_page_content)
+    def resilient_page_content(self, *args, **kwargs):
+        return _call_page_with_resilience(
+            self, lambda: _orig_page_content(self, *args, **kwargs), ""
+        )
+
+    @functools.wraps(_orig_page_evaluate)
+    def resilient_page_evaluate(self, expression, *args, **kwargs):
+        return _call_page_with_resilience(
+            self, lambda: _orig_page_evaluate(self, expression, *args, **kwargs), None
+        )
+
+    Page.query_selector = resilient_page_query_selector
+    Page.query_selector_all = resilient_page_query_selector_all
+    Page.inner_text = resilient_page_inner_text
+    Page.content = resilient_page_content
+    Page.evaluate = resilient_page_evaluate
+    Page.wait_for_timeout = resilient_page_wait_for_timeout
+
+    # --- 2. Патчим ElementHandle ---
+    _orig_el_query_selector = ElementHandle.query_selector
+    _orig_el_query_selector_all = ElementHandle.query_selector_all
+    _orig_el_is_visible = ElementHandle.is_visible
+    _orig_el_is_disabled = ElementHandle.is_disabled
+    _orig_el_inner_text = ElementHandle.inner_text
+    _orig_el_get_attribute = ElementHandle.get_attribute
+    _orig_el_scroll = ElementHandle.scroll_into_view_if_needed
+
+    @functools.wraps(_orig_el_query_selector)
+    def resilient_el_query_selector(self, selector, *args, **kwargs):
+        try:
+            return _orig_el_query_selector(self, selector, *args, **kwargs)
+        except Exception as e:
+            if is_navigation_or_stale_error(e):
+                return None
+            raise
+
+    @functools.wraps(_orig_el_query_selector_all)
+    def resilient_el_query_selector_all(self, selector, *args, **kwargs):
+        try:
+            return _orig_el_query_selector_all(self, selector, *args, **kwargs)
+        except Exception as e:
+            if is_navigation_or_stale_error(e):
+                return []
+            raise
+
+    @functools.wraps(_orig_el_is_visible)
+    def resilient_el_is_visible(self, *args, **kwargs):
+        try:
+            return _orig_el_is_visible(self, *args, **kwargs)
+        except Exception as e:
+            if is_navigation_or_stale_error(e):
+                return False
+            raise
+
+    @functools.wraps(_orig_el_is_disabled)
+    def resilient_el_is_disabled(self, *args, **kwargs):
+        try:
+            return _orig_el_is_disabled(self, *args, **kwargs)
+        except Exception as e:
+            if is_navigation_or_stale_error(e):
+                return True
+            raise
+
+    @functools.wraps(_orig_el_inner_text)
+    def resilient_el_inner_text(self, *args, **kwargs):
+        try:
+            return _orig_el_inner_text(self, *args, **kwargs)
+        except Exception as e:
+            if is_navigation_or_stale_error(e):
+                return ""
+            raise
+
+    @functools.wraps(_orig_el_get_attribute)
+    def resilient_el_get_attribute(self, name, *args, **kwargs):
+        try:
+            return _orig_el_get_attribute(self, name, *args, **kwargs)
+        except Exception as e:
+            if is_navigation_or_stale_error(e):
+                return None
+            raise
+
+    @functools.wraps(_orig_el_scroll)
+    def resilient_el_scroll(self, *args, **kwargs):
+        try:
+            return _orig_el_scroll(self, *args, **kwargs)
+        except Exception as e:
+            if is_navigation_or_stale_error(e):
+                return None
+            raise
+
+    ElementHandle.query_selector = resilient_el_query_selector
+    ElementHandle.query_selector_all = resilient_el_query_selector_all
+    ElementHandle.is_visible = resilient_el_is_visible
+    ElementHandle.is_disabled = resilient_el_is_disabled
+    ElementHandle.inner_text = resilient_el_inner_text
+    ElementHandle.get_attribute = resilient_el_get_attribute
+    ElementHandle.scroll_into_view_if_needed = resilient_el_scroll
+
+    # --- 3. Патчим Locator ---
+    _orig_loc_is_visible = Locator.is_visible
+    _orig_loc_inner_text = Locator.inner_text
+    _orig_loc_count = Locator.count
+
+    @functools.wraps(_orig_loc_is_visible)
+    def resilient_loc_is_visible(self, *args, **kwargs):
+        try:
+            return _orig_loc_is_visible(self, *args, **kwargs)
+        except Exception as e:
+            if is_navigation_or_stale_error(e):
+                return False
+            raise
+
+    @functools.wraps(_orig_loc_inner_text)
+    def resilient_loc_inner_text(self, *args, **kwargs):
+        try:
+            return _orig_loc_inner_text(self, *args, **kwargs)
+        except Exception as e:
+            if is_navigation_or_stale_error(e):
+                return ""
+            raise
+
+    @functools.wraps(_orig_loc_count)
+    def resilient_loc_count(self, *args, **kwargs):
+        try:
+            return _orig_loc_count(self, *args, **kwargs)
+        except Exception as e:
+            if is_navigation_or_stale_error(e):
+                return 0
+            raise
+
+    Locator.is_visible = resilient_loc_is_visible
+    Locator.inner_text = resilient_loc_inner_text
+    Locator.count = resilient_loc_count
+
+    _IS_PATCHED = True
+
+# Автоматически активируем патч при импорте модуля
+patch_playwright_resilience()

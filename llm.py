@@ -1,10 +1,293 @@
+import os
 import json
 import re
 import time
+import fcntl
+import contextlib
 from openai import OpenAI
+import llm_tracker
+
+LAST_VISION_TS_FILE = "/tmp/hh_job_agent_last_vision.time"
+VISION_COOLDOWN_SEC = 7.0
+
+def _load_configured_models() -> tuple[str, str]:
+    """Читает настроенные имена текстовой и vision-модели из config.json / окружения."""
+    text_m = os.environ.get("LLM_MODEL", "").strip().lower()
+    vision_m = os.environ.get("VISION_MODEL", "").strip().lower()
+    try:
+        from pathlib import Path
+        cfg_path = Path(__file__).resolve().parent / "config.json"
+        if not cfg_path.exists():
+            cfg_path = Path("./config.json").resolve()
+        if cfg_path.exists():
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+                if not text_m:
+                    text_m = (cfg.get("model_name") or "").strip().lower()
+                if not vision_m:
+                    vision_m = (cfg.get("vision_model") or "").strip().lower()
+    except Exception:
+        pass
+    return text_m, vision_m
+
+
+def is_unified_model_mode(model_name: str = "") -> bool:
+    """
+    Возвращает True, если для текста и зрения используется одна и та же единая модель
+    (например, qwen/qwen3.5-9b, Gemma 4 или Inkling 2 Mini).
+    В этом режиме нет конфликта двух моделей за память GPU и 7с cooldown не нужен.
+    """
+    text_m, vision_m = _load_configured_models()
+    if not text_m:
+        return False
+    if vision_m == text_m or (vision_m == "auto" and is_vision_model(text_m)):
+        if not model_name:
+            return True
+        m_low = str(model_name).strip().lower()
+        return m_low == text_m or text_m in m_low or m_low in text_m
+    return False
+
+
+def is_vision_model(model_name: str) -> bool:
+    """
+    Определяет, является ли переданная модель мультимодальной моделью компьютерного зрения (Vision/VLM):
+    1. Проверяет расширенный перечень сигнатур VLM-моделей (qwen3.5/3.6/3.8, gemma-4, inkling, vl, vision, etc.).
+    2. Сопоставляет с активной vision_model из config.json или переменной окружения VISION_MODEL,
+       гарантируя, что любая вручную прописанная пользователем модель корректно определяется как VLM.
+    """
+    if not model_name:
+        return False
+    lower = str(model_name).lower().strip()
+
+    # 1. Расширенный перечень сигнатур VLM (включая нативные мультимодальные поколения)
+    vision_signatures = (
+        "vl", "vision", "clip", "image", "ocr", "llava", "minicpm",
+        "pixtral", "internvl", "paligemma", "smolvlm", "glm-4v", "deepseek-vl",
+        "cogvlm", "phi-3-vision", "phi-4-multimodal", "gemma-3", "gemma-4",
+        "gemma 4", "gemma4", "qwen3.5", "qwen3_5", "qwen3.6", "qwen3.8",
+        "inkling", "nemotron-3-nano-omni", "omni", "molmo"
+    )
+    if any(sig in lower for sig in vision_signatures):
+        return True
+
+    # 2. Проверка соответствия сконфигурированной модели в config.json или VISION_MODEL
+    try:
+        _, cfg_v = _load_configured_models()
+        if cfg_v and cfg_v != "auto":
+            if lower == cfg_v or cfg_v in lower or lower in cfg_v:
+                return True
+    except Exception:
+        pass
+
+    return False
+
+def _messages_have_images(messages) -> bool:
+    """Проверяет, содержит ли запрос изображения (мультимодальный вызов Vision)."""
+    if not isinstance(messages, list):
+        return False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    return True
+    return False
+
+def wait_for_vision_cooldown():
+    """Гарантирует, что тяжелые Metal-буферы после Vision-модели успели сброситься."""
+    try:
+        if os.path.exists(LAST_VISION_TS_FILE):
+            with open(LAST_VISION_TS_FILE, "r") as f:
+                content = f.read().strip()
+                if content:
+                    ts = float(content)
+                    elapsed = time.time() - ts
+                    if 0 <= elapsed < VISION_COOLDOWN_SEC:
+                        rem = VISION_COOLDOWN_SEC - elapsed
+                        print(f"⏳ [GPU Memory Barrier] Разведение нейросетей во времени: пауза {rem:.1f}с для сброса Metal-буферов после Vision...")
+                        time.sleep(rem)
+    except Exception:
+        pass
+
+def mark_vision_completed():
+    """Фиксирует момент завершения инференса модели зрения."""
+    try:
+        with open(LAST_VISION_TS_FILE, "w") as f:
+            f.write(str(time.time()))
+    except Exception:
+        pass
+
+@contextlib.contextmanager
+def hardware_inference_lock(model_name: str, is_vision_call: bool = None):
+    """
+    Глобальный шлюз аппаратного инференса:
+    1. Исключает одновременную работу нескольких процессов с локальным GPU.
+    2. В режиме двух раздельных моделей выдерживает cooldown между Vision и Text.
+    3. В режиме единой мультимодальной модели пропускает 7с cooldown (конфликта моделей нет).
+    """
+    lock_path = "/tmp/hh_job_agent_gpu.lock"
+    unified = is_unified_model_mode(model_name)
+    vision_active = bool(is_vision_call) if is_vision_call is not None else is_vision_model(model_name)
+
+    # Перед текстовым запросом ждем остывания памяти только если используются две разные модели
+    if not unified and not vision_active:
+        wait_for_vision_cooldown()
+
+    # Захватываем эксклюзивный межпроцессный замок на время инференса
+    lock_file = None
+    try:
+        lock_file = open(lock_path, "w")
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        if not unified and not vision_active:
+            wait_for_vision_cooldown()
+        yield
+    finally:
+        if not unified and vision_active:
+            mark_vision_completed()
+        if lock_file is not None:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                lock_file.close()
+            except Exception:
+                pass
 
 def get_llm_client(base_url="http://127.0.0.1:1235/v1"):
-    return OpenAI(base_url=base_url, api_key="lm-studio", timeout=25.0)
+    return OpenAI(base_url=base_url, api_key="lm-studio", timeout=240.0)
+
+def safe_chat_completion(client, **kwargs):
+    """
+    Отказоустойчивая обертка над client.chat.completions.create:
+    1. Управляет режимом размышлений (reasoning_effort): по умолчанию 'none' (быстро для скоринга,
+       писем и чатов), но допускает точечное включение ('low'/'medium') для сложной навигации.
+    2. При включенном reasoning гарантирует достаточный лимит max_tokens, чтобы <think> не съел ответ.
+    3. При временной перегрузке Metal/движка (400, 503, changing ownership) делает
+       до 3 повторов с паузой (backoff), автоматически очищая несовместимые параметры (extra_body).
+    4. Автоматически логирует метрики реального времени через llm_tracker (раздельно Text / Vision).
+    """
+    explicit_effort = kwargs.pop("reasoning_effort", None)
+    if "extra_body" not in kwargs or not isinstance(kwargs["extra_body"], dict):
+        kwargs["extra_body"] = {"reasoning_effort": explicit_effort or "none"}
+    elif explicit_effort is not None:
+        kwargs["extra_body"]["reasoning_effort"] = explicit_effort
+    elif "reasoning_effort" not in kwargs["extra_body"]:
+        kwargs["extra_body"]["reasoning_effort"] = "none"
+
+    active_effort = str(kwargs["extra_body"].get("reasoning_effort", "none")).lower()
+    if active_effort != "none" and "max_tokens" in kwargs:
+        if isinstance(kwargs["max_tokens"], int) and kwargs["max_tokens"] < 2048:
+            kwargs["max_tokens"] = 2048
+
+    max_retries = kwargs.pop("retries", 3)
+    model = kwargs.get("model", "qwen/qwen3.5-9b")
+    task_desc = kwargs.pop("task_name", "") or ""
+    has_images = _messages_have_images(kwargs.get("messages"))
+    call_model_type = "vision" if has_images else "text"
+    
+    t0 = time.time()
+    llm_tracker.start_inference(model=model, task=task_desc, model_type=call_model_type)
+    last_err = None
+
+    attempt = 0
+    max_attempts = max_retries
+
+    while attempt < max_attempts:
+        try:
+            streamer = None
+            try:
+                from browser_streamer import get_active_streamer
+                streamer = get_active_streamer()
+            except Exception:
+                pass
+
+            if streamer:
+                streamer.pause_screencast()
+            try:
+                with hardware_inference_lock(model, is_vision_call=has_images):
+                    resp = client.chat.completions.create(**kwargs)
+            finally:
+                if streamer:
+                    streamer.resume_screencast()
+            elapsed = time.time() - t0
+            usage = getattr(resp, "usage", None)
+            prompt_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
+            completion_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
+            
+            reasoning_tokens = 0
+            if usage:
+                details = getattr(usage, "completion_tokens_details", None)
+                if details:
+                    if isinstance(details, dict):
+                        reasoning_tokens = details.get("reasoning_tokens", 0)
+                    else:
+                        reasoning_tokens = getattr(details, "reasoning_tokens", 0)
+
+            llm_tracker.end_inference(
+                model=model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                reasoning_tokens=reasoning_tokens,
+                elapsed_sec=elapsed,
+                task=task_desc,
+                model_type=call_model_type
+            )
+            return resp
+        except Exception as e:
+            last_err = e
+            # Извлекаем детальную информацию об ошибке сервера для точной диагностики
+            err_details = str(e)
+            if hasattr(e, "response") and getattr(e.response, "text", None):
+                err_details += f" | Response: {e.response.text}"
+            elif hasattr(e, "body") and getattr(e, "body", None):
+                err_details += f" | Body: {e.body}"
+            err_str = err_details.lower()
+
+            # 1. Специальная обработка oMLX Prefill Memory Guard / Memory Pressure
+            if any(k in err_str for k in ["prefill memory guard", "memory guard", "memory pressure", "dynamic ceiling"]):
+                if max_attempts < 5:
+                    max_attempts = 5  # Даем до 5 попыток для сброса Metal transients
+                if attempt < max_attempts - 1:
+                    wait_time = 5.0 + attempt * 2.5  # 5.0s, 7.5s, 10.0s, 12.5s
+                    print(f"⏳ [oMLX Memory Pressure] Память кратковременно занята (Metal/VLM буферы). Ожидание сброса ({wait_time:.1f}с, попытка {attempt + 1}/{max_attempts})...")
+                    time.sleep(wait_time)
+                    attempt += 1
+                    continue
+
+            # 2. Если сервер отвергает параметр extra_body / reasoning_effort
+            if attempt == 0 and "extra_body" in kwargs:
+                if any(k in err_str for k in ["reasoning_effort", "unrecognized", "extra_body", "unexpected keyword"]):
+                    kwargs.pop("extra_body", None)
+                    time.sleep(1.0)
+                    attempt += 1
+                    continue
+
+            # 3. Если сервер выключен (Connection error), пробуем автоматически запустить LM Studio
+            if attempt == 0 and ("connection error" in err_str or "connection refused" in err_str or "failed to connect" in err_str):
+                try:
+                    from check_llm_status import try_autostart_server
+                    if try_autostart_server(1235):
+                        time.sleep(2.5)
+                        attempt += 1
+                        continue
+                except Exception:
+                    pass
+
+            # 4. Общий случай временной ошибки / перегрузки
+            if attempt < max_attempts - 1:
+                wait_time = (attempt + 1) * 2.0  # 2.0s, 4.0s
+                time.sleep(wait_time)
+                attempt += 1
+                continue
+            else:
+                elapsed = time.time() - t0
+                llm_tracker.end_inference(model=model, elapsed_sec=elapsed, error=True, model_type=call_model_type)
+                # Логируем точную причину отказа бэкенда
+                print(f"🛑 [LLM Error Details] {model}: {err_details}")
+                raise last_err
 
 def extract_json_safely(raw_text):
     if not raw_text:
@@ -39,82 +322,1854 @@ def extract_json_safely(raw_text):
         
     return None
 
-def answer_screening_question(client, model_name, question_text, resume_text, qa_cfg=None):
-    clean_q = question_text.lower()
-    
-    if qa_cfg and "answers" in qa_cfg:
-        for item in qa_cfg["answers"]:
-            for kw in item.get("keywords", []):
-                if kw.lower() in clean_q:
-                    return item["answer"]
-                    
+def parse_general_json(raw_text):
+    """
+    Универсальное извлечение любого валидного JSON словаря из ответа LLM.
+    Корректно обрабатывает:
+    - Размышления (<think>...</think>) reasoning-моделей
+    - Markdown-блоки ```json ... ```
+    - Вложенные словари любой глубины (без обрезки по regex { [^{}]* })
+    - Опечатки с висячими запятыми перед } и ]
+    """
+    if not raw_text:
+        return None
+
+    # 1. Удаляем скрытый блок размышлений моделей класса reasoning (DeepSeek, Qwen 3.x)
+    raw_cleaned = re.sub(r'<think>.*?</think>', '', raw_text, flags=re.DOTALL).strip()
+    if not raw_cleaned:
+        raw_cleaned = raw_text.strip()
+
+    # 2. Проверяем блоки ```json ... ``` или ``` ... ```
+    if "```json" in raw_cleaned:
+        blocks = raw_cleaned.split("```json")
+        for b in blocks[1:]:
+            cand = b.split("```")[0].strip()
+            try:
+                data = json.loads(cand)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+    elif "```" in raw_cleaned:
+        blocks = raw_cleaned.split("```")
+        for b in blocks[1:]:
+            cand = b.split("```")[0].strip()
+            try:
+                data = json.loads(cand)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+
+    # 3. Поиск крайних внешних фигурных скобок { ... } для верхнеуровневого словаря
+    start = raw_cleaned.find('{')
+    end = raw_cleaned.rfind('}')
+    if start != -1 and end != -1 and end > start:
+        cand = raw_cleaned[start:end+1]
+        try:
+            data = json.loads(cand)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            # Устраняем висячие запятые
+            fixed = re.sub(r',\s*([}\]])', r'\1', cand)
+            try:
+                data = json.loads(fixed)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+
+    # 4. Поиск первого сбалансированного верхнеуровневого JSON-объекта (подсчет скобок)
+    first_brace = raw_cleaned.find('{')
+    if first_brace != -1:
+        depth = 0
+        in_string = False
+        escape = False
+        for i in range(first_brace, len(raw_cleaned)):
+            ch = raw_cleaned[i]
+            if escape:
+                escape = False
+                continue
+            if ch == '\\':
+                escape = True
+                continue
+            if ch == '"':
+                in_string = not in_string
+                continue
+            if not in_string:
+                if ch == '{':
+                    depth += 1
+                elif ch == '}':
+                    depth -= 1
+                    if depth == 0:
+                        cand = raw_cleaned[first_brace:i+1]
+                        try:
+                            data = json.loads(cand)
+                            if isinstance(data, dict):
+                                return data
+                        except Exception:
+                            fixed = re.sub(r',\s*([}\]])', r'\1', cand)
+                            try:
+                                data = json.loads(fixed)
+                                if isinstance(data, dict):
+                                    return data
+                            except Exception:
+                                pass
+                        break
+
+    return None
+
+def llm_analyze_ats_page(client, model_name, page_url, page_title, page_snippet, interactive_elements):
+    """
+    Автономный LLM веб-навигатор:
+    Анализирует выжимку элементов DOM сторонней страницы работодателя (с учетом модальных окон) и определяет:
+    - Закрыта ли вакансия (404, архив, снята с публикации)
+    - Требуется ли предварительная регистрация / вход
+    - Требуется ли подтверждение номера телефона / SMS-код (need_user_sms)
+    - Требуется ли решение капчи с картинками (need_user_captcha)
+    - Является ли страница не формой отклика, а постом/статьей (not_an_ats)
+    - Какой элемент нажать для раскрытия формы или подтверждения
+    - Готова ли форма к отправке
+    """
     prompt = f"""
-Ты представляешь соискателя Александра Линдеманна (Java Backend Developer, более 5 лет опыта).
-Вопрос работодателя: "{question_text}"
+Ты автономный веб-агент для подачи резюме и отклика на вакансии. Наша цель — ОТПРАВИТЬ РЕЗЮМЕ РАБОТОДАТЕЛЮ.
+Мы находимся на внешней странице сайта компании или ATS.
 
-РЕЗЮМЕ:
-{resume_text}
+URL страницы: {page_url}
+Заголовок: {page_title}
+Контекст страницы / активного модального окна:
+{page_snippet[:2200]}
 
-СФОРМУЛИРУЙ КРАТКИЙ ОТВЕТ (1-2 предложения) от первого лица.
+Интерактивные элементы страницы (пронумерованы с id):
+{json.dumps(interactive_elements[:40], ensure_ascii=False)}
+
+Определи состояние страницы и выбери следующее действие:
+1. Если на странице есть подтверждение успешной отправки заявки, верни state="success".
+2. Если открыто модальное окно или есть кнопка, которую нужно нажать (например: 'Откликнуться', 'Подать заявку', 'Заполнить анкету', 'Получить код', 'Подтвердить', 'Далее', 'Next', 'Продолжить', 'Готово', 'Понятно', закрыть предупреждение), верни state="need_click_to_open" и укажи click_target_id.
+3. Если сайт запрашивает ввод SMS-кода или подтверждение номера телефона, верни state="need_user_sms".
+4. If there is an image captcha (выбор светофоров, гидрантов, картинок), верни state="need_user_captcha".
+5. Если на странице видна открытая форма отклика с полями ввода, верни state="form_ready".
+6. Если вакансия закрыта, архивирована или 404, верни state="closed".
+7. Если страница требует обязательной авторизации в личный кабинет (логин/пароль/Госуслуги), верни state="need_login".
+8. Если это вообще не страница отклика (например, публикация в соцсети, статья в блоге, пост на LinkedIn без формы), верни state="not_an_ats".
+
+ВЕРНИ ТОЛЬКО JSON строго по структуре:
+{{
+  "state": "success" | "need_click_to_open" | "need_user_sms" | "need_user_captcha" | "form_ready" | "closed" | "need_login" | "not_an_ats" | "unknown",
+  "click_target_id": <число id элемента из списка или null>,
+  "reason": "<понятное пояснение на русском языке>"
+}}
 """
     try:
-        response = client.chat.completions.create(
+        resp = safe_chat_completion(client, 
             model=model_name,
             messages=[
-                {"role": "system", "content": "Отвечай кратко и строго по делу на русском языке."},
+                {"role": "system", "content": "Ты экспертный веб-агент. Анализируй элементы страницы и возвращай только валидный JSON."},
                 {"role": "user", "content": prompt}
             ],
-            temperature=0.2,
-            max_tokens=400
+            temperature=0.1,
+            max_tokens=600,
+            task_name="ats_page_analysis"
         )
-        msg = response.choices[0].message
-        ans = msg.content or getattr(msg, "reasoning_content", "") or ""
-        return ans.strip().strip('"')
+        msg = resp.choices[0].message
+        content = msg.content or ""
+        reasoning = getattr(msg, "reasoning_content", "") or ""
+        res = parse_general_json(content) or parse_general_json(reasoning)
+        return res
     except Exception as e:
-        print(f"Ошибка генерации ответа на вопрос: {e}")
-        return qa_cfg.get("default_fallback", "Имею более 5 лет опыта разработки на Java. Готов обсудить детали на интервью.")
+        print(f"⚠️ Ошибка LLM веб-навигатора: {e}")
+        return None
 
-def analyze_vacancy(client, model_name, vacancy_title, company_name, vacancy_text, resume_text):
+def llm_analyze_modal_action(client, model_name, page_title, dialog_text, interactive_elements):
     """
-    Оценивает соответствие вакансии резюме соискателя и замеряет метрики производительности локальной LLM.
+    Автономный LLM навигатор по модальным окнам:
+    Анализирует всплывающее окно (предупреждение о мошенниках, согласие, дисклеймер, подтверждение, SMS-код)
+    и определяет, какой интерактивный элемент нужно нажать для перехода к контактам или отклику.
     """
-    v_text_lower = (vacancy_title + " " + vacancy_text).lower()
-    
-    # Строгая проверка слова Java (чтобы JavaScript не считался чистой Java)
-    has_java = bool(re.search(r'\bjava\b', v_text_lower))
-    if not has_java:
-        return {
-            "fit_score": 3,
-            "verdict": "Java отсутствует в требованиях вакансии",
-            "llm_stats": {"model": model_name, "time_sec": 0.01, "speed_tok_s": 0, "tokens": 0}
-        }
+    prompt = f"""
+Ты экспертный автономный агент поиска работы. Наша главная цель — ДОСТАВИТЬ РЕЗЮМЕ РАБОТОДАТЕЛЮ.
+На экране появилось активное модальное окно / всплывающий диалог / оверлей.
+
+Заголовок страницы: {page_title}
+Текст модального окна / оверлея:
+{dialog_text[:1500]}
+
+Интерактивные элементы модального окна (пронумерованы с id):
+{json.dumps(interactive_elements[:35], ensure_ascii=False)}
+
+ЗАДАЧА:
+Определи, какое действие требуется выполнить в модальном окне:
+1. Если в модальном окне ПРЯМО и однозначно сказано, что для просмотра контактов требуется покупка платной подписки / тарифа (например: 'Hirify Plus', 'доступно только в подписке Plus', 'оформите подписку', 'Upgrade to Premium'), и НЕТ бесплатной кнопки раскрытия контактов — верни action="paywall" и опиши причину в reason. НИКОГДА не возвращай action="click" для кнопок оплаты или перехода к покупке подписки ('Оформить Plus', 'Подробнее о Plus')!
+2. Если требуется подтверждение по SMS / проверочный код, верни action="need_user_sms".
+3. Если на экране открыто предупреждение о мошенниках, дисклеймер безопасности, запрос подтверждения или кнопка показа уже доступных контактов (например: 'Показать контакты', 'Понятно, показать контакты', 'Я понимаю риски', 'Получить код', 'Подтвердить', 'Понятно', 'Продолжить', 'Согласен', 'Отправить', 'Закрыть'), верни action="click" и click_target_id.
+4. Если окно сообщает об успехе ('Заявка принята', 'Спасибо'), верни action="success".
+
+ВЕРНИ ТОЛЬКО JSON:
+{{
+  "action": "click" | "paywall" | "need_user_sms" | "success" | "none",
+  "click_target_id": <число id элемента из списка или null>,
+  "reason": "<краткое пояснение на русском языке>"
+}}
+"""
+    try:
+        resp = safe_chat_completion(client, 
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "Ты экспертный веб-агент. Анализируй элементы страницы и возвращай только валидный JSON."},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.1,
+            max_tokens=2048,
+            task_name="modal_action_analysis"
+        )
+        msg = resp.choices[0].message
+        content = msg.content or ""
+        reasoning = getattr(msg, "reasoning_content", "") or ""
+        res = parse_general_json(content) or parse_general_json(reasoning)
+        return res
+    except Exception as e:
+        print(f"⚠️ Ошибка LLM анализа модального окна: {e}")
+        return None
+
+def llm_analyze_next_step(client, model_name, page_url, page_title, page_snippet, interactive_elements, last_action="", validation_errors=None):
+    """
+    Автономный LLM веб-анализатор следующего шага:
+    Анализирует страницу после заполнения формы, клика или подтверждения
+    и определяет следующее действие (клик кнопки отправки/подтверждения, SMS-код, капча, успех, ошибка валидации).
+    """
+    err_snippet = ""
+    if validation_errors:
+        err_lines = []
+        for e in validation_errors:
+            f_name = e.get('field') or e.get('label') or 'Поле ввода'
+            m_text = e.get('message', 'Не заполнено')
+            t_type = e.get('type') or e.get('tag') or 'input'
+            err_lines.append(f"- Поле: '{f_name}' (тип: {t_type}): {m_text}")
+        err_snippet = f"\n[ОШИБКИ ВАЛИДАЦИИ ФОРМЫ (САЙТ ПОДТВЕРДИЛ НЕЗАПОЛНЕННЫЕ ПОЛЯ, ТРЕБУЕТСЯ ИХ ЗАПОЛНЕНИЕ!)]:\n" + "\n".join(err_lines) + "\n"
 
     prompt = f"""
-Оцени вакансию для соискателя Александра Линдеманна (Java разработчик, 5+ лет опыта).
-Подходят любые позиции с Java: Junior, Middle, Senior, Lead, Backend, Fullstack с Java.
+Ты автономный веб-агент для подачи резюме и отклика на вакансии. Наша главная цель — ДОСТАВИТЬ РЕЗЮМЕ РАБОТОДАТЕЛЮ.
+Мы находимся на странице вакансии или сторонней карьерной страницы/ATS компании.
+{f'Предыдущее действие: {last_action}' if last_action else ''}
+{err_snippet}
+URL страницы: {page_url}
+Заголовок: {page_title}
+Фрагмент текста страницы / активного модального окна:
+{page_snippet[:2200]}
+
+Интерактивные элементы страницы (пронумерованы с id, указаны type, value, placeholder, is_filled, is_invalid, in_modal):
+{json.dumps(interactive_elements[:45], ensure_ascii=False)}
+
+Определи СЛЕДУЮЩИЙ ШАГ для завершения отправки заявки:
+1. Если на странице видно подтверждение успешной отправки отклика (например: 'спасибо', 'отклик принят', 'резюме отправлено', 'thank you', 'application submitted', 'мы свяжемся с вами', 'ваша заявка принята', 'успешно'), верни action="success".
+2. Если сайт РЕАЛЬНО требует подтверждения номера телефона или ввода проверочного кода из SMS (на форме есть видимое поле ввода кода из СМС, 'Введите код из СМС', 'Enter SMS code', 'Verification code', 'OTP') И НЕТ сообщений об ограничении по стране — верни action="need_user_sms" (если нужно сначала нажать кнопку 'Получить код', укажи action="click" с ее click_target_id или action="need_user_sms"). НИКОГДА не возвращай need_user_sms при сообщении об ограничении доступа по стране или согласии на cookies!
+3. Если сайт или модальное окно блокирует доступ или ограничивает прием заявок по стране, региону, гражданству или требует местного резидентства (например: 'You\'re visiting from a foreign country', 'We can only assist candidates with residence in...', 'Only open to residents of...', 'Not hiring from outside...', 'Not available in your country/region', 'Недоступно в вашей стране/регионе', 'Только для резидентов'), верни action="geo_restricted" и укажи причину в reason!
+4. Если на странице появилась капча с выбором картинок (гидранты, светофоры, переходы), верни action="need_user_captcha".
+5. Если на странице есть ошибки валидации (красные поля, незаполненный пароль, адрес, штат, 'can\'t be blank') ИЛИ в списке элементов есть незаполненные поля (is_filled=false, is_invalid=true):
+   - Если нужно выбрать вариант (Yes/No переключатель, кнопка, чекбокс) — верни action="click" с ее click_target_id!
+   - Если нужно заполнить текстовые поля, пароли, адреса, выпадающие списки — верни action="fill_form" с кратким перечнем незаполненных полей в reason!
+   НИ В КОЕМ СЛУЧАЕ НЕ НАЖИМАЙ КНОПКУ Submit повторно, пока ошибки валидации не устранены!
+6. Если поля формы заполнены (или форма не требует дополнительных полей) и нужно нажать кнопку отправки или перехода (например: 'Submit application', 'Submit', 'Откликнуться без регистрации', 'Откликнуться', 'Отправить', 'Подать заявку', 'Send', 'Далее', 'Next', 'Продолжить', 'Готово', 'Понятно', 'Войти и откликнуться'), верни action="click" и ОБЯЗАТЕЛЬНО укажи ее click_target_id!
+7. Если в списке элементов есть РЕАЛЬНО ПУСТЫЕ незаполненные поля ввода (is_filled=false), которые требуют данных соискателя, верни action="fill_form".
+ВАЖНО: Анализируй ТОЛЬКО реально существующие элементы из списка! Ни в коем случае НЕ придумывай поля, которых нет в списке. Если все имеющиеся поля формы уже заполнены (is_filled=true) и нет ошибок валидации, НЕ возвращай fill_form — возвращай action="click" на кнопку отправки (например 'Submit application' с ее click_target_id)!
+8. Если сайт требует обязательной предварительной авторизации в личный кабинет (логин/пароль, SSO, Госуслуги), верни action="need_login".
+9. Если вакансия в архиве, снята с публикации или 404, верни action="closed".
+10. Если это не сайт отклика (пост в соцсети, статья), верни action="not_an_ats".
+
+ВЕРНИ ТОЛЬКО JSON строго по структуре:
+{{
+  "action": "success" | "click" | "need_user_sms" | "need_user_captcha" | "fill_form" | "need_login" | "closed" | "geo_restricted" | "not_an_ats" | "none",
+  "click_target_id": <число id элемента из списка или null>,
+  "reason": "<краткое понятное пояснение на русском языке>"
+}}
+"""
+    try:
+        resp = safe_chat_completion(client, 
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "Ты экспертный веб-агент. Анализируй страницу и возвращай только валидный JSON."},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.1,
+            max_tokens=2048,
+            task_name="web_next_step_analysis"
+        )
+        msg = resp.choices[0].message
+        content = msg.content or ""
+        reasoning = getattr(msg, "reasoning_content", "") or ""
+        res = parse_general_json(content) or parse_general_json(reasoning)
+        return res
+    except Exception as e:
+        print(f"⚠️ Ошибка LLM анализа следующего шага: {e}")
+        return None
+
+def llm_diagnose_application_failure(client, model_name, vacancy_title, company_name, page_url, page_snippet, interactive_elements):
+    """
+    Нейросеть анализирует страницу, на которой не удалось отправить отклик,
+    и устанавливает точную, реальную причину отказа или способ отправить отклик:
+    - Вакансия закрыта / архив / 404
+    - Требуется предварительная авторизация (логин, SSO, SMS-код)
+    - Отклик уже отправлен соискателем ранее
+    - Форма требует обязательного заполнения полей, которых нет у соискателя (ИНН, паспорт, гражданство)
+    - Кнопка заблокирована из-за валидации (не проставлен чекбокс согласия, не прикреплен файл)
+    - Сторонний сайт или редирект не работает (таймаут шлюза)
+    """
+    prompt = f"""
+Ты экспертный автономный агент поиска работы.
+Мы перешли на страницу вакансии или внешнего сайта компании, где ранее не удалось отправить отклик.
 
 ВАКАНСИЯ:
 Должность: {vacancy_title}
 Компания: {company_name}
-Требования:
-{vacancy_text[:2500]}
+URL: {page_url}
+
+ФРАГМЕНТ ТЕКСТА СТРАНИЦЫ:
+{page_snippet[:1200]}
+
+ИНТЕРАКТИВНЫЕ ЭЛЕМЕНТЫ СТРАНИЦЫ:
+{json.dumps(interactive_elements[:35], ensure_ascii=False) if interactive_elements else "[]"}
+
+ЗАДАЧА:
+Тщательно и логически проанализируй страницу и установи:
+1. Можно ли отправить отклик прямо сейчас через интерфейс?
+2. Если да, какое действие нужно совершить (кликнуть селектор / заполнить поле)?
+3. Если на экране открыто модальное окно (предупреждение о мошенниках, дисклеймер, запрос подтверждения) и есть кнопка для продолжения (например: 'Понятно, показать контакты', 'Показать контакты', 'Понятно', 'Продолжить', 'Согласен') — can_apply ОБЯЗАТЕЛЬНО должно быть true! action="click"! Укажи target_selector для клика этой кнопки, чтобы закрыть предупреждение и открыть контакты работодателя!
+4. Если отправить отклик действительно невозможно или он уже отправлен - установи ТОЧНУЮ, КОНКРЕТНУЮ ПРИЧИНУ.
+   Примеры причин:
+   - "Вакансия удалена или перемещена в архив на сайте работодателя (404 Not Found)"
+   - "Отклик уже отправлен кандидатом ранее (ожидает доставки рекрутеру)"
+   - "Внешний сайт требует авторизации через Госуслуги / SMS / корпоративный SSO"
+   - "Форма требует обязательного указания паспортных данных или ИНН"
+   - "Работодатель приостановил прием откликов на данную позицию"
+   - "Внешний портал компании недоступен (таймаут ответа сервера)"
+
+ТРЕБОВАНИЯ:
+- Ни в коем случае НЕ констатируй отказ или нестандартную форму, пока на экране есть доступная кнопка (включая кнопки в модальных окнах) для перехода к контактам!
+- Краткая, емкая и конкретная формулировка
+- БЕЗ длинных тире (—)
+- БЕЗ точки в конце предложения
+
+ВЕРНИ ТОЛЬКО JSON строго по структуре:
+{{
+  "can_apply": <true/false>,
+  "is_already_applied": <true/false>,
+  "is_archived_or_closed": <true/false>,
+  "action": "<click / fill / none>",
+  "target_selector": "<css селектор элемента для клика или null>",
+  "exact_failure_reason": "<точная человекопонятная причина>"
+}}
+"""
+    print(f"🔍 [LLM Диагностика] Анализируем состояние страницы через {model_name}...")
+    try:
+        resp = safe_chat_completion(client, 
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "Ты экспертный аналитический веб-агент. Анализируй состояние страницы строго логически и возвращай валидный JSON."},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.1,
+            max_tokens=1500,
+            timeout=45.0,
+            reasoning_effort="low",
+            task_name="ats_failure_diagnosis"
+        )
+        msg = resp.choices[0].message
+        content = msg.content or ""
+        reasoning = getattr(msg, "reasoning_content", "") or ""
+        res = parse_general_json(content) or parse_general_json(reasoning)
+        if res and isinstance(res, dict):
+            reason_txt = res.get("exact_failure_reason") or res.get("exact_reason") or ""
+            if reason_txt:
+                cleaned = clean_screening_answer(reason_txt)
+                res["exact_failure_reason"] = cleaned
+                res["exact_reason"] = cleaned
+            return res
+    except Exception as e:
+        print(f"⚠️ Ошибка LLM диагностики страницы: {e}")
+    return None
+
+def log_question_to_queue(question_text, answer_text, source="questionnaire"):
+    try:
+        import db
+        db.log_employer_question(question_text, answer_text, source=source)
+        llm_tracker.record_question_processed()
+    except Exception:
+        pass
+
+def clean_screening_answer(text):
+    """
+    Очищает ответ от типичных маркеров нейросети и утечек рассуждений (CoT):
+    - Убирает <think> теги
+    - Убирает английские служебные инструкции ('Need answer...', 'Could say:', 'Could be:')
+    - Убирает длинное тире (—)
+    - Убирает точку в самом конце предложения
+    - Срезает шаблонные вступления ('Здравствуйте', 'Являясь специалистом...', 'Ответ:')
+    """
+    if not text:
+        return ""
+    s = str(text).strip()
+    
+    # 1. Срезаем блоки рассуждений <think> (в том числе незакрытые)
+    s = re.sub(r'<think>.*?</think>', '', s, flags=re.DOTALL)
+    s = re.sub(r'<think>.*', '', s, flags=re.DOTALL)
+    
+    # 2. Срезаем markdown code blocks
+    s = re.sub(r'^```[a-zA-Z]*\n?', '', s)
+    s = re.sub(r'\n?```$', '', s)
+    
+    # 3. Срезаем кавычки по краям
+    s = s.strip().strip('"\'«»')
+    
+    # 4. Срезаем типичные английские префиксы CoT / мыслей модели
+    cot_patterns = [
+        r'^(Need\s+[^:\n]*[:\.\-]\s*)',
+        r'^(Could say[:\s]*|Could be[:\s]*|Answer[:\s]*|Here is[^:\n]*[:\.\-]\s*)',
+        r'^(Russian[\.\s,]*|Avoid long dash[\.\s,]*|Use hyphen[\.\s,]*|No final dot[\.\s,]*)+',
+        r'^(In Russian[:\s]*|Candidate response[:\s]*)',
+        r'^(Ответ\s*[:\-]\s*|Предварительный ответ\s*[:\-]\s*)'
+    ]
+    changed = True
+    while changed:
+        changed = False
+        s = s.strip().strip('"\'«»')
+        for pat in cot_patterns:
+            new_s = re.sub(pat, '', s, flags=re.IGNORECASE).strip().strip('"\'«»')
+            if new_s != s:
+                s = new_s
+                changed = True
+
+    # 5. Длинные тире заменяем на дефисы
+    s = s.replace('—', '-').replace('–', '-')
+    
+    # 6. Убираем точку в конце
+    s = re.sub(r'[\.\s]+$', '', s)
+    
+    # 7. Шаблонный канцелярит в начале
+    s = re.sub(r'^(Здравствуйте!?\s*|Добрый день!?\s*|Приветствую!?\s*)', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'^(Являясь[^,]+,\s*|Как опытный[^,]+,\s*|Будучи[^,]+,\s*)', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'^(В рамках своей профессиональной деятельности\s*,?\s*)', '', s, flags=re.IGNORECASE)
+    
+    s = s.strip().strip('"\'«»')
+
+    # 8. Проверка: если после чистки остался чистый английский мусор рассуждений
+    if re.search(r'\b(need\b|sentences\b|avoid\b|could be\b|hyphen\b|final dot\b)', s, re.IGNORECASE):
+        if not re.search(r'[А-Яа-я]', s):
+            return ""
+
+    return s
+
+def is_technical_question(question_text: str) -> bool:
+    """
+    Определяет, является ли вопрос техническим заданием, вопросом по коду, синтаксису,
+    теории Java/SQL/Postgres или алгоритмической задачей.
+    Ответы на такие вопросы НЕ ДОЛЖНЫ сохраняться в qa_answers.json!
+    """
+    if not question_text:
+        return False
+    q_low = question_text.lower()
+    
+    # Код или синтаксические маркеры
+    code_markers = [
+        "public class", "static {", "public static", "system.out", "void main",
+        "create index", "select *", "select ", "from public.", "group by",
+        "transient", "volatile", "synchronized", "serializable",
+        "a--", "--a", "++a", "a++", "==", "!=", "->", "{", "}", ";",
+        "b-tree", "acid", "multithreading", "garbage collector", "jvm",
+        "clientpayment", "tab1", "tab2", "byte ", "byte x", "byte y", "byte z",
+        "(byte)", "overflow", "переполнение"
+    ]
+    if any(m in q_low for m in code_markers):
+        return True
+
+    # Ключевые слова технических тем
+    tech_keywords = [
+        "субд", "postgres", "индекс", "таблиц", "запрос", "sql", "джоин", "join",
+        "класс ", "метод", "аннотац", "сериализац", "jpa", "hibernate",
+        "компиляц", "исключен", "exception", "stream api", "коллекци",
+        "многопоточ", "поток", "дедлок", "deadlock", "партици",
+        "какое значение будет выведено", "что выведет", "для чего используется ключевое слово",
+        "с какими проблемами, можно столкнуться", "для каких целей мы можем использовать данный индекс",
+        "какое значение будет в переменной"
+    ]
+    if any(k in q_low for k in tech_keywords):
+        return True
+        
+    return False
+
+def solve_known_technical_question(question_text: str, options: list = None):
+    """
+    Детерминированное решение типовых технических задач работодателей
+    с математической и синтаксической точностью (Java overflow, SQL Cartesian, Class A increment и т.д.)
+    """
+    if not question_text:
+        return None
+    q = question_text.lower()
+    
+    # 1. Byte overflow: byte x = 120; byte y = 100; byte z = (byte)(x + y);
+    if "byte" in q and ("120" in q or "100" in q or "x + y" in q or "x+y" in q or "переменной z" in q):
+        if options:
+            match = next((opt for opt in options if opt.strip() == "-36"), None)
+            if match:
+                return match
+        return "-36"
+
+    # 2. Cartesian product: 10 записей и 20 записей -> select * from tab1, tab2
+    if ("tab1" in q or "таблиц" in q) and ("10" in q and "20" in q) and ("select" in q or "вернет" in q or "запрос" in q):
+        if options:
+            match = next((opt for opt in options if opt.strip() == "200"), None)
+            if match:
+                return match
+        return "200"
+
+    # 3. Class A increment: a = 111; a = a-- - --a;
+    if ("class a" in q or "класс a" in q or "класс а" in q or "111" in q) and ("a--" in q or "--a" in q):
+        if options:
+            match = next((opt for opt in options if opt.strip() in ["2", "2: сначала a--"]), None)
+            if match:
+                return match
+        return "Будет выведено 2: a-- возвращает 111 и уменьшает a до 110, затем --a уменьшает a до 109, в результате 111 - 109 = 2"
+
+    # 4. transient keyword
+    if "transient" in q and any(k in q for k in ["для чего", "ключевое слово", "используется", "зачем"]):
+        return "Ключевое слово transient исключает поле из стандартной сериализации Java: его значение не сохраняется в поток байтов и при десериализации инициализируется значением по умолчанию"
+
+    # 5. Postgres composite index with createdatetime DESC
+    if "postgres" in q and ("tab1_code_idx" in q or ("createdatetime" in q and "desc" in q and "индекс" in q)):
+        return "Индекс оптимизирует выборки с фильтрацией по code и сортировкой по createdatetime DESC (например, получение последних записей по коду ORDER BY createdatetime DESC), а также ускоряет многоколоночные сортировки с разным направлением в PostgreSQL"
+
+    # 6. clientpayment TOP-10
+    if "clientpayment" in q or ("top-10" in q and "сумме платежей" in q):
+        return "Основные проблемы: отсутствие составного индекса (paydate, client_id, amount), тяжелая группировка и сортировка большого объема данных в памяти (Sort/HashAggregate), а также неоднозначность 10-й позиции при совпадении сумм (требуется выбор между LIMIT, RANK() или DENSE_RANK())"
+
+    return None
+
+def is_personal_candidate_question(question_text: str) -> bool:
+    """
+    Определяет, относится ли вопрос к соискателю, его опыту, стеку, условиям или процессам
+    (опыт с технологиями, зарплата, удаленка, срок выхода, гражданство, английский, формат и т.д.).
+    Исключает: технические задачи по коду/переполнению (is_technical_question), капчи, чекбоксы согласия.
+    """
+    if not question_text or len(question_text.strip()) < 4:
+        return False
+    if is_technical_question(question_text):
+        return False
+        
+    q_low = question_text.lower()
+    
+    # Исключаем служебные чекбоксы/капчи/согласия
+    junk_markers = [
+        "согласен", "обработк", "персональн", "политик", "privacy policy", "terms of",
+        "captcha", "капч", "введите код", "sms code", "sms-код", "номер телефона для подтверждения"
+    ]
+    if any(m in q_low for m in junk_markers):
+        return False
+
+    personal_keywords = [
+        # Условия и компенсация
+        "зарплат", "доход", "вилка", "денег", "компенсац", "gross", "net", "ожидани", "salary", "compensation", "rate", "hourly",
+        # Формат и локация
+        "удален", "формат", "офис", "гибрид", "график", "remote", "локаци", "город", "location", "relocation",
+        "проживан", "гражданство", "часовой пояс", "таймзон", "релокац", "citizenship", "timezone", "visa", "sponsorship",
+        # Сроки выхода и доступность
+        "приступить", "выйти", "срок", "когда готовы", "быстро сможете", "notice period", "start date", "availability",
+        # Языки
+        "английск", "english", "язык", "language", "level",
+        # Опыт и стаж
+        "сколько лет опыта", "общий стаж", "лет коммерческ", "years of experience", "experience with", "опыт с", "опыт работы",
+        "работали ли вы", "have you worked with", "hands-on experience", "background in",
+        # Формы оформления
+        "ип", "самозанят", "гпх", "тк рф", "оформлен", "аутстаф", "outstaff", "contract", "b2b", "employment",
+        # Воинский учет и документы
+        "командировк", "дежурств", "воинск", "военный билет", "business trip", "travel", "military",
+        "трудовая", "документ", "диплом", "рекомендац", "degree", "diploma", "reference",
+        # Пропорции и процессы
+        "соотношение фронт/бэк", "соотношение в %", "ручного/авто", "ratio", "unit test", "code review", "agile", "scrum", "kanban",
+        # Стек и архитектура
+        "camunda", "zeebe", "bpmn", "dmn", "kafka", "postgres", "docker", "kubernetes", "k8s", "spring", "microservices",
+        "grpc", "redis", "rabbitmq", "rest api", "ci/cd", "gitlab", "github actions", "liquibase", "flyway"
+    ]
+    return any(k in q_low for k in personal_keywords)
+
+def extract_keywords_from_question(question_text):
+    """Извлекает 3-5 ключевых корней/слов из вопроса для базы знаний"""
+    words = [w.lower() for w in re.findall(r'[а-яa-z]{4,}', question_text.lower())]
+    stop_words = {"какой", "какие", "когда", "сколько", "укажите", "пожалуйста", "работы", "время", "вас", "было", "если", "можете", "хотите", "будет", "быть"}
+    meaningful = [w for w in words if w not in stop_words]
+    return list(dict.fromkeys(meaningful))[:5]
+
+def save_qa_answer(
+    keywords,
+    answer,
+    file_path="qa_answers.json",
+    auto_learned: bool = False,
+    source_question: Optional[str] = None,
+    merge_index: Optional[int] = None,
+):
+    """Сохраняет новую или объединяет существующую запись в qa_answers.json."""
+    try:
+        data = {"answers": [], "default_fallback": "Имею более 5 лет опыта Senior Java разработки."}
+        if os.path.exists(file_path):
+            with open(file_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+
+        answers_list = data.setdefault("answers", [])
+        clean_kw = [str(k).strip().lower() for k in (keywords or []) if str(k).strip()]
+        clean_src = str(source_question or "").strip()
+
+        if merge_index is not None and 0 <= merge_index < len(answers_list):
+            target = answers_list[merge_index]
+            existing_kws = [str(k).lower() for k in target.get("keywords", [])]
+            for k in clean_kw:
+                if k not in existing_kws and len(target.get("keywords", [])) < 12:
+                    target.setdefault("keywords", []).append(k)
+                    existing_kws.append(k)
+            if clean_src:
+                srcs = target.setdefault("source_questions", [])
+                if clean_src not in srcs:
+                    srcs.append(clean_src)
+            print(f"🔗 База Q&A: вопрос объединён с существующей записью #{merge_index + 1} ({target.get('keywords', [])[:2]})")
+        else:
+            existing = None
+            for item in answers_list:
+                item_kw = [str(k).lower() for k in item.get("keywords", [])]
+                if any(k in item_kw for k in clean_kw):
+                    existing = item
+                    break
+
+            if existing:
+                if not existing.get("answer"):
+                    existing["answer"] = answer
+                for k in clean_kw:
+                    if k not in [str(x).lower() for x in existing.get("keywords", [])]:
+                        existing.setdefault("keywords", []).append(k)
+                if clean_src:
+                    srcs = existing.setdefault("source_questions", [])
+                    if clean_src not in srcs:
+                        srcs.append(clean_src)
+            else:
+                new_entry = {
+                    "keywords": clean_kw or ["вопрос соискателю"],
+                    "answer": answer,
+                    "auto_learned": bool(auto_learned),
+                    "source_questions": [clean_src] if clean_src else [],
+                }
+                answers_list.append(new_entry)
+                print(f"💾 База Q&A пополнена ({file_path}): {clean_kw[:3]} -> '{answer[:60]}...'")
+
+        with open(file_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"⚠️ Ошибка сохранения в qa_answers.json: {e}")
+
+
+def auto_learn_and_save_qa_answer(
+    client,
+    model_name: str,
+    question_text: str,
+    answer_text: str,
+    candidate_cfg: Optional[Dict[str, Any]] = None,
+    qa_cfg: Optional[Dict[str, Any]] = None,
+    file_path: Optional[str] = None,
+    chosen_option: Optional[str] = None,
+) -> bool:
+    """
+    100% семантическое автообучение базы Q&A через LLM (без keyword-фильтров):
+    - Оценивает вопрос и ответ: относится ли вопрос к профилю/условиям/опыту/предпочтениям кандидата
+      (а не к одноразовому согласию GDPR/капче/приветствию).
+    - Сверяет со всеми текущими записями qa_answers.json:
+      * Если похожая тема уже есть -> объединяет вопрос с существующей записью (сохраняя проверенный ответ
+        пользователя и добавляя исходный вопрос в source_questions).
+      * Если тема новая -> создаёт лаконичную универсальную запись с меткой auto_learned=True,
+        чтобы пользователь мог проверить и при необходимости отредактировать её в UI.
+    """
+    q_clean = re.sub(r'\s+', ' ', str(question_text or "")).strip()
+    a_clean = re.sub(r'\s+', ' ', str(answer_text or chosen_option or "")).strip()
+    if len(q_clean) < 4 or len(a_clean) < 1:
+        return False
+    if not client or not model_name:
+        return False
+
+    target_path = file_path or QA_DATABASE_PATH
+    data = load_qa_answers(target_path)
+    existing_items = data.get("answers", [])
+
+    # Если точно такой же вопрос уже зафиксирован в source_questions — выходим без лишнего вызова LLM
+    q_low = q_clean.lower()
+    for it in existing_items:
+        if any(str(sq).strip().lower() == q_low for sq in it.get("source_questions", [])):
+            return False
+
+    existing_summary = []
+    for idx, it in enumerate(existing_items):
+        kws = ", ".join(str(k) for k in (it.get("keywords") or [])[:4])
+        ans_short = str(it.get("answer", "")).strip().replace("\n", " ")[:180]
+        existing_summary.append(f"{idx}. [{kws}] -> {ans_short}")
+    existing_block = "\n".join(existing_summary) if existing_summary else "(база пока пуста)"
+
+    learn_prompt = f"""Проанализируй вопрос работодателя/формы и ответ, который был дан от имени кандидата.
+
+ВОПРОС: "{q_clean}"
+ДАННЫЙ ОТВЕТ: "{a_clean}"
+
+СУЩЕСТВУЮЩИЕ ЗАПИСИ БАЗЫ Q&A (индекс 0..{max(len(existing_items) - 1, 0)}):
+{existing_block}
+
+ЗАДАЧА:
+1. Определи, является ли это переиспользуемым вопросом о кандидате (опыт, стек, навыки, зарплата, формат работы, контакты, локация, сроки, отношение к тестовым/ИИ-интервью/оформлению/релокации и т.п.):
+   - `should_save`: `false`, если это технический чекбокс согласия на обработку персональных данных / GDPR / политику конфиденциальности, капча, ввод пароля логина, или одноразовая задача с кодом/SQL-запросом без отношения к профилю кандидата.
+   - `should_save`: `true` для любых вопросов о кандидате как специалисте или человеке (включая ответы «Да»/«Нет» на закрытые вопросы — тогда сформулируй из пары «вопрос + Да/Нет» полноценный понятный факт!).
+2. Если `should_save` == `true`, проверь СУЩЕСТВУЮЩИЕ ЗАПИСИ БАЗЫ Q&A выше:
+   - Если в базе УЖЕ есть запись про эту же тему/смысл (даже другими словами или на другом языке) -> установи `"action": "merge"`, укажи `"merge_index": <int>` (индекс существующей записи).
+   - Если такой темы в базе ещё нет -> установи `"action": "create"`, `"merge_index": null`.
+3. Поле `"keywords"`: 2-4 краткие ключевые темы/формулировки (в нижнем регистре, RU и/или EN), отражающие суть вопроса.
+4. Поле `"concise_answer"`: один лаконичный, самодостаточный ответ-факт от 1-го лица без воды, без длинных тире («—») и без точки в конце (если `action == "create"`, именно он сохранится в базу для последующего просмотра/правки пользователем).
+
+Ответь СТРОГО валидным JSON:
+{{
+  "should_save": true/false,
+  "action": "merge" | "create",
+  "merge_index": <int или null>,
+  "keywords": ["тема 1", "topic 2"],
+  "concise_answer": "лаконичный ответ-факт"
+}}"""
+
+    try:
+        resp = safe_chat_completion(
+            client,
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "Ты аналитик базы знаний кандидата. Всегда возвращай строго валидный JSON без пояснений."},
+                {"role": "user", "content": learn_prompt},
+            ],
+            temperature=0.0,
+            max_tokens=320,
+            task_name="auto_learn_qa",
+        )
+        msg = resp.choices[0].message
+        content = msg.content or ""
+        reasoning = getattr(msg, "reasoning_content", "") or ""
+        parsed = parse_general_json(content) or parse_general_json(reasoning)
+        if not isinstance(parsed, dict) or not parsed.get("should_save"):
+            return False
+
+        action = str(parsed.get("action") or "create").lower().strip()
+        merge_idx = parsed.get("merge_index")
+        kws = [str(k).lower().strip() for k in (parsed.get("keywords") or []) if str(k).strip()]
+        concise_ans = clean_screening_answer(parsed.get("concise_answer") or a_clean)
+        if not concise_ans:
+            concise_ans = a_clean
+
+        if action == "merge" and isinstance(merge_idx, int) and 0 <= merge_idx < len(existing_items):
+            save_qa_answer(
+                kws,
+                concise_ans,
+                file_path=target_path,
+                auto_learned=False,
+                source_question=q_clean[:300],
+                merge_index=merge_idx,
+            )
+        else:
+            save_qa_answer(
+                kws or [q_clean.lower()[:80]],
+                concise_ans,
+                file_path=target_path,
+                auto_learned=True,
+                source_question=q_clean[:300],
+                merge_index=None,
+            )
+
+        global _QA_ANSWERS_CACHE, _QA_ANSWERS_MTIME
+        _QA_ANSWERS_CACHE = None
+        _QA_ANSWERS_MTIME = 0
+        return True
+    except Exception as e_learn:
+        print(f"ℹ️ Ошибка семантического автообучения Q&A: {e_learn}")
+        return False
+
+
+QA_DATABASE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qa_answers.json")
+_QA_ANSWERS_CACHE = None
+_QA_ANSWERS_MTIME = 0
+_CONFIG_CACHE = None
+_CONFIG_MTIME = 0
+
+
+def load_qa_answers(file_path=None) -> dict:
+    """
+    Загружает базу проверенных ответов соискателя из qa_answers.json.
+    Кэширует результат в памяти, автоматически обновяя при изменении файла на диске.
+    """
+    global _QA_ANSWERS_CACHE, _QA_ANSWERS_MTIME
+    target_path = file_path or QA_DATABASE_PATH
+    if not os.path.isabs(target_path):
+        target_path = os.path.abspath(target_path)
+
+    if os.path.exists(target_path):
+        try:
+            mtime = os.path.getmtime(target_path)
+            if _QA_ANSWERS_CACHE is not None and mtime == _QA_ANSWERS_MTIME and file_path is None:
+                return _QA_ANSWERS_CACHE
+            with open(target_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if file_path is None:
+                    _QA_ANSWERS_CACHE = data
+                    _QA_ANSWERS_MTIME = mtime
+                return data
+        except Exception as e:
+            print(f"⚠️ Ошибка загрузки базы проверенных ответов {target_path}: {e}")
+
+    if _QA_ANSWERS_CACHE is not None and file_path is None:
+        return _QA_ANSWERS_CACHE
+    return {"answers": [], "default_fallback": "Более 5 лет коммерческой разработки на Java и Spring Boot в финтехе."}
+
+
+def get_qa_answers_hash(file_path=None) -> str:
+    """Возвращает короткий MD5-хэш актуального содержимого qa_answers.json для отслеживания правок."""
+    import hashlib
+    data = load_qa_answers(file_path)
+    raw = json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.md5(raw).hexdigest()[:16]
+
+
+def _load_config_cached() -> dict:
+    global _CONFIG_CACHE, _CONFIG_MTIME
+    cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+    if os.path.exists(cfg_path):
+        try:
+            mtime = os.path.getmtime(cfg_path)
+            if _CONFIG_CACHE is not None and mtime == _CONFIG_MTIME:
+                return _CONFIG_CACHE
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                _CONFIG_CACHE = json.load(f)
+                _CONFIG_MTIME = mtime
+                return _CONFIG_CACHE
+        except Exception:
+            pass
+    return _CONFIG_CACHE or {}
+
+
+def get_structured_resume_context(lang: str = "ru", resume_text: str = "") -> str:
+    """
+    Возвращает структурированную выжимку резюме соискателя (~2600 симв.) на нужном языке.
+    Если передан кастомный длинный resume_text (>900 симв.), использует его;
+    иначе берет актуальную структурированную выжимку из config.json (resume_structured_en / resume_structured_ru / resume).
+    """
+    passed = str(resume_text or "").strip()
+    if len(passed) > 900:
+        return passed
+    cfg = _load_config_cached()
+    if lang == "en":
+        structured = str(cfg.get("resume_structured_en") or cfg.get("resume_structured_ru") or cfg.get("resume") or "").strip()
+    else:
+        structured = str(cfg.get("resume_structured_ru") or cfg.get("resume") or cfg.get("resume_structured_en") or "").strip()
+    return structured or passed
+
+
+def build_qa_knowledge_context(
+    qa_cfg=None,
+    lang="ru",
+    target_query: Optional[str] = None,
+    max_items: Optional[int] = None,
+) -> str:
+    """
+    Формирует ПОЛНЫЙ структурированный контекст базы проверенных ответов соискателя (qa_answers.json)
+    для передачи в промпт нейросети.
+    По умолчанию max_items=None — передаются ВСЕ записи базы без обрезки.
+    При наличии target_query наиболее релевантные записи поднимаются вверх списка (для лучшего внимания модели),
+    но ни одна запись не отбрасывается.
+    """
+    if not qa_cfg or not isinstance(qa_cfg, dict) or not qa_cfg.get("answers"):
+        qa_cfg = load_qa_answers()
+
+    answers = qa_cfg.get("answers", [])
+    if not isinstance(answers, list) or not answers:
+        return ""
+
+    sorted_answers = list(answers)
+    if target_query:
+        q_words = set(re.findall(r'[a-zA-Zа-яА-Я0-9]{3,}', target_query.lower()))
+
+        def relevance_score(item):
+            kws = [str(k).lower() for k in item.get("keywords", [])]
+            score = 0
+            for kw in kws:
+                if any(w in kw for w in q_words):
+                    score += 2
+                if kw in target_query.lower():
+                    score += 5
+            return score
+
+        sorted_answers.sort(key=relevance_score, reverse=True)
+
+    if max_items and len(sorted_answers) > max_items:
+        sorted_answers = sorted_answers[:max_items]
+
+    lines = []
+    is_en = (lang == "en")
+    if is_en:
+        lines.append("=== VERIFIED CANDIDATE Q&A KNOWLEDGE BASE (ALL ENTRIES, PRIMARY SOURCE OF TRUTH) ===")
+        lines.append("Compare all incoming questions, Yes/No choices, and form fields against EVERY entry below:")
+        for i, item in enumerate(sorted_answers, 1):
+            kw_list = [str(k).strip() for k in (item.get("keywords") or []) if str(k).strip()]
+            kw = ", ".join(kw_list[:5]) if kw_list else "general"
+            ans = str(item.get("answer", "")).strip()
+            lines.append(f"{i}. [{kw}] -> \"{ans}\"")
+        fallback = qa_cfg.get("default_fallback")
+        if fallback:
+            lines.append(f"General Profile Summary: \"{fallback}\"")
+    else:
+        lines.append("=== БАЗА ПРОВЕРЕННЫХ ОТВЕТОВ СОИСКАТЕЛЯ (ПОЛНАЯ БАЗА, ПЕРВОИСТОЧНИК ИСТИНЫ) ===")
+        lines.append("Сверяй ВСЕ вопросы работодателя, кнопки Да/Нет и поля ввода со всеми проверенными фактами ниже:")
+        for i, item in enumerate(sorted_answers, 1):
+            kw_list = [str(k).strip() for k in (item.get("keywords") or []) if str(k).strip()]
+            kw = ", ".join(kw_list[:5]) if kw_list else "общие вопросы"
+            ans = str(item.get("answer", "")).strip()
+            lines.append(f"{i}. [{kw}] -> \"{ans}\"")
+        fallback = qa_cfg.get("default_fallback")
+        if fallback:
+            lines.append(f"Базовый профиль: \"{fallback}\"")
+
+    return "\n".join(lines)
+
+def ask_user_or_refine_answer(client, model_name, question_text, draft_answer, options=None, qa_cfg=None):
+    """
+    Если скрипт запущен в интерактивном терминале — дает 15 секунд на ввод ответа/указания.
+    Если пользователь нажал Enter или прошло 15 секунд — автоматически принимает draft_answer.
+    В автономном режиме (auto_apply=True) не блокирует процесс и возвращает ответ нейросети сразу.
+    """
+    import sys
+    import select
+
+    # В автономном режиме (auto_apply=True и нет явного флага интерактивного подтверждения)
+    # возвращаем готовый ответ нейросети сразу без пауз
+    try:
+        cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+        if os.path.exists(cfg_path):
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if cfg.get("auto_apply", True) and not cfg.get("interactive_screening", False):
+                return clean_screening_answer(draft_answer)
+    except Exception:
+        pass
+
+    is_interactive_stream = os.environ.get("BROWSER_STREAM") == "1"
+    if not (sys.stdin and (sys.stdin.isatty() or is_interactive_stream)):
+        return clean_screening_answer(draft_answer)
+
+    print("\n" + "=" * 70)
+    print("❓ ВНИМАНИЕ: Нестандартный вопрос в анкете/чате (нет в базе знаний):")
+    print(f"   Вопрос: {question_text}")
+    if options:
+        print(f"   Варианты: {options}")
+    print(f"   Предварительный ответ LLM:\n   👉 \"{draft_answer}\"")
+    print("-" * 70)
+    print("   • Нажмите [Enter] или подождите 15 сек — ответ подтвердится автоматически.")
+    print("   • Или введите краткий тезис (например: '80% бэк, 20% фронт'),")
+    print("     нейросеть сформулирует его в лучшем виде:")
+    print("Ваш ответ (автоподтверждение через 15 сек) > ", end="", flush=True)
+
+    user_input = ""
+    try:
+        rlist, _, _ = select.select([sys.stdin], [], [], 15.0)
+        if rlist:
+            user_input = sys.stdin.readline().strip()
+        else:
+            print("\n⏳ Таймаут (15 сек) — автоматически подтверждаем ответ нейросети и продолжаем.")
+    except Exception:
+        pass
+
+    if not user_input:
+        clean_draft = clean_screening_answer(draft_answer)
+        return clean_draft
+
+    print("⚙️ Формулируем экспертный ответ на основе ваших указаний...")
+    refine_prompt = f"""
+Ты представляешь соискателя Александра Линдеманна (Senior Java Backend Developer).
+Работодатель задал вопрос: "{question_text}"
+{f"Варианты ответа: {options}" if options else ""}
+Кандидат дал краткое указание, как ответить: "{user_input}"
+
+ТРЕБОВАНИЯ К ОТВЕТУ:
+- Отвечай естественным языком живого разработчика, уверенно и профессионально на русском языке.
+- КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО использовать английские служебные инструкции ('Need answer...', 'Could say:').
+- КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО использовать шаблоны нейросетей («являясь специалистом», «богатый опыт» и т.п.).
+- НЕ используй длинное тире («—») — пиши дефис («-») или формулируй без тире.
+- НЕ ставь точку в самом конце предложения.
+{'ВЫБЕРИ ТОЧНЫЙ ВАРИАНТ ИЗ СПИСКА ВАРИАНТОВ' if options else 'Ответ должен быть кратким (1-2 емких предложения), емким и отражать суть указания кандидата.'}
+"""
+    try:
+        resp = safe_chat_completion(client, 
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "Отвечай строго на русском языке живым естественным стилем без штампов нейросетей, без английских инструкций и без вводных рассуждений."},
+                {"role": "user", "content": refine_prompt}
+            ],
+            temperature=0.2,
+            max_tokens=1000,
+            task_name="answer_screening_refine"
+        )
+        msg = resp.choices[0].message
+        content = (msg.content or "").strip().strip('"')
+        reasoning = getattr(msg, "reasoning_content", "") or ""
+        
+        if content:
+            ans = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL).strip()
+            ans = re.sub(r'<think>.*', '', ans, flags=re.DOTALL).strip()
+        else:
+            clean_res = re.sub(r'<think>.*?</think>', '', reasoning, flags=re.DOTALL).strip()
+            ru_quotes = re.findall(r'["«]([А-Яа-я0-9\s\-\.,:!?]+)["»]', clean_res)
+            ans = ru_quotes[-1] if ru_quotes else user_input
+
+        ans = clean_screening_answer(ans)
+        print(f"💡 Сформирован ответ: \"{ans}\"")
+        if is_personal_candidate_question(question_text):
+            kw = extract_keywords_from_question(question_text)
+            if kw:
+                save_qa_answer(kw, ans)
+        else:
+            print("ℹ️ Вопрос технический/по коду — в базу личных знаний qa_answers.json не сохраняем.")
+        return ans
+    except Exception as e:
+        print(f"⚠️ Ошибка обработки тезиса: {e}")
+        return clean_screening_answer(user_input)
+
+_CANDIDATE_CONFIG = None
+
+def get_candidate_profile():
+    global _CANDIDATE_CONFIG
+    if _CANDIDATE_CONFIG is not None:
+        return _CANDIDATE_CONFIG
+    cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                c = json.load(f)
+                _CANDIDATE_CONFIG = c.get("candidate", {})
+                return _CANDIDATE_CONFIG
+        except Exception:
+            pass
+    _CANDIDATE_CONFIG = {}
+    return _CANDIDATE_CONFIG
+
+def build_candidate_knowledge_context(cand=None, lang="ru", resume_text: str = "") -> str:
+    """
+    Формирует структурированный контекст резюме и поведенческих правил соискателя для LLM.
+    Все персональные факты (ФИО, контакты, опыт по технологиям, позиция по тестовым/ИИ-интервью)
+    берутся из единой базы qa_answers.json и структурированной выжимки резюме без дублирования и хардкода.
+    """
+    if not cand:
+        cand = get_candidate_profile()
+    is_en = (lang == "en")
+    resume_digest = get_structured_resume_context(lang="en" if is_en else "ru", resume_text=resume_text)
+    if is_en:
+        return f"""STRUCTURED CANDIDATE RESUME:
+{resume_digest}
+
+CONTEXTUAL RULES (PHONE & LOCATION PRIVACY):
+- Phone rule: For international/English applications use Vietnam (+84) / 833018523 / +84833018523; for Russian vacancies use Russia (+7) / 9505421842 / +79505421842.
+- Location rule: Do NOT mention city or country of residence unless explicitly asked! If asked in an international/English context: Da Nang, Vietnam (Russian citizenship), open to remote B2B or relocation (choose Vietnam in country dropdowns; if neither Vietnam nor Russia is in the list, choose any available option). If asked in a Russian context (without relocation): Leninsk-Kuznetsky (Kemerovo region), Russia, MSK timezone — never mention Vietnam (choose Russia in country dropdowns; if neither Russia nor Vietnam is in the list, choose any available option)."""
+    else:
+        return f"""СТРУКТУРИРОВАННОЕ РЕЗЮМЕ СОИСКАТЕЛЯ:
+{resume_digest}
+
+КОНТЕКСТНЫЕ ПРАВИЛА (ТЕЛЕФОН И ПРИВАТНОСТЬ ЛОКАЦИИ):
+- Телефон: Для российских вакансий (на русском языке) всегда использовать российский номер +79505421842 (код Russia +7, локальный номер 9505421842). Для зарубежных/англоязычных — вьетнамский +84833018523 (Vietnam +84, 833018523).
+- Локация: НЕ упоминать город и страну проживания, если работодатель прямо об этом не спросил! Для российских компаний (без релокации за рубеж): г. Ленинск-Кузнецкий (Кемеровская область), удалённо по МСК — Вьетнам никогда не упоминать (в списках стран выбирать Россия / Russia). Для зарубежных/англоязычных или с релокацией: г. Дананг (Вьетнам), гражданство РФ (в списках стран выбирать Vietnam / Вьетнам). Если в списке стран нет ни России, ни Вьетнама — выбирать любую доступную страну из списка."""
+
+
+def answer_screening_question(
+    client,
+    model_name,
+    question_text: str = "",
+    resume_text: str = "",
+    qa_cfg: Any = None,
+    options: Optional[List[str]] = None,
+    input_type: str = "text",
+    lang: Optional[str] = None,
+    vacancy_title: Optional[str] = None,
+    company_name: Optional[str] = None,
+    question: Optional[str] = None,
+    qa_answers: Any = None,
+    **kwargs
+):
+    """
+    100% нейросетевой (LLM-first) ответ на вопросы анкеты, опросников, радиокнопок и списков:
+    - БЕЗ эвристик по ключевым словам и БЕЗ жёстких шорткатов.
+    - В промпт передаются ВСЕ записи qa_answers.json + структурированное резюме из .docx.
+    - Даже при выборе из двух кнопок ('Да'/'Нет') решение принимает строго нейросеть на основе Q&A и резюме.
+    - При сбое или недоступности LLM не гадает и не жмёт 'Да'/первый вариант — возвращает "".
+    - При появлении нового вопроса семантически сохраняет или объединяет факт в qa_answers.json.
+    """
+    if not question_text and question:
+        question_text = question
+    if qa_cfg is None and qa_answers is not None:
+        qa_cfg = qa_answers
+    question_text = str(question_text or "").strip()
+    if not question_text:
+        return ""
+
+    if not client or not model_name:
+        print(f"⚠️ [LLM Screening] Клиент или модель недоступны для вопроса '{question_text[:50]}'. Пропускаем без эвристик.")
+        return ""
+
+    job_context_ru = ""
+    job_context_en = ""
+    if vacancy_title:
+        job_context_ru += f"ВАКАНСИЯ: {vacancy_title}\n"
+        job_context_en += f"VACANCY: {vacancy_title}\n"
+    if company_name:
+        job_context_ru += f"КОМПАНИЯ: {company_name}\n"
+        job_context_en += f"COMPANY: {company_name}\n"
+
+    cand = get_candidate_profile()
+
+    if lang == "ru":
+        is_non_ru = False
+    elif lang == "en":
+        is_non_ru = True
+    else:
+        has_ru_chars = len(re.findall(r'[а-яА-ЯёЁ]', question_text)) > 0
+        has_en_chars = len(re.findall(r'[a-zA-Z]', question_text)) > 0
+        is_non_ru = False if has_ru_chars else (True if has_en_chars else True)
+
+    eff_lang = "en" if is_non_ru else "ru"
+    dossier = build_candidate_knowledge_context(cand, lang=eff_lang, resume_text=resume_text)
+
+    if not qa_cfg or not isinstance(qa_cfg, dict) or not qa_cfg.get("answers"):
+        qa_cfg = load_qa_answers()
+    qa_context = build_qa_knowledge_context(qa_cfg, lang=eff_lang, target_query=question_text, max_items=None)
+
+    # 1. Числовое HTML-поле (input type="number") — форматирующая подсказка для LLM, без эвристик
+    if input_type == "number":
+        try:
+            if is_non_ru:
+                num_prompt = f"""Employer question / form field requiring ONLY plain digits (HTML input type="number"):
+"{question_text}"
+{job_context_en}
+{dossier}
+
+{qa_context}
+
+INSTRUCTIONS:
+1. Analyze the field/question against ALL entries in the VERIFIED CANDIDATE Q&A KNOWLEDGE BASE and Structured Resume above.
+2. Determine the exact numeric value (e.g., years of experience, salary digits, phone subscriber digits, age, rating).
+3. Output ONLY plain numeric digits (e.g., 6, 2400, 200000, 36, 833018523). No words, currency, punctuation, or thoughts."""
+                sys_prompt = "You are a precise data extractor. Output strictly digits only based on the Q&A base and resume."
+            else:
+                num_prompt = f"""Вопрос или поле анкеты, требующее строго ЧИСЛОВОЕ значение (HTML input type="number"):
+"{question_text}"
+{job_context_ru}
+{dossier}
+
+{qa_context}
+
+ИНСТРУКЦИЯ:
+1. Проанализируй вопрос и сопоставь его со ВСЕЙ БАЗОЙ ПРОВЕРЕННЫХ ОТВЕТОВ (Q&A) и Структурированным резюме выше.
+2. Определи точное число (например: годы опыта по технологии, сумма зарплаты, возраст, оценка 1-10, цифры телефона).
+3. Выведи ТОЛЬКО цифры (например: 6 или 200000 или 36). Без слов, валют, точек и рассуждений."""
+                sys_prompt = "Ты точный экстрактор числовых данных. Выводи строго только цифры на основе Q&A и резюме."
+
+            resp = safe_chat_completion(
+                client,
+                model=model_name,
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": num_prompt},
+                ],
+                temperature=0.0,
+                max_tokens=40,
+                task_name="answer_screening_numeric",
+            )
+            msg = resp.choices[0].message
+            num_content = re.sub(r'<think>.*?</think>', '', (msg.content or ""), flags=re.DOTALL).strip()
+            dig_m = re.search(r'\d+', num_content)
+            if dig_m:
+                ans_num = dig_m.group(0)
+                log_question_to_queue(question_text, ans_num, source="llm_numeric_verified")
+                return ans_num
+        except Exception as e_num:
+            print(f"⚠️ Ошибка LLM вычисления числа для '{question_text[:40]}': {e_num}")
+        return ""
+
+    # 2. Выбор одного варианта из списка (Radio / Select / Dropdown — в т.ч. 'Да'/'Нет') строго через LLM
+    if options and len(options) > 0:
+        try:
+            if is_non_ru:
+                opt_prompt = f"""Employer question / form field: "{question_text}"
+{job_context_en}Available options:
+{json.dumps(options, ensure_ascii=False, indent=2)}
+
+{dossier}
+
+{qa_context}
+
+INSTRUCTIONS:
+1. Carefully compare the question against ALL entries in the VERIFIED CANDIDATE Q&A KNOWLEDGE BASE and Structured Resume.
+2. Even for simple binary options like 'Yes'/'No' or 'Да'/'Нет', deduce the truthful answer strictly from the Q&A base and resume (e.g. choose 'No' if Q&A states the candidate declines test tasks or AI interviews, or lacks a skill/permit; choose 'Yes' if Q&A/resume confirms it).
+3. Output ONLY the exact text of the single best matching option from the list above (character-for-character), without quotes or extra explanation."""
+                sys_prompt = "You represent candidate Aleksandr Lindemann. Output strictly one exact option string from the options list based on Q&A and resume."
+            else:
+                opt_prompt = f"""Вопрос работодателя / поле анкеты: "{question_text}"
+{job_context_ru}Доступные варианты ответа:
+{json.dumps(options, ensure_ascii=False, indent=2)}
+
+{dossier}
+
+{qa_context}
+
+ИНСТРУКЦИЯ:
+1. Внимательно сверь суть вопроса со ВСЕМИ записями БАЗЫ ПРОВЕРЕННЫХ ОТВЕТОВ (Q&A) и Структурированным резюме.
+2. Даже если вариантов всего два («Да» / «Нет»), выведи решение строго из фактов базы Q&A и резюме (например: если в Q&A указано, что кандидат НЕ делает тестовые задания, НЕ проходит ИИ-интервью или не имеет прямого техлид-опыта в ERP — выбирай «Нет» / отрицательный вариант; если технология/формат подтверждены — выбирай «Да» / подходящий вариант).
+3. Выведи ТОЛЬКО ТОЧНЫЙ ТЕКСТ одного выбранного варианта из списка выше (без кавычек, без пояснений и мыслей)."""
+                sys_prompt = "Ты представляешь соискателя Александра Линдеманна. Выведи строго точный текст одного варианта из списка на основе базы Q&A и резюме."
+
+            resp = safe_chat_completion(
+                client,
+                model=model_name,
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": opt_prompt},
+                ],
+                temperature=0.0,
+                max_tokens=300,
+                task_name="answer_screening_option",
+            )
+            choice = resp.choices[0]
+            content = (choice.message.content or "").strip().strip('"\x27')
+            reasoning = getattr(choice.message, "reasoning_content", "") or ""
+            content = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL).strip()
+            content = re.sub(r'<think>.*', '', content, flags=re.DOTALL).strip()
+
+            picked = content
+            if not picked and reasoning:
+                for opt in options:
+                    if opt.lower() in reasoning.lower():
+                        picked = opt
+                        break
+
+            matched_opt = None
+            if picked:
+                p_low = picked.lower().strip()
+                for opt in options:
+                    if opt.lower().strip() == p_low:
+                        matched_opt = opt
+                        break
+                if not matched_opt:
+                    for opt in options:
+                        if p_low in opt.lower() or opt.lower() in p_low:
+                            matched_opt = opt
+                            break
+
+            if matched_opt:
+                log_question_to_queue(question_text, matched_opt, source="llm_semantic_option_pick")
+                try:
+                    auto_learn_and_save_qa_answer(
+                        client,
+                        model_name,
+                        question_text,
+                        matched_opt,
+                        candidate_cfg=cand,
+                        qa_cfg=qa_cfg,
+                        chosen_option=matched_opt,
+                    )
+                except Exception:
+                    pass
+                return matched_opt
+            print(f"⚠️ [LLM Option] Модель вернула ответ '{picked}', не найденный среди вариантов {options}. Пропускаем без гадания.")
+        except Exception as e_opt:
+            print(f"⚠️ Ошибка семантического выбора опции через LLM: {e_opt}")
+        return ""
+
+    # 3. Генерация текстового ответа / значения поля строго через нейросеть
+    if is_non_ru:
+        prompt = f"""Employer question or application form field:
+"{question_text}"
+{job_context_en}
+{dossier}
+
+{qa_context}
+
+REQUIREMENTS:
+1. Check ALL entries in the VERIFIED CANDIDATE Q&A KNOWLEDGE BASE and Structured Resume above.
+2. If the field asks for direct personal info (full name, Telegram, email, phone, GitHub, portfolio, LinkedIn, citizenship, city, age, salary, notice period, etc.), output the EXACT verified value/rule from Q&A (without extra chatter).
+3. If it is a technical, experience, or open question (including 'what do you know / not know' or 'tell about your stack'), answer accurately and naturally in 1-2 concise sentences in English from the 1st person perspective strictly grounded in the Structured Resume and Q&A (do NOT invent unverified technologies or experience).
+4. Do NOT include markdown formatting, bullet points, robotic cliches, long dashes ('—'), or a trailing period.
+Output ONLY the final value/answer:"""
+        sys_prompt = "You represent candidate Aleksandr Lindemann. Output strictly the exact value or natural 1st-person answer based on Q&A and Structured Resume."
+    else:
+        prompt = f"""Вопрос работодателя или поле анкеты отклика:
+"{question_text}"
+{job_context_ru}
+{dossier}
+
+{qa_context}
+
+ТРЕБОВАНИЯ К ОТВЕТУ:
+1. Сверь вопрос со ВСЕМИ записями БАЗЫ ПРОВЕРЕННЫХ ОТВЕТОВ (Q&A) и Структурированным резюме выше.
+2. Если это анкетное поле (ФИО, Telegram, email, телефон, GitHub, сайт, LinkedIn, возраст, город, гражданство, зарплата, срок выхода и т.п.) — верни точное проверенное значение из базы Q&A без лишней воды.
+3. Если это вопрос про опыт, стек (что умеешь, а что нет), проекты, кейсы, тестовое задание, ИИ-интервью или условия — сформулируй естественный, уверенный и честный ответ разработчика от 1-го лица (1-2 емких предложения) строго по резюме и базе Q&A (не придумывай несуществующий опыт).
+4. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО:
+   - Использовать штампы нейросетей («являясь опытным...»).
+   - Использовать длинные тире («—») — ставь обычный дефис («-»).
+   - Ставить точку в самом конце предложения.
+Выведи ТОЛЬКО готовый текст ответа для поля ввода:"""
+        sys_prompt = "Ты представляешь соискателя Александра Линдеманна. Отвечай точно и естественно от 1-го лица на основе полной базы Q&A и резюме, без клише и без точки в конце."
+
+    ans = ""
+    try:
+        resp = safe_chat_completion(
+            client,
+            model=model_name,
+            messages=[
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.1,
+            max_tokens=400,
+            task_name="answer_screening_question",
+        )
+        msg = resp.choices[0].message
+        content = (msg.content or "").strip()
+        reasoning = getattr(msg, "reasoning_content", "") or ""
+        if content:
+            content = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL).strip()
+            content = re.sub(r'<think>.*', '', content, flags=re.DOTALL).strip()
+        if content:
+            ans = content
+        elif reasoning:
+            clean_res = re.sub(r'<think>.*?</think>', '', reasoning, flags=re.DOTALL).strip()
+            quotes = re.findall(r'["«]([^"»]+)["»]', clean_res)
+            ans = quotes[-1] if quotes else ""
+    except Exception as e_llm:
+        print(f"⚠️ Ошибка вызова LLM для вопроса '{question_text[:40]}': {e_llm}")
+        return ""
+
+    draft = clean_screening_answer(ans)
+    if not draft:
+        print(f"⚠️ [LLM Screening] Пустой ответ от модели для '{question_text[:40]}'. Пропускаем без эвристических заглушек.")
+        return ""
+
+    final_ans = ask_user_or_refine_answer(client, model_name, question_text, draft, options=options, qa_cfg=qa_cfg)
+    final_ans = clean_screening_answer(final_ans)
+    if not final_ans:
+        return ""
+
+    try:
+        auto_learn_and_save_qa_answer(
+            client,
+            model_name,
+            question_text,
+            final_ans,
+            candidate_cfg=cand,
+            qa_cfg=qa_cfg,
+        )
+    except Exception:
+        pass
+    log_question_to_queue(question_text, final_ans, source="llm_semantic_generated")
+    return final_ans
+
+
+def pick_checkbox_options(client, model_name, question_text, options, resume_text="", qa_cfg=None, lang="ru"):
+    """
+    100% нейросетевой выбор одного или нескольких вариантов для чекбоксов (Checkbox):
+    - Использует ВСЮ базу qa_answers.json и структурированное резюме.
+    - БЕЗ эвристических фолбэков и без принудительного согласия на тестовые/интервью.
+    - При сбое LLM возвращает [] вместо гадания.
+    """
+    if not options:
+        return []
+    if not client or not model_name:
+        print(f"⚠️ [LLM Checkboxes] Клиент или модель недоступны для '{question_text[:40]}'. Пропускаем.")
+        return []
+
+    if not qa_cfg or not isinstance(qa_cfg, dict) or not qa_cfg.get("answers"):
+        qa_cfg = load_qa_answers()
+
+    cand = get_candidate_profile()
+    is_non_ru = (lang == "en") or (len(re.findall(r'[а-яА-ЯёЁ]', question_text)) == 0 and len(re.findall(r'[a-zA-Z]', question_text)) > 0)
+    eff_lang = "en" if is_non_ru else "ru"
+    dossier = build_candidate_knowledge_context(cand, lang=eff_lang, resume_text=resume_text)
+    qa_context = build_qa_knowledge_context(qa_cfg, lang=eff_lang, target_query=question_text, max_items=None)
+
+    prompt = f"""Ты представляешь соискателя Александра Линдеманна.
+В анкете работодателя задан вопрос с вариантами выбора (чекбоксы).
+
+Вопрос:
+"{question_text}"
+
+Варианты ответов:
+{json.dumps(options, ensure_ascii=False, indent=2)}
+
+{dossier}
+
+{qa_context}
+
+ИНСТРУКЦИЯ ПО ВЫБОРУ ВАРИАНТОВ:
+1. Проанализируй смысл вопроса и каждый предложенный вариант ответа.
+2. Строго сверяйся со ВСЕЙ БАЗОЙ ПРОВЕРЕННЫХ ОТВЕТОВ (Q&A) и Структурированным резюме:
+   - Если это выбор технологий/навыков -> отметь ТОЛЬКО те технологии из списка, которыми соискатель реально владеет согласно резюме и Q&A.
+   - Если это вопрос о готовности/условиях (включая тестовые задания, ИИ-интервью, локацию, формат работы, документы, ТК РФ/ИП/B2B, релокацию) -> выбери варианты строго в соответствии с позицией в Q&A (включая отказ от тестовых заданий и ИИ-рекрутеров).
+   - Если это техническая задача по коду/SQL -> выбери правильный вариант ответа.
+   - Если это согласие на обработку персональных данных / условия отклика -> отметь согласие, если не противоречит условиям.
+3. Выведи СТРОГО валидный JSON-список выбранных строк из списка вариантов (символ в символ):
+["вариант1", "вариант2"]"""
+
+    try:
+        resp = safe_chat_completion(
+            client,
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "Возвращай строго JSON список выбранных строк из списка options на основе полной базы Q&A и резюме."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.0,
+            max_tokens=300,
+            task_name="pick_checkbox_options",
+        )
+        msg = resp.choices[0].message
+        content = (msg.content or "").strip()
+        reasoning = getattr(msg, "reasoning_content", "") or ""
+
+        parsed_list = parse_general_json(content) or parse_general_json(reasoning)
+        if isinstance(parsed_list, list):
+            valid_picks = [
+                opt for opt in options
+                if any(str(p).lower().strip() == opt.lower().strip() or str(p).lower() in opt.lower() for p in parsed_list)
+            ]
+            if valid_picks:
+                log_question_to_queue(question_text, ", ".join(valid_picks), source="llm_checkboxes_verified")
+                return valid_picks
+
+        text_picks = []
+        for opt in options:
+            opt_clean = opt.strip()
+            if opt_clean and re.search(r'\b' + re.escape(opt_clean.lower()) + r'\b', content.lower()):
+                text_picks.append(opt)
+        if text_picks:
+            log_question_to_queue(question_text, ", ".join(text_picks), source="llm_checkboxes_text_match")
+            return text_picks
+    except Exception as e_cb:
+        print(f"⚠️ Ошибка выбора чекбоксов через LLM: {e_cb}")
+
+    return []
+
+def is_answer_problematic(answer_text: str, question_text: str = "") -> tuple:
+    """
+    Быстрая локальная проверка качества ответа на дефекты:
+    - Английский CoT / служебные фразы
+    - Шаблонный ответ о резюме в технических вопросах/задачах
+    - Обрыв на полуслове
+    - Слишком короткий или пустой
+    """
+    if not answer_text or len(str(answer_text).strip()) < 2:
+        return True, "Ответ пустой или слишком короткий"
+    
+    s = str(answer_text).strip()
+
+    # Проверка на шаблонный ответ соискателя/резюме в технической задаче
+    if question_text and is_technical_question(question_text):
+        resume_markers = [
+            "коммерческой разработки", "в финтехе", "spring boot в финтехе",
+            "более 5 лет", "более 4 лет", "более 6 лет", "техническом интервью",
+            "детали на интервью", "мое резюме", "подробнее обсудить на"
+        ]
+        if any(rm in s.lower() for rm in resume_markers):
+            return True, "Шаблонный ответ о резюме/опыте вместо решения технической задачи"
+    
+    # Проверка на семантический перекос тем (Topic Mismatch)
+    q_lower = (question_text or "").lower()
+    ans_lower = s.lower()
+
+    # Вопрос про архитектуру, проектирование, опыт реализации или технический кейс
+    is_arch_or_case = any(k in q_lower for k in [
+        "проектирован", "архитектур", "пример", "реализовал", "спроектировал",
+        "кейсы", "highload", "микросервис", "паттерн", "рефакторинг"
+    ])
+    if is_arch_or_case:
+        # Ответ не должен быть шаблонной фразой про дату выхода или зарплату
+        if any(bad in ans_lower for bad in [
+            "готов выйти", "в течение 1-2 недель", "недел", "дней на передачу",
+            "200 000 руб", "2400$", "зарплат"
+        ]):
+            return True, "Ответ про срок выхода/зарплату дан на вопрос об опыте/архитектуре"
+
+    # Вопрос про зарплатные ожидания
+    if any(k in q_lower for k in ["зарплат", "доход", "вилка", "компенсац", "salary", "compensation"]):
+        if not any(k in ans_lower for k in ["000", "руб", "usd", "$", "eur", "евро", "net", "gross", "договор"]):
+            return True, "Ответ на вопрос о зарплате не содержит суммы или валюты"
+
+    # Вопрос про срок выхода / готовность начать
+    if any(k in q_lower for k in ["когда готовы приступить", "срок выхода", "start date", "notice period", "how soon"]):
+        if any(bad in ans_lower for bad in ["http://", "https://", "github.com", "spring boot в финтехе"]):
+            return True, "Ответ не содержит срока выхода на работу"
+
+    # Проверка на английские CoT маркеры
+    cot_markers = [
+        r'\bneed\b', r'\bconfident\b', r'\bsentences\b', r'\bperiod at end\b',
+        r'\bcould say\b', r'\bcould be\b', r'\brussian\b', r'\bavoid\b',
+        r'\bhyphen\b', r'\bfinal dot\b', r'\banswer as candidate\b', r'\bhere is\b'
+    ]
+    for m in cot_markers:
+        if re.search(m, s, re.IGNORECASE):
+            return True, f"Обнаружен служебный маркер мыслей CoT: '{m}'"
+
+    # Проверка: если в ответе нет ни одной русской буквы (и это не число/код/ссылка/контакт)
+    is_link_or_contact = any(k in s.lower() for k in ["http://", "https://", "t.me", "@", "tg:", "+7", "+84", "+", "84833018523", "github.com", ".ru", ".com"])
+    if not re.search(r'[А-Яа-я]', s) and not s.isdigit() and len(s) > 10 and not is_link_or_contact:
+        return True, "Ответ на английском языке вместо русского"
+
+    # Проверка на обрыв фразы
+    cut_endings = [
+        r'\s+(и|а|но|что|чтобы|для|в|на|с|со|до|к|по|от|из|или|ли|как)\s*$',
+        r'[,;:\-]\s*$',
+        r'["«][^"»]*$'
+    ]
+    for pat in cut_endings:
+        if re.search(pat, s, re.IGNORECASE):
+            return True, "Ответ оборван на полуслове или знаке препинания"
+
+    return False, ""
+
+def fix_single_questionnaire_answer(client, model_name, question_text, current_answer, resume_text="", qa_cfg=None):
+    """
+    Целевое исправление одного конкретного дефектного ответа анкеты через LLM:
+    - Использует ПОЛНУЮ базу проверенных ответов (qa_answers.json) и структурированное резюме.
+    """
+    if not qa_cfg or not isinstance(qa_cfg, dict) or not qa_cfg.get("answers"):
+        qa_cfg = load_qa_answers()
+    qa_context = build_qa_knowledge_context(qa_cfg, lang="ru", target_query=question_text, max_items=None)
+    cand = get_candidate_profile()
+    dossier = build_candidate_knowledge_context(cand, lang="ru", resume_text=resume_text)
+
+    prompt = f"""Ты представляешь соискателя Александра Линдеманна (Senior Java / Kotlin Backend & AI/LLM Engineer).
+Работодатель задал вопрос в анкете: "{question_text}"
+
+{dossier}
+
+{qa_context}
+
+Предыдущий черновик был некорректен: "{current_answer}"
+
+ИНСТРУКЦИЯ:
+1. Сверь вопрос со ВСЕЙ базой проверенных ответов (Q&A) и Структурированным резюме.
+2. Сформулируй точный, краткий (1-2 предложения) и уверенный ответ на русском языке строго по существу (для технических вопросов - точное решение; для вопросов о кандидате - факт из Q&A/резюме без выдумок).
+3. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО:
+   - Писать служебные инструкции или фразы на английском языке ('Need answer...', 'Could say:').
+   - Использовать штампы нейросетей, длинные тире («—») и ставить точку в самом конце.
+Выведи ТОЛЬКО готовый текст ответа:"""
+    sys_prompt = "Отвечай строго на русском языке точно и естественно на основе полной базы Q&A и резюме, без штампов нейросетей и без точки в конце."
+
+    try:
+        resp = safe_chat_completion(client, 
+            model=model_name,
+            messages=[
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.1,
+            max_tokens=400,
+            task_name="answer_screening_fix"
+        )
+        msg = resp.choices[0].message
+        content = (msg.content or "").strip()
+        reasoning = getattr(msg, "reasoning_content", "") or ""
+
+        if content:
+            content = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL).strip()
+            content = re.sub(r'<think>.*', '', content, flags=re.DOTALL).strip()
+
+        if content:
+            ans = content
+        else:
+            clean_res = re.sub(r'<think>.*?</think>', '', reasoning, flags=re.DOTALL).strip()
+            ru_quotes = re.findall(r'["«]([А-Яа-я0-9\s\-\.,:!?]+)["»]', clean_res)
+            ans = ru_quotes[-1] if ru_quotes else ""
+
+        clean_ans = clean_screening_answer(ans)
+        return clean_ans if clean_ans else clean_screening_answer(current_answer)
+    except Exception as e:
+        print(f"⚠️ Ошибка целевого исправления ответа: {e}")
+        return clean_screening_answer(current_answer)
+
+def check_answer_semantic_relevance(client, model_name, question_text: str, answer_text: str) -> bool:
+    """
+    Быстрая семантическая верификация через локальную LLM (Qwen3.5-9B):
+    Отвечает ли сформированный ответ по существу на вопрос работодателя?
+    """
+    if not client or not model_name:
+        return True
+
+    q_str = str(question_text).strip()
+    a_str = str(answer_text).strip()
+    if len(q_str) < 10 or len(a_str) < 3:
+        return True
+
+    prompt = f"""Вопрос работодателя: "{q_str}"
+Ответ соискателя: "{a_str}"
+
+Отвечает ли ответ по существу на вопрос работодателя?
+(Например, если вопрос про опыт, проектирование или архитектуру, а ответ про дату выхода или зарплату — это НЕ отвечает).
+Ответь строго одним словом: ДА или НЕТ."""
+
+    try:
+        resp = safe_chat_completion(client,
+            model=model_name,
+            task_name="answer_screening_relevance",
+            messages=[
+                {"role": "system", "content": "Ты экспертный рекрутер-валидатор. Отвечай строго одним словом: ДА или НЕТ."},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.0,
+            max_tokens=20
+        )
+        msg = resp.choices[0].message
+        content = (msg.content or "").strip().upper()
+        if "НЕТ" in content or "NO" in content:
+            return False
+        return True
+    except Exception:
+        return True
+
+def validate_questionnaire_answers(client, model_name, qa_list, resume_text="", qa_cfg=None):
+    """
+    Интеллектуальная проверка всех заполненных полей анкеты:
+    - Локально анализирует каждый ответ на дефекты (английские CoT, обрывы, пустоту, смешение тем)
+    - Проводит семантический аудит релевантности через нейросеть
+    - Чистые корректные ответы одобряет мгновенно
+    - Дефектные ответы исправляет точечными запросами к LLM на основе базы проверенных знаний (qa_answers.json) и резюме
+    Возвращает словарь: {idx: corrected_answer}
+    """
+    if not qa_list:
+        return {}
+
+    if not qa_cfg or not isinstance(qa_cfg, dict) or not qa_cfg.get("answers"):
+        qa_cfg = load_qa_answers()
+
+    corrections = {}
+    for item in qa_list:
+        idx = item.get("id", 0)
+        q_text = item.get("question", "")
+        cur_ans = item.get("current_answer", "")
+
+        is_prob, reason = is_answer_problematic(cur_ans, question_text=q_text)
+
+        # Если базовые проверки пройдены, проводим быстрый семантический аудит через LLM
+        if not is_prob and client and model_name and len(cur_ans) > 5 and len(q_text) > 12:
+            is_rel = check_answer_semantic_relevance(client, model_name, q_text, cur_ans)
+            if not is_rel:
+                is_prob = True
+                reason = "Семантический аудит: ответ не соответствует теме вопроса (off-topic)"
+
+        if is_prob:
+            print(f"  ⚠️ Найден дефект в поле '{q_text[:40]}...': {reason}")
+            print(f"     Было:  '{cur_ans}'")
+            if client and model_name:
+                print(f"     ✨ Исправляем через нейросеть с опорой на полную базу qa_answers.json и резюме...")
+                fixed = fix_single_questionnaire_answer(client, model_name, q_text, cur_ans, resume_text, qa_cfg=qa_cfg)
+                if fixed and fixed != cur_ans:
+                    corrections[idx] = fixed
+                    print(f"     Стало: '{fixed}' ✅")
+                else:
+                    cleaned = clean_screening_answer(cur_ans)
+                    if cleaned != cur_ans:
+                        corrections[idx] = cleaned
+                        print(f"     Очищено: '{cleaned}' ✅")
+            else:
+                cleaned = clean_screening_answer(cur_ans)
+                if cleaned != cur_ans:
+                    corrections[idx] = cleaned
+        else:
+            print(f"  • Вопрос: '{q_text[:40]}...' -> Ответ корректен ✅")
+
+    return corrections
+
+def format_custom_cover_letter(body_text: str, lang: str = "ru") -> str:
+    """
+    Форматирует сопроводительное письмо, делая его максимально естественным и живым:
+    - Убирает длинные тире («—» заменяется на дефис или убирается).
+    - Убирает навязчивые точки в конце предложений перед ссылками.
+    - Очищает от лишних клише и дублей контактов.
+    - Обязательно добавляет правильные контакты соискателя:
+      https://aleksandrs.store/cv
+      Telegram: https://t.me/A_lindemann
+      Email: contact.lindemann@gmail.com
+    """
+    if not body_text:
+        body_text = ""
+        
+    # Заменяем длинные тире на обычный дефис
+    cleaned = body_text.replace("—", "-").replace("–", "-")
+
+    # Убираем ссылки и контактные маркеры, если модель попыталась их вставить сама, чтобы не дублировать
+    cleaned = re.sub(r'https?://\S+', '', cleaned)
+    cleaned = re.sub(r'(?i)(telegram|email|резюме|resume|контакты|contacts|tg|mail):\s*', '', cleaned)
+    cleaned = re.sub(r'@[\w_]+', '', cleaned)
+    cleaned = re.sub(r'[\w\.-]+@[\w\.-]+', '', cleaned)
+
+    # Убираем любые упоминания страны или города проживания из сопроводительного письма (не нужно писать, где живет соискатель)
+    cleaned = re.sub(r'(?i)\b(проживаю|живу|нахожусь|локация|г\.|город)?\s*(во вьетнаме|в дананг[еа]|в ленинск[еа]?-кузнецк[еом]*|вьетнам[еа]?|дананг[еа]?|ленинск-кузнецк\w*)\b[^,\.;]*[,\.;]?', '', cleaned)
+    # Убираем упоминания сайта/площадки, с которой совершен переход на вакансию (лишняя техническая информация)
+    cleaned = re.sub(r'(?i)\s*\b(?:откликаюсь|наш[её]л(?:\s+вакансию)?|увидел(?:\s+вакансию)?|переш[её]л|applying|found(?:\s+the\s+role)?)\s+(?:с\s+сайта|на\s+сайте|через\s+сайт|через|из\s+(?:канала|чата|группы)|в\s+(?:канале|чате)|via|from|on)\s+(?:hirify(?:\.me)?|getmatch(?:\.ru)?|habr(?:\s+career)?|хабр(?:\s+карьер[аыуе])?|hh\.ru|headhunter|linkedin|telegram)\b', lambda m: m.group(0).split()[0], cleaned)
+    cleaned = re.sub(r'(?i)\s*\b(?:с\s+сайта|на\s+сайте|через\s+сайт|via)\s+(?:hirify(?:\.me)?|getmatch(?:\.ru)?|habr(?:\s+career)?|хабр(?:\s+карьер[аыуе])?|hh\.ru|headhunter|linkedin)\b', '', cleaned)
+    cleaned = re.sub(r'\s{2,}', ' ', cleaned)
+
+    # Очищаем строки
+    lines = [l.strip() for l in cleaned.split("\n") if l.strip()]
+    cleaned_body = " ".join(lines)
+
+    # Убираем точки и двоеточия в самом конце текста перед ссылками
+    cleaned_body = re.sub(r'[\.:;\s]+$', '', cleaned_body).strip()
+
+    is_en = (lang == "en")
+
+    if is_en:
+        if not re.match(r'^(hello|hi|good day|dear)\b', cleaned_body, re.I):
+            greeting = "Hello!"
+        else:
+            greeting = ""
+        
+        contacts = (
+            "Resume: https://aleksandrs.store/cv\n"
+            "Telegram: https://t.me/A_lindemann\n"
+            "Email: contact.lindemann@gmail.com"
+        )
+    else:
+        if not re.match(r'^(добрый день|привет|здравствуйте)\b', cleaned_body, re.I):
+            greeting = "Добрый день!"
+        else:
+            greeting = ""
+
+        contacts = (
+            "Резюме: https://aleksandrs.store/cv\n"
+            "Telegram: https://t.me/A_lindemann\n"
+            "Email: contact.lindemann@gmail.com"
+        )
+
+    parts = []
+    if greeting:
+        parts.append(greeting)
+    if cleaned_body and len(cleaned_body) > 15:
+        parts.append(cleaned_body)
+    parts.append(contacts)
+
+    return "\n".join(parts)
+
+def analyze_vacancy(client, model_name, vacancy_title, company_name, vacancy_text, resume_text):
+    """
+    Глубокая логическая оценка соответствия вакансии профилю соискателя строго через локальную LLM:
+    - 0% ключевых слов и эвристик: оценка проводится строго нейросетью.
+    - Проверяет, является ли Java или Kotlin ОСНОВНЫМ языком разработки бэкенда.
+    - Оценивает специализацию (разработчик/архитектор/тимлид vs DevOps/QA/PM).
+    - Определяет язык вакансии (ru или en).
+    - Генерирует лаконичное, живое сопроводительное письмо без шаблонов и клише.
+    - При сбое LLM НЕ подменяет результат эвристиками: возвращает is_error=True и fit_score=None.
+    """
+    v_text_lower = (vacancy_title + " " + vacancy_text).lower()
+
+    # Быстрый анализ языка для fallback
+    cyrillic_cnt = len(re.findall(r'[а-яА-ЯёЁ]', vacancy_title + " " + vacancy_text))
+    latin_cnt = len(re.findall(r'[a-zA-Z]', vacancy_title + " " + vacancy_text))
+    total_letters = cyrillic_cnt + latin_cnt
+    fallback_lang = "ru" if (total_letters > 0 and (cyrillic_cnt / total_letters) >= 0.15) else "en"
+
+    if len(v_text_lower.strip()) < 20:
+        return {
+            "fit_score": None,
+            "is_error": True,
+            "verdict": "Слишком короткий текст для анализа вакансии",
+            "language": fallback_lang,
+            "cover_letter": "",
+            "llm_stats": {"model": model_name, "time_sec": 0.01, "speed_tok_s": 0, "tokens": 0}
+        }
+
+    eff_resume = get_structured_resume_context(lang=fallback_lang, resume_text=resume_text)
+    qa_context = build_qa_knowledge_context(load_qa_answers(), lang=fallback_lang, max_items=None)
+
+    # Глубокий логический анализ через нейросеть
+    prompt = f"""
+Проведи строгую логическую оценку соответствия вакансии профилю соискателя и составь короткое сопроводительное письмо.
+
+ПРОФИЛЬ СОИСКАТЕЛЯ:
+- Александр Линдеманн, Senior Java / Kotlin Backend Developer & AI/LLM Backend Engineer (более 5 лет коммерческого опыта в Highload, распределенных системах и FinTech).
+- Специализация: высоконагруженный бэкенд на Java / Kotlin, микросервисная архитектура, а также прикладная LLM-инженерия, интеграция нейросетей и автономных AI-агентов.
+- Ключевой стек: Java (8-21), Kotlin (1.8+), Spring Boot, Spring Cloud, Kafka, PostgreSQL, Redis, Docker, Kubernetes, Spring AI, LangChain4j, LLM APIs (OpenAI, Gemini, Anthropic, Qwen, Ollama, vLLM), RAG-архитектура, векторные БД (pgvector, Qdrant, Chroma), AI-агенты (multi-agent workflows), n8n.
+- Ищет:
+  1) Позиции разработчика/архитектора/тимлида (Senior Java / Kotlin Backend).
+  2) Позиции LLM Engineer / AI Backend Engineer / GenAI Developer / Инженер ИИ-агентов, где требуется надежная программная инженерия, построение RAG-систем, агентных сценариев, API для нейросетей и интеграция моделей в корпоративный бэкенд.
+
+СТРУКТУРИРОВАННОЕ РЕЗЮМЕ СОИСКАТЕЛЯ:
+{eff_resume}
+
+{qa_context}
+
+СОВРЕМЕННЫЕ РЕАЛИИ IT-РЫНКА И КРИТЕРИИ ЛОГИЧЕСКОЙ ОЦЕНКИ (AI / LLM ТРАНСФОРМАЦИЯ):
+Рынок активно трансформируется: современная бэкенд-разработка тесно сливается с LLM-инженерией и созданием автономных агентов. Бизнесу критически нужны не просто исследователи, а сильные бэкенд-разработчики, способные создавать надежные, высоконагруженные и отказоустойчивые сервисы вокруг нейросетей.
+
+1. ЦЕЛЕВОЙ СТЕК И ТИП РОЛИ (is_target_stack = true, fit_score 7-10):
+   - Разработчик Java / Kotlin (Backend, Fullstack, Lead, Architect) -> fit_score 8-10.
+   - AI / LLM Engineering & Интеграция нейросетей (ПОВЫШАТЬ РЕЙТИНГ, fit_score 8-10!):
+     * Вакансии бэкенда, где требуются или упоминаются LLM, GenAI, нейросети, AI-агенты, RAG, Spring AI, LangChain4j, векторные БД -> ПРИОРИТЕТНОЕ СООТВЕТСТВИЕ (fit_score 8-10, повышать оценку из-за трансформации рынка!).
+     * Вакансии "LLM Engineer", "AI Engineer", "AI Backend Developer", "Инженер LLM / ИИ", "AI Agent Engineer": если вакансия подразумевает инженерные задачи (создание сервисов, API, интеграция моделей через API, оркестрация агентов, RAG, tool calling, работа с базами данных и очередями) -> это целевой профиль соискателя (fit_score 8-10)!
+     * Если для задач интеграции LLM и агентов требуется Python/FastAPI в связке с микросервисами или polyglot-бэкендом — для Senior бэкендера это полностью посильный и релевантный стек (fit_score 7-9).
+
+2. ДИСКВАЛИФИЦИРУЮЩИЕ И НЕЦЕЛЕВЫЕ ВАКАНСИИ (fit_score <= 4):
+   - Чистый ML Research / Data Science: обучение фундаментальных весов моделей с нуля (требования глубокой высшей математики, разработки ядер CUDA на C++/PyTorch, градиентных методов оптимизации БЕЗ разработки программных сервисов и бэкенда) -> fit_score <= 4.
+   - Вакансии на другие стеки БЕЗ Java/Kotlin и БЕЗ AI/LLM задач (чистый 1C, PHP, Ruby, C++, чистый Frontend/React, iOS/Swift) -> fit_score <= 4.
+   - Тестирование (QA/AQA) без активной разработки бэкенда -> fit_score <= 4.
+   - DevOps / SRE / Сисадмин -> fit_score <= 4.
+   - Преподаватель / Ментор / Менеджер / Scrum master -> fit_score <= 3.
+   - Резюме соискателя (#резюме / #cv) или викторина / реклама курсов -> fit_score 1-2.
+
+3. ГРЕЙД И ЗАДАЧИ:
+   - Middle+, Senior, Lead, Architect в enterprise/highload/AI -> fit_score 8-10.
+   - Стажерские вакансии или обучение с нуля -> fit_score <= 4.
+
+ИНСТРУКЦИИ ДЛЯ ПОЛЕЙ "language" И "cover_letter":
+- "language": определи язык вакансии. Строго "ru", если вакансия написана на русском языке. Строго "en", если на английском или любом другом иностранном языке.
+- "cover_letter": если fit_score >= 7, напиши короткое, живое сопроводительное письмо (1-2 коротких предложения) на языке вакансии (ru или en) под ключевые требования.
+  * Если вакансия с фокусом на Java/Kotlin: свяжи задачи вакансии с реальным опытом кандидата (Java, Kotlin, Spring Boot, Kafka, Highload).
+  * Если вакансия с фокусом на LLM / AI / Agents / нейросети: подчеркни синергию крепкого Senior бэкенда (микросервисы, архитектура, масштабируемость) и практического опыта работы с LLM API, Spring AI, RAG и мультиагентными системами!
+  * ПРАВИЛА СТИЛЯ ДЛЯ cover_letter:
+    1. Пиши живо и естественно — как живой Senior разработчик пишет тимлиду или рекрутеру.
+    2. ЗАПРЕЩЕНЫ нейросетевые штампы: не пиши «с интересом ознакомился», «хочу предложить свою кандидатуру», «мои навыки идеально подходят», «буду рад внести вклад», «данная вакансия привлекла внимание».
+    3. ЗАПРЕЩЕНЫ длинные тире «—» (используй дефис «-» или строй фразы без него).
+    4. Не ставь точки в конце предложений перед ссылками.
+    5. МАКСИМАЛЬНО ЛАКОНИЧНО: 1-2 коротких предложения по существу.
+    6. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать страну или город проживания (Вьетнам, Дананг, Ленинск-Кузнецкий и др.) в сопроводительном письме! В письме пишется ТОЛЬКО суть опыта под требования вакансии.
+    7. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать сайт, площадку или канал, где найдена вакансия (Hirify, Telegram, LinkedIn, Хабр, GetMatch, hh.ru и т.д.) — не пиши откуда сделан переход.
+    (Контакты и ссылки будут добавлены автоматически, напиши только суть обращения).
+  * Если fit_score < 7, оставь "cover_letter": "".
+
+ВАКАНСИЯ:
+Должность: {vacancy_title}
+Компания: {company_name}
+Полное описание и требования:
+{vacancy_text}
 
 ВЕРНИ ТОЛЬКО JSON:
 {{
-  "fit_score": <число от 1 до 10, если Java нужна - ставь от 7 до 10>,
-  "verdict": "<краткий вывод>"
+  "is_target_stack": <true/false>,
+  "is_primary_stack": <true/false>,
+  "has_ai_or_llm_component": <true/false>,
+  "role_type": "<developer / llm_engineer / ai_backend / devops / qa / teacher / other_language / pm>",
+  "language": "<ru / en>",
+  "fit_score": <число от 1 до 10>,
+  "verdict": "<логический аргументированный вывод на русском языке>",
+  "cover_letter": "<1-2 коротких живых предложения по делу на языке вакансии>"
 }}
 """
     start_time = time.time()
     try:
-        response = client.chat.completions.create(
+        response = safe_chat_completion(client, 
             model=model_name,
             messages=[
-                {"role": "system", "content": "Всегда возвращай валидный JSON. Если в вакансии используется Java, оценка должна быть не ниже 7."},
+                {"role": "system", "content": "Ты экспертный технический рекрутер и Senior разработчик. Всегда возвращай валидный JSON строго по структуре. Оценивай вакансии строго логически по стеку и роли с учетом трансформации рынка в сторону AI/LLM."},
                 {"role": "user", "content": prompt}
             ],
-            temperature=0.1,
-            max_tokens=500
+            temperature=0.15,
+            max_tokens=700,
+            task_name="vacancy_matching"
         )
         elapsed = time.time() - start_time
         
@@ -138,16 +2193,1404 @@ def analyze_vacancy(client, model_name, vacancy_title, company_name, vacancy_tex
         data = extract_json_safely(content) or extract_json_safely(reasoning)
         if data:
             data["llm_stats"] = llm_stats
+            # Дополнительная валидация логики: проверка целевого стека (Java/Kotlin или AI/LLM инженерия)
+            is_target = data.get("is_target_stack", data.get("is_primary_stack", True))
+            if is_target is False and data.get("fit_score", 0) > 4:
+                data["fit_score"] = 4
+                data["verdict"] = "Вакансия не соответствует целевому профилю (не Java/Kotlin бэкенд и не LLM/AI инженерия)"
+
+            # Автоматическое определение реального языка вакансии по символам текста
+            text_to_check = f"{vacancy_title} {vacancy_text}"
+            cyr_letters = len(re.findall(r'[а-яА-ЯёЁ]', text_to_check))
+            lat_letters = len(re.findall(r'[a-zA-Z]', text_to_check))
+            is_definitely_en = (lat_letters > 60 and cyr_letters < 15)
+            is_definitely_ru = (cyr_letters >= 25)
+
+            # Валидация поля language
+            raw_lang = str(data.get("language", "")).lower().strip()
+            if is_definitely_en:
+                data["language"] = "en"
+            elif is_definitely_ru:
+                data["language"] = "ru"
+            elif raw_lang in ["ru", "russian", "rus"]:
+                data["language"] = "ru"
+            elif raw_lang in ["en", "english", "eng"]:
+                data["language"] = "en"
+            else:
+                data["language"] = fallback_lang
+
+            # Форматируем cover_letter с гарантированными ссылками и контактами
+            cl_raw = data.get("cover_letter", "")
+            # Если язык en, а в cl_raw осталась кириллица — заменяем на английский шаблон
+            if data["language"] == "en" and re.search(r'[а-яА-ЯёЁ]', cl_raw):
+                cl_raw = f"I have 5+ years of experience in Java/Kotlin backend development, microservices, Kafka, and Spring Boot, which aligns directly with the requirements for the {vacancy_title} role at {company_name}."
+            data["cover_letter"] = format_custom_cover_letter(cl_raw, lang=data["language"])
+
             return data
             
         return {
-            "fit_score": 8,
-            "verdict": "Одобрено (Java присутствует в стеке вакансии)",
+            "fit_score": None,
+            "is_error": True,
+            "verdict": "Нейросеть не сформировала валидный JSON результат",
+            "language": fallback_lang,
+            "cover_letter": "",
             "llm_stats": llm_stats
         }
     except Exception as e:
         elapsed = time.time() - start_time
         llm_stats = {"model": model_name, "time_sec": round(elapsed, 2), "speed_tok_s": 0, "tokens": 0}
-        if has_java:
-            return {"fit_score": 8, "verdict": "Автоматически одобрено (Java в стеке)", "llm_stats": llm_stats}
-        return {"fit_score": 4, "verdict": "Ошибка оценки", "llm_stats": llm_stats}
+        print(f"🛑 [LLM Error in analyze_vacancy] Сбой инференса нейросети: {e}")
+        return {
+            "fit_score": None,
+            "is_error": True,
+            "verdict": f"Сбой вызова нейросети: {str(e)[:120]}. Принятие решения без LLM запрещено правилами проекта.",
+            "language": fallback_lang,
+            "cover_letter": "",
+            "llm_stats": llm_stats
+        }
+
+
+def analyze_recruiter_chat_history(client, model_name, chat_history_text, vacancy_title="", company="", qa_cfg=None, candidate_cfg=None):
+    """
+    Анализирует существующую переписку с рекрутером в Telegram через LLM:
+    - Проверяет, общались ли соискатель и рекрутер за последний год (365 дней) по поводу работы.
+    - Если общение было в пределах последних 365 дней -> should_skip = True (не спамить повторным откликом).
+    - Если все сообщения строго старше 365 дней или переписки нет -> should_skip = False.
+    - Если рекрутер задал недавний вопрос -> формирует ответ соискателя на основе qa_answers.json.
+    """
+    if not chat_history_text or len(chat_history_text.strip()) < 10:
+        return {"should_skip": False, "reason": "История сообщений пуста", "has_question": False, "reply_text": ""}
+
+    if not qa_cfg or not isinstance(qa_cfg, dict) or not qa_cfg.get("answers"):
+        qa_cfg = load_qa_answers()
+    qa_context = build_qa_knowledge_context(qa_cfg, lang="ru", target_query=chat_history_text, max_items=None)
+    cand = candidate_cfg or get_candidate_profile()
+    dossier = build_candidate_knowledge_context(cand, lang="ru")
+
+    from datetime import datetime, timedelta
+    now_dt = datetime.now()
+    today_str = now_dt.strftime("%Y-%m-%d")
+    cutoff_str = (now_dt - timedelta(days=365)).strftime("%Y-%m-%d")
+
+    prompt = f"""Ты — интеллектуальный ассистент соискателя работы (Александр Линдеманн, Senior Java Developer).
+Текущая дата: {today_str}.
+Порог давности (ровно 365 дней назад): {cutoff_str}.
+Мы нашли вакансию: "{vacancy_title}" в компании "{company}" и открыли диалог с рекрутером в Telegram.
+
+ПРОФИЛЬ СОИСКАТЕЛЯ:
+{dossier}
+
+БАЗА ПРОВЕРЕННЫХ ОТВЕТОВ СОИСКАТЕЛЯ:
+{qa_context}
+
+Ниже приведена история существующих сообщений из этого чата (с датами):
+--- НАЧАЛО ИСТОРИИ ЧАТА ---
+{chat_history_text}
+--- КОНЕЦ ИСТОРИИ ЧАТА ---
+
+Выполни строгую пошаговую проверку истории относительно порога {cutoff_str}:
+1. Найди дату самого последнего сообщения в истории (`last_message_date` в формате `YYYY-MM-DD`).
+2. Сравни `last_message_date` с порогом {cutoff_str}:
+   - Если последнее сообщение имеет дату >= {cutoff_str} (прошло МЕНЕЕ 365 дней до {today_str}) -> `is_within_last_year`: true.
+   - Если все сообщения имеют дату строго РАНЬШЕ {cutoff_str} (прошло БОЛЕЕ 365 дней до {today_str}, например 2025-07-18 < {cutoff_str}) -> `is_within_last_year`: false.
+3. Определи, относится ли переписка к поиску работы, вакансиям, собеседованиям или отправке резюме (`is_work_related`: true/false).
+4. Проверь, задал ли рекрутер в недавнем сообщении (с датой >= {cutoff_str}) конкретный вопрос соискателю, на который соискатель еще не ответил (зарплата, опыт, стек, формат, созвон). Если да (`has_question`: true), сформируй краткий вежливый ответ от 1-го лица строго по базе ответов выше (`reply_text`).
+5. Правило выставления итогового флага `should_skip` (НЕ ПРОТИВОРЕЧЬ пункту 2!):
+   - Если `is_within_last_year` == false -> `should_skip` ОБЯЗАТЕЛЬНО `false` (переписка устарела старше 1 года, отправляем новое письмо!).
+   - Если `is_work_related` == false -> `should_skip` ОБЯЗАТЕЛЬНО `false`.
+   - Если `has_question` == true -> `should_skip` должен быть `false` (нужно отправить `reply_text`).
+   - Если `is_within_last_year` == true И `is_work_related` == true И `has_question` == false -> `should_skip` должен быть `true` (за последний год уже общались по работе, повторно слать нельзя).
+
+Ответь строго в формате JSON (соблюдай порядок полей — сначала разбор дат, и только в конце итоговый should_skip):
+{{
+  "last_message_date": "YYYY-MM-DD или пустая строка",
+  "is_within_last_year": true/false,
+  "is_work_related": true/false,
+  "reason": "краткое объяснение со сравнением даты последнего сообщения и порога {cutoff_str}",
+  "summary": "краткое резюме прошлых договоренностей если были",
+  "has_question": true/false,
+  "reply_text": "ответ на недавний вопрос рекрутера или пустая строка",
+  "should_skip": true/false
+}}
+"""
+    try:
+        response = safe_chat_completion(client, 
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "Ты эксперт по оценке истории деловой коммуникации в Telegram. Отвечай только валидным JSON."},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.1,
+            max_tokens=600,
+            task_name="analyze_tg_chat"
+        )
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        reasoning = getattr(choice.message, "reasoning_content", "") or ""
+        data = parse_general_json(content) or parse_general_json(reasoning)
+        if isinstance(data, dict) and "should_skip" in data:
+            # Согласуем итоговое решение со структурированными булевыми флагами самой LLM:
+            # устаревшая (> 365 дней) или не связанная с работой переписка не должна блокировать новый отклик.
+            if data.get("is_within_last_year") is False:
+                data["should_skip"] = False
+                data["has_question"] = False
+                data["reply_text"] = ""
+            elif data.get("is_work_related") is False:
+                data["should_skip"] = False
+            return data
+        print(f"⚠️ Не удалось распарсить JSON анализа истории чата (raw={content[:150]!r})")
+    except Exception as e:
+        print(f"⚠️ Ошибка анализа истории чата через LLM: {e}")
+
+    # Безопасный фолбэк без эвристик по ключевым словам:
+    # не спамим в неизвестную историю, но помечаем is_error=True, чтобы не кэшировать ложный пропуск навсегда
+    return {
+        "should_skip": True,
+        "is_error": True,
+        "reason": "Сбой анализа истории чата LLM (оставлено для повторной проверки)",
+        "has_question": False,
+        "reply_text": ""
+    }
+
+
+def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incoming_messages_text, full_chat_text="", resume_text="", qa_cfg=None, candidate_cfg=None, available_options=None):
+    """
+    Интеллектуальный анализ переписки в чате hh.ru:
+    1. Проверяет, является ли статус/сообщение работодателя отказом (is_rejection).
+    2. Проверяет, является ли сообщение просто шаблонной отпиской / подтверждением получения без вопросов (is_canned_ack).
+    3. Проверяет, задал ли работодатель / рекрутер / бот реальный вопрос или просьбу (has_question)
+       (зарплатные ожидания/вилка, опыт/стек, формат/локация, время созвона/интервью, контакты в Telegram/телефон).
+    4. Если статус не отказ и задан вопрос -> needs_reply = True:
+       - Если в чате есть готовые интерактивные варианты ответа (available_options / кнопки),
+         нейросеть валидирует доступные варианты и выбирает лучший вариант (action_type: click_option, selected_option: ...).
+       - Если готовых вариантов нет, формулирует четкий, лаконичный и естественный ответ соискателя (1-2 предложения)
+         (action_type: send_text, reply_text: ...).
+       Не допускает, чтобы заданный вопрос остался без ответа со стороны кандидата.
+    """
+    if not incoming_messages_text or len(incoming_messages_text.strip()) < 3:
+        return {
+            "is_rejection": False,
+            "is_canned_ack": True,
+            "is_interview_or_meeting": False,
+            "is_unknown_question": False,
+            "has_question": False,
+            "question_summary": "",
+            "needs_reply": False,
+            "action_type": "send_text",
+            "selected_option": None,
+            "reply_text": ""
+        }
+
+    cand = candidate_cfg or get_candidate_profile()
+
+    # Определяем языковой и страновой контекст:
+    # 1. Если во входящем сообщении есть русские буквы — диалог однозначно на русском языке.
+    # 2. Если в сообщении нет русских букв, но вакансия или компания на русском и нет явного англоязычного контекста.
+    # Контекст считается не русскоязычным ТОЛЬКО если это явно не славянская страна и точно не русскоговорящая компания
+    # (сообщение строго без русского языка, и вакансия/компания строго без русского языка).
+    has_ru_in_msg = len(re.findall(r'[а-яА-ЯёЁ]', incoming_messages_text or "")) > 0
+    has_en_in_msg = len(re.findall(r'[a-zA-Z]', incoming_messages_text or "")) > 0
+    combined_meta = f"{vacancy_title or ''} {company or ''}"
+    has_ru_in_meta = len(re.findall(r'[а-яА-ЯёЁ]', combined_meta)) > 0
+
+    is_non_ru = (not has_ru_in_msg) and (not has_ru_in_meta) and has_en_in_msg
+    lang = "en" if is_non_ru else "ru"
+    dossier = build_candidate_knowledge_context(cand, lang=lang, resume_text=resume_text)
+
+    if not qa_cfg or not isinstance(qa_cfg, dict) or not qa_cfg.get("answers"):
+        qa_cfg = load_qa_answers()
+    qa_context = build_qa_knowledge_context(qa_cfg, lang=lang, target_query=incoming_messages_text, max_items=None)
+
+    if is_non_ru:
+        loc_instructions = (
+            "КОНТЕКСТ: Международная / англоязычная компания.\n"
+            "- ЛОКАЦИЯ: Находится в г. Дананг (Вьетнам), гражданство РФ, открыт к международному B2B или релокации.\n"
+            "- ЕСЛИ ПРЯМОГО ВОПРОСА О ЛОКАЦИИ НЕ БЫЛО: НЕ упоминай город и страну вообще!"
+        )
+    else:
+        loc_instructions = (
+            "КОНТЕКСТ: Русскоязычная компания (Россия / СНГ).\n"
+            "- ЛОКАЦИЯ: Находится в РОССИИ (г. Ленинск-Кузнецкий, Кемеровская область), гражданство РФ, полная удалёнка по МСК.\n"
+            "- ЕСЛИ задан вопрос о проживании в РФ/РБ (в т.ч. ['Да', 'Нет']) -> выбирай 'Да' / Ленинск-Кузнецкий.\n"
+            "- КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать Вьетнам, Дананг или нахождение за границей в русскоязычных чатах (даже если это написано в других пунктах базы для EN-вакансий)!\n"
+            "- ЕСЛИ ПРЯМОГО ВОПРОСА О ЛОКАЦИИ НЕ БЫЛО: НЕ упоминай город и страну вообще!"
+        )
+
+    # Формируем блок истории предыдущей переписки в этом чате (сопроводительное письмо, прежние ответы)
+    history_clean = (full_chat_text or "").strip()
+    if len(history_clean) > 4000:
+        history_clean = "..." + history_clean[-3997:]
+    if history_clean:
+        history_section = (
+            "ИСТОРИЯ ПРЕДЫДУЩЕЙ ПЕРЕПИСКИ В ЭТОМ ЧАТЕ (что вы и работодатель уже писали ранее):\n"
+            '"""\n'
+            f"{history_clean}\n"
+            '"""\n\n'
+            "КРИТИЧЕСКИ ВАЖНЫЕ ПРАВИЛА ЖИВОГО ДИАЛОГА (АНТИ-ШАБЛОН И АНТИ-ПОВТОР):\n"
+            "1. Обязательно учти всё, что ТЫ ([Вы]) уже написал выше в сопроводительном письме или прошлых ответах.\n"
+            "2. ЗАПРЕЩЕНО повторять уже упомянутые названия компаний (Сбербанк, Дом.РФ, SmartDeal и т.п.), стек, высоконагруженные микросервисы, финтех или AI/LLM-кейсы, если в этом чате ты о них уже писал и работодатель не попросил рассказать подробнее именно об этом.\n"
+            "3. Если работодатель уточняет конкретную деталь или задаёт следующий вопрос по уже начатой теме — отвечай ТОЛЬКО по сути нового вопроса, кратко и естественно (1–2 предложения, как живой человек в рабочем чате), без повторной самопрезентации и рекламных вступлений вроде «Мой основной опыт сосредоточен на...».\n"
+            "4. Не втискивай несвязанные темы (AI-кейсы, ERP, тестовые), если о них сейчас не спрашивали.\n"
+        )
+    else:
+        history_section = (
+            "ИСТОРИЯ ПРЕДЫДУЩЕЙ ПЕРЕПИСКИ: это начало диалога (предыдущих сообщений в чате нет).\n"
+            "Отвечай естественно и по делу (1–2 предложения для простых вопросов, 2–3 — если просят рассказать про опыт/стек), без канцелярита и шаблонных штампов.\n"
+        )
+
+    # Формируем секцию вариантов ответов, если они есть
+    options_instruction = ""
+    clean_options = [str(opt).strip() for opt in (available_options or []) if str(opt).strip()]
+    if clean_options:
+        opts_formatted = "\n".join([f"  - \"{opt}\"" for opt in clean_options])
+        options_instruction = f"""
+ДОСТУПНЫЕ ГОТОВЫЕ ВАРИАНТЫ ОТВЕТОВ В ИНТЕРФЕЙСЕ ЧАТА (КНОПКИ):
+{opts_formatted}
+
+ПРАВИЛА РАБОТЫ С КНОПКАМИ И ТЕКСТОВЫМИ ОТВЕТАМИ (ОЧЕНЬ ВАЖНО!):
+1. СНАЧАЛА сверь входящее сообщение с ИСТОРИЕЙ ПЕРЕПИСКИ ВЫШЕ, ВСЕЙ БАЗОЙ ПРОВЕРЕННЫХ ОТВЕТОВ (Q&A) и Структурированным резюме!
+2. РАЗЛИЧАЙ КНОПКИ БОТА И ОБЩИЕ ШАБЛОНЫ HH (КРИТИЧНО!):
+   - **Вариант А — Закрытый выбор бота** (например `['Да', 'Нет']`, `['Удалённо', 'Гибрид', 'Офис']`, `['Более 5 лет', '1-3 года']`):
+     Если кнопка ПОЛНОСТЬЮ и ТОЧНО отвечает на заданный вопрос без потери важных деталей (например, вопрос «Рассматриваете ли вы офис?», в Q&A «только удалённый формат», кнопки `['Да', 'Нет']` -> смысл ответа «Нет»), ты ОБЯЗАН выбрать кнопку: `"action_type": "click_option"`, `"selected_option": "<точный текст кнопки>"`, `"reply_text": "<точный текст кнопки>"`!
+   - **Вариант Б — Развёрнутый / технический / открытый вопрос + общие подсказки HH** (например кнопки `['Здравствуйте!', 'У меня есть профильный опыт', 'Какой график работы?']`):
+     Если работодатель или ИИ-помощник задаёт содержательный вопрос (про опыт с конкретными технологиями, задачи, уточнение деталей) — **НЕ НАЖИМАЙ** общую кнопку-отписку вроде `'У меня есть профильный опыт'`! Она не отвечает на вопрос.
+     Поставь `"action_type": "send_text"`, `"selected_option": null` и напиши в `"reply_text"` живой, точный ответ от 1-го лица (1–2 предложения; 2–3 только если впервые просят рассказать про стек/задачи и этого ещё не было в истории чата), строго по фактам Q&A и резюме, БЕЗ повторения того, что вы уже написали выше!
+3. ПРОВЕРКА ПРОТИВОРЕЧИЯ С КНОПКАМИ (ЛОВУШКИ):
+   - Если согласно Q&A/резюме кандидат ОТКАЗЫВАЕТСЯ / НЕ ГОТОВ (например: тестовые задания, ИИ-рекрутер / ГигаЧат, работа в офисе, переход в мессенджер MAX), то:
+     * Если среди кнопок ЕСТЬ вариант отказа ('Нет', 'Не готов' и т.п.) -> выбери эту кнопку ("action_type": "click_option").
+     * Если среди кнопок НЕТ варианта отказа (только «Готово», «Да», «Согласен»), КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО нажимать соглашающуюся кнопку! Поставь "action_type": "send_text", "selected_option": null и напиши вежливый отказ строго по базе Q&A в "reply_text".
+5. ЧТО ЯВЛЯЕТСЯ ЖИВЫМ ИНТЕРВЬЮ / ВНЕШНЕЙ ФОРМОЙ (is_interview_or_meeting: true, needs_reply: false):
+   - ТОЛЬКО согласование даты/времени созвона с живым человеком (слоты календаря Calendly, Zoom / Meet / Телемост) ИЛИ внешняя текстовая анкета Google Forms / Яндекс.Формы.
+   - ВАЖНО: Приглашение пройти автоматическое скрининг-интервью с ИИ-ботом / ГигаРекрутером / ГигаЧатом / нейронной сетью — это НЕ живое интервью (`"is_interview_or_meeting": false`)! Сверь отношение кандидата к ИИ-рекрутерам в базе Q&A (кандидат отказывается!) и ответь отказом в чат (`"needs_reply": true`, `"action_type": "send_text"`).
+"""
+    else:
+        options_instruction = """
+В чате нет готовых интерактивных кнопок вариантов ответа.
+Если требуется ответ соискателя:
+1. Установи "action_type": "send_text", "selected_option": null.
+2. СНАЧАЛА сверь входящее сообщение с ИСТОРИЕЙ ПЕРЕПИСКИ ВЫШЕ, ВСЕЙ БАЗОЙ ПРОВЕРЕННЫХ ОТВЕТОВ (Q&A) и Структурированным резюме!
+3. В "reply_text" сформулируй естественный, живой, лаконичный ответ кандидата от 1-го лица (1–2 предложения; до 3 предложений — только если впервые просят подробно рассказать о стеке/задачах) строго по фактам Q&A и резюме, отвечая конкретно на новый вопрос и НЕ повторяя то, что уже было сказано в предыдущих сообщениях чата.
+4. Не придумывай технологии или факты, которых нет в резюме и Q&A, и не вплетай посторонние темы (AI-кейсы, ERP, банки), если сейчас спрашивали о другом.
+"""
+
+    prompt = f"""Ты — интеллектуальный ассистент соискателя работы (Александр Линдеманн, Senior Java/Kotlin Backend & AI/LLM Engineer).
+Мы общаемся с работодателем в чате hh.ru по вакансии: "{vacancy_title}" в компании "{company}".
+
+{history_section}
+Новые (непрочитанные / последние) входящие сообщения от работодателя / рекрутера / бота компании:
+\"\"\"
+{incoming_messages_text.strip()}
+\"\"\"
+
+{dossier}
+
+СТРОЖАЙШИЕ ПРАВИЛА ПО ЛОКАЦИИ И МЕСТОПОЛОЖЕНИЮ:
+{loc_instructions}
+
+{qa_context}
+{options_instruction}
+Задача:
+Проанализируй входящее сообщение работодателя и ответь в формате JSON:
+1. is_rejection (bool): Это отказ работодателя? (например: "к сожалению, не готовы пригласить", "выбрали другого кандидата", "отказ", "отклонен", позиция закрыта).
+2. is_canned_ack (bool): Это просто дежурная отписка, автоответ или статусное уведомление БЕЗ вопросов и без предложений действий соискателю? (например: "мы получили ваш отклик", "резюме на рассмотрении, если подойдете — свяжемся").
+3. is_interview_or_meeting (bool): Содержит ли сообщение предложение ЖИВОГО созвона/интервью с человеком с согласованием даты/времени (слоты календаря, Zoom/Meet/Телемост) ИЛИ внешнюю ссылку на обычную форму Google Forms / Typeform?
+   ВАЖНО: Вопросы бота/рекрутера в чате И приглашения пройти интервью с ИИ-агентом / ГигаРекрутером / ГигаЧатом / нейросетью — это НЕ живое интервью (`is_interview_or_meeting = false`)!
+4. is_unknown_question (bool): Задан ли вопрос, на который в резюме и Q&A ВООБЩЕ нет информации (например, паспортные данные, личные семейные обстоятельства)? Для технических вопросов, стека, ИИ-рекрутеров, тестовых заданий, ERP и условий ответ ЕСТЬ в резюме/Q&A -> `false`.
+5. has_question (bool): Задал ли работодатель / рекрутер / бот вопрос или предложил этап (включая прохождение ИИ-интервью / тестового задания)? Если да -> `true`.
+6. question_summary (str): Кратко суть сообщения, предложения или вопроса работодателя.
+7. needs_reply (bool): Требуется ли ответ кандидата в чат прямо сейчас?
+   - Если отказ -> `false`.
+   - Если дежурная отписка без вопросов -> `false`.
+   - Если согласование живого созвона / слотов календаря или внешняя Google-форма -> `false`.
+   - Если задан вопрос, опросник или предложено ИИ-интервью / тестовое задание -> СТРОГО `true`!
+8. action_type (str): `"click_option"` (только если кнопка точно совпадает с позицией кандидата из Q&A/резюме) или `"send_text"`.
+9. selected_option (str или null): точный текст кнопки при `action_type == "click_option"`, иначе `null`.
+10. reply_text (str): при `click_option` -> текст кнопки; при `send_text` и `needs_reply=true` -> живой, лаконичный ответ кандидата по сути текущего вопроса (1-2 предложения; до 3 при развёрнутом тех. вопросе) строго по Q&A и резюме, БЕЗ повтора уже сказанного в истории переписки; иначе `""`.
+
+Ответь строго валидным JSON:
+{{
+  "is_rejection": true/false,
+  "is_canned_ack": true/false,
+  "is_interview_or_meeting": true/false,
+  "is_unknown_question": true/false,
+  "has_question": true/false,
+  "question_summary": "суть сообщения / вопроса",
+  "needs_reply": true/false,
+  "action_type": "click_option" | "send_text",
+  "selected_option": "точный текст варианта или null",
+  "reply_text": "текст ответа или пустая строка"
+}}
+"""
+    try:
+        resp = safe_chat_completion(client,
+            model=model_name,
+            task_name="hh_chat_analysis",
+            messages=[
+                {"role": "system", "content": "Ты эксперт по деловой коммуникации в чатах вакансий. Отвечай только валидным JSON."},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.1,
+            max_tokens=500
+        )
+        content = resp.choices[0].message.content or ""
+        reasoning = getattr(resp.choices[0].message, "reasoning_content", "") or ""
+        data = parse_general_json(content) or parse_general_json(reasoning)
+        if data and isinstance(data, dict):
+            # Если это отказ или дежурная отписка без вопросов:
+            if data.get("is_rejection") or (data.get("is_canned_ack") and not data.get("has_question")):
+                data["needs_reply"] = False
+                data["action_type"] = "send_text"
+                data["selected_option"] = None
+                data["reply_text"] = ""
+            # Если это реальное согласование времени интервью или внешняя форма:
+            elif data.get("is_interview_or_meeting") and not data.get("needs_reply"):
+                data["action_type"] = "send_text"
+                data["selected_option"] = None
+                data["reply_text"] = ""
+            elif clean_options and data.get("needs_reply"):
+                sel = data.get("selected_option")
+                matched_opt = None
+
+                # 1. Проверяем выбранный нейросетью вариант
+                if sel and str(sel).strip().lower() not in ("null", "none"):
+                    sel_clean = str(sel).strip().strip('"\'`')
+                    sel_clean_lower = sel_clean.lower()
+                    # Точное совпадение с одним из вариантов
+                    for opt in clean_options:
+                        if opt.strip().lower() == sel_clean_lower:
+                            matched_opt = opt
+                            break
+                    # Совпадение без краевой пунктуации (если LLM добавила точку или кавычку)
+                    if not matched_opt:
+                        for opt in clean_options:
+                            if sel_clean_lower.rstrip('.,!?:;') == opt.strip().lower():
+                                matched_opt = opt
+                                break
+
+                # 2. Если action_type был click_option или модель поместила вариант в reply_text
+                if not matched_opt and data.get("reply_text"):
+                    rep_clean = str(data["reply_text"]).strip().strip('"\'`')
+                    rep_clean_lower = rep_clean.lower()
+                    for opt in clean_options:
+                        if opt.strip().lower() == rep_clean_lower:
+                            matched_opt = opt
+                            break
+                    if not matched_opt:
+                        for opt in clean_options:
+                            if rep_clean_lower.rstrip('.,!?:;') == opt.strip().lower():
+                                matched_opt = opt
+                                break
+
+                # 3. Если модель всё равно сформулировала свободный текст при наличии кнопок —
+                #    семантически сопоставляем этот ответ с доступными кнопками через LLM (без эвристик)
+                if not matched_opt and data.get("reply_text"):
+                    try:
+                        q_for_match = (data.get("question_summary") or incoming_messages_text[:280]).strip()
+                        match_prompt = (
+                            "В чате с работодателем/ботом доступны готовые кнопки ответа:\n"
+                            f"{json.dumps(clean_options, ensure_ascii=False)}\n\n"
+                            f"Вопрос работодателя: \"{q_for_match}\"\n"
+                            f"Сформированный подробный ответ кандидата (по базе Q&A и резюме): \"{data['reply_text']}\"\n\n"
+                            "Выбери кнопку ТОЛЬКО в том случае, если:\n"
+                            "1) вопрос является закрытым/выбором (например Да/Нет, формат, стаж), И\n"
+                            "2) кнопка ПОЛНОСТЬЮ и БЕЗ ПОТЕРИ СМЫСЛА заменяет ответ кандидата (например, «только удалённый формат» на вопрос «готовы ли к офису?» -> кнопка «Нет»).\n\n"
+                            "Верни null в случаях:\n"
+                            "- Если работодатель задал открытый/технический вопрос (про опыт с технологиями, задачи, проекты, архитектуру), а кнопка — общая отписка вроде «У меня есть профильный опыт» или «Здравствуйте!» (тогда нужно отправить подробный текстовый ответ!).\n"
+                            "- Если ответ кандидата — отказ/возражение, а среди кнопок нет варианта отказа.\n"
+                            "Ответь строго JSON: {\"selected_option\": \"точный текст кнопки или null\"}"
+                        )
+                        m_resp = safe_chat_completion(
+                            client,
+                            model=model_name,
+                            task_name="hh_chat_option_match",
+                            messages=[{"role": "user", "content": match_prompt}],
+                            temperature=0.0,
+                            max_tokens=120,
+                        )
+                        m_raw = (m_resp.choices[0].message.content or "").strip()
+                        m_data = parse_general_json(m_raw)
+                        m_sel = m_data.get("selected_option") if isinstance(m_data, dict) else None
+                        if m_sel and str(m_sel).strip().lower() not in ("null", "none"):
+                            m_clean = str(m_sel).strip().strip('"\'`').lower().rstrip('.,!?:;')
+                            for opt in clean_options:
+                                if opt.strip().lower() == m_clean:
+                                    matched_opt = opt
+                                    break
+                    except Exception:
+                        pass
+
+                if matched_opt:
+                    data["selected_option"] = matched_opt
+                    data["action_type"] = "click_option"
+                    data["reply_text"] = matched_opt
+                else:
+                    # Если нейросеть решила ответить текстом (или варианты не подошли к вопросу)
+                    data["selected_option"] = None
+                    data["action_type"] = "send_text"
+
+            if data.get("needs_reply") and data.get("reply_text"):
+                log_question_to_queue(incoming_messages_text[:200], data["reply_text"], source="hh_chat_reply")
+                try:
+                    q_for_learn = (data.get("question_summary") or incoming_messages_text[:300]).strip()
+                    auto_learn_and_save_qa_answer(
+                        client,
+                        model_name,
+                        q_for_learn,
+                        data["reply_text"],
+                        candidate_cfg=cand,
+                        qa_cfg=qa_cfg,
+                        chosen_option=data.get("selected_option"),
+                    )
+                except Exception:
+                    pass
+            return data
+    except Exception as e:
+        print(f"⚠️ Ошибка вызова LLM для анализа чата: {e}")
+
+    # При сбое LLM не используем догадки по ключевым словам: помечаем нейтрально без ложных отказов/ответов
+    return {
+        "is_rejection": False,
+        "is_canned_ack": True,
+        "is_interview_or_meeting": False,
+        "is_unknown_question": False,
+        "has_question": False,
+        "question_summary": "Сбой анализа LLM (нейтральный статус)",
+        "needs_reply": False,
+        "reply_text": ""
+    }
+
+
+def generate_followup_reminder(client, model_name, vacancy_title, company, days_elapsed=7):
+    """
+    Формирует корректное, вежливое напоминание соискателя (Александр Линдеманн)
+    о ранее отправленном резюме / отклике, если прошла неделя или более.
+    """
+    cand = get_candidate_profile()
+    name = cand.get("name_ru", "Александр Линдеманн")
+
+    prompt = f"""Ты — {name} (Senior Java/Kotlin Backend Developer).
+Ты откликнулся на вакансию "{vacancy_title}" в компании "{company}" {days_elapsed} дней назад, но ответа пока нет.
+Сформируй вежливое, лаконичное деловое напоминание о своем резюме (1-2 предложения) для чата hh.ru.
+Уточни, удалось ли ознакомиться с резюме, и вырази готовность ответить на любые вопросы.
+Без лишних вступлений, уверенно и профессионально.
+Напиши ТОЛЬКО текст сообщения без кавычек и пояснений."""
+
+    try:
+        resp = safe_chat_completion(client,
+            model=model_name,
+            task_name="generate_followup_reminder",
+            messages=[
+                {"role": "system", "content": "Ты профессиональный соискатель. Пиши кратко, вежливо и по существу."},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.3,
+            max_tokens=150
+        )
+        content = resp.choices[0].message.content or ""
+        txt = content.strip().strip('"').strip("'")
+        if txt and len(txt) > 15:
+            return txt
+    except Exception as e:
+        print(f"⚠️ Ошибка генерации напоминания через LLM: {e}")
+
+    # Надежный фолбэк по умолчанию
+    return f"Здравствуйте! Подскажите, пожалуйста, удалось ли вам ознакомиться с моим резюме на позицию {vacancy_title}? Буду рад обратной связи и готов ответить на любые интересующие вопросы."
+
+
+def analyze_linkedin_vacancy(client, model_name, vacancy_title, company_name, vacancy_text, resume_text, candidate_cfg=None):
+    """
+    Глубокая логическая оценка международной вакансии на LinkedIn для русскоязычного кандидата строго через локальную LLM:
+    - 0% эвристик и списков ключевых слов: вся семантическая оценка выполняется нейросетью.
+    - Ось 1 (Стек и роль): Senior/Lead Java/Kotlin Backend ИЛИ LLM Engineer / AI Backend / GenAI Developer.
+    - Ось 2 (География, удаленка и релокация):
+      * Приоритет №1: Global Remote / Anywhere / B2B Contractor / EOR (Deel, Remote.com) без гео-блокировки по ВНЖ.
+      * Отсев ловушки "локального Remote" (Remote EU/US/UK only с обязательным правом на работу без спонсорства).
+      * Приоритет №2: Релокация с визовым спонсорством в дружественные/комфортные страны (Кипр, Сербия, Черногория,
+        Грузия, Армения, Казахстан, ОАЭ, Таиланд, Вьетнам, ЕС, Великобритания, Швейцария, США, Канада, Сингапур и др.).
+      * Отсев нежелательных/небезопасных локаций при отсутствии удаленки.
+    - Ось 3 (Языковой барьер): у кандидата English B2 (не носитель) и нет знания локальных языков (немецкий, польский и т.д.).
+      Отсеиваются вакансии с жестким требованием Native/C2 English или обязательного локального языка страны.
+    - Ось 4 (Дружелюбная среда): русскоязычная команда/фаундеры, релокационные хабы СНГ, международный B2B/EOR,
+      явная визовая поддержка и лояльность к B2 English повышают оценку.
+    """
+    raw_text = f"{vacancy_title or ''} {vacancy_text or ''}".strip()
+
+    # Минимальный структурный пред-фильтр для пустого/непрогруженного DOM + фолбэк языка
+    cyrillic_cnt = len(re.findall(r'[а-яА-ЯёЁ]', raw_text))
+    latin_cnt = len(re.findall(r'[a-zA-Z]', raw_text))
+    total_letters = cyrillic_cnt + latin_cnt
+    fallback_lang = "ru" if (total_letters > 0 and (cyrillic_cnt / total_letters) >= 0.15) else "en"
+
+    if len(raw_text) < 20:
+        return {
+            "fit_score": None,
+            "is_error": True,
+            "language": fallback_lang,
+            "match_level": "⚪ НЕ ОЦЕНЕНО",
+            "verdict": "Слишком короткий текст для анализа вакансии",
+            "cover_letter": "",
+            "llm_stats": {"model": model_name, "time_sec": 0.01, "speed_tok_s": 0, "tokens": 0}
+        }
+
+    cand = candidate_cfg if isinstance(candidate_cfg, dict) and candidate_cfg else get_candidate_profile()
+    cand_name = cand.get("name_en", "Aleksandr Lindemann")
+    cand_title = cand.get("title", "Senior Java / Kotlin Backend Developer & AI/LLM Engineer")
+    cand_english = cand.get("english_level", "B2 (Upper Intermediate)")
+    cand_citizenship = cand.get("citizenship", "Russian Federation")
+    cand_loc = cand.get("location_foreign", "Da Nang, Vietnam / Remote")
+    cand_auth = cand.get("work_authorization", "Requires visa sponsorship / Remote B2B contract")
+    cand_salary_usd = cand.get("salary_expectation_usd", "from 2400 USD / month")
+    cand_salary_eur = cand.get("salary_expectation_eur", "from 2200 EUR / month gross")
+
+    resume_block = get_structured_resume_context(lang="en", resume_text=resume_text)
+    qa_context = build_qa_knowledge_context(load_qa_answers(), lang="en", max_items=None)
+
+    prompt = f"""Проведи строгий многофакторный анализ международной вакансии с LinkedIn для русскоязычного Senior разработчика (не носителя английского языка).
+
+ДОСЬЕ СОИСКАТЕЛЯ:
+- Имя и роль: {cand_name} — {cand_title} (5+ лет коммерческого опыта в Highload, Microservices, FinTech, Enterprise).
+- Ключевой стек: Java (8-21), Kotlin, Spring Boot, Spring Cloud, Kafka, RabbitMQ, PostgreSQL, Redis, Docker, Kubernetes, gRPC, Camunda, Spring AI, LangChain4j, LLM APIs (OpenAI, Gemini, Anthropic, Qwen), RAG, векторные БД (pgvector, Qdrant), автономные AI-агенты.
+- Гражданство: {cand_citizenship}. Текущая база: {cand_loc}.
+- Статус разрешения на работу: {cand_auth} (нет паспорта ЕС/США/Великобритании; открыт к B2B-контракту / EOR или к релокации при визовом спонсорстве).
+- Английский язык: {cand_english}. НЕ носитель (Non-Native): уверенно читает техдокументацию, переписывается и проходит технические интервью на английском, но НЕ владеет Native/C2 уровнем и НЕ знает других иностранных языков (немецкий, польский, нидерландский, французский, испанский, арабский, японский и т.д.).
+- Ожидания по доходу: {cand_salary_usd} / {cand_salary_eur}.
+
+СТРУКТУРИРОВАННОЕ РЕЗЮМЕ СОИСКАТЕЛЯ:
+{resume_block}
+
+{qa_context}
+ОЦЕНИВАЙ ВАКАНСИЮ ПО 4 ОСЯМ (СТРОГО ПО СМЫСЛУ ТЕКСТА):
+
+ОСЬ 1. ЦЕЛЕВОЙ СТЕК И РОЛЬ:
+- Целевые направления (is_target_stack = true, база 8-10/10):
+  1) Java / Kotlin Backend (Middle+, Senior, Lead, Architect, Fullstack с фокусом на Java/Kotlin).
+  2) LLM Engineer / AI Backend Engineer / GenAI Developer / AI Agent Engineer (интеграция LLM, RAG, агентные системы, API и микросервисы вокруг нейросетей; допускается Python/FastAPI в связке с бэкенд-инженерией).
+- Нецелевые (is_target_stack = false, fit_score <= 4):
+  * Другие языки без Java/Kotlin и без AI/LLM (чистый Frontend/React/Angular, PHP, Ruby, 1C, iOS/Android без бэкенда), QA/AQA, DevOps/SRE, PM/Scrum, стажеры, а также чистый ML Research (обучение весов моделей с нуля, CUDA/C++ ядра без разработки сервисов).
+
+ОСЬ 2. ФОРМАТ РАБОТЫ, ГЕО-ОГРАНИЧЕНИЯ И РЕЛОКАЦИЯ:
+- ПРИОРИТЕТ №1 (fit_score 9-10): Глобальная удаленка (Global Remote / Work from anywhere / Worldwide / Remote B2B / Contractor / EOR через Deel, Remote.com, Oyster) БЕЗ требования местного ВНЖ/гражданства ЕС или США -> work_format="global_remote" или "b2b_contractor".
+- ЛОВУШКА "ЛОКАЛЬНЫЙ REMOTE" (ДИСКВАЛИФИКАЦИЯ, fit_score <= 4):
+  Если на вакансии стоит пометка Remote, но в описании сказано *"Remote in EU/US/UK only"*, *"Must reside in Germany/Poland/UK/US"*, *"EU/US/UK work authorization required"*, *"W2 only / no C2C / no B2B"*, *"Tax residency in [country] required"* и НЕ предлагается визовое спонсорство -> это барьер: has_visa_or_citizenship_barrier=true, work_format="remote_geo_locked", fit_score <= 4.
+- ПРИОРИТЕТ №2 (fit_score 7-9): Офис или гибрид с РЕАЛЬНОЙ РЕЛОКАЦИЕЙ И ВИЗОВОЙ ПОДДЕРЖКОЙ (Visa Sponsorship / Relocation package / Work permit support) в дружественную или комфортную страну:
+  * Особо дружественные хабы для специалистов из РФ/СНГ (высокие шансы адаптации и легализации, сильное комьюнити): Кипр, Сербия, Черногория, Грузия, Армения, Казахстан, Узбекистан, ОАЭ (Дубай/Абу-Даби), Таиланд, Вьетнам, Индонезия (Бали), Малайзия, Турция.
+  * Развитые страны при наличии явного визового спонсорства / Blue Card / Relocation assistance: страны ЕС (Германия, Нидерланды, Испания, Португалия, Польша, Чехия, Австрия, Эстония, Литва, Латвия, Финляндия, Ирландия, Люксембург, Франция, Италия, Швеция, Дания, Бельгия, Греция, Мальта и др.), Великобритания, Швейцария, Норвегия, США, Канада, Австралия, Новая Зеландия, Сингапур, Япония, Южная Корея.
+- ДИСКВАЛИФИКАЦИЯ ПО ГЕО/ВИЗЕ (fit_score <= 4):
+  1) Офис/гибрид за рубежом БЕЗ визового спонсорства ("No visa sponsorship", "Must already be authorized to work", "Local candidates only", "US Citizens only", "Security clearance").
+  2) Физическая релокация (без полной удаленки) в некомфортные/небезопасные страны с низким уровнем жизни для экспата (Индия, Пакистан, Бангладеш, Нигерия, Египет, Кения, Афганистан и т.п.) или юрисдикции с прямым запретом на наем/визы для граждан РФ.
+
+ОСЬ 3. ЯЗЫКОВОЙ БАРЬЕР (НЕ-НОСИТЕЛЬ ENGLISH B2 И МЕСТНЫЕ ЯЗЫКИ):
+- Кандидат свободно работает на английском B2, но НЕ является носителем (Non-Native) и НЕ знает других иностранных языков кроме русского и английского.
+- Если в вакансии допустим B2/Good/Working/Fluent English в международной команде без требования местного языка -> english_and_local_lang_ok=true.
+- ЯЗЫКОВОЙ БАРЬЕР (english_and_local_lang_ok=false, fit_score <= 4):
+  1) Жесткое требование Native / C2 / Bilingual English (например, клиентский консалтинг, где нужен акцент/уровень носителя).
+  2) Обязательное знание локального языка страны (German B2/C1 required, Polish/Dutch/French/Spanish/Japanese/Arabic mandatory), без возможности работать на английском или русском.
+
+ОСЬ 4. ФАКТОРЫ, ПОВЫШАЮЩИЕ ШАНС РУССКОЯЗЫЧНОГО КАНДИДАТА (+1..+2 к fit_score, is_russian_friendly=true):
+Оценивай шире конкретных брендов — ищи любые смысловые сигналы в описании компании, локации и условий:
+1. Вакансия написана на русском языке, либо упоминается "Russian language is a plus", русскоязычная команда/фаундеры/инженерный центр.
+2. Компании с корнями из РФ/СНГ или международные продуктовые/финтех/геймдев/AI/crypto компании, активно нанимающие в дружественных хабах (Кипр, Сербия, Черногория, Грузия, Армения, ОАЭ, Прибалтика, Польша и др.).
+3. Явная готовность работать по международному B2B/Contractor/EOR (Deel, Remote.com, Oyster, Payoneer/Crypto) из любой страны без привязки к паспорту ЕС/США.
+4. Явная готовность спонсировать визу + релокацию, открытость к интернациональным кандидатам и уровню B2 English.
+
+ПРАВИЛА ДЛЯ ПОЛЕЙ "language" И "cover_letter":
+- "language": "ru", если текст вакансии преимущественно на русском; "en" — во всех остальных случаях.
+- "cover_letter": если fit_score >= 7, напиши 1-2 коротких живых предложения от 1-го лица на языке вакансии ("ru" или "en") по сути опыта под главные требования (Java/Kotlin/Highload/FinTech или LLM/AI/Agents/RAG).
+  * Запрещены штампы ("I am excited to apply", "I was thrilled", "с интересом ознакомился"), длинные тире «—», упоминание города/страны проживания (Вьетнам, Дананг, РФ и т.д.), а также упоминание сайта/площадки, с которой найдена вакансия (LinkedIn, Hirify, Telegram и т.д.). Ссылки и контакты добавятся автоматически.
+  * Если fit_score < 7, верни "".
+
+ВАКАНСИЯ:
+Должность: {vacancy_title}
+Компания: {company_name}
+Полное описание и требования:
+{vacancy_text[:4500]}
+
+ВЕРНИ ТОЛЬКО JSON СТРОГО ПО СТРУКТУРЕ:
+{{
+  "is_target_stack": <true/false>,
+  "is_primary_stack": <true/false>,
+  "has_ai_or_llm_component": <true/false>,
+  "stack_verdict": "<краткое резюме по стеку на русском>",
+  "language": "<ru / en>",
+  "english_and_local_lang_ok": <true/false>,
+  "work_format": "<global_remote / b2b_contractor / relocation_comfortable / remote_geo_locked / office_no_sponsor / relocation_undesirable / unknown>",
+  "work_format_desc": "<краткое описание формата на русском>",
+  "relocation_status": "<not_needed_remote / visa_sponsored_friendly_country / visa_sponsored_developed_country / geo_locked_no_permit / no_visa_sponsor / relocation_undesirable>",
+  "relocation_desc": "<подробно: нужна ли релокация, какая страна, есть ли визовое спонсорство / B2B>",
+  "has_visa_or_citizenship_barrier": <true/false>,
+  "is_russian_friendly": <true/false>,
+  "russian_bonus_desc": "<найденные факторы в пользу кандидата или 'Международная англоязычная среда'>",
+  "fit_score": <число от 1 до 10>,
+  "match_level": "<🟢 ИДЕАЛЬНО (9-10/10) | 🟡 ХОРОШО (7-8/10) | 🟠 СОМНИТЕЛЬНО (5-6/10) | 🔴 НЕ ПОДХОДИТ (1-4/10)>",
+  "verdict": "<аргументированный вывод на русском: стек, формат/гео-ограничения, виза/релокация, языковой барьер и шансы>",
+  "cover_letter": "<1-2 коротких предложения по делу на языке вакансии или пустая строка>"
+}}
+"""
+    start_time = time.time()
+    try:
+        response = safe_chat_completion(client,
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "Ты экспертный международный IT-рекрутер. Всегда возвращай валидный JSON строго по структуре. Оценивай вакансии семантически с учетом стека, реальных гео- и визовых ограничений, языкового барьера B2 не-носителя и факторов дружественной среды для кандидата из РФ."},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.1,
+            max_tokens=750,
+            task_name="vacancy_matching"
+        )
+        elapsed = time.time() - start_time
+
+        usage = getattr(response, "usage", None)
+        prompt_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
+        completion_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
+        tok_per_sec = round(completion_tokens / elapsed, 1) if elapsed > 0 and completion_tokens > 0 else 0
+
+        llm_stats = {
+            "model": model_name,
+            "time_sec": round(elapsed, 2),
+            "speed_tok_s": tok_per_sec,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens
+        }
+
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        reasoning = getattr(choice.message, "reasoning_content", "") or ""
+
+        data = extract_json_safely(content) or extract_json_safely(reasoning)
+        if data:
+            data["llm_stats"] = llm_stats
+            # Пост-валидация на базе структурированных флагов самой LLM (без keyword-эвристик)
+            is_target = data.get("is_target_stack", data.get("is_primary_stack", True))
+            cur_score = int(data.get("fit_score") or 5)
+
+            if is_target is False and cur_score > 4:
+                data["fit_score"] = 4
+                data["verdict"] = data.get("verdict") or "Вакансия не соответствует целевому профилю (не Java/Kotlin бэкенд и не LLM/AI инженерия)"
+            elif data.get("has_visa_or_citizenship_barrier") is True and cur_score > 4:
+                data["fit_score"] = 4
+                if not data.get("verdict"):
+                    data["verdict"] = "Требуется местное разрешение на работу/гражданство или отсутствует визовое спонсорство"
+            elif data.get("english_and_local_lang_ok") is False and cur_score > 4:
+                data["fit_score"] = 4
+                if not data.get("verdict"):
+                    data["verdict"] = "Языковой барьер: требуется Native/C2 английский или обязательный местный язык"
+            elif data.get("work_format") in ("relocation_undesirable", "remote_geo_locked", "office_no_sponsor") and cur_score > 4:
+                data["fit_score"] = 4
+                if not data.get("verdict"):
+                    data["verdict"] = "Неподходящие гео-условия или локация для релокации"
+
+            sc = int(data.get("fit_score") or 5)
+            data["fit_score"] = sc
+            if not data.get("match_level"):
+                data["match_level"] = "🟢 ИДЕАЛЬНО (9-10/10)" if sc >= 9 else (
+                    "🟡 ХОРОШО (7-8/10)" if sc >= 7 else (
+                        "🟠 СОМНИТЕЛЬНО (5-6/10)" if sc >= 5 else "🔴 НЕ ПОДХОДИТ (1-4/10)"
+                    )
+                )
+            if not data.get("stack_verdict"):
+                if data.get("has_ai_or_llm_component") and not data.get("is_primary_stack"):
+                    data["stack_verdict"] = "LLM / AI Backend Engineer (целевое направление)"
+                else:
+                    data["stack_verdict"] = "Java / Kotlin Backend" if is_target else "Стек не совпадает"
+
+            wf = data.get("work_format", "")
+            if not data.get("work_format_desc"):
+                wf_map = {
+                    "global_remote": "Global Remote (удаленка без гео-привязки)",
+                    "b2b_contractor": "Remote B2B / Contractor",
+                    "remote": "Full Remote (полная удаленка)",
+                    "relocation_comfortable": "Релокация в комфортную/дружественную страну со спонсорством визы",
+                    "remote_geo_locked": "Локальный Remote (требуется местное разрешение на работу)",
+                    "office_no_sponsor": "Офис / Гибрид без визового спонсорства",
+                    "relocation_undesirable": "Неподходящая локация для релокации",
+                }
+                data["work_format_desc"] = wf_map.get(wf, "Офис / Гибрид")
+            if not data.get("relocation_desc"):
+                data["relocation_desc"] = (
+                    "Удаленно без релокации (гео-барьеров нет)"
+                    if wf in ("global_remote", "b2b_contractor", "remote")
+                    else "Требуется релокация / уточнение визовых условий"
+                )
+
+            # Определение языка вакансии и единое форматирование сопроводительного письма
+            cyr_letters = len(re.findall(r'[а-яА-ЯёЁ]', raw_text))
+            lat_letters = len(re.findall(r'[a-zA-Z]', raw_text))
+            raw_lang = str(data.get("language", "")).lower().strip()
+            if lat_letters > 60 and cyr_letters < 15:
+                vac_lang = "en"
+            elif cyr_letters >= 25:
+                vac_lang = "ru"
+            elif raw_lang in ("ru", "russian", "rus"):
+                vac_lang = "ru"
+            elif raw_lang in ("en", "english", "eng"):
+                vac_lang = "en"
+            else:
+                vac_lang = fallback_lang
+            data["language"] = vac_lang
+
+            if sc >= 7:
+                cl_raw = (data.get("cover_letter") or "").strip()
+                if vac_lang == "en" and re.search(r'[а-яА-ЯёЁ]', cl_raw):
+                    cl_raw = f"I have 5+ years of experience in Java/Kotlin backend development, microservices, Kafka, and Spring Boot, which aligns directly with the requirements for the {vacancy_title} role at {company_name}."
+                data["cover_letter"] = format_custom_cover_letter(cl_raw, lang=vac_lang)
+            else:
+                data["cover_letter"] = ""
+
+            return data
+
+        return {
+            "fit_score": None,
+            "is_error": True,
+            "language": fallback_lang,
+            "match_level": "⚪ НЕ ОЦЕНЕНО",
+            "verdict": "Нейросеть не сформировала валидный JSON результат анализа LinkedIn вакансии",
+            "cover_letter": "",
+            "llm_stats": llm_stats
+        }
+    except Exception as e:
+        elapsed = time.time() - start_time
+        llm_stats = {"model": model_name, "time_sec": round(elapsed, 2), "speed_tok_s": 0, "tokens": 0}
+        print(f"🛑 [LLM Error in analyze_linkedin_vacancy] Ошибка модели: {e}")
+        return {
+            "fit_score": None,
+            "is_error": True,
+            "language": fallback_lang,
+            "match_level": "⚪ НЕ ОЦЕНЕНО",
+            "verdict": f"Сбой вызова нейросети: {str(e)[:120]}. Принятие решения без LLM запрещено правилами проекта.",
+            "cover_letter": "",
+            "llm_stats": llm_stats
+        }
+
+def llm_extract_recruiter_contacts(
+    client,
+    model_name: str,
+    page_url: str = "",
+    page_title: str = "",
+    content_text: str = "",
+    links: list = None,
+    candidate_cfg: dict = None,
+    vacancy_title: str = "",
+    company: str = ""
+) -> list[dict]:
+    """
+    Нейросетевой экстрактор контактов рекрутера:
+    Анализирует текст страницы/модального окна и список интерактивных ссылок/кнопок DOM.
+    Определяет реальные контакты рекрутера и классифицирует их СТРОГО по типу сети (network):
+      - telegram: личный контакт/юзернейм рекрутера в Telegram (@username, t.me/username или URL редиректа)
+      - email: почта рекрутера или компании для резюме
+      - external_apply: прямая ссылка на внешнюю форму отклика (career.habr.com, hh.ru, ATS работодателя)
+      - linkedin: профиль рекрутера или пост в LinkedIn
+      - whatsapp: WhatsApp контакт
+      - phone: телефон
+      - other: другие сети
+
+    Исключает:
+      - контакты соискателя (email/telegram кандидата)
+      - общую техподдержку платформы, правила, ботов автопостинга
+      - путаницу между Email и Telegram (email никогда не классифицируется как Telegram)
+    """
+    if not candidate_cfg:
+        candidate_cfg = get_candidate_profile()
+
+    cand_em = (candidate_cfg.get("email") or "").strip()
+    cand_tg = (candidate_cfg.get("telegram") or "").strip()
+    cand_ph = (candidate_cfg.get("phone") or "").strip()
+    cand_name = (candidate_cfg.get("name") or "").strip()
+    cand_summary = f"- Имя соискателя: {cand_name}\n- Email соискателя: {cand_em}, idsmokedried@gmail.com\n- Telegram соискателя: {cand_tg}, @A_lindemann, @alexanderlindemann\n- Телефон соискателя: {cand_ph}"
+
+    formatted_links_list = []
+    if links:
+        seen_hrefs = set()
+        for lk in links:
+            if isinstance(lk, dict):
+                href = (lk.get("href") or "").strip()
+                txt = (lk.get("text") or "").strip()
+            elif isinstance(lk, (list, tuple)) and len(lk) >= 2:
+                txt = str(lk[0]).strip()
+                href = str(lk[1]).strip()
+            elif isinstance(lk, str):
+                href = lk.strip()
+                txt = ""
+            else:
+                continue
+
+            if not href or href in seen_hrefs:
+                continue
+            h_low = href.lower()
+            if any(bad in h_low for bad in ["javascript:", "mailto:?", "#", ".png", ".jpg", ".jpeg", ".svg", ".css", ".js", "favicon", "fonts.google", "hirify_support_bot", "support-link"]):
+                continue
+            seen_hrefs.add(href)
+            label = txt if txt else href
+            formatted_links_list.append(f"- [{label}]({href})")
+            if len(formatted_links_list) >= 80:
+                break
+    formatted_links = "\n".join(formatted_links_list) if formatted_links_list else "(ссылки не предоставлены)"
+
+    trimmed_content = (content_text or "").strip()
+    if not trimmed_content:
+        trimmed_content = "(текст страницы отсутствует или пуст)"
+
+    prompt = f"""Ты экспертный AI-ассистент по глубокому семантическому анализу страниц вакансий, извлечению контактов и определению статуса отклика.
+Наша цель — определить, как соискатель может подать отклик на данную вакансию, и найти ВСЕ реальные контакты рекрутера / работодателя.
+
+КОНТЕКСТ ВАКАНСИИ:
+URL страницы: {page_url}
+Заголовок: {page_title}
+Вакансия: {vacancy_title or "Не указано"}
+Компания: {company or "Не указано"}
+
+ТЕКСТ СТРАНИЦЫ / МОДАЛЬНОГО ОКНА:
+{trimmed_content}
+
+ИНТЕРАКТИВНЫЕ ЭЛЕМЕНТЫ И ССЫЛКИ:
+{formatted_links}
+
+КОНТАКТЫ СОИСКАТЕЛЯ (СТРОГО ЗАПРЕЩЕНО ВКЛЮЧАТЬ В ОТВЕТ! ЭТО ДАННЫЕ КАНДИДАТА):
+{cand_summary}
+
+ТВОЯ ЗАДАЧА:
+1. Оценить доступность отклика (page_status):
+   - "ready_to_apply": контакты рекрутера найдены или доступна форма отклика.
+   - "modal_action_required": контакты пока скрыты за всплывающим предупреждением / дисклеймером (например, предупреждение о мошенниках, подтверждение рисков, согласие) или на экране есть кнопка для их раскрытия (например: «Показать контакты», «Понятно, показать контакты», «Я понимаю риски», «Продолжить»), БЕЗ прямого требования оплатить подписку.
+   - "paywall_required": для просмотра контактов или отклика ПРЯМО требуется платная подписка / покупка тарифа платформы (например, в тексте прямо написано «Hirify Plus», «доступно по подписке Plus», «оформите тариф», «LinkedIn Premium», «HeadHunter Премиум»).
+     ВНИМАНИЕ: Ставь "paywall_required" ТОЛЬКО если в тексте прямо сказано про оплату, платный тариф или подписку Plus/Premium! Если на странице просто предупреждение о мошенниках или кнопка «Показать контакты» без упоминания подписки Plus/оплаты — это НЕ "paywall_required", ставь "modal_action_required"!
+   - "no_contacts_available": вакансия открыта, модалки подтверждения нет, но контактов нет и формы нет.
+
+2. Проверить наличие прямой внутренней формы отклика (has_internal_form):
+   - true, если прямо на странице/в окне есть поле ввода сопроводительного письма (textarea) и кнопка отправки отклика.
+
+3. Извлечь и классифицировать ВСЕ прямые каналы связи рекрутера / работодателя (contacts):
+   - "telegram": личный контакт/юзернейм рекрутера в Telegram (@username, ссылка https://t.me/username или прямая ссылка-редирект на Telegram).
+   - "email": прямой адрес электронной почты рекрутера / HR / компании для отправки резюме (например, hr@company.com, jobs@corp.ru).
+   - "external_apply": прямая внешняя ссылка для подачи заявки/отклика на вакансию (ссылка на career.habr.com, hh.ru, карьерный сайт компании, форму на сайте работодателя, ATS Greenhouse, Lever, Ashby, Workday и т.п.). В "account" обязательно укажи ПОЛНЫЙ URL (href).
+   - "linkedin": профиль рекрутера или ссылка на вакансию в LinkedIn.
+   - "whatsapp": номер телефона или ссылка wa.me для связи.
+   - "phone": прямой телефон для связи.
+   - "other": другие каналы.
+
+СЕМАНТИЧЕСКАЯ ФИЛЬТРАЦИЯ СЛУЖЕБНЫХ БОТОВ, ПОДДЕРЖКИ И СОЦСЕТЕЙ КАНАЛА (is_service_support_or_bot):
+- Если контакт или ссылка является службой технической поддержки сайта-агрегатора (например, бот жалоб на битые ссылки t.me/hirify_support_bot, support@hirify.me, feedback, no-reply), ботом автопостинга или новостным каналом, а НЕ личным контактом рекрутера работодателя — ОБЯЗАТЕЛЬНО установи "is_service_support_or_bot": true!
+- СТРОГО ИСКЛЮЧАЙ ссылки на сообщества и соцсети самого Telegram-канала / агрегатора (например, vk.com/job_java, youtube.com, dzen.ru, ok.ru, instagram.com, ссылки в подвале поста «Наш ВК», «Подписаться на канал», «Больше вакансий в ...») — это НЕ "external_apply" и НЕ контакт рекрутера (ставь "is_service_support_or_bot": true).
+- Для настоящих контактов рекрутера и ссылок отклика на конкретную вакансию установи "is_service_support_or_bot": false.
+
+ЗАПРЕТ НА МЕССЕНДЖЕР MAX:
+- СТРОГО ИСКЛЮЧАТЬ любые ссылки и предложения взаимодействия с мессенджером MAX (max.ru / *.max.ru, "мессенджер MAX", "приложение MAX"). У кандидата нет возможности установить данный мессенджер, поэтому любые ссылки на max.ru НЕ являются контактом и НЕ являются external_apply (не включай их в contacts).
+
+Верни ответ СТРОГО в формате JSON:
+{{
+  "page_status": "ready_to_apply" | "modal_action_required" | "paywall_required" | "no_contacts_available",
+  "paywall_reason": "краткое объяснение если требуется платная подписка, иначе null",
+  "has_internal_form": true | false,
+  "contacts": [
+    {{
+      "network": "telegram" | "email" | "external_apply" | "linkedin" | "whatsapp" | "phone" | "other",
+      "account": "наименование аккаунта / чистый email / полный URL ссылки / телефон",
+      "recruiter_name": "имя или должность рекрутера если есть, иначе null",
+      "is_service_support_or_bot": false,
+      "reasoning": "кратко (1 предложение) почему этот контакт относится к рекрутеру или работодателю"
+    }}
+  ]
+}}
+"""
+    try:
+        response = safe_chat_completion(
+            client,
+            model=model_name,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.1,
+            max_tokens=600,
+            task_name="extract_contacts"
+        )
+        raw_text = response.choices[0].message.content or ""
+        parsed = parse_general_json(raw_text)
+        if parsed and isinstance(parsed, dict):
+            return parsed
+        elif parsed and isinstance(parsed, list):
+            return {
+                "page_status": "ready_to_apply",
+                "paywall_reason": "",
+                "has_internal_form": False,
+                "contacts": parsed
+            }
+        return {
+            "page_status": "no_contacts_available",
+            "paywall_reason": "",
+            "has_internal_form": False,
+            "contacts": []
+        }
+    except Exception as e:
+        print(f"⚠️ Ошибка при LLM-извлечении контактов рекрутера: {e}")
+        return {
+            "page_status": "no_contacts_available",
+            "paywall_reason": f"Ошибка LLM: {e}",
+            "has_internal_form": False,
+            "contacts": []
+        }
+
+def organize_extracted_contacts(contacts_data, candidate_cfg: dict = None) -> dict:
+    """
+    Нормализует и раскладывает извлеченные нейросетью контакты по категориям:
+    telegrams, emails, external_urls, other.
+    Гарантирует защиту от кандидатов-дубликатов, путаницы сетей и фильтрацию служебных ботов.
+    """
+    if not candidate_cfg:
+        candidate_cfg = get_candidate_profile()
+
+    page_status = "ready_to_apply"
+    paywall_reason = ""
+    has_internal_form = False
+    contacts_list = []
+
+    if isinstance(contacts_data, dict):
+        page_status = contacts_data.get("page_status", "ready_to_apply")
+        paywall_reason = contacts_data.get("paywall_reason", "")
+        has_internal_form = contacts_data.get("has_internal_form", False)
+        contacts_list = contacts_data.get("contacts", [])
+    elif isinstance(contacts_data, list):
+        contacts_list = contacts_data
+
+    candidate_emails = {"contact.lindemann@gmail.com", "idsmokedried@gmail.com"}
+    candidate_tgs = {"a_lindemann", "alexanderlindemann"}
+    cand_em = (candidate_cfg.get("email") or "").lower().strip()
+    if cand_em:
+        candidate_emails.add(cand_em)
+    cand_tg = (candidate_cfg.get("telegram") or "").lower().replace("@", "").strip()
+    if cand_tg:
+        candidate_tgs.add(cand_tg)
+
+    telegrams = []
+    emails = []
+    external_urls = []
+    other = []
+
+    for item in (contacts_list or []):
+        if not isinstance(item, dict):
+            continue
+        # Семантический фильтр нейросети: если модель пометила как поддержку/бота платформы
+        if item.get("is_service_support_or_bot") is True:
+            continue
+
+        net = (item.get("network") or "").lower().strip()
+        acc = (item.get("account") or "").strip()
+        if not acc:
+            continue
+
+        # Защита от мессенджера MAX (max.ru): у соискателя нет возможности установить MAX
+        if "max.ru" in acc.lower():
+            continue
+
+        # Защита от путаницы сетей в ответе модели:
+        # Если в telegram попал email адрес
+        if net == "telegram":
+            if acc.lower().startswith("mailto:"):
+                acc = acc.split(":", 1)[1]
+                net = "email"
+            elif "@" in acc and "." in acc and not acc.startswith("@") and "t.me" not in acc and "/" not in acc:
+                net = "email"
+
+        if net == "telegram":
+            clean_acc = acc
+            if any(soc in clean_acc.lower() for soc in ["vk.com", "habr.com", "youtube.com", "facebook.com", "instagram.com", "twitter.com", "x.com", "linkedin.com"]):
+                other.append(item)
+                continue
+            if "t.me/" in clean_acc.lower() or "telegram.me/" in clean_acc.lower():
+                raw_path = clean_acc.split("t.me/")[-1].split("telegram.me/")[-1].split("?")[0].strip("/")
+                # Ссылки на посты в каналах/группах (t.me/channel/123) или инвайты (+hash, joinchat) — не личный контакт рекрутера
+                if not raw_path or "/" in raw_path or raw_path.startswith("+") or raw_path.lower().startswith("joinchat"):
+                    other.append(item)
+                    continue
+                part = raw_path.lstrip("@")
+                if part.lower() in candidate_tgs:
+                    continue
+                clean_acc = f"@{part}"
+            elif clean_acc.startswith("http"):
+                # URL-редирект в Telegram (например, api.hirify.me/go/...) — отправляем в external_urls для безопасного раскрытия
+                if clean_acc not in external_urls:
+                    external_urls.append(clean_acc)
+                continue
+            else:
+                clean_handle = clean_acc.lstrip("@").strip()
+                if clean_handle.lower() in candidate_tgs:
+                    continue
+                clean_acc = f"@{clean_handle}"
+
+            if clean_acc:
+                u_check = clean_acc.replace("@", "").strip()
+                u_low = u_check.lower()
+                if not re.match(r'^[a-zA-Z0-9_]{4,32}$', u_check):
+                    continue
+                if u_low.endswith("_bot") or u_low.endswith("bot") or u_low.startswith("bot_"):
+                    continue
+                if any(stop in u_low for stop in ["support", "help", "feedback", "admin", "moderator", "service", "notice", "alert", "hirify"]):
+                    continue
+
+                if clean_acc not in telegrams:
+                    telegrams.append(clean_acc)
+
+        elif net == "email":
+            clean_em = acc.replace("mailto:", "").split("?")[0].strip().lower()
+            if "@" in clean_em and "." in clean_em:
+                if clean_em not in candidate_emails and clean_em not in emails:
+                    emails.append(clean_em)
+
+        elif net in ["external_apply", "job_site", "website", "ats"]:
+            acc_low = acc.lower()
+            social_or_channel_domains = (
+                "vk.com/", "ok.ru/", "youtube.com/", "youtu.be/", "instagram.com/",
+                "facebook.com/", "dzen.ru/", "t.me/", "telegram.me/", "twitter.com/", "x.com/"
+            )
+            if any(dom in acc_low for dom in social_or_channel_domains) or acc_low.rstrip("/").endswith("vk.com"):
+                other.append(item)
+                continue
+            if acc.startswith("http") and acc not in external_urls:
+                external_urls.append(acc)
+
+        else:
+            other.append(item)
+
+    return {
+        "page_status": page_status,
+        "paywall_reason": paywall_reason,
+        "has_internal_form": has_internal_form,
+        "telegrams": telegrams,
+        "emails": emails,
+        "external_urls": external_urls,
+        "other": other,
+        "contacts": contacts_list or []
+    }
+
+def llm_triage_telegram_posts(
+    client,
+    model_name: str,
+    posts_batch: list,
+    channel_label: str = ""
+) -> dict:
+    """
+    Пакетная семантическая классификация сообщений Telegram через LLM (без эвристик):
+    Принимает пачку сообщений и определяет, какие из них являются вакансиями/предложениями работы
+    и подлежат передаче в модуль сопоставления резюме и вакансии (analyze_vacancy) или доп. проверке по внешней ссылке.
+    """
+    if not posts_batch:
+        return {"is_error": False, "items": []}
+
+    formatted_posts = []
+    for item in posts_batch:
+        idx = item.get("index")
+        txt = (item.get("text") or "").strip()[:1400]
+        sender = (item.get("sender") or "").strip()
+        links = item.get("links") or []
+        links_str = ", ".join(
+            [f"{(lk.get('text') or '').strip()}: {lk.get('href')}" if isinstance(lk, dict) else str(lk) for lk in links[:8]]
+        ) or "нет"
+        formatted_posts.append(
+            f"--- СООБЩЕНИЕ #{idx} ---\n"
+            f"Автор: {sender or 'канал/не указан'}\n"
+            f"Ссылки/кнопки: {links_str}\n"
+            f"Текст:\n{txt}"
+        )
+
+    batch_body = "\n\n".join(formatted_posts)
+    prompt = f"""Ты экспертный AI-анализатор сообщений в IT-чатах и каналах Telegram ({channel_label or 'Telegram'}).
+Ниже передана пачка сообщений из чата/канала. Для КАЖДОГО сообщения определи его смысл.
+
+КРИТЕРИИ КЛАССИФИКАЦИИ:
+1. "is_vacancy": true, ТОЛЬКО если сообщение является объявлением о вакансии, найме специалиста, поиске сотрудника в команду/проект (включая короткие анонсы со ссылкой на вакансию на внешнем сайте/hh/habr/ATS/форме).
+   - "is_vacancy": false для:
+     * резюме/самопрезентаций соискателей («ищу работу», «рассмотрю предложения», #резюме);
+     * обычных обсуждений, вопросов в чате, комментариев, мемов, новостей, статей, подкастов, викторин, рекламы курсов/каналов/крипты/услуг.
+2. "needs_external_fetch": true, ТОЛЬКО если "is_vacancy": true, в сообщении есть внешняя ссылка (http/https) на описание вакансии (НЕ ссылка на соцсеть/канал вроде vk.com или t.me), самого текста недостаточно для оценки требований, И при этом в заголовке/анонсе НЕ указан явно чужой основной стек (например, .NET, Go, Rust, PHP, C++, 1C, QA, чистый Frontend React/Vue без Java/Kotlin/AI — для таких ставь false, чтобы они сразу отсеялись на скоринге). Во всех остальных случаях — false.
+3. "title": краткое название должности (если это вакансия, иначе "").
+4. "company": название компании или проекта (если упомянуто, иначе "").
+5. "reason": 1 короткое предложение на русском языке, почему сообщение отнесено к вакансии или отброшено.
+
+СООБЩЕНИЯ ДЛЯ АНАЛИЗА:
+{batch_body}
+
+ВЕРНИ ОТВЕТ СТРОГО В ФОРМАТЕ JSON (массив по каждому сообщению из пачки):
+{{
+  "items": [
+    {{
+      "index": <целое число # сообщения>,
+      "is_vacancy": <true/false>,
+      "needs_external_fetch": <true/false>,
+      "title": "<название вакансии или ''>",
+      "company": "<название компании или ''>",
+      "reason": "<краткое обоснование>"
+    }}
+  ]
+}}
+"""
+    try:
+        response = safe_chat_completion(
+            client,
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "Ты строгий семантический классификатор сообщений Telegram. Всегда возвращай валидный JSON с полем items."},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.1,
+            max_tokens=1200,
+            task_name="telegram_batch_triage"
+        )
+        choice = response.choices[0]
+        raw_text = (choice.message.content or "") or (getattr(choice.message, "reasoning_content", "") or "")
+        parsed = parse_general_json(raw_text)
+        if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+            return {"is_error": False, "items": parsed["items"]}
+        if isinstance(parsed, list):
+            return {"is_error": False, "items": parsed}
+        return {"is_error": True, "items": [], "error": "LLM вернула некорректный JSON при пакетной классификации"}
+    except Exception as e:
+        print(f"🛑 [LLM Error in llm_triage_telegram_posts]: {e}")
+        return {"is_error": True, "items": [], "error": str(e)}
+
+def _clean_playbook_list(items: Any, max_items: int = 4, max_item_len: int = 180) -> List[str]:
+    """Нормализует список строковых правил плейбука без временных data-agent-id."""
+    if not isinstance(items, list):
+        return []
+    cleaned: List[str] = []
+    for raw in items:
+        s = str(raw or "").strip().replace("\n", " ")
+        s = re.sub(r'\s+', ' ', s)
+        if s and s.lower() not in ("none", "n/a", "-"):
+            cleaned.append(s[:max_item_len])
+        if len(cleaned) >= max_items:
+            break
+    return cleaned
+
+
+def distill_ats_playbook(
+    client,
+    model_name: str,
+    target_domain: str,
+    entry_url: str,
+    final_url: str,
+    trajectory_events: List[Dict[str, Any]],
+    existing_playbook: Optional[Dict[str, Any]] = None,
+    scope: str = "full",
+    run_metrics: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Пост-аналитик траектории Universal ReAct Agent:
+    извлекает из лога шагов, сбоев полей и наблюдений Vision компактный семантический плейбук
+    для ускорения повторных проходов по тому же сайту/ATS (без привязки к временным DOM ID).
+    """
+    if not client or not trajectory_events:
+        return None
+
+    formatted_events: List[str] = []
+    for ev in trajectory_events[-18:]:
+        tag = "[PROGRESS]" if ev.get("is_progress") else "[NOOP/STEP]"
+        meta = ev.get("element_meta")
+        meta_str = ""
+        if isinstance(meta, dict) and meta:
+            meta_parts = [f"{k}={v!r}" for k, v in meta.items() if v]
+            meta_str = f" | Element({', '.join(meta_parts[:6])})"
+        elif isinstance(meta, list) and meta:
+            ok_fields: List[str] = []
+            fail_fields: List[str] = []
+            for m in meta[:16]:
+                if not isinstance(m, dict):
+                    continue
+                act_m = m.get("action", "fill")
+                lbl_m = m.get("label") or m.get("type") or m.get("tag") or "field"
+                status_m = m.get("status", "ok")
+                if status_m == "fail":
+                    val_hint = f" val={m.get('value_hint')!r}" if m.get("value_hint") else ""
+                    err_hint = f" err={m.get('error')!r}" if m.get("error") else ""
+                    fail_fields.append(f"{act_m}:{lbl_m}{val_hint}{err_hint}")
+                else:
+                    ok_fields.append(f"{act_m}:{lbl_m}" + ("(skip)" if status_m == "skip" else ""))
+            parts_m = []
+            if ok_fields:
+                parts_m.append(f"OK=[{', '.join(ok_fields)}]")
+            if fail_fields:
+                parts_m.append(f"FAILED=[{'; '.join(fail_fields)}]")
+            if parts_m:
+                meta_str = " | " + " ".join(parts_m)
+
+        state_delta = (
+            f"form:{bool(ev.get('has_form_before'))}->{bool(ev.get('has_form_after'))}, "
+            f"errs:{ev.get('errors_before', 0)}->{ev.get('errors_after', 0)}"
+        )
+        if ev.get("opened_new_tab"):
+            state_delta += ", opened_new_tab=True"
+        if ev.get("url_before") != ev.get("url_after") and ev.get("url_after"):
+            state_delta += ", url_changed=True"
+        if ev.get("confirmed_submission"):
+            state_delta += ", SUBMISSION_CONFIRMED=True"
+
+        thought_snip = str(ev.get("thought") or "").strip()
+        thought_line = f"\n  Thought: {thought_snip[:160]}" if (thought_snip and (not ev.get("step_success", True) or ev.get("confirmed_submission"))) else ""
+        res_limit = 360 if (not ev.get("step_success", True) or ev.get("action_type") == "batch_fill") else 180
+
+        formatted_events.append(
+            f"Step {ev.get('step')} {tag}: action={ev.get('action')} | {state_delta}{meta_str}"
+            f"{thought_line}\n"
+            f"  Result: {str(ev.get('result') or '')[:res_limit]}"
+            + (f"\n  Vision: {str(ev.get('vision'))[:220]}" if ev.get("vision") else "")
+        )
+
+    existing_block = (
+        json.dumps(existing_playbook, ensure_ascii=False)[:1400]
+        if existing_playbook
+        else "None"
+    )
+
+    metrics = run_metrics or {}
+    steps_taken = metrics.get("steps_taken")
+    prev_avg = metrics.get("prev_avg_steps")
+    prev_last = metrics.get("prev_last_steps")
+    prev_succ = metrics.get("prev_success_count")
+    efficiency_lines: List[str] = []
+    if steps_taken is not None:
+        efficiency_lines.append(f"- Current run steps: {steps_taken} (outcome={metrics.get('outcome', scope)})")
+    if prev_avg:
+        cmp_hint = ""
+        if steps_taken and float(steps_taken) < float(prev_avg):
+            cmp_hint = " -> CURRENT RUN WAS FASTER/MORE OPTIMAL! Keep its shorter path and drop obsolete slow rules."
+        elif steps_taken and float(steps_taken) > float(prev_avg):
+            cmp_hint = " -> CURRENT RUN TOOK MORE STEPS! Identify what caused extra steps/errors and fix/avoid it."
+        efficiency_lines.append(f"- Previous runs: successes={prev_succ or 0}, avg_steps={prev_avg}, last_steps={prev_last or 0}{cmp_hint}")
+    efficiency_block = "\n".join(efficiency_lines) if efficiency_lines else "- First recorded run on this site/ATS."
+
+    scope_instruction = (
+        "SCOPE IS 'navigation' ONLY (the agent revealed/opened the form, but final submission was NOT confirmed yet). "
+        "Focus ONLY on navigation_steps (how to open the form) and avoid; leave submit_rule as empty string ''."
+        if scope != "full"
+        else "SCOPE IS 'full' (application submission was confirmed). Distill the shortest reliable end-to-end path: navigation_steps (ONLY if a button/link must be clicked before the form appears; leave [] for direct_form!), form_filling_rules (including required uploads, checkboxes, dropdowns, and fixes for any FAILED fields), submit_rule (including any loading/sending delay before confirmation), avoid (failed options, dead links, wasted scrolls/retries), and efficiency_notes."
+    )
+
+    prompt = f"""Analyze this web job-application trajectory on domain "{target_domain}" and extract/refine a reusable semantic playbook so future runs on the SAME site/ATS finish in minimal steps and avoid repeating errors.
+
+ENTRY URL: {entry_url[:140]}
+FINAL URL: {final_url[:140]}
+{scope_instruction}
+
+RUN EFFICIENCY METRICS:
+{efficiency_block}
+
+PREVIOUS PLAYBOOK FOR THIS SITE (merge and refine useful rules, drop outdated/wrong rules, keep what made runs faster):
+{existing_block}
+
+RECORDED TRAJECTORY:
+{chr(10).join(formatted_events)}
+
+RULES:
+1. NEVER include temporary numeric element IDs (like id=14, [7]) because IDs change on every page! Refer to elements semantically by their visible label/text, tag/type, or URL pattern.
+2. If the form is ALREADY open on the entry page (direct_form), set "navigation_steps": [] — NEVER put the Submit button in navigation_steps.
+3. Pay special attention to any FAILED=[...] field errors, Vision observations (e.g. 'Отправляем...' loading state, validation errors, overlays), or [NOOP/STEP] retries: turn them into explicit rules in "form_filling_rules", "submit_rule", or "avoid" so the next run does NOT repeat them!
+4. Keep every rule concise, concrete, and language-accurate (preserve exact visible button/label/option text observed).
+
+Respond strictly in valid JSON:
+{{
+  "site_pattern": "<short pattern: direct_form | vacancy_page_to_form | vacancy_page_to_new_tab | multi_step_wizard>",
+  "navigation_steps": ["<concise rule to reach/open the form, or empty [] for direct_form>"],
+  "form_filling_rules": ["<concise rule for fields, upload, combobox/dropdown format, consent checkbox>"],
+  "submit_rule": "<concise rule for final submit button & post-submit wait/confirmation if observed, or ''>",
+  "avoid": ["<specific failing option, dead-end link, or wasted action to avoid>"],
+  "efficiency_notes": "<1 concise tip on minimal step count / optimal sequence, or ''>"
+}}"""
+
+    try:
+        resp = safe_chat_completion(
+            client=client,
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "You extract concise, reusable web-automation playbooks from execution logs. Return strictly valid JSON."},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.1,
+            max_tokens=1200,
+            task_name="ats_playbook_distill"
+        )
+        msg = resp.choices[0].message
+        raw_text = (msg.content or "") or (getattr(msg, "reasoning_content", "") or "")
+        parsed = parse_general_json(raw_text)
+        if not isinstance(parsed, dict):
+            return None
+
+        playbook = {
+            "site_pattern": str(parsed.get("site_pattern") or "").strip()[:80],
+            "navigation_steps": _clean_playbook_list(parsed.get("navigation_steps"), max_items=3),
+            "form_filling_rules": _clean_playbook_list(parsed.get("form_filling_rules"), max_items=6) if scope == "full" else _clean_playbook_list(parsed.get("form_filling_rules"), max_items=2),
+            "submit_rule": (str(parsed.get("submit_rule") or "").strip()[:240] if scope == "full" else ""),
+            "avoid": _clean_playbook_list(parsed.get("avoid"), max_items=4),
+            "efficiency_notes": (str(parsed.get("efficiency_notes") or "").strip()[:220] if scope == "full" else ""),
+        }
+        if not any([
+            playbook["navigation_steps"],
+            playbook["form_filling_rules"],
+            playbook["submit_rule"],
+            playbook["avoid"],
+            playbook["efficiency_notes"],
+        ]):
+            return None
+        return playbook
+    except Exception as e_pb:
+        print(f"⚠️ [Playbook Distill] Ошибка дистилляции плейбука для {target_domain}: {e_pb}")
+        return None
+
+
+def format_ats_playbook_for_prompt(playbook_record: Optional[Dict[str, Any]], max_chars: int = 1600) -> str:
+    """Форматирует сохранённый плейбук сайта/ATS в компактную подсказку для системного промпта агента."""
+    if not playbook_record:
+        return "None (first visit or no reliable playbook yet)"
+    pb = playbook_record.get("playbook") or {}
+    if not isinstance(pb, dict):
+        return "None"
+
+    succ = int(playbook_record.get("success_count") or 0)
+    part = int(playbook_record.get("partial_count") or 0)
+    avg_s = float(playbook_record.get("avg_steps") or 0.0)
+    last_s = int(playbook_record.get("last_steps") or 0)
+    key = playbook_record.get("playbook_key") or playbook_record.get("domain") or "site"
+    scope = playbook_record.get("scope") or "full"
+
+    header = f"Source={key} | scope={scope} | verified_runs={succ} (partial={part})"
+    if avg_s > 0:
+        header += f" | avg_steps={avg_s:.1f}"
+    if last_s > 0:
+        header += f" | last_steps={last_s}"
+
+    lines = [header]
+    if pb.get("site_pattern"):
+        lines.append(f"- Pattern: {pb['site_pattern']}")
+    for step_hint in (pb.get("navigation_steps") or [])[:3]:
+        lines.append(f"- Navigation hint: {step_hint}")
+    for form_hint in (pb.get("form_filling_rules") or [])[:6]:
+        lines.append(f"- Form hint: {form_hint}")
+    if pb.get("submit_rule"):
+        lines.append(f"- Submit hint: {pb['submit_rule']}")
+    for av in (pb.get("avoid") or [])[:4]:
+        lines.append(f"- Avoid: {av}")
+    if pb.get("efficiency_notes"):
+        lines.append(f"- Optimal flow: {pb['efficiency_notes']}")
+
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = text[: max_chars - 3].rstrip() + "..."
+    return text
+
+
+# Реэкспорт независимых архитектурных модулей нейросетевого взаимодействия
+try:
+    from llm_modules import (
+        matching_module,
+        dialog_module,
+        reminder_module,
+        screening_module,
+        VacancyMatchingModule,
+        ChatDialogModule,
+        FollowupReminderModule,
+        ScreeningQuestionModule,
+        LLM_MODULES,
+        get_module,
+    )
+except ImportError:
+    pass
+
+
+
+

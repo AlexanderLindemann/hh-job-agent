@@ -1,214 +1,1060 @@
 import os
 import re
+import sys
 import time
+import json
+import urllib.parse
+from typing import Optional, Tuple, Dict, Any, List
 
-def find_and_click_apply_trigger(page):
-    """Ищет и кликает кнопку начала отклика на странице вакансии стороннего сайта."""
-    triggers = [
-        'button:has-text("Откликнуться")',
-        'a:has-text("Откликнуться")',
-        'button:has-text("Подать заявку")',
-        'a:has-text("Подать заявку")',
-        'button:has-text("Подать резюме")',
-        'a:has-text("Подать резюме")',
-        'button:has-text("Apply")',
-        'a:has-text("Apply")',
-        'button:has-text("Apply now")',
-        'a:has-text("Apply now")',
-        '[data-qa="apply-button"]',
-        '#apply-button',
-        '.apply-btn'
-    ]
-    for sel in triggers:
+import db
+from logger import log_application
+from playwright.sync_api import sync_playwright
+from playwright_stealth import Stealth
+
+def ensure_active_page(context, page=None):
+    """Гарантирует наличие открытой незаблокированной вкладки в браузере."""
+    try:
+        if page and not page.is_closed():
+            return page
+    except Exception:
+        pass
+    try:
+        if context:
+            for tab in context.pages:
+                try:
+                    if not tab.is_closed():
+                        return tab
+                except Exception:
+                    pass
+            new_p = context.new_page()
+            Stealth().apply_stealth_sync(new_p)
+            return new_p
+    except Exception:
+        pass
+    return None
+from captcha_solver import (
+    check_and_solve_captcha,
+    solve_robot_verification_or_captcha,
+    is_any_captcha_on_page,
+    notify_macos as notify_user_macos
+)
+from universal_agent import extract_semantic_state
+from browser_streamer import BrowserStreamer, get_active_streamer, update_stream
+
+CONFIG_PATH = os.path.abspath("./config.json")
+
+def load_config() -> dict:
+    if os.path.exists(CONFIG_PATH):
         try:
-            btn = page.query_selector(sel)
-            if btn and btn.is_visible():
-                btn.scroll_into_view_if_needed()
-                btn.click()
-                page.wait_for_timeout(1500)
-                return True
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
         except Exception:
             pass
-    return False
+    return {}
 
-def apply_to_external_site(page, candidate_cfg, cover_letter, pdf_path, qa_cfg=None):
+def dismiss_cookie_banners(target):
     """
-    Универсальный обработчик сторонних карьерных сайтов и ATS (Huntflow, Potok, Lever, Greenhouse, etc.)
-    Возвращает (success: bool, reason: str)
+    Универсальное закрытие плашек cookies/GDPR через клик по кнопке согласия или закрытия.
     """
     try:
-        page.wait_for_timeout(2000)
+        cookie_selectors = [
+            '#onetrust-accept-btn-handler',
+            '#onetrust-pc-btn-handler',
+            '#accept-recommended-btn-handler',
+            '.onetrust-close-btn-handler',
+            'button[data-testid="uc-accept-all-button"]',
+            '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll',
+            '#didomi-notice-agree-button',
+            '#st-cookie-accept',
+            'button:has-text("Accept all cookies")',
+            'button:has-text("Accept all")',
+            'button:has-text("Accept All")',
+            'button:has-text("Allow all cookies")',
+            'button:has-text("Allow all")',
+            'button:has-text("Accept")',
+            'button:has-text("I agree")',
+            'button:has-text("Alle akzeptieren")',
+            'button:has-text("Auswahl bestätigen")',
+            'button:has-text("Принять все")'
+        ]
+        for sel in cookie_selectors:
+            loc = target.locator(sel).first
+            if loc.count() > 0 and loc.is_visible():
+                loc.click(timeout=1000)
+                break
+    except Exception:
+        pass
 
-        # 1. Проверяем, нет ли блокировки капчей (Cloudflare / Recaptcha)
-        content_lower = page.content().lower()
-        if "cloudflare" in content_lower and ("access denied" in content_lower or "verify you are human" in content_lower):
-            return False, "Внешний сайт заблокирован Cloudflare (защита от ботов)"
-
-        if "login" in page.url.lower() and ("войти" in content_lower or "sign in" in content_lower):
-            # Проверяем, есть ли форма отклика без логина
-            if not page.query_selector('input[type="file"], textarea'):
-                return False, "Внешний сайт требует предварительной регистрации/авторизации"
-
-        # 2. Если на странице есть триггер 'Откликнуться', нажимаем его (раскрывает форму)
-        find_and_click_apply_trigger(page)
-        page.wait_for_timeout(1000)
-
-        # 3. Ищем поля формы
-        inputs = page.query_selector_all('input')
-        textareas = page.query_selector_all('textarea')
-
-        name_val = candidate_cfg.get("name", "Александр Линдеманн")
-        email_val = candidate_cfg.get("email", "contact.lindemann@gmail.com")
-        phone_val = candidate_cfg.get("phone", "+7 (950) 542-1842")
-        tg_val = candidate_cfg.get("telegram", "@A_lindemann")
-        if not tg_val.startswith("@") and not tg_val.startswith("http"):
-            tg_val = f"@{tg_val}"
-        cv_url = "https://aleksandrs.store/cv"
-        linkedin_url = candidate_cfg.get("linkedin", "https://linkedin.com/in/aleksandr-lindemann")
-
-        fields_filled = 0
-
-        # Заполняем текстовые поля input
-        for inp in inputs:
-            try:
-                if not inp.is_visible():
-                    continue
-
-                inp_type = (inp.get_attribute("type") or "text").lower()
-                inp_name = (inp.get_attribute("name") or "").lower()
-                inp_placeholder = (inp.get_attribute("placeholder") or "").lower()
-                inp_id = (inp.get_attribute("id") or "").lower()
-                combined = f"{inp_name} {inp_placeholder} {inp_id}"
-
-                # Имя
-                if any(k in combined for k in ["name", "fio", "имя", "фио", "first_name"]):
-                    if "last" not in combined and not inp.input_value():
-                        inp.fill(name_val)
-                        fields_filled += 1
-                        continue
-
-                # Фамилия (если поле раздельное)
-                if any(k in combined for k in ["last_name", "surname", "фамилия"]):
-                    if not inp.input_value():
-                        inp.fill("Линдеманн")
-                        fields_filled += 1
-                        continue
-
-                # Email
-                if inp_type == "email" or any(k in combined for k in ["email", "e-mail", "почта"]):
-                    if not inp.input_value():
-                        inp.fill(email_val)
-                        fields_filled += 1
-                        continue
-
-                # Телефон
-                if inp_type == "tel" or any(k in combined for k in ["phone", "tel", "телефон", "моб"]):
-                    if not inp.input_value():
-                        inp.fill(phone_val)
-                        fields_filled += 1
-                        continue
-
-                # Telegram
-                if any(k in combined for k in ["telegram", "телеграм", "tg"]):
-                    if not inp.input_value():
-                        inp.fill(tg_val)
-                        fields_filled += 1
-                        continue
-
-                # Ссылка на резюме / портфолио / LinkedIn
-                if any(k in combined for k in ["linkedin"]):
-                    if not inp.input_value():
-                        inp.fill(linkedin_url)
-                        fields_filled += 1
-                        continue
-
-                if any(k in combined for k in ["cv", "resume", "резюме", "портфолио", "portfolio", "сайт", "link", "url"]):
-                    if not inp.input_value():
-                        inp.fill(cv_url)
-                        fields_filled += 1
-                        continue
-
-                # Город
-                if any(k in combined for k in ["city", "город", "локация", "location"]):
-                    if not inp.input_value():
-                        inp.fill("Москва")
-                        fields_filled += 1
-                        continue
-
-            except Exception:
-                pass
-
-        # Заполняем поле сопроводительного письма (textarea)
-        for ta in textareas:
-            try:
-                if ta.is_visible() and not ta.input_value():
-                    ta.fill(cover_letter)
-                    fields_filled += 1
-                    break
-            except Exception:
-                pass
-
-        # 4. Прикрепляем файл резюме (input[type="file"])
-        file_attached = False
-        file_inputs = page.query_selector_all('input[type="file"]')
-        if file_inputs and pdf_path and os.path.exists(pdf_path):
-            for finp in file_inputs:
+def find_visible_dialog(page):
+    """Возвращает верхнее видимое модальное окно (игнорируя фоновые/скрытые оверлеи)."""
+    try:
+        for sel in (
+            '.apply-modal:not([data-aria-hidden="true"]):not([aria-hidden="true"])',
+            '[role="dialog"]:not([data-aria-hidden="true"]):not([aria-hidden="true"])',
+            '[role="alertdialog"]:not([data-aria-hidden="true"]):not([aria-hidden="true"])',
+            '.apply-modal',
+            '[role="dialog"]',
+            '[role="alertdialog"]',
+            '.modal:not([aria-hidden="true"])',
+        ):
+            for el in page.query_selector_all(sel):
                 try:
-                    finp.set_input_files(pdf_path)
-                    file_attached = True
-                    print(f"📎 [ATS] Успешно прикреплен PDF резюме: {os.path.basename(pdf_path)}")
-                    break
+                    if el.is_visible():
+                        return el
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return None
+
+
+def safe_click_element(el, timeout_ms: int = 4000) -> bool:
+    """Нажимает элемент реальным Playwright-кликом с фолбэком на JS el.click()."""
+    if not el:
+        return False
+    try:
+        el.scroll_into_view_if_needed(timeout=3000)
+    except Exception:
+        pass
+    try:
+        el.click(timeout=timeout_ms)
+        return True
+    except Exception:
+        try:
+            el.evaluate("el => el.click()")
+            return True
+        except Exception:
+            return False
+
+
+def dismiss_hirify_scam_warning(page, log_prefix: str = "🛡️") -> bool:
+    """
+    Находит в активном диалоге кнопку закрытия предупреждения о мошенниках Hirify,
+    нажимает её реальным кликом и перепроверяет, снялось ли окно.
+    """
+    dialog_el = find_visible_dialog(page)
+    roots = [dialog_el, page] if dialog_el else [page]
+    selectors = (
+        '.scam-alert-dismiss-btn',
+        'button:has-text("Понятно, показать контакты")',
+        'button:has-text("показать контакты")',
+        'button:has-text("Я понимаю риски")',
+        'button:has-text("Понятно")',
+    )
+
+    scam_btn = None
+    for root in roots:
+        for sel in selectors:
+            try:
+                for cand in root.query_selector_all(sel):
+                    if cand.is_visible():
+                        scam_btn = cand
+                        break
+            except Exception:
+                pass
+            if scam_btn:
+                break
+        if scam_btn:
+            break
+
+    if not scam_btn:
+        return False
+
+    try:
+        btn_label = scam_btn.inner_text().strip().replace("\n", " ")
+    except Exception:
+        btn_label = "Показать контакты"
+
+    print(f"{log_prefix} Обнаружено предупреждение о мошенниках Hirify — нажимаем '{btn_label}'...")
+    safe_click_element(scam_btn, timeout_ms=4000)
+    page.wait_for_timeout(1500)
+
+    # Если после первого клика та же кнопка предупреждения осталась на экране — пробуем JS-клик
+    try:
+        if scam_btn.is_visible():
+            scam_btn.evaluate("el => el.click()")
+            page.wait_for_timeout(1500)
+            return True
+    except Exception:
+        pass
+
+    page.wait_for_timeout(1000)
+    return True
+
+
+def extract_interactive_dom_elements(page, dialog_el=None, prioritize_dialog: bool = True) -> List[dict]:
+    """
+    Семантическое извлечение интерактивных элементов для агентов через Universal Agent.
+    Добавляет CSS-селектор по data-agent-id и приоритизирует элементы активного модального окна.
+    """
+    items, _, _, _ = extract_semantic_state(page)
+    for it in items:
+        if isinstance(it, dict) and it.get("id") is not None and not it.get("selector"):
+            it["selector"] = f"[data-agent-id='{it['id']}']"
+
+    if prioritize_dialog and items:
+        active_dlg = dialog_el or find_visible_dialog(page)
+        if active_dlg:
+            try:
+                dlg_ids = set(
+                    active_dlg.evaluate(
+                        "el => Array.from(el.querySelectorAll('[data-agent-id]'))"
+                        ".map(n => Number(n.getAttribute('data-agent-id')))"
+                    ) or []
+                )
+                if dlg_ids:
+                    in_dlg = [it for it in items if it.get("id") in dlg_ids]
+                    outside = [it for it in items if it.get("id") not in dlg_ids]
+                    items = in_dlg + outside
+            except Exception:
+                pass
+    return items
+
+def is_valid_recruiter_telegram(u: str) -> bool:
+    if not u or len(u) < 4 or len(u) > 32:
+        return False
+    u_lower = u.lower().lstrip("@").strip()
+    if not re.match(r'^[a-zA-Z0-9_]{4,32}$', u_lower):
+        return False
+    system_stops = {
+        "share", "joinchat", "addstickers", "proxy", "socks", "login",
+        "terms", "privacy", "support", "help", "contact", "about",
+        "bot", "channel", "news", "group", "career", "careers", "jobs", "job",
+        "hirify", "hirifyme", "hirify_support_bot"
+    }
+    if u_lower in system_stops:
+        return False
+    # Отклоняем ботов (боты не могут принимать личные отклики соискателей)
+    if u_lower.endswith("_bot") or u_lower.endswith("bot") or u_lower.startswith("bot_"):
+        return False
+    # Отклоняем общие службы поддержки платформ
+    if any(stop in u_lower for stop in ["support", "help", "feedback", "admin", "moderator", "service", "notice", "alert", "hirify"]):
+        return False
+    return True
+
+def extract_contacts_from_page(
+    page,
+    vacancy_title: str = "",
+    company: str = "",
+    candidate_cfg: dict = None,
+    client = None,
+    model_name: str = None
+) -> dict:
+    """
+    Нейросетевой универсальный поиск контактов рекрутера:
+    Собирает текст страницы и кликабельные ссылки DOM (с приоритетом модального окна),
+    после чего передает их в LLM для классификации контактов.
+    """
+    cfg = load_config()
+    if candidate_cfg is None:
+        candidate_cfg = cfg.get("candidate", {})
+
+    if client is None:
+        try:
+            from llm import get_llm_client
+            client = get_llm_client(cfg.get("lm_studio_url"))
+        except Exception:
+            pass
+
+    if model_name is None:
+        model_name = cfg.get("model_name", "qwen/qwen3.5-9b")
+
+    target_el = page
+    content_text = ""
+    try:
+        content_text = target_el.inner_text("body")
+    except Exception:
+        pass
+
+    dialog_el = find_visible_dialog(page)
+
+    dialog_text = ""
+    dialog_links = []
+    if dialog_el:
+        try:
+            dialog_text = dialog_el.inner_text().strip()
+        except Exception:
+            pass
+
+        try:
+            # Приоритет структурированным элементам каналов (например, .application-channel-item на Hirify)
+            channel_items = dialog_el.query_selector_all(".application-channel-item, .application-links a, a[href*='/go/']")
+            for ci in channel_items:
+                try:
+                    href = (ci.get_attribute("href") or "").strip()
+                    txt = ci.inner_text().strip().replace("\n", " ")
+                    if href:
+                        from urllib.parse import urljoin
+                        full_href = urljoin(page.url, href)
+                        dialog_links.append({"text": txt or full_href, "href": full_href})
+                    elif txt:
+                        dialog_links.append({"text": txt, "href": txt})
                 except Exception:
                     pass
 
-        # 5. Проставляем обязательные чекбоксы согласия (GDPR, политика обработки ПДн)
-        checkboxes = page.query_selector_all('input[type="checkbox"]')
-        for cb in checkboxes:
+            for lk in dialog_el.query_selector_all("a[href]"):
+                try:
+                    href = (lk.get_attribute("href") or "").strip()
+                    if not href or href.startswith("#") or href.startswith("javascript:"):
+                        continue
+                    h_low = href.lower()
+                    if any(bad in h_low for bad in ["hirify_support_bot", "support-link", "t.me/support"]):
+                        continue
+                    from urllib.parse import urljoin
+                    full_href = urljoin(page.url, href)
+                    txt = lk.inner_text().strip().replace("\n", " ")
+                    if not any(d["href"] == full_href for d in dialog_links):
+                        dialog_links.append({"text": txt or full_href, "href": full_href})
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    if dialog_text:
+        content_text = f"=== ДИАЛОГОВОЕ ОКНО КОНТАКТОВ ВАКАНСИИ ===\n{dialog_text}\n\n=== ТЕКСТ СТРАНИЦЫ ===\n{content_text[:4000]}"
+    else:
+        content_text = content_text[:6000]
+
+    # Модальные ссылки имеют высший приоритет и ставятся в самое начало
+    dom_links = list(dialog_links)
+    try:
+        link_nodes = target_el.query_selector_all("a[href]")
+        for lk in link_nodes:
             try:
-                if cb.is_visible() and not cb.is_checked():
-                    cb.check()
+                href = (lk.get_attribute("href") or "").strip()
+                if not href or href.startswith("#") or href.startswith("javascript:"):
+                    continue
+                h_low = href.lower()
+                if any(bad in h_low for bad in ["hirify_support_bot", "support-link", "t.me/support"]):
+                    continue
+                # Не передаем в LLM ссылки на другие вакансии агрегатора, пагинацию и служебные страницы
+                if any(bad in h_low for bad in ["/jobs/", "/vacancies/", "/terms", "/privacy", "/pricing", "/auth", "/login"]):
+                    continue
+                from urllib.parse import urljoin
+                full_href = urljoin(page.url, href)
+                txt = lk.inner_text().strip().replace("\n", " ")
+                if not any(d["href"] == full_href for d in dom_links):
+                    dom_links.append({"text": txt or full_href, "href": full_href})
             except Exception:
                 pass
+    except Exception:
+        pass
 
-        if fields_filled == 0 and not file_attached:
-            return False, "Не удалось найти интерактивные поля формы отклика на стороннем сайте"
+    contacts_list = []
+    if client:
+        try:
+            from llm import llm_extract_recruiter_contacts
+            contacts_list = llm_extract_recruiter_contacts(
+                client=client,
+                model_name=model_name,
+                page_url=page.url if hasattr(page, "url") else "",
+                page_title=page.title() if hasattr(page, "title") else "",
+                content_text=content_text,
+                links=dom_links,
+                candidate_cfg=candidate_cfg,
+                vacancy_title=vacancy_title,
+                company=company
+            )
+        except Exception as e_llm:
+            print(f"⚠️ Ошибка LLM при поиске контактов: {e_llm}")
 
-        # 6. Ищем и нажимаем кнопку отправки формы
-        submit_btn = None
-        submit_selectors = [
-            'button[type="submit"]',
-            'input[type="submit"]',
-            'button:has-text("Отправить")',
-            'button:has-text("Отправить отклик")',
-            'button:has-text("Подать резюме")',
-            'button:has-text("Откликнуться")',
-            'button:has-text("Submit")',
-            'button:has-text("Send")',
-            'button:has-text("Apply now")'
-        ]
-        for sel in submit_selectors:
-            btn = page.query_selector(sel)
-            if btn and btn.is_visible():
-                submit_btn = btn
-                break
+    from llm import organize_extracted_contacts
+    organized = organize_extracted_contacts(contacts_list, candidate_cfg=candidate_cfg)
 
-        if not submit_btn:
-            return False, "Форма заполнена, но кнопка отправки не найдена или неактивна"
+    if not organized["telegrams"] and not organized["emails"] and not organized["external_urls"]:
+        candidate_emails = {"contact.lindemann@gmail.com", "idsmokedried@gmail.com"}
+        cand_em = (candidate_cfg.get("email") or "").lower().strip()
+        if cand_em:
+            candidate_emails.add(cand_em)
 
-        submit_btn.scroll_into_view_if_needed()
-        submit_btn.click()
-        page.wait_for_timeout(3000)
+        for lk in dom_links:
+            href = lk["href"]
+            if href.lower().startswith("mailto:"):
+                clean_em = href.split(":", 1)[1].split("?")[0].strip().lower()
+                if clean_em and "@" in clean_em and clean_em not in candidate_emails:
+                    if clean_em not in organized["emails"]:
+                        organized["emails"].append(clean_em)
+            elif any(w in href.lower() for w in ["t.me/", "telegram.me/"]):
+                raw_path = href.split("t.me/")[-1].split("telegram.me/")[-1].split("?")[0].strip("/")
+                if raw_path and "/" not in raw_path and not raw_path.startswith("+") and not raw_path.lower().startswith("joinchat"):
+                    u = raw_path.lstrip("@")
+                    if is_valid_recruiter_telegram(u):
+                        tg_handle = "@" + u
+                        if tg_handle not in organized["telegrams"]:
+                            organized["telegrams"].append(tg_handle)
 
-        # Проверяем подтверждение
-        after_html = page.content().lower()
-        success_indicators = [
-            "спасибо", "успешно", "принят", "отправлен",
-            "thank you", "received", "success", "submitted"
-        ]
-        if any(ind in after_html for ind in success_indicators) or page.query_selector('.success, .alert-success'):
-            return True, "Успешно отправлено через форму ATS"
+    return {
+        "page_status": organized.get("page_status", "ready_to_apply"),
+        "paywall_reason": organized.get("paywall_reason", ""),
+        "has_internal_form": organized.get("has_internal_form", False),
+        "emails": organized.get("emails", []),
+        "telegrams": organized.get("telegrams", []),
+        "external_urls": organized.get("external_urls", []),
+        "raw": organized.get("contacts", [])
+    }
 
-        return True, "Форма заполнена и отправлена"
 
+def normalize_tg_candidate(raw_val: str) -> str:
+    """
+    Валидирует и нормализует Telegram-контакт рекрутера.
+    Возвращает '@username' или пустую строку (отсекает посты, инвайты, ботов и поддержку).
+    """
+    if not raw_val:
+        return ""
+    val = raw_val.strip()
+    if "t.me/" in val.lower() or "telegram.me/" in val.lower():
+        raw_path = val.split("t.me/")[-1].split("telegram.me/")[-1].split("?")[0].strip("/")
+        if not raw_path or "/" in raw_path or raw_path.startswith("+") or raw_path.lower().startswith("joinchat"):
+            return ""
+        u = raw_path.lstrip("@").strip()
+    elif val.lower().startswith("tg://resolve?domain="):
+        u = val.split("domain=", 1)[-1].split("&")[0].lstrip("@").strip()
+    else:
+        u = val.lstrip("@").strip()
+
+    if not re.match(r'^[a-zA-Z0-9_]{4,32}$', u):
+        return ""
+    if not is_valid_recruiter_telegram(u):
+        return ""
+    return f"@{u}"
+
+
+def collect_hirify_dialog_channels(page, tg_list: list, email_list: list, url_list: list) -> None:
+    """Дополняет списки контактов структурированными элементами модального окна Hirify."""
+    try:
+        dialog_el = find_visible_dialog(page)
+        if not dialog_el:
+            return
+        for ci in dialog_el.query_selector_all(".application-channel-item, .application-links a"):
+            try:
+                c_txt = ci.inner_text().strip().replace("\n", " ")
+                c_href = (ci.get_attribute("href") or "").strip()
+                c_txt_low = c_txt.lower()
+                c_href_low = c_href.lower()
+
+                if "email:" in c_txt_low or c_href_low.startswith("mailto:"):
+                    target_em = c_txt.split("email:", 1)[-1].strip() if "email:" in c_txt_low else c_href.replace("mailto:", "").split("?")[0].strip()
+                    if "@" in target_em and target_em.lower() not in [e.lower() for e in email_list]:
+                        email_list.append(target_em)
+                elif "telegram:" in c_txt_low or "t.me/" in c_href_low or "telegram.me/" in c_href_low:
+                    raw_tg = c_txt.split("telegram:", 1)[-1].strip() if "telegram:" in c_txt_low else c_href
+                    norm_tg = normalize_tg_candidate(raw_tg) or normalize_tg_candidate(c_href)
+                    if norm_tg and norm_tg.lower() not in [t.lower() for t in tg_list]:
+                        tg_list.append(norm_tg)
+                elif "url:" in c_txt_low or "/go/" in c_href_low:
+                    target_u = c_txt.split("url:", 1)[-1].strip() if "url:" in c_txt_low else c_href
+                    if not target_u.startswith("http") and c_href.startswith("http"):
+                        target_u = c_href
+                    if target_u.startswith("http") and target_u not in url_list:
+                        url_list.append(target_u)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def resolve_hirify_modal_with_llm(
+    page,
+    vacancy_title: str,
+    llm_client,
+    model_name: str,
+    contacts_data: dict,
+    company: str = "",
+    candidate_cfg: dict = None,
+) -> Tuple[Optional[dict], Optional[str]]:
+    """
+    Если контакты не получены (модальное предупреждение, кнопка 'Показать контакты' или
+    предполагаемый пейволл при открытом диалоге), анализирует активное модальное окно через
+    llm_analyze_modal_action(), кликает кнопку подтверждения и повторно извлекает контакты.
+    Возвращает (contacts_data_retry_or_None, paywall_reason_or_None).
+    """
+    page_status = (contacts_data or {}).get("page_status", "")
+    raw_paywall_reason = (contacts_data or {}).get("paywall_reason") or "Для отклика требуется платная подписка (Hirify Plus)"
+
+    dialog_el = find_visible_dialog(page)
+    if not dialog_el:
+        if page_status == "paywall_required":
+            return None, raw_paywall_reason
+        return None, None
+
+    if not llm_client:
+        if page_status == "paywall_required":
+            return None, raw_paywall_reason
+        return None, None
+
+    try:
+        d_text = dialog_el.inner_text().strip()
+        if page_status == "paywall_required":
+            print("🔎 [Анализ модального окна] Проверяем через LLM, действительно ли открыт пейволл или кнопка показа контактов...")
+        else:
+            print("🔎 [Анализ модального окна] Контакты не найдены в DOM с первого раза. Анализируем диалог через LLM...")
+
+        dom_items = extract_interactive_dom_elements(page, dialog_el=dialog_el)
+        from llm import llm_analyze_modal_action
+        modal_decision = llm_analyze_modal_action(
+            client=llm_client,
+            model_name=model_name,
+            page_title=vacancy_title,
+            dialog_text=d_text,
+            interactive_elements=dom_items,
+        )
+        if not modal_decision:
+            return None, (raw_paywall_reason if page_status == "paywall_required" else None)
+
+        action = modal_decision.get("action")
+        if action == "paywall":
+            return None, (modal_decision.get("reason") or raw_paywall_reason)
+
+        if action == "click" and modal_decision.get("click_target_id") is not None:
+            tgt_id = modal_decision.get("click_target_id")
+            tgt_reason = modal_decision.get("reason", "")
+            print(f"👉 [LLM Решение для модального окна] Нажимаем элемент [{tgt_id}]: {tgt_reason}")
+            matched = next((di for di in dom_items if di.get("id") == tgt_id), None)
+            sel = matched.get("selector") if matched else None
+            clicked = False
+            if sel:
+                target_node = dialog_el.query_selector(sel) or page.query_selector(sel)
+                if target_node and target_node.is_visible():
+                    clicked = safe_click_element(target_node, timeout_ms=4000)
+                else:
+                    try:
+                        loc = page.locator(sel).first
+                        if loc.count() > 0 and loc.is_visible():
+                            loc.scroll_into_view_if_needed(timeout=3000)
+                            loc.click(timeout=4000)
+                            clicked = True
+                    except Exception:
+                        pass
+
+            if clicked:
+                page.wait_for_timeout(2500)
+                cur_dlg = find_visible_dialog(page)
+                if cur_dlg:
+                    for _ in range(8):
+                        try:
+                            if "загружаем контакт" not in (cur_dlg.inner_text() or "").lower():
+                                break
+                        except Exception:
+                            break
+                        page.wait_for_timeout(1000)
+
+                print("🔄 Повторно извлекаем контакты после подтверждения модального окна...")
+                contacts_retry = extract_contacts_from_page(
+                    page=page,
+                    vacancy_title=vacancy_title,
+                    company=company,
+                    candidate_cfg=candidate_cfg,
+                    client=llm_client,
+                    model_name=model_name,
+                )
+                has_retry_contacts = bool(
+                    contacts_retry.get("telegrams")
+                    or contacts_retry.get("emails")
+                    or contacts_retry.get("external_urls")
+                )
+                if contacts_retry.get("page_status") == "paywall_required" and not has_retry_contacts:
+                    return contacts_retry, (contacts_retry.get("paywall_reason") or raw_paywall_reason)
+                return contacts_retry, None
+
+        if page_status == "paywall_required":
+            return None, raw_paywall_reason
+    except Exception as e_modal:
+        print(f"⚠️ Ошибка при анализе модального окна: {e_modal}")
+        if page_status == "paywall_required":
+            return None, raw_paywall_reason
+    return None, None
+
+def detect_page_language(page, fallback: str = "en") -> str:
+    """
+    Определяет язык страницы на основе соотношения кириллицы и латиницы в видимом тексте.
+    Возвращает 'ru' для русскоязычных сайтов и 'en' (международный профиль) для всех остальных языков.
+    """
+    try:
+        text = (page.inner_text("body") or "")[:2500]
+        cyrillic = len(re.findall(r'[а-яА-ЯёЁ]', text))
+        latin = len(re.findall(r'[a-zA-Z]', text))
+        if cyrillic + latin < 20:
+            return fallback
+        if cyrillic / (cyrillic + latin) >= 0.25:
+            return "ru"
+        return "en"
+    except Exception:
+        return fallback
+
+
+def handle_linkedin_page_apply(
+    page,
+    candidate_cfg: dict,
+    cover_letter: str,
+    pdf_path: str,
+    qa_cfg: Optional[dict] = None,
+    vacancy_title: str = "",
+    company: str = "",
+    lang: str = "en",
+    playwright_instance=None,
+    defer_external_fn=None
+) -> Tuple[bool, str, List[str]]:
+    """
+    Единый AI-First обработчик страницы LinkedIn (используется и в custom_url_agent, и в отложенных ATS):
+    1. Определяет кнопку отклика через form_auditor.neural_select_job_apply_button (без хардкодов).
+    2. Обрабатывает 'already_applied', 'easy_apply' (через linkedin_agent.handle_linkedin_easy_apply)
+       и 'external_apply' (переход во внешнюю вкладку и запуск apply_to_external_site).
+    """
+    cfg = load_config()
+    try:
+        from auth_verifier import inject_platform_cookies
+        if page.context:
+            inject_platform_cookies(page.context, page.url)
+    except Exception:
+        pass
+
+    if "login" in (page.url or "").lower() or "authwall" in (page.url or "").lower() or page.query_selector('input[id="username"]'):
+        update_stream(action="⚠️ Требуется авторизация в LinkedIn", url=page.url, page=page)
+        return False, "Требуется авторизация в аккаунте LinkedIn", []
+
+    from form_auditor import neural_select_job_apply_button
+    from llm import get_llm_client
+
+    llm_client = get_llm_client(cfg.get("lm_studio_url", "http://127.0.0.1:1235/v1"))
+    model_name = cfg.get("model_name", "qwen/qwen3.5-9b")
+    resume_text = cfg.get("resume", "")
+
+    update_stream(action="🧠 LinkedIn: поиск кнопки отклика нейросетью...", url=page.url, page=page)
+    apply_btn, apply_type, sel_reason = neural_select_job_apply_button(
+        page=page,
+        llm_client=llm_client,
+        model_name=model_name
+    )
+
+    if apply_type == "already_applied":
+        return True, f"Отклик уже был отправлен ранее ({sel_reason})", []
+
+    if not apply_btn or not apply_btn.is_visible():
+        return False, f"На странице LinkedIn не найдена активная кнопка отклика ({sel_reason})", []
+
+    is_easy_apply = (apply_type == "easy_apply")
+    if is_easy_apply:
+        update_stream(action="📝 LinkedIn: открытие формы Easy Apply...", url=page.url, page=page)
+        try:
+            apply_btn.click(timeout=3000)
+        except Exception:
+            apply_btn.evaluate("e => e.click()")
+        page.wait_for_timeout(2000)
+
+        modal_opened = page.query_selector('dialog[open], dialog, [role="dialog"], .jobs-easy-apply-modal')
+        if modal_opened:
+            from linkedin_agent import handle_linkedin_easy_apply
+            res = handle_linkedin_easy_apply(
+                page=page,
+                candidate_cfg=candidate_cfg,
+                qa_cfg=qa_cfg,
+                llm_client=llm_client,
+                model_name=model_name,
+                resume_text=resume_text,
+                vacancy_title=vacancy_title,
+                company=company,
+                lang=lang
+            )
+            if isinstance(res, tuple) and len(res) == 3:
+                return res[0], res[1], res[2]
+            if isinstance(res, tuple) and len(res) == 2:
+                return res[0], res[1], []
+            return bool(res), str(res), []
+        is_easy_apply = False
+
+    if not is_easy_apply:
+        update_stream(action="🌐 LinkedIn: переход на внешний сайт работодателя (ATS)...", url=page.url, page=page)
+        target_page = page
+        ctx = page.context
+        if ctx:
+            try:
+                with ctx.expect_page(timeout=10000) as new_page_info:
+                    apply_btn.click(timeout=4000)
+                new_page = new_page_info.value
+                new_page.wait_for_load_state("domcontentloaded", timeout=20000)
+                target_page = new_page
+            except Exception:
+                page.wait_for_timeout(3000)
+                if len(ctx.pages) > 1:
+                    target_page = ctx.pages[-1]
+
+        if defer_external_fn is not None:
+            ext_url = target_page.url
+            if target_page != page:
+                try:
+                    if not target_page.is_closed():
+                        target_page.close()
+                except Exception:
+                    pass
+            ok_def, def_reason = defer_external_fn(ext_url)
+            return ok_def, def_reason, ["deferred_external"]
+
+        streamer = get_active_streamer()
+        if streamer and target_page != page:
+            streamer.attach(target_page, ctx)
+
+        dismiss_cookie_banners(target_page)
+        check_and_solve_captcha(target_page, "При переходе на внешний сайт из LinkedIn")
+        ext_meta: Dict[str, Any] = {}
+        ok, reason = apply_to_external_site(
+            page=target_page,
+            candidate_cfg=candidate_cfg,
+            cover_letter=cover_letter,
+            pdf_path=pdf_path,
+            qa_cfg=qa_cfg,
+            vacancy_title=vacancy_title,
+            company=company,
+            playwright_instance=playwright_instance,
+            lang=lang,
+            outcome_meta=ext_meta,
+        )
+        return ok, reason, (["skipped_auth"] if not ok and ext_meta.get("status") == "skipped_auth" else [])
+
+    return False, "Не удалось определить способ отклика на странице LinkedIn", []
+
+
+def apply_to_external_site(
+    page,
+    candidate_cfg,
+    cover_letter,
+    pdf_path,
+    qa_cfg=None,
+    vacancy_title="",
+    company="",
+    playwright_instance=None,
+    lang: Optional[str] = None,
+    outcome_meta: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str]:
+    """
+    Универсальный автономный отклик на открытой странице внешнего сайта / карьерного портала (ATS)
+    через единый платформенный роутер (`platform_router.dispatch_on_open_page`).
+    """
+    cfg = load_config()
+    streamer = get_active_streamer()
+    if streamer and page and page.context:
+        try:
+            if streamer.active_page != page:
+                streamer.attach(page, page.context)
+        except Exception:
+            pass
+
+    try:
+        from platform_router import dispatch_on_open_page
+        page.wait_for_timeout(1000)
+        outcome = dispatch_on_open_page(
+            page=page,
+            cfg=cfg,
+            candidate_cfg=candidate_cfg,
+            qa_cfg=qa_cfg,
+            vacancy_title=vacancy_title,
+            company=company,
+            cover_letter=cover_letter,
+            pdf_path=pdf_path,
+            score=0 if lang is None else 7,
+            lang=lang,
+            rescore=False,
+            enforce_min_score=True,
+            playwright_instance=playwright_instance,
+            context_manager=None,
+            hop_count=0,
+        )
+        if isinstance(outcome_meta, dict):
+            outcome_meta["status"] = outcome.status
+            outcome_meta["final_url"] = outcome.final_url
+        return outcome.success, outcome.reason
     except Exception as e:
-        return False, f"Ошибка при заполнении внешнего сайта: {str(e)[:100]}"
+        print(f"❌ [ATS] Критическая ошибка в apply_to_external_site: {e}")
+        return False, f"Ошибка отклика на внешнем сайте: {e}"
+
+ATS_USER_DATA_DIR = os.path.abspath("./ats_browser_data")
+
+def _run_ats_queue_internal(
+    streamer,
+    playwright_instance,
+    is_headless: bool,
+    candidate_cfg: Optional[dict],
+    qa_cfg: Optional[dict],
+    source: Optional[str],
+    period: Optional[str] = None,
+    item_id: Optional[int] = None
+) -> int:
+    from platform_router import (
+        BrowserContextManager,
+        detect_platform,
+        get_platform_sort_priority,
+        route_and_apply,
+    )
+
+    cfg = load_config()
+    cand = candidate_cfg or cfg.get("candidate", {})
+    if not qa_cfg:
+        try:
+            from llm import load_qa_answers
+            qa_cfg = load_qa_answers()
+        except Exception:
+            qa_cfg = {}
+
+    src_filter = None if (not source or source.lower() == "all") else source.lower()
+    items = db.get_pending_queue_items(channel_type="ats", source=src_filter, period=period, item_id=item_id)
+    if not items:
+        label = f" (источник: {src_filter})" if src_filter else ""
+        print(f"🌐 [Пакетный ATS] В очереди сторонних сайтов{label} нет ожидающих вакансий.")
+        return 0
+
+    # Группируем элементы по начальной платформе, чтобы не перезапускать нативные профили на каждом URL
+    items = sorted(
+        items,
+        key=lambda it: (get_platform_sort_priority(detect_platform(it.get("target") or "")), it.get("id") or 0)
+    )
+
+    label = f"источник: {src_filter}, " if src_filter else ""
+    print(f"\n🌐 [Пакетный ATS] Подача резюме через платформенный роутер ({label}{len(items)} вакансий из очереди)...")
+
+    active_streamer = streamer or get_active_streamer()
+    created_local_streamer = False
+    if active_streamer is None:
+        active_streamer = BrowserStreamer(stage_name="ATS Portal")
+        created_local_streamer = True
+
+    ctx_mgr = BrowserContextManager(
+        playwright_instance=playwright_instance,
+        is_headless=is_headless,
+        streamer=active_streamer
+    )
+    sent_count = 0
+
+    try:
+        for idx, item in enumerate(items, 1):
+            v_title = item.get("title", "Software Engineer")
+            v_comp = item.get("company", "Company")
+            v_url = item.get("vac_url") or ""
+            ext_url = item.get("target") or ""
+            q_id = item.get("id")
+            item_src = item.get("source", "hirify")
+            item_lang = item.get("lang", "en" if item_src == "linkedin" else "ru")
+
+            default_pdf = cfg.get("cv_files", {}).get(item_lang, cfg.get("cv_files", {}).get("ru", ""))
+            p_path = item.get("pdf_path") or default_pdf
+            default_letter = cfg.get("cover_letters", {}).get(item_lang, "")
+            c_letter = item.get("cover_letter") or default_letter
+
+            source_prefix = {
+                "hirify": "Hirify.me",
+                "telegram": "Telegram",
+                "linkedin": "LinkedIn",
+            }.get(item_src, item_src.capitalize() if item_src else "Отложенные")
+
+            try:
+                print(f"\n🧭 [Router {idx}/{len(items)}] {v_comp} — {v_title} -> {ext_url}")
+                outcome = route_and_apply(
+                    url=ext_url,
+                    context_manager=ctx_mgr,
+                    cfg=cfg,
+                    candidate_cfg=cand,
+                    qa_cfg=qa_cfg,
+                    vacancy_title=v_title,
+                    company=v_comp,
+                    cover_letter=c_letter,
+                    pdf_path=p_path,
+                    score=int(item.get("score") or 0),
+                    lang=item_lang,
+                    rescore=True,
+                    enforce_min_score=True,
+                    skip_if_settled=(item_id is None),
+                    playwright_instance=playwright_instance,
+                    defer_nested_external=True,
+                    queue_source=item_src or "deferred",
+                )
+
+                final_title = outcome.title or v_title
+                final_comp = outcome.company or v_comp
+                final_score = outcome.score or int(item.get("score") or 7)
+                final_lang = outcome.lang or item_lang
+                final_letter = outcome.cover_letter or c_letter
+                log_url = outcome.final_url or ext_url or v_url
+
+                if outcome.platform_key in ("hh", "habr", "getmatch", "linkedin", "telegram", "email", "hirify"):
+                    platform_label = f"{source_prefix} -> {outcome.platform_label}"
+                else:
+                    platform_label = f"{source_prefix} (ATS)" if item_src else "External ATS"
+
+                if outcome.status == "applied":
+                    sent_count += 1
+                    db.mark_queue_item_status(q_id, "sent")
+                    update_stream(action=f"✅ Отклик отправлен: {final_comp} - {final_title[:35]}", url=log_url, page=ctx_mgr.page)
+                    log_application(
+                        platform=platform_label,
+                        title=final_title,
+                        company=final_comp,
+                        url=log_url,
+                        score=final_score,
+                        lang=final_lang,
+                        status="Успешно",
+                        reason=f"{outcome.platform_label} ({ext_url}): {outcome.reason}",
+                        verdict=outcome.verdict or None,
+                        cover_letter=final_letter,
+                        details=f"{outcome.platform_label} ({ext_url}): {outcome.reason}",
+                    )
+                    notify_user_macos("ATS ✅ Отклик отправлен!", f"{final_title} в {final_comp}")
+
+                elif outcome.status == "already_applied":
+                    print(f"⏭️ [Router] Уже откликнулись ранее: {final_comp} — {final_title} ({outcome.reason}). Убрано из очереди и сохранено в истории (УЖЕ_ОТКЛИКНУЛИСЬ).")
+                    update_stream(action=f"⏭️ Уже откликнулись ранее: {final_comp} - {final_title[:35]}", url=log_url, page=ctx_mgr.page)
+                    db.mark_queue_item_status(q_id, "sent")
+                    log_application(
+                        platform=platform_label,
+                        title=final_title,
+                        company=final_comp,
+                        url=log_url,
+                        score=final_score,
+                        lang=final_lang,
+                        status="УЖЕ_ОТКЛИКНУЛИСЬ",
+                        reason=outcome.reason,
+                    )
+
+                elif outcome.status == "routed_to_contacts":
+                    db.mark_queue_item_status(q_id, "sent")
+                    print(f"🔀 [Router] {outcome.reason} (исходная ссылка убрана из текущей очереди)")
+                    update_stream(action=f"🔀 Ссылка перенесена в Отложенные: {final_comp}", url=log_url, page=ctx_mgr.page)
+
+                elif outcome.status == "llm_error":
+                    # По правилам проекта при сбое LLM не отбраковываем и оставляем запись в очереди pending
+                    print(f"🛑 [Router] Сбой LLM для {ext_url}: {outcome.reason}. Оставляем в очереди pending.")
+
+                elif outcome.status == "skipped_low_score":
+                    print(f"⏭️ [Router] Пропущено по скорингу: {outcome.reason}")
+                    db.mark_queue_item_status(q_id, "failed", outcome.reason)
+                    log_application(
+                        platform=platform_label,
+                        title=final_title,
+                        company=final_comp,
+                        url=log_url,
+                        score=final_score,
+                        lang=final_lang,
+                        status="ПРОПУЩЕНО",
+                        reason=outcome.reason,
+                        verdict=outcome.verdict or None,
+                    )
+
+                elif outcome.status == "skipped_closed":
+                    print(f"🗑️ [Router] Вакансия в архиве / закрыта: {final_comp} — {final_title} ({outcome.reason}). Удаляем из очереди «Отложенные сообщения».")
+                    update_stream(action=f"🗑️ Вакансия в архиве — удалена из очереди: {final_comp}", url=log_url, page=ctx_mgr.page)
+                    db.mark_queue_item_status(q_id, "dismissed", outcome.reason)
+                    log_application(
+                        platform=platform_label,
+                        title=final_title,
+                        company=final_comp,
+                        url=log_url,
+                        score=final_score,
+                        lang=final_lang,
+                        status="В АРХИВЕ",
+                        reason=outcome.reason,
+                    )
+
+                elif outcome.status == "skipped_auth":
+                    print(f"⏭️ [Router] Требуется авторизация/регистрация — пропущено для ручного отклика: {final_comp} — {final_title} ({outcome.reason})")
+                    update_stream(action=f"⏭️ Пропущено (нужна регистрация): {final_comp} - {final_title[:35]}", url=log_url, page=ctx_mgr.page)
+                    db.mark_queue_item_status(q_id, "skipped_auth", outcome.reason)
+                    log_application(
+                        platform=platform_label,
+                        title=final_title,
+                        company=final_comp,
+                        url=log_url,
+                        score=final_score,
+                        lang=final_lang,
+                        status="ПРОПУЩЕНО (Регистрация)",
+                        reason=outcome.reason,
+                        verdict=outcome.verdict or None,
+                        cover_letter=final_letter,
+                        details=f"{outcome.platform_label} ({ext_url}): {outcome.reason}",
+                    )
+
+                elif outcome.status in ("skipped_telegram", "unsupported_max"):
+                    print(f"⏭️ [Router] Недоступный канал отклика ({outcome.status}): {final_comp} — {final_title} ({outcome.reason}). Убрано из очереди.")
+                    update_stream(action=f"⏭️ Канал недоступен — убрано из очереди: {final_comp}", url=log_url, page=ctx_mgr.page)
+                    db.mark_queue_item_status(q_id, "dismissed", outcome.reason)
+                    log_application(
+                        platform=platform_label,
+                        title=final_title,
+                        company=final_comp,
+                        url=log_url,
+                        score=final_score,
+                        lang=final_lang,
+                        status="ПРОПУЩЕНО",
+                        reason=outcome.reason,
+                    )
+
+                else:
+                    print(f"⚠️ [Router] Отклик не выполнен ({outcome.status}): {outcome.reason}")
+                    update_stream(action=f"⚠️ Отклик не завершен ({final_comp}): {outcome.reason[:60]}", url=log_url, page=ctx_mgr.page)
+                    db.mark_queue_item_status(q_id, "failed", outcome.reason)
+
+            except Exception as e_ats:
+                print(f"⚠️ Ошибка отклика ATS {ext_url}: {e_ats}")
+                db.mark_queue_item_status(q_id, "failed", str(e_ats))
+
+            ctx_mgr.close_extra_tabs()
+    finally:
+        ctx_mgr.close()
+        if created_local_streamer and active_streamer:
+            try:
+                active_streamer.stop()
+            except Exception:
+                pass
+    return sent_count
+
+def process_ats_queue(
+    streamer=None,
+    playwright_instance=None,
+    is_headless=True,
+    candidate_cfg=None,
+    qa_cfg=None,
+    source: Optional[str] = None,
+    period: Optional[str] = None,
+    item_id: Optional[int] = None
+) -> int:
+    """Универсальная обработка очереди сторонних сайтов (ATS) для всей очереди (Hirify, Telegram, LinkedIn и др.)."""
+    if playwright_instance is None:
+        with sync_playwright() as p:
+            return _run_ats_queue_internal(streamer, p, is_headless, candidate_cfg, qa_cfg, source, period, item_id=item_id)
+    return _run_ats_queue_internal(streamer, playwright_instance, is_headless, candidate_cfg, qa_cfg, source, period, item_id=item_id)
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description="Универсальный автономный ATS-агент для откликов на сторонних сайтах компаний")
+    parser.add_argument("--headless", action="store_true", default=None, help="Запуск в headless режиме")
+    parser.add_argument("--headful", action="store_true", help="Запуск в видимом окне")
+    parser.add_argument("--source", type=str, default=None, help="Фильтр источника вакансий (hirify, telegram, linkedin, all)")
+    parser.add_argument("--period", type=str, default=None, help="Период (для совместимости с оркестратором)")
+    parser.add_argument("--item-id", type=int, default=None, help="Запуск отклика только для конкретной записи очереди по ID")
+    args, _ = parser.parse_known_args()
+
+    cfg = load_config()
+    is_headless = True
+    if args.headful:
+        is_headless = False
+    elif args.headless:
+        is_headless = True
+    elif os.environ.get("AGENT_HEADLESS") == "0":
+        is_headless = False
+    elif cfg.get("headless") is not None:
+        is_headless = bool(cfg.get("headless"))
+
+    from browser_streamer import BrowserStreamer
+    streamer = BrowserStreamer(stage_name="ATS Engine")
+
+    with sync_playwright() as p:
+        sent = process_ats_queue(
+            streamer=streamer,
+            playwright_instance=p,
+            is_headless=is_headless,
+            candidate_cfg=cfg.get("candidate", {}),
+            qa_cfg=cfg.get("qa", {}),
+            source=args.source,
+            period=args.period,
+            item_id=args.item_id
+        )
+        print(f"\n🏁 [ATS Engine] Обработка завершена. Успешно отправлено откликов: {sent}")
+
+if __name__ == "__main__":
+    main()

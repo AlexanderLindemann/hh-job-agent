@@ -1,0 +1,61 @@
+import os
+import sys
+import time
+from playwright.sync_api import sync_playwright
+
+from auth_verifier import (
+    launch_auth_browser,
+    smart_auth_login_watcher,
+    cleanup_stale_singleton_lock
+)
+
+GMAIL_USER_DATA_DIR = os.path.abspath("./gmail_browser_data")
+
+def main():
+    print("=" * 70)
+    print("🚀 Открываем Google Почту (Gmail) в Chrome для проверки/авторизации")
+    print(f"📁 Папка профиля: {GMAIL_USER_DATA_DIR}")
+    print("=" * 70)
+
+    cleanup_stale_singleton_lock(GMAIL_USER_DATA_DIR)
+    # Окно авторизации Gmail по умолчанию ВСЕГДА открывается в отдельном видимом окне (headful)
+    is_headless = False
+    if "--headless" in sys.argv:
+        is_headless = True
+    elif "--headful" in sys.argv or "--no-headless" in sys.argv:
+        is_headless = False
+
+    with sync_playwright() as p:
+        context = launch_auth_browser(
+            p,
+            user_data_dir=GMAIL_USER_DATA_DIR,
+            headless=is_headless,
+            viewport={"width": 1080, "height": 1920},
+            user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+        )
+
+        page = context.new_page()
+        try:
+            page.goto("https://mail.google.com/mail/u/0/#inbox", wait_until="domcontentloaded", timeout=45000)
+        except Exception as e:
+            print(f"⚠️ Загрузка: {e}")
+
+        # Запускаем интеллектуальный надзор за авторизацией
+        success = smart_auth_login_watcher(
+            page=page,
+            context=context,
+            platform="gmail",
+            user_data_dir=GMAIL_USER_DATA_DIR,
+            on_consent_auto_click=True,
+            timeout=300
+        )
+
+        try:
+            context.close()
+        except Exception:
+            pass
+
+        return success
+
+if __name__ == "__main__":
+    main()
