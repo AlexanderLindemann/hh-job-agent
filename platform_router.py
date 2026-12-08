@@ -266,6 +266,13 @@ class BrowserContextManager:
             offscreen_mode=self.is_headless,
         )
 
+        if target_key == "habr":
+            try:
+                from habr_agent import install_habr_ad_blocker
+                install_habr_ad_blocker(ctx)
+            except Exception:
+                pass
+
         # Для LinkedIn дополнительно подгружаем cookies из linkedin_auth_state.json, если файл существует
         if target_key == "linkedin":
             try:

@@ -1,0 +1,1875 @@
+import json
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from playwright.sync_api import sync_playwright
+
+import app_server
+import db
+import error_reporter
+import getmatch_agent
+import gmail_inbox_agent
+import habr_agent
+import hh_chats_processor
+import hirify_agent
+import logger
+import telegram_job_agent
+import vision_inspector
+
+
+class _TempDbMixin:
+    """Переключает db.py на изолированную временную SQLite БД для реальной цепочки вызовов."""
+
+    def _setup_temp_db(self):
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self._orig_db_path = db.DB_PATH
+        db.close_thread_connection()
+        db.DB_PATH = Path(self._tmp_dir.name) / "test_job_agent.db"
+        db.init_db()
+
+    def _teardown_temp_db(self):
+        db.close_thread_connection()
+        db.DB_PATH = self._orig_db_path
+        self._tmp_dir.cleanup()
+
+
+class TestStageDeduplicationRealChains(unittest.TestCase, _TempDbMixin):
+    def setUp(self):
+        self._setup_temp_db()
+
+    def tearDown(self):
+        self._teardown_temp_db()
+
+    def test_hirify_seen_urls_includes_multichannel_queue_across_restarts(self):
+        """Вакансия Hirify в multichannel_queue (без записи в vacancies) не должна переанализироваться."""
+        vac_url = "https://hirify.me/jobs/1183760-ai-engineer-kotlin-fintech"
+        db.enqueue_multichannel_items(
+            [
+                {
+                    "vac_url": vac_url,
+                    "title": "AI Engineer (Kotlin)",
+                    "company": "Yandex",
+                    "score": 10,
+                    "lang": "ru",
+                    "cover_letter": "Привет!",
+                    "pdf_path": "/tmp/cv.pdf",
+                    "external_urls": ["https://yandex.ru/jobs/vacancies/1"],
+                    "emails": [],
+                    "telegrams": [],
+                }
+            ],
+            source="hirify",
+        )
+
+        seen_default = hirify_agent.load_hirify_seen_urls(retry_failed=False)
+        seen_retry = hirify_agent.load_hirify_seen_urls(retry_failed=True)
+        canon = db.canonical_url(vac_url)
+
+        self.assertIn(vac_url, seen_default)
+        self.assertIn(canon, seen_default)
+        self.assertIn(vac_url, seen_retry)
+
+    def test_closed_habr_and_getmatch_vacancies_persist_as_settled(self):
+        """Закрытые вакансии (apply_type='none') сохраняются в SQLite и попадают в settled."""
+        habr_url = "https://career.habr.com/vacancies/1000179999"
+        gm_url = "https://getmatch.ru/vacancies/99999-java-dev"
+
+        logger.log_application(
+            platform="Хабр Карьера",
+            title="Java Dev",
+            company="TestCo",
+            url=habr_url,
+            score=0,
+            status="ПРОПУЩЕНО (закрыта)",
+            reason="Вакансия в архиве",
+        )
+        logger.log_application(
+            platform="GetMatch",
+            title="Kotlin Dev",
+            company="TestCo2",
+            url=gm_url,
+            score=0,
+            status="ПРОПУЩЕНО (закрыта)",
+            reason="Вакансия закрыта",
+        )
+
+        settled, _ = db.get_settled_and_failed_urls()
+        self.assertIn(habr_url, settled)
+        self.assertIn(gm_url, settled)
+
+
+class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
+    def setUp(self):
+        self._setup_temp_db()
+
+    def tearDown(self):
+        self._teardown_temp_db()
+
+    def test_telegram_extract_skips_negative_mid_and_persists_non_vacancies_and_dups(self):
+        """Реальный DOM Telegram Web + реальная SQLite БД: mid=-1 отфильтрован, не-вакансии и дубли запоминаются между запусками."""
+        now_ts = int(datetime.now().timestamp())
+        html = f"""
+        <html><body>
+          <div class="chat active">
+            <div class="bubble service is-date"><div class="service-msg">Today</div></div>
+            <div class="bubble" data-mid="-1" data-timestamp="{now_ts - 86400 * 30}">
+              <div class="bubble-content">Закреплённое правило канала длиннее пятнадцати символов</div>
+            </div>
+            <div class="bubble" data-mid="4294967396" data-timestamp="{now_ts - 600}">
+              <div class="bubble-content">Всем привет, подскажите хороший курс по Spring Boot!</div>
+              <div class="time" title="Today at 12:00"><div class="time-inner">12:00</div></div>
+            </div>
+            <div class="bubble" data-mid="4294967397" data-timestamp="{now_ts - 300}">
+              <div class="bubble-content">Ищем Java Developer в Aston, стек Spring, Kafka, отклик @hr_aston</div>
+              <div class="time" title="Today at 12:05"><div class="time-inner">12:05</div></div>
+            </div>
+          </div>
+        </body></html>
+        """
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+
+            extracted = telegram_job_agent.extract_channel_posts(page, "test_chan")
+            self.assertEqual(len(extracted), 2)
+            self.assertTrue(all(post["real_msg_id"] > 0 for post in extracted))
+
+            triage_calls = []
+
+            def fake_triage(client, model_name, posts_batch, channel_label):
+                triage_calls.append(len(posts_batch))
+                items = []
+                for item in posts_batch:
+                    if "курс" in item["text"]:
+                        items.append({"index": item["index"], "is_vacancy": False, "reason": "chatter"})
+                    else:
+                        items.append({
+                            "index": item["index"],
+                            "is_vacancy": True,
+                            "title": "Java Developer",
+                            "company": "Aston",
+                            "needs_external_fetch": False,
+                        })
+                return {"items": items}
+
+            applied_hashes_run1 = telegram_job_agent.load_telegram_seen_hashes([], set())
+            processed_vacancies_run1 = {("aston", "java developer")}
+
+            with patch.object(telegram_job_agent, "open_telegram_channel", return_value=(True, "TestChan")), \
+                 patch.object(telegram_job_agent, "_scroll_to_bottom_and_load_period"), \
+                 patch.object(telegram_job_agent, "llm_triage_telegram_posts", side_effect=fake_triage):
+                q1, s1, p1 = telegram_job_agent.process_telegram_channel(
+                    page=page,
+                    context=page.context,
+                    ch_target="test_chan",
+                    ch_label="TestChan",
+                    tg_period="1",
+                    streamer=None,
+                    cfg={},
+                    applied_hashes=applied_hashes_run1,
+                    queued_vac_urls=set(),
+                    contacted_tgs=set(),
+                    contacted_emails=set(),
+                    contacted_ext_urls=set(),
+                    processed_vacancies=processed_vacancies_run1,
+                    contacts_cache={},
+                    llm_client=object(),
+                    model_name="test-model",
+                    resume_text="Java",
+                    candidate_cfg={},
+                    min_score=7,
+                    default_pdf_ru="/tmp/ru.pdf",
+                    default_pdf_en="/tmp/en.pdf",
+                )
+
+            self.assertEqual(len(triage_calls), 1)
+            self.assertEqual(triage_calls[0], 2)
+            self.assertEqual((q1, s1, p1), (0, 1, 1))
+
+            # Имитируем полный перезапуск процесса: память с нуля, читаем только из реальной SQLite БД
+            applied_hashes_run2 = telegram_job_agent.load_telegram_seen_hashes(
+                db.get_all_vacancies(), db.get_queued_vac_urls("telegram")
+            )
+            with patch.object(telegram_job_agent, "open_telegram_channel", return_value=(True, "TestChan")), \
+                 patch.object(telegram_job_agent, "_scroll_to_bottom_and_load_period"), \
+                 patch.object(telegram_job_agent, "llm_triage_telegram_posts", side_effect=fake_triage):
+                q2, s2, p2 = telegram_job_agent.process_telegram_channel(
+                    page=page,
+                    context=page.context,
+                    ch_target="test_chan",
+                    ch_label="TestChan",
+                    tg_period="1",
+                    streamer=None,
+                    cfg={},
+                    applied_hashes=applied_hashes_run2,
+                    queued_vac_urls=set(),
+                    contacted_tgs=set(),
+                    contacted_emails=set(),
+                    contacted_ext_urls=set(),
+                    processed_vacancies={("aston", "java developer")},
+                    contacts_cache={},
+                    llm_client=object(),
+                    model_name="test-model",
+                    resume_text="Java",
+                    candidate_cfg={},
+                    min_score=7,
+                    default_pdf_ru="/tmp/ru.pdf",
+                    default_pdf_en="/tmp/en.pdf",
+                )
+
+            # На втором запуске ни один из уже проверенных постов не должен попасть в LLM-триаж
+            self.assertEqual(len(triage_calls), 1)
+            self.assertEqual((q2, s2, p2), (0, 0, 0))
+            browser.close()
+
+    def test_low_score_telegram_post_not_written_to_vacancies_and_stats_exclude_unapplied_tg(self):
+        """Низкоскорные/отфильтрованные посты Telegram пишутся только в telegram_seen_posts, а compute_daily_stats не считает проанализированный шум Telegram."""
+        now_dt = datetime.now()
+        today_iso = now_dt.isoformat()
+        now_ts = int(now_dt.timestamp())
+
+        html = f"""
+        <html><body>
+          <div class="chat active">
+            <div class="bubble service is-date"><div class="service-msg">Today</div></div>
+            <div class="bubble" data-mid="4294967401" data-timestamp="{now_ts - 120}">
+              <div class="bubble-content">Ищем 1С-разработчика в БухгалтерияПлюс на поддержку</div>
+              <div class="time" title="Today at 12:10"><div class="time-inner">12:10</div></div>
+            </div>
+          </div>
+        </body></html>
+        """
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+
+            triage_calls = []
+
+            def fake_triage(client, model_name, posts_batch, channel_label):
+                triage_calls.append(len(posts_batch))
+                return {
+                    "items": [{
+                        "index": 0,
+                        "is_vacancy": True,
+                        "title": "1С-разработчик",
+                        "company": "БухгалтерияПлюс",
+                        "needs_external_fetch": False,
+                    }]
+                }
+
+            with patch.object(telegram_job_agent, "open_telegram_channel", return_value=(True, "TestChan")), \
+                 patch.object(telegram_job_agent, "_scroll_to_bottom_and_load_period"), \
+                 patch.object(telegram_job_agent, "llm_triage_telegram_posts", side_effect=fake_triage), \
+                 patch.object(
+                     telegram_job_agent,
+                     "analyze_vacancy",
+                     return_value={"fit_score": 1, "verdict": "1С не подходит", "language": "ru"},
+                 ):
+                q1, s1, p1 = telegram_job_agent.process_telegram_channel(
+                    page=page,
+                    context=page.context,
+                    ch_target="test_chan",
+                    ch_label="TestChan",
+                    tg_period="1",
+                    streamer=None,
+                    cfg={},
+                    applied_hashes=set(),
+                    queued_vac_urls=set(),
+                    contacted_tgs=set(),
+                    contacted_emails=set(),
+                    contacted_ext_urls=set(),
+                    processed_vacancies=set(),
+                    contacts_cache={},
+                    llm_client=object(),
+                    model_name="test-model",
+                    resume_text="Java",
+                    candidate_cfg={},
+                    min_score=7,
+                    default_pdf_ru="/tmp/ru.pdf",
+                    default_pdf_en="/tmp/en.pdf",
+                )
+
+            self.assertEqual((q1, s1, p1), (0, 1, 1))
+            # В таблицу vacancies не попало ни одной записи, но пост сохранён в telegram_seen_posts
+            self.assertEqual(db.get_vacancies_count(), 0)
+            self.assertIn("https://t.me/test_chan/105", db.get_seen_telegram_post_keys())
+
+            # Повторный запуск после рестарта не вызывает триаж повторно
+            applied_run2 = telegram_job_agent.load_telegram_seen_hashes(
+                db.get_all_vacancies(), db.get_queued_vac_urls("telegram")
+            )
+            with patch.object(telegram_job_agent, "open_telegram_channel", return_value=(True, "TestChan")), \
+                 patch.object(telegram_job_agent, "_scroll_to_bottom_and_load_period"), \
+                 patch.object(telegram_job_agent, "llm_triage_telegram_posts", side_effect=fake_triage):
+                telegram_job_agent.process_telegram_channel(
+                    page=page,
+                    context=page.context,
+                    ch_target="test_chan",
+                    ch_label="TestChan",
+                    tg_period="1",
+                    streamer=None,
+                    cfg={},
+                    applied_hashes=applied_run2,
+                    queued_vac_urls=set(),
+                    contacted_tgs=set(),
+                    contacted_emails=set(),
+                    contacted_ext_urls=set(),
+                    processed_vacancies=set(),
+                    contacts_cache={},
+                    llm_client=object(),
+                    model_name="test-model",
+                    resume_text="Java",
+                    candidate_cfg={},
+                    min_score=7,
+                    default_pdf_ru="/tmp/ru.pdf",
+                    default_pdf_en="/tmp/en.pdf",
+                )
+            self.assertEqual(len(triage_calls), 1)
+            browser.close()
+
+        # Проверяем реальный compute_daily_stats(): старые дубли/пропуски Telegram не попадают в статистику,
+        # но реальный отправленный отклик (Успешно) и статистика других платформ учитываются.
+        db.upsert_vacancy({
+            "url": "tg://@ITposting/4295472405",
+            "platform": "Telegram (@ITposting)",
+            "title": "Помощница для работы с WB",
+            "company": "@ITposting",
+            "status": "Пропущено",
+            "applied_at": today_iso,
+        })
+        db.upsert_vacancy({
+            "url": "tg://@cvjobge/4295047001",
+            "platform": "Telegram (@cvjobge)",
+            "title": "Java Dev",
+            "company": "Co",
+            "status": "НЕ УДАЛОСЬ ОТКЛИКНУТЬСЯ",
+            "applied_at": today_iso,
+        })
+        db.upsert_vacancy({
+            "url": "https://t.me/cvjobge/79783",
+            "platform": "Telegram (Telegram)",
+            "title": "Senior Java Engineer",
+            "company": "@cvjobge",
+            "status": "Успешно",
+            "applied_at": today_iso,
+        })
+        db.upsert_vacancy({
+            "url": "https://hh.ru/vacancy/123456",
+            "platform": "HeadHunter",
+            "title": "PHP Dev",
+            "company": "HH Co",
+            "status": "ПРОПУЩЕНО (не Java)",
+            "applied_at": today_iso,
+        })
+
+        stats_days = app_server.compute_daily_stats()
+        today_stat = next(d for d in stats_days if d["date"] == today_iso[:10])
+
+        self.assertEqual(today_stat["applied"], 1)
+        self.assertEqual(today_stat["scanned"], 2)  # 1 реальный отклик Telegram + 1 HH
+        self.assertEqual(today_stat["platforms"]["Telegram"]["applied"], 1)
+        self.assertEqual(today_stat["platforms"]["Telegram"]["scanned"], 1)
+        self.assertEqual(len(today_stat["platforms"]["Telegram"]["vacancies"]), 1)
+        self.assertEqual(today_stat["platforms"]["HeadHunter"]["scanned"], 1)
+
+    def test_compute_daily_stats_deduplicates_city_clones_cross_platform_and_already_applied(self):
+        """Повторы одной вакансии по городам/площадкам и статусы УЖЕ_ОТКЛИКНУЛИСЬ не искажают статистику."""
+        now_dt = datetime.now()
+        day1_iso = (now_dt - timedelta(days=1)).isoformat()
+        day2_iso = now_dt.isoformat()
+
+        # 1) Три клона одной вакансии HH в разных городах на day2 (с неразрывным пробелом в компании) -> 1 в статистике
+        for idx, comp in enumerate(["Алабуга. Строительство", "Алабуга.\xa0Строительство", "Алабуга. Строительство"]):
+            db.upsert_vacancy({
+                "url": f"https://hh.ru/vacancy/91000{idx}",
+                "platform": "HeadHunter",
+                "title": "Разработчик Python (AI/LLM)",
+                "company": comp,
+                "status": "ПРОПУЩЕНО (не Java)",
+                "applied_at": day2_iso,
+            })
+
+        # 2) Кросс-платформенный повтор: на day1 пропуск на Хабре, на day2 успешный отклик на HH -> побеждает успешный отклик на day2
+        db.upsert_vacancy({
+            "url": "https://career.habr.com/vacancies/1000999",
+            "platform": "Хабр Карьера",
+            "title": "Senior Java Developer",
+            "company": "FinTechCorp",
+            "status": "НЕ УДАЛОСЬ ОТКЛИКНУТЬСЯ",
+            "applied_at": day1_iso,
+        })
+        db.upsert_vacancy({
+            "url": "https://hh.ru/vacancy/920001",
+            "platform": "HeadHunter",
+            "title": "Senior Java Developer",
+            "company": "FinTechCorp",
+            "status": "УСПЕШНО ОТПРАВЛЕНО",
+            "applied_at": day2_iso,
+        })
+
+        # 3) Маркер УЖЕ ОТКЛИКНУЛИСЬ не должен считаться за новый анализ
+        db.upsert_vacancy({
+            "url": "https://hh.ru/vacancy/930001",
+            "platform": "HeadHunter",
+            "title": "Kotlin Backend",
+            "company": "Из поисковой выдачи",
+            "status": "УЖЕ ОТКЛИКНУЛИСЬ",
+            "applied_at": day2_iso,
+        })
+
+        # 4) Разные вакансии с generic-компанией 'IT-компания' НЕ схлопываются друг с другом
+        for i in range(2):
+            db.upsert_vacancy({
+                "url": f"https://career.habr.com/vacancies/100088{i}",
+                "platform": "Хабр Карьера",
+                "title": "Java Developer",
+                "company": "IT-компания",
+                "status": "ПРОПУЩЕНО (не Java)",
+                "applied_at": day2_iso,
+            })
+
+        stats_days = app_server.compute_daily_stats()
+        day2_stat = next(d for d in stats_days if d["date"] == day2_iso[:10])
+        day1_stat = next((d for d in stats_days if d["date"] == day1_iso[:10]), None)
+
+        # На day1 дублированный провал FinTechCorp вытеснен успешным откликом на day2
+        self.assertIsNone(day1_stat)
+        # На day2: 1 (Алабуга) + 1 (FinTechCorp applied) + 2 (разные IT-компания) = 4 scanned, 1 applied
+        self.assertEqual(day2_stat["applied"], 1)
+        self.assertEqual(day2_stat["scanned"], 4)
+        self.assertEqual(day2_stat["platforms"]["HeadHunter"]["scanned"], 2)
+        self.assertEqual(day2_stat["platforms"]["HeadHunter"]["applied"], 1)
+        self.assertEqual(day2_stat["platforms"]["Хабр"]["scanned"], 2)
+
+
+class TestHhChatsVirtualizedFollowupRealChain(unittest.TestCase, _TempDbMixin):
+    def setUp(self):
+        self._setup_temp_db()
+
+    def tearDown(self):
+        self._teardown_temp_db()
+
+    def test_virtualized_scroll_collects_old_chats_and_sends_followup_for_canned_ack(self):
+        """Реальная цепочка: скролл виртуализированного списка находит чат > 7 дн. с дежурным ответом и отправляет follow-up."""
+        now = datetime(2026, 12, 6, 14, 0, 0)
+        old_dt = now - timedelta(days=9)
+        old_label = f"{old_dt.day} ноября"
+
+        # Имитируем виртуализированный список: изначально при scrollTop=0 в DOM только верхние свежие чаты;
+        # при прокрутке ниже 350px старый чат монтируется в DOM и свежие размонтируются, а справа открывается переписка.
+        html = f"""
+        <html><body>
+          <div data-qa="chatik-chat-list" style="height: 300px; overflow-y: auto; border: 1px solid #ccc;">
+            <div id="spacer" style="height: 1200px; position: relative;">
+              <div id="list-window" style="position: relative;"></div>
+            </div>
+          </div>
+          <div data-qa="chatik-layout">
+            <div id="chat-header"></div>
+            <div id="chat-messages"></div>
+            <textarea data-qa="text-input"></textarea>
+            <button data-qa="chatik-send-message">Отправить</button>
+          </div>
+          <script>
+            const listEl = document.querySelector('[data-qa="chatik-chat-list"]');
+            const winEl = document.getElementById('list-window');
+            const freshRows = Array.from({{length: 12}}, (_, idx) => ({{
+              qa: `chatik-open-chat-${{1000 + idx}}`,
+              chatId: `${{1000 + idx}}`,
+              title: `Fresh Role ${{idx}}`,
+              company: `FreshCo ${{idx}}`,
+              dateStr: 'Сегодня',
+              snippet: 'Отклик на вакансию',
+              vacUrl: `https://hh.ru/vacancy/${{9000 + idx}}`,
+              msgs: [{{out: true, text: 'Здравствуйте, отклик!'}}]
+            }}));
+            const oldRows = [
+              {{
+                qa: 'chatik-open-chat-777',
+                chatId: '777',
+                title: 'Senior Java Engineer',
+                company: 'OldAckBank',
+                dateStr: '{old_label}',
+                snippet: 'Ваш отклик на рассмотрении',
+                vacUrl: 'https://hh.ru/vacancy/777001',
+                msgs: [
+                  {{out: true, text: 'Здравствуйте! Меня заинтересовала вакансия.'}},
+                  {{out: false, text: 'Спасибо за отклик! Ваш отклик на рассмотрении.'}}
+                ]
+              }},
+              {{
+                qa: 'chatik-open-chat-888',
+                chatId: '888',
+                title: 'Kotlin Lead',
+                company: 'SilentCo',
+                dateStr: '{(now - timedelta(days=15)).day} ноября',
+                snippet: 'Напоминаю о себе',
+                vacUrl: 'https://hh.ru/vacancy/888001',
+                msgs: [
+                  {{out: true, text: 'Добрый день! Напоминаю о своём отклике.'}}
+                ]
+              }}
+            ];
+
+            window.__sentMessages = [];
+
+            function openChat(row) {{
+              document.getElementById('chat-header').innerHTML =
+                `<a data-qa="chatik-header-vacancy-link" href="${{row.vacUrl}}">${{row.title}}</a>`;
+              document.getElementById('chat-messages').innerHTML = row.msgs.map((m, i) => `
+                <div data-qa="chatik-chat-message-${{i}}" class="${{m.out ? 'outgoing' : 'incoming'}}">
+                  <div data-qa="bubble" class="${{m.out ? 'outgoing' : 'incoming'}}">${{m.text}}</div>
+                  <div data-qa="date">${{row.dateStr}}</div>
+                </div>
+              `).join('');
+              const sendBtn = document.querySelector('[data-qa="chatik-send-message"]');
+              const ta = document.querySelector('textarea[data-qa="text-input"]');
+              sendBtn.onclick = () => {{
+                window.__sentMessages.push({{chatId: row.chatId, text: ta.value}});
+              }};
+            }}
+
+            function renderWindow() {{
+              const top = listEl.scrollTop || 0;
+              const rows = top < 250 ? freshRows : oldRows;
+              winEl.innerHTML = rows.map(r => `
+                <a data-qa="${{r.qa}}" href="/chat/${{r.chatId}}" style="display:block; height:40px;">
+                  <span data-qa="chat-cell-title">${{r.title}}</span>
+                  <span data-qa="chat-cell-subtitle">${{r.company}}</span>
+                  <span data-qa="chat-cell-creation-time">${{r.dateStr}}</span>
+                  <span data-qa="chat-cell-last-message">${{r.snippet}}</span>
+                </a>
+              `).join('');
+              rows.forEach(r => {{
+                const a = winEl.querySelector(`a[data-qa="${{r.qa}}"]`);
+                if (a) a.onclick = (e) => {{ e.preventDefault(); openChat(r); }};
+              }});
+            }}
+
+            listEl.addEventListener('scroll', renderWindow);
+            renderWindow();
+          </script>
+        </body></html>
+        """
+
+        # Подготавливаем реальные состояния в SQLite до запуска фазы:
+        # 1) OldAckBank: дежурный автоответ получен 9 дней назад (last_incoming_hash совпадает, qa_hash совпадает)
+        ack_hash = hh_chats_processor.compute_message_hash(
+            f"Спасибо за отклик! Ваш отклик на рассмотрении. {old_label}"
+        )
+        qa_hash = hh_chats_processor.get_qa_answers_hash()
+        chat_states = db.get_chat_states()
+        hh_chats_processor.save_or_update_chat_state(
+            chat_states,
+            "https://hh.ru/vacancy/777001",
+            url="https://hh.ru/vacancy/777001",
+            qa="chatik-open-chat-777",
+            chat_id="777",
+            company="OldAckBank",
+            title="Senior Java Engineer",
+            status="waiting",
+            remind_count=0,
+            last_incoming_hash=ack_hash,
+            next_check_not_before=(now - timedelta(days=2)).isoformat(),
+            qa_hash=qa_hash,
+        )
+        # 2) SilentCo: напоминание уже было отправлено 8 дней назад -> должен стать forgotten + МОЛЧАЛИВЫЙ_ОТКАЗ
+        hh_chats_processor.save_or_update_chat_state(
+            chat_states,
+            "https://hh.ru/vacancy/888001",
+            url="https://hh.ru/vacancy/888001",
+            qa="chatik-open-chat-888",
+            chat_id="888",
+            company="SilentCo",
+            title="Kotlin Lead",
+            status="reminded",
+            remind_count=1,
+            applied_at=(now - timedelta(days=16)).isoformat(),
+            reminded_at=(now - timedelta(days=8)).isoformat(),
+            next_check_not_before=(now - timedelta(days=1)).isoformat(),
+        )
+        # 3) Все свежие чаты уже на паузе, чтобы не кликать лишние
+        for idx in range(12):
+            hh_chats_processor.save_or_update_chat_state(
+                chat_states,
+                f"https://hh.ru/vacancy/{9000 + idx}",
+                url=f"https://hh.ru/vacancy/{9000 + idx}",
+                qa=f"chatik-open-chat-{1000 + idx}",
+                chat_id=f"{1000 + idx}",
+                company=f"FreshCo {idx}",
+                title=f"Fresh Role {idx}",
+                status="waiting",
+                remind_count=0,
+                last_msg_snippet="Отклик на вакансию",
+                next_check_not_before=(now + timedelta(days=6)).isoformat(),
+                qa_hash=qa_hash,
+            )
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+
+            with patch.object(hh_chats_processor, "set_chats_unread_filter", return_value={"ok": True}), \
+                 patch.object(hh_chats_processor, "update_stream"), \
+                 patch.object(hh_chats_processor, "notify_user_macos"), \
+                 patch.object(
+                     hh_chats_processor,
+                     "analyze_and_reply_hh_chat",
+                     side_effect=AssertionError("analyze_and_reply_hh_chat не должен вызываться повторно при совпадении hash"),
+                 ), \
+                 patch.object(
+                     hh_chats_processor,
+                     "generate_followup_reminder",
+                     return_value="Здравствуйте! Подскажите, пожалуйста, удалось ли рассмотреть моё резюме?",
+                 ):
+                answered, reminded, _ = hh_chats_processor.process_reminders_phase(
+                    page=page,
+                    llm_client=object(),
+                    model_name="test-model",
+                    resume_text="Senior Java",
+                    qa_cfg={"answers": []},
+                    candidate_cfg={},
+                    history=[],
+                    history_map={},
+                    chat_states=db.get_chat_states(),
+                    now=now,
+                )
+
+            sent = page.evaluate("() => window.__sentMessages")
+            browser.close()
+
+        self.assertEqual(answered, 0)
+        self.assertEqual(reminded, 1)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["chatId"], "777")
+
+        persisted_states = db.get_chat_states()
+        self.assertEqual(persisted_states["https://hh.ru/vacancy/777001"]["status"], "reminded")
+        self.assertEqual(persisted_states["https://hh.ru/vacancy/777001"]["remind_count"], 1)
+        self.assertEqual(persisted_states["https://hh.ru/vacancy/888001"]["status"], "forgotten")
+
+        silent_vac = db.get_vacancy_by_url("https://hh.ru/vacancy/888001")
+        self.assertIsNotNone(silent_vac)
+        self.assertEqual(silent_vac["status"], "МОЛЧАЛИВЫЙ_ОТКАЗ")
+
+
+class TestGmailInboxAndFollowupsDedupRealChain(unittest.TestCase, _TempDbMixin):
+    def setUp(self):
+        self._setup_temp_db()
+
+    def tearDown(self):
+        self._teardown_temp_db()
+
+    def test_inbox_skips_already_processed_threads_until_new_reply_arrives(self):
+        """Реальный DOM Gmail + SQLite: письма (вкл. оставшиеся во Входящих и рекламу) не перепроверяются до нового ответа."""
+        html = """
+        <html><body>
+          <div id="toolbar" class="D E G-atb" style="display:none;">
+            <div class="G-atb"><div act="19" role="button" title="Назад к входящим">Назад</div></div>
+          </div>
+          <div id="list-view" role="main">
+            <table><tbody id="rows-body"></tbody></table>
+          </div>
+          <div id="thread-view" style="display:none;">
+            <h2 class="hP" id="thread-subj"></h2>
+            <div id="thread-messages"></div>
+          </div>
+          <script>
+            window.__openedThreads = [];
+            window.__threads = [
+              {
+                rowTid: '193b0001',
+                lastMsgId: 'msg_news_1',
+                unread: true,
+                sender: 'Tech Digest',
+                email: 'digest@news.example.com',
+                subject: 'Weekly Backend News',
+                snippet: 'Top 10 Java articles this week',
+                dateStr: '5 дек.',
+                dateTitle: '5 дек. 2026 г., 10:00',
+                msgCount: 1,
+                urlHash: '#inbox/FMfcgzNews1',
+                isAd: false,
+                msgs: [{sender: 'digest@news.example.com', body: 'Top 10 Java articles this week'}]
+              },
+              {
+                rowTid: '193b0002',
+                lastMsgId: 'msg_wait_1',
+                unread: true,
+                sender: 'Acme HR',
+                email: 'hr@acme.example.com',
+                subject: 'Your application to Acme',
+                snippet: 'Thank you for applying, we received your resume',
+                dateStr: '5 дек.',
+                dateTitle: '5 дек. 2026 г., 11:00',
+                msgCount: 1,
+                urlHash: '#inbox/FMfcgzWait2',
+                isAd: false,
+                msgs: [{sender: 'hr@acme.example.com', body: 'Thank you for applying, we received your resume'}]
+              },
+              {
+                rowTid: '',
+                lastMsgId: '',
+                unread: false,
+                sender: 'Global Plus',
+                email: 'promo@globalplus.example.com',
+                subject: 'Реклама·Global Plus: 50% Off',
+                snippet: 'Limited time offer for new users',
+                dateStr: '',
+                dateTitle: '',
+                msgCount: 1,
+                urlHash: '#inbox/135',
+                isAd: true,
+                msgs: [{sender: 'promo@globalplus.example.com', body: 'Limited time offer for new users'}]
+              }
+            ];
+
+            function renderInbox() {
+              document.getElementById('list-view').style.display = 'block';
+              document.getElementById('thread-view').style.display = 'none';
+              document.getElementById('toolbar').style.display = 'none';
+              if (location.hash !== '#inbox') {
+                history.replaceState(null, '', '#inbox');
+              }
+              const tbody = document.getElementById('rows-body');
+              tbody.innerHTML = window.__threads.map((t, idx) => `
+                <tr class="zA ${t.unread ? 'zE' : 'yO'}"
+                    ${t.rowTid ? `data-legacy-thread-id="${t.rowTid}"` : ''}
+                    ${t.lastMsgId ? `data-legacy-last-message-id="${t.lastMsgId}"` : ''}
+                    data-idx="${idx}">
+                  <td class="yX xY">
+                    <div class="yW">
+                      <span class="bA4"><span class="${t.unread ? 'zF' : 'yP'}" email="${t.email}">${t.sender}</span></span>
+                      ${t.msgCount > 1 ? `<span class="bx0">${t.msgCount}</span>` : ''}
+                    </div>
+                  </td>
+                  <td>
+                    <span class="bog">${t.subject}</span>
+                    <span class="y2"> - ${t.snippet}</span>
+                  </td>
+                  <td class="xW xY"><span title="${t.dateTitle}">${t.dateStr}</span></td>
+                </tr>
+              `).join('');
+
+              tbody.querySelectorAll('tr.zA').forEach((tr) => {
+                const idx = parseInt(tr.getAttribute('data-idx'), 10);
+                const openFn = () => {
+                  const t = window.__threads[idx];
+                  t.unread = false;
+                  window.__openedThreads.push(t.urlHash);
+                  history.replaceState(null, '', t.urlHash);
+                  document.getElementById('list-view').style.display = 'none';
+                  document.getElementById('toolbar').style.display = 'block';
+                  document.getElementById('thread-view').style.display = 'block';
+                  document.getElementById('thread-subj').innerText = t.subject;
+                  document.getElementById('thread-messages').innerHTML = t.msgs.map(m => `
+                    <div role="listitem">
+                      <span class="gD" email="${m.sender}">${m.sender}</span>
+                      <div class="a3s aiL">${m.body}</div>
+                    </div>
+                  `).join('');
+                };
+                tr.onclick = openFn;
+              });
+            }
+
+            document.querySelector('[act="19"]').onclick = () => {
+              renderInbox();
+            };
+            history.replaceState(null, '', '#inbox');
+            renderInbox();
+          </script>
+        </body></html>
+        """
+
+        llm_calls = []
+
+        def fake_analyze(client, model_name, cfg, email_data):
+            llm_calls.append(email_data["subject"])
+            subj = email_data["subject"]
+            body = email_data["body"]
+            if "Weekly Backend News" in subj or "Реклама" in subj:
+                return {"is_job_related": False, "classification": "other", "company": "", "reason": "рассылка", "action_details": {}}
+            if "Приглашаем на техническое интервью" in body:
+                return {
+                    "is_job_related": True,
+                    "classification": "requires_action",
+                    "company": "Acme",
+                    "reason": "Приглашение на интервью",
+                    "action_details": {"action_type": "uncertain_manual_review", "confidence": "low", "suggested_reply": ""},
+                }
+            return {"is_job_related": True, "classification": "confirmation", "company": "Acme", "reason": "автоподтверждение", "action_details": {}}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context()
+            context.route(
+                "https://mail.google.com/**",
+                lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html),
+            )
+            page = context.new_page()
+            page.goto("https://mail.google.com/mail/u/0/#inbox", wait_until="domcontentloaded")
+
+            with patch.object(gmail_inbox_agent, "analyze_email_with_llm", side_effect=fake_analyze), \
+                 patch.object(gmail_inbox_agent, "apply_label_and_remove_inbox", return_value=False), \
+                 patch.object(gmail_inbox_agent, "notify_user_macos"):
+                # Прогон 1: все 3 письма анализируются 1 раз и запоминаются в SQLite (даже если не удалились из Входящих)
+                cache1 = gmail_inbox_agent.load_processed_threads()
+                idx1 = gmail_inbox_agent._build_gmail_cache_index(cache1)
+                res1 = {"total_scanned": 0, "rejections": 0, "attentions": 0, "waiting": 0, "replied": 0, "skipped": 0, "errors": 0}
+                context, page = gmail_inbox_agent.scan_gmail_inbox_pages(
+                    context=context, page=page, llm_client=object(), model_name="test-model", cfg={},
+                    cache=cache1, cache_index=idx1, results=res1, streamer=None,
+                )
+
+                self.assertEqual(res1["total_scanned"], 3)
+                self.assertEqual(len(llm_calls), 3)
+                opened_run1 = page.evaluate("() => window.__openedThreads")
+                self.assertEqual(len(opened_run1), 3)
+
+                # Прогон 2 (полная перезагрузка кэша из БД, реклама получила новый эфемерный ID #inbox/999)
+                page.evaluate("""() => {
+                  window.__openedThreads = [];
+                  window.__threads[2].urlHash = '#inbox/999';
+                  renderInbox();
+                }""")
+                cache2 = gmail_inbox_agent.load_processed_threads()
+                idx2 = gmail_inbox_agent._build_gmail_cache_index(cache2)
+                res2 = {"total_scanned": 0, "rejections": 0, "attentions": 0, "waiting": 0, "replied": 0, "skipped": 0, "errors": 0}
+                context, page = gmail_inbox_agent.scan_gmail_inbox_pages(
+                    context=context, page=page, llm_client=object(), model_name="test-model", cfg={},
+                    cache=cache2, cache_index=idx2, results=res2, streamer=None,
+                )
+
+                # Ни одно письмо не должно открываться и передаваться в LLM повторно
+                self.assertEqual(res2["total_scanned"], 0)
+                self.assertEqual(res2["skipped"], 3)
+                self.assertEqual(len(llm_calls), 3)
+                self.assertEqual(page.evaluate("() => window.__openedThreads"), [])
+
+                # Прогон 3: в цепочку Acme поступил новый ответ от HR -> открывается ТОЛЬКО она
+                page.evaluate("""() => {
+                  window.__openedThreads = [];
+                  const t = window.__threads[1];
+                  t.unread = true;
+                  t.msgCount = 2;
+                  t.lastMsgId = 'msg_wait_2';
+                  t.snippet = 'Приглашаем на техническое интервью во вторник!';
+                  t.dateStr = '6 дек.';
+                  t.dateTitle = '6 дек. 2026 г., 15:00';
+                  t.msgs.push({sender: 'hr@acme.example.com', body: 'Приглашаем на техническое интервью во вторник!'});
+                  renderInbox();
+                }""")
+                cache3 = gmail_inbox_agent.load_processed_threads()
+                idx3 = gmail_inbox_agent._build_gmail_cache_index(cache3)
+                res3 = {"total_scanned": 0, "rejections": 0, "attentions": 0, "waiting": 0, "replied": 0, "skipped": 0, "errors": 0}
+                context, page = gmail_inbox_agent.scan_gmail_inbox_pages(
+                    context=context, page=page, llm_client=object(), model_name="test-model", cfg={},
+                    cache=cache3, cache_index=idx3, results=res3, streamer=None,
+                )
+
+                self.assertEqual(res3["total_scanned"], 1)
+                self.assertEqual(res3["attentions"], 1)
+                self.assertEqual(res3["skipped"], 2)
+                self.assertEqual(len(llm_calls), 4)
+                self.assertEqual(page.evaluate("() => window.__openedThreads"), ["#inbox/FMfcgzWait2"])
+
+                persisted = db.get_gmail_threads()
+                self.assertEqual(persisted["FMfcgzWait2"]["status"], "attention_required")
+                self.assertEqual(persisted["FMfcgzWait2"]["msg_count"], 2)
+
+            browser.close()
+
+    def test_sent_followups_accounted_once_and_skip_replied_or_done_until_reminder_or_timeout(self):
+        """Реальный DOM #sent + SQLite: письма с ответом/no-reply/отправленным follow-up не открываются повторно до таймаута."""
+        now_base = datetime(2026, 12, 6, 15, 0, 0)
+        d2 = (now_base - timedelta(days=2)).strftime("%-d дек. %Y г., 12:00")
+        d6 = (now_base - timedelta(days=6)).strftime("%-d нояб. %Y г., 12:00")
+        # Используем точный формат месяца из MONTH_MAP
+        month_ru = {11: "нояб.", 12: "дек."}
+        dt2 = now_base - timedelta(days=2)
+        dt6 = now_base - timedelta(days=6)
+        d2_str = f"{dt2.day} {month_ru[dt2.month]}"
+        d2_title = f"{dt2.day} {month_ru[dt2.month]} {dt2.year} г., 12:00"
+        d6_str = f"{dt6.day} {month_ru[dt6.month]}"
+        d6_title = f"{dt6.day} {month_ru[dt6.month]} {dt6.year} г., 12:00"
+
+        html = f"""
+        <html><body>
+          <div id="toolbar" class="D E G-atb" style="display:none;">
+            <div class="G-atb"><div act="19" role="button" title="Назад к отправленным">Назад</div></div>
+          </div>
+          <div role="main">
+            <div id="sent-list">
+              <table><tbody id="sent-body"></tbody></table>
+            </div>
+            <div id="thread-view" style="display:none;">
+              <h2 class="hP" id="thread-subj"></h2>
+              <div id="thread-to"></div>
+              <div id="thread-messages"></div>
+            </div>
+          </div>
+          <script>
+            window.__openedSent = [];
+            window.__sentThreads = [
+              {{
+                rowTid: 'sent_fresh_1',
+                lastMsgId: 'm_fresh',
+                subject: 'Отклик на вакансию: Java Dev в FreshCo — Александр Линдеманн',
+                snippet: 'Добрый день! Направляю резюме',
+                dateStr: '{d2_str}',
+                dateTitle: '{d2_title}',
+                msgCount: 1,
+                urlHash: '#sent/KtbxFresh1',
+                toEmail: 'hr@freshco.example.com',
+                msgs: [{{sender: 'contact.lindemann@gmail.com', body: 'Резюме'}}]
+              }},
+              {{
+                rowTid: 'sent_replied_2',
+                lastMsgId: 'm_rep_2',
+                subject: 'Отклик на вакансию: Senior Java в RepliedCo — Александр Линдеманн',
+                snippet: 'Здравствуйте, спасибо за отклик!',
+                dateStr: '{d6_str}',
+                dateTitle: '{d6_title}',
+                msgCount: 2,
+                urlHash: '#sent/KtbxReplied2',
+                toEmail: 'hr@repliedco.example.com',
+                msgs: [
+                  {{sender: 'contact.lindemann@gmail.com', body: 'Резюме'}},
+                  {{sender: 'hr@repliedco.example.com', body: 'Здравствуйте, спасибо за отклик!'}}
+                ]
+              }},
+              {{
+                rowTid: 'sent_noreply_3',
+                lastMsgId: 'm_nr_1',
+                subject: 'Отклик на вакансию: Kotlin Dev в NoReplyCo — Александр Линдеманн',
+                snippet: 'Добрый день! Отклик',
+                dateStr: '{d6_str}',
+                dateTitle: '{d6_title}',
+                msgCount: 1,
+                urlHash: '#sent/KtbxNoReply3',
+                toEmail: 'no-reply@ats.noreply.example.com',
+                msgs: [{{sender: 'contact.lindemann@gmail.com', body: 'Резюме'}}]
+              }},
+              {{
+                rowTid: 'sent_fu_4',
+                lastMsgId: 'm_fu_1',
+                subject: 'Отклик на вакансию: Tech Lead в FollowCo — Александр Линдеманн',
+                snippet: 'Добрый день! Отклик',
+                dateStr: '{d6_str}',
+                dateTitle: '{d6_title}',
+                msgCount: 1,
+                urlHash: '#sent/KtbxFollow4',
+                toEmail: 'hr@followco.example.com',
+                msgs: [{{sender: 'contact.lindemann@gmail.com', body: 'Резюме'}}]
+              }}
+            ];
+
+            function renderSent() {{
+              document.getElementById('sent-list').style.display = 'block';
+              document.getElementById('thread-view').style.display = 'none';
+              document.getElementById('toolbar').style.display = 'none';
+              if (location.hash !== '#sent') {{
+                history.replaceState(null, '', '#sent');
+              }}
+              const tbody = document.getElementById('sent-body');
+              tbody.innerHTML = window.__sentThreads.map((t, idx) => `
+                <tr class="zA yO" data-legacy-thread-id="${{t.rowTid}}" data-legacy-last-message-id="${{t.lastMsgId}}" data-idx="${{idx}}">
+                  <td class="yX xY">
+                    <div class="yW">
+                      <span class="bA4"><span class="yP">Кому: ${{t.toEmail}}</span></span>
+                      ${{t.msgCount > 1 ? `<span class="bx0">${{t.msgCount}}</span>` : ''}}
+                    </div>
+                  </td>
+                  <td>
+                    <span class="bog">${{t.subject}}</span>
+                    <span class="y2"> - ${{t.snippet}}</span>
+                  </td>
+                  <td class="xW xY"><span title="${{t.dateTitle}}">${{t.dateStr}}</span></td>
+                </tr>
+              `).join('');
+
+              tbody.querySelectorAll('tr.zA').forEach((tr) => {{
+                const idx = parseInt(tr.getAttribute('data-idx'), 10);
+                const openFn = () => {{
+                  const t = window.__sentThreads[idx];
+                  window.__openedSent.push(t.urlHash);
+                  history.replaceState(null, '', t.urlHash);
+                  document.getElementById('sent-list').style.display = 'none';
+                  document.getElementById('toolbar').style.display = 'block';
+                  document.getElementById('thread-view').style.display = 'block';
+                  document.getElementById('thread-subj').innerText = t.subject;
+                  document.getElementById('thread-to').innerHTML = `<span email="${{t.toEmail}}">${{t.toEmail}}</span>`;
+                  document.getElementById('thread-messages').innerHTML = t.msgs.map(m => `
+                    <div role="listitem">
+                      <span class="gD" email="${{m.sender}}">${{m.sender}}</span>
+                      <div class="a3s aiL">${{m.body}}</div>
+                    </div>
+                  `).join('');
+                }};
+                tr.onclick = openFn;
+              }});
+            }}
+
+            document.querySelector('[act="19"]').onclick = () => {{
+              renderSent();
+            }};
+            history.replaceState(null, '', '#sent');
+            renderSent();
+          </script>
+        </body></html>
+        """
+
+        sent_replies = []
+        applied_labels = []
+
+        def fake_reply(page, reply_text, attach_cv=False, cv_lang="ru", cfg=None):
+            sent_replies.append(reply_text)
+            return True
+
+        def fake_label(page, label_name):
+            applied_labels.append((page.url, label_name))
+            return True
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context()
+            context.route(
+                "https://mail.google.com/**",
+                lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html),
+            )
+            page = context.new_page()
+            page.goto("https://mail.google.com/mail/u/0/#sent", wait_until="domcontentloaded")
+
+            with patch.object(gmail_inbox_agent, "reply_to_thread", side_effect=fake_reply), \
+                 patch.object(gmail_inbox_agent, "apply_label_to_thread", side_effect=fake_label), \
+                 patch.object(gmail_inbox_agent, "notify_user_macos"):
+                # Прогон 1 (день 6): свежий пропустился без клика; остальные 3 открылись 1 раз и сохранили статус
+                _, page, st1 = gmail_inbox_agent.process_followups_and_stale_applications(
+                    context=context, page=page, cfg={}, followup_min_days=5.0, timeout_days=14.0,
+                    max_followups=5, dry_run=False, streamer=None, now=now_base,
+                )
+                self.assertEqual(st1["followups_sent"], 1)
+                self.assertEqual(st1["auto_rejected"], 0)
+                self.assertEqual(len(sent_replies), 1)
+                opened_1 = page.evaluate("() => window.__openedSent")
+                self.assertEqual(opened_1, ["#sent/KtbxReplied2", "#sent/KtbxNoReply3", "#sent/KtbxFollow4"])
+
+                # Имитируем обновление строки FollowCo в Gmail после нашего собственного follow-up (msgCount=2, новый snippet/date)
+                fu_prefix = sent_replies[0][:60]
+                page.evaluate(
+                    """([fuPrefix]) => {
+                      window.__openedSent = [];
+                      const fu = window.__sentThreads[3];
+                      fu.msgCount = 2;
+                      fu.lastMsgId = 'm_fu_2';
+                      fu.snippet = fuPrefix;
+                      fu.dateStr = '6 дек.';
+                      fu.dateTitle = '6 дек. 2026 г., 15:05';
+                      fu.msgs.push({sender: 'contact.lindemann@gmail.com', body: fuPrefix});
+                      renderSent();
+                    }""",
+                    [fu_prefix],
+                )
+
+                # Прогон 2 (день 7): ни одно из писем НЕ должно открываться (follow-up уже отправлен, таймаут не наступил)
+                _, page, st2 = gmail_inbox_agent.process_followups_and_stale_applications(
+                    context=context, page=page, cfg={}, followup_min_days=5.0, timeout_days=14.0,
+                    max_followups=5, dry_run=False, streamer=None, now=now_base + timedelta(days=1),
+                )
+                self.assertEqual(st2["followups_sent"], 0)
+                self.assertEqual(st2["auto_rejected"], 0)
+                self.assertEqual(page.evaluate("() => window.__openedSent"), [])
+
+                # Прогон 3 (день 8): по-прежнему 0 открытий
+                _, page, st3 = gmail_inbox_agent.process_followups_and_stale_applications(
+                    context=context, page=page, cfg={}, followup_min_days=5.0, timeout_days=14.0,
+                    max_followups=5, dry_run=False, streamer=None, now=now_base + timedelta(days=2),
+                )
+                self.assertEqual(page.evaluate("() => window.__openedSent"), [])
+
+                # Прогон 4 (день 15, прошло >= 14 дн. от отправки / >= 7 дн. от follow-up): открывается ТОЛЬКО FollowCo для авто-отказа
+                # (FreshCo к дню 15 тоже >= 5 дн., поэтому проверим его отсутствие или учтём только FollowCo, пометив FreshCo старым или отдельным)
+                page.evaluate("""() => {
+                  window.__sentThreads[0].dateStr = '5 дек.';
+                  window.__sentThreads[0].dateTitle = '5 дек. 2026 г., 12:00';
+                  window.__openedSent = [];
+                  renderSent();
+                }""")
+                # Сдвигаем FreshCo в день 14 так, чтобы ему было < 5 дн., либо проверим с now = now_base + 9 дн. (dt6 становится 15 дн.)
+                # Для FreshCo (dt2 = 4 дек -> при +9 дн. = 11 дн., уже >=5 дн.), поэтому подменим дату FreshCo на 12 дек. чтобы оставался свежим:
+                page.evaluate("""() => {
+                  window.__sentThreads[0].dateStr = '12 дек.';
+                  window.__sentThreads[0].dateTitle = '12 дек. 2026 г., 12:00';
+                  renderSent();
+                }""")
+                _, page, st4 = gmail_inbox_agent.process_followups_and_stale_applications(
+                    context=context, page=page, cfg={}, followup_min_days=5.0, timeout_days=14.0,
+                    max_followups=5, dry_run=False, streamer=None, now=now_base + timedelta(days=9),
+                )
+                self.assertEqual(st4["auto_rejected"], 1)
+                self.assertEqual(page.evaluate("() => window.__openedSent"), ["#sent/KtbxFollow4"])
+
+                # Прогон 5 (день 16): FollowCo уже в статусе auto_rejected_timeout — больше НЕ открывается
+                page.evaluate("() => { window.__openedSent = []; renderSent(); }")
+                _, page, st5 = gmail_inbox_agent.process_followups_and_stale_applications(
+                    context=context, page=page, cfg={}, followup_min_days=5.0, timeout_days=14.0,
+                    max_followups=5, dry_run=False, streamer=None, now=now_base + timedelta(days=10),
+                )
+                self.assertEqual(st5["auto_rejected"], 0)
+                self.assertEqual(page.evaluate("() => window.__openedSent"), [])
+
+                persisted = db.get_gmail_threads()
+                self.assertEqual(persisted["KtbxReplied2"]["status"], "employer_replied")
+                self.assertEqual(persisted["KtbxNoReply3"]["status"], "no_reply_skipped")
+                self.assertEqual(persisted["KtbxFollow4"]["status"], "auto_rejected_timeout")
+
+            browser.close()
+
+
+class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempDbMixin):
+    def setUp(self):
+        self._setup_temp_db()
+        self._orig_report_path = error_reporter.DEFAULT_REPORT_PATH
+        error_reporter.DEFAULT_REPORT_PATH = Path(self._tmp_dir.name) / "recurring_errors_report.md"
+
+    def tearDown(self):
+        error_reporter.DEFAULT_REPORT_PATH = self._orig_report_path
+        self._teardown_temp_db()
+
+    @staticmethod
+    def _vision_resp(payload: dict):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload, ensure_ascii=False)))]
+        )
+
+    def test_hh_magritte_nested_label_unread_filter_and_vision_verification(self):
+        """Реальный Magritte DOM (двойной label + dummy checkbox): кликает только внутреннюю ячейку и подтверждает Vision."""
+        html = """
+        <html><body>
+          <label class="magritte-card" data-interactive="true">
+            <input type="checkbox" id="outer-dummy-cb" />
+            <div class="magritte-content">
+              <label class="magritte-cell" data-qa="cell">
+                <span data-qa="checkbox-container">
+                  <input data-qa="chatik-checkbox-only-unread"
+                         class="magritte-checkbox-input magritte-checkbox-input-unchecked"
+                         type="checkbox" />
+                  <span data-qa="checkbox"></span>
+                </span>
+                <span data-qa="cell-text-content" style="cursor:pointer;">Только непрочитанные</span>
+              </label>
+            </div>
+          </label>
+          <div id="chat-list"></div>
+          <script>
+            window.__onlyUnread = false;
+            const rows = [
+              { qa: 'chatik-open-chat-1', id: '1', title: 'Java Dev', company: 'UnreadCo', unread: 2, date: 'Сегодня' },
+              { qa: 'chatik-open-chat-2', id: '2', title: 'Kotlin Dev', company: 'ReadCo', unread: 0, date: 'Вчера' }
+            ];
+            function render() {
+              const cb = document.querySelector('input[data-qa="chatik-checkbox-only-unread"]');
+              cb.checked = window.__onlyUnread;
+              cb.className = window.__onlyUnread
+                ? 'magritte-checkbox-input magritte-checkbox-input-checked'
+                : 'magritte-checkbox-input magritte-checkbox-input-unchecked';
+              const list = window.__onlyUnread ? rows.filter(r => r.unread > 0) : rows;
+              document.getElementById('chat-list').innerHTML = list.map(r => `
+                <a data-qa="${r.qa}" href="/chat/${r.id}">
+                  <span data-qa="chat-cell-title">${r.title}</span>
+                  <span data-qa="chat-cell-subtitle">${r.company}</span>
+                  <span data-qa="chat-cell-creation-time">${r.date}</span>
+                  ${r.unread > 0 ? `<span data-qa="chatik-info-badges">${r.unread}</span>` : ''}
+                </a>
+              `).join('');
+            }
+            // Имитируем реальный баг внешнего label: клик по outer-dummy-cb НЕ переключает фильтр,
+            // а клик по [data-qa="cell-text-content"] корректно переключает React-состояние фильтра.
+            document.querySelector('[data-qa="cell-text-content"]').addEventListener('click', (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              window.__onlyUnread = !window.__onlyUnread;
+              render();
+            });
+            render();
+          </script>
+        </body></html>
+        """
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+
+            with patch("captcha_solver.resolve_vision_model", return_value="test-vision"), \
+                 patch.object(
+                     vision_inspector,
+                     "safe_chat_completion",
+                     return_value=self._vision_resp({
+                         "checkbox_visible": True,
+                         "is_unread_checkbox_checked": True,
+                         "blocking_overlay": False,
+                         "confirmed": True,
+                         "reason": "Галочка 'Только непрочитанные' отмечена",
+                     }),
+                 ):
+                res = hh_chats_processor.set_chats_unread_filter(page, enable=True, llm_client=object())
+
+            items = hh_chats_processor.extract_chat_list_items(page)
+            browser.close()
+
+        self.assertTrue(res["confirmed"])
+        self.assertTrue(res["dom_confirmed"])
+        self.assertTrue(res["vision_confirmed"])
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["company"], "UnreadCo")
+        self.assertEqual(db.get_recurring_error_incidents(min_occurrences=1), [])
+
+    def test_hh_unread_filter_vision_failure_reports_incident_immediately_and_falls_back(self):
+        """Если галочка не сработала по Vision, инцидент сразу регистрируется, а непрочитанные всё равно читаются."""
+        html = """
+        <html><body>
+          <label class="magritte-cell" data-qa="cell">
+            <input data-qa="chatik-checkbox-only-unread"
+                   class="magritte-checkbox-input magritte-checkbox-input-unchecked"
+                   type="checkbox" />
+            <span data-qa="cell-text-content">Только непрочитанные</span>
+          </label>
+          <div data-qa="chatik-chat-list" style="height: 300px; overflow-y: auto;">
+            <a data-qa="chatik-open-chat-101" href="/chat/101" style="display:block;">
+              <span data-qa="chat-cell-title">Senior Java</span>
+              <span data-qa="chat-cell-subtitle">AlertCo</span>
+              <span data-qa="chat-cell-creation-time">Сегодня</span>
+              <span data-qa="chat-cell-last-message">Какой у вас стек?</span>
+              <span data-qa="chatik-info-badges">1</span>
+            </a>
+            <a data-qa="chatik-open-chat-102" href="/chat/102" style="display:block;">
+              <span data-qa="chat-cell-title">Kotlin Dev</span>
+              <span data-qa="chat-cell-subtitle">OldReadCo</span>
+              <span data-qa="chat-cell-creation-time">Сегодня</span>
+              <span data-qa="chat-cell-last-message">Спасибо</span>
+            </a>
+          </div>
+          <div data-qa="chatik-layout">
+            <div id="chat-header"></div>
+            <div id="chat-messages"></div>
+            <textarea data-qa="text-input"></textarea>
+            <button data-qa="chatik-send-message">Отправить</button>
+          </div>
+          <script>
+            window.__opened = [];
+            document.querySelector('a[data-qa="chatik-open-chat-101"]').onclick = (e) => {
+              e.preventDefault();
+              window.__opened.push('101');
+              document.getElementById('chat-header').innerHTML = '<a data-qa="chatik-header-vacancy-link" href="https://hh.ru/vacancy/101001">Senior Java</a>';
+              document.getElementById('chat-messages').innerHTML = '<div data-qa="chatik-chat-message-0" class="incoming"><div data-qa="bubble" class="incoming">Какой у вас стек?</div></div>';
+            };
+            document.querySelector('a[data-qa="chatik-open-chat-102"]').onclick = (e) => {
+              e.preventDefault();
+              window.__opened.push('102');
+            };
+          </script>
+        </body></html>
+        """
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+
+            with patch("captcha_solver.resolve_vision_model", return_value="test-vision"), \
+                 patch.object(
+                     vision_inspector,
+                     "safe_chat_completion",
+                     return_value=self._vision_resp({
+                         "checkbox_visible": True,
+                         "is_unread_checkbox_checked": False,
+                         "blocking_overlay": False,
+                         "confirmed": False,
+                         "reason": "Галочка 'Только непрочитанные' осталась снятой",
+                     }),
+                 ), \
+                 patch.object(error_reporter, "_classify_incident_with_llm", return_value=("hh:set_chats_unread_filter:hh_unread_checkbox_toggle_failed", "Перестала нажиматься галочка 'Только непрочитанные'", True)), \
+                 patch.object(hh_chats_processor, "update_stream"), \
+                 patch.object(hh_chats_processor, "notify_user_macos"), \
+                 patch.object(hh_chats_processor, "confirm_or_edit_chat_reply", return_value=(True, "Java и Kotlin.")), \
+                 patch.object(
+                     hh_chats_processor,
+                     "analyze_and_reply_hh_chat",
+                     return_value={
+                         "is_rejection": False,
+                         "is_canned_ack": False,
+                         "is_interview_or_meeting": False,
+                         "is_unknown_question": False,
+                         "has_question": True,
+                         "question_summary": "Стек",
+                         "needs_reply": True,
+                         "action_type": "send_text",
+                         "selected_option": None,
+                         "reply_text": "Java и Kotlin.",
+                     },
+                 ):
+                answered, page = hh_chats_processor.process_unread_chats_phase(
+                    page=page,
+                    llm_client=object(),
+                    model_name="test-model",
+                    resume_text="Senior Java",
+                    qa_cfg={"answers": []},
+                    candidate_cfg={},
+                    history=[],
+                    history_urls=set(),
+                    chat_states=db.get_chat_states(),
+                    now=datetime(2026, 12, 7, 15, 0, 0),
+                )
+
+            opened = page.evaluate("() => window.__opened")
+            browser.close()
+
+        self.assertEqual(answered, 1)
+        self.assertEqual(opened, ["101"])
+        payload = error_reporter.get_recurring_errors_payload(min_occurrences=2)
+        self.assertEqual(payload["total"], 1)
+        self.assertEqual(payload["items"][0]["occurrence_count"], 1)
+        self.assertEqual(payload["items"][0]["error_signature"], "hh:set_chats_unread_filter:hh_unread_checkbox_toggle_failed")
+        self.assertTrue(error_reporter.DEFAULT_REPORT_PATH.exists())
+
+    def test_hh_reminders_scrolls_beyond_40_and_sends_followup_for_28_day_old_chat(self):
+        """Без лимита 40 скроллов / 21 дня: доходит до >45 скроллов и шлёт напоминание чату старше 3 недель без ответа."""
+        now = datetime(2026, 12, 7, 14, 0, 0)
+        old_dt = now - timedelta(days=28)
+        month_names = {10: "октября", 11: "ноября", 12: "декабря"}
+        old_label = f"{old_dt.day} {month_names[old_dt.month]}"
+
+        # 100 чатов в виртуализированном списке (требуется >45 скроллов по 225px, чтобы добраться до 100-го чата)
+        html = f"""
+        <html><body>
+          <div data-qa="chatik-chat-list" style="height: 300px; overflow-y: auto;">
+            <div id="spacer" style="height: 12000px; position: relative;">
+              <div id="list-window" style="position: relative;"></div>
+            </div>
+          </div>
+          <div data-qa="chatik-layout">
+            <div id="chat-header"></div>
+            <div id="chat-messages"></div>
+            <textarea data-qa="text-input"></textarea>
+            <button data-qa="chatik-send-message">Отправить</button>
+          </div>
+          <script>
+            const listEl = document.querySelector('[data-qa="chatik-chat-list"]');
+            const winEl = document.getElementById('list-window');
+            const rows = Array.from({{length: 99}}, (_, idx) => ({{
+              qa: `chatik-open-chat-${{2000 + idx}}`,
+              chatId: `${{2000 + idx}}`,
+              title: `Role ${{idx}}`,
+              company: `FreshCo ${{idx}}`,
+              dateStr: 'Сегодня',
+              snippet: 'Отклик на вакансию',
+              vacUrl: `https://hh.ru/vacancy/${{5000 + idx}}`,
+              msgs: [{{out: true, text: 'Отклик!'}}]
+            }}));
+            rows.push({{
+              qa: 'chatik-open-chat-9999',
+              chatId: '9999',
+              title: 'Principal Java',
+              company: 'DeepArchiveCo',
+              dateStr: '{old_label}',
+              snippet: 'Отклик на вакансию',
+              vacUrl: 'https://hh.ru/vacancy/9999001',
+              msgs: [{{out: true, text: 'Здравствуйте! Отклик на вакансию.'}}]
+            }});
+            window.__sentMessages = [];
+
+            function openChat(row) {{
+              document.getElementById('chat-header').innerHTML = `<a data-qa="chatik-header-vacancy-link" href="${{row.vacUrl}}">${{row.title}}</a>`;
+              document.getElementById('chat-messages').innerHTML = row.msgs.map((m, i) => `
+                <div data-qa="chatik-chat-message-${{i}}" class="outgoing">
+                  <div data-qa="bubble" class="outgoing">${{m.text}}</div>
+                  <div data-qa="date">${{row.dateStr}}</div>
+                </div>
+              `).join('');
+              const sendBtn = document.querySelector('[data-qa="chatik-send-message"]');
+              const ta = document.querySelector('textarea[data-qa="text-input"]');
+              sendBtn.onclick = () => {{ window.__sentMessages.push({{chatId: row.chatId, text: ta.value}}); }};
+            }}
+
+            function renderWindow() {{
+              const top = listEl.scrollTop || 0;
+              const startIdx = Math.min(rows.length - 5, Math.floor(top / 118));
+              const slice = rows.slice(Math.max(0, startIdx), Math.max(0, startIdx) + 6);
+              winEl.innerHTML = slice.map(r => `
+                <a data-qa="${{r.qa}}" href="/chat/${{r.chatId}}" style="display:block; height:40px;">
+                  <span data-qa="chat-cell-title">${{r.title}}</span>
+                  <span data-qa="chat-cell-subtitle">${{r.company}}</span>
+                  <span data-qa="chat-cell-creation-time">${{r.dateStr}}</span>
+                  <span data-qa="chat-cell-last-message">${{r.snippet}}</span>
+                </a>
+              `).join('');
+              slice.forEach(r => {{
+                const a = winEl.querySelector(`a[data-qa="${{r.qa}}"]`);
+                if (a) a.onclick = (e) => {{ e.preventDefault(); openChat(r); }};
+              }});
+            }}
+            listEl.addEventListener('scroll', renderWindow);
+            renderWindow();
+          </script>
+        </body></html>
+        """
+
+        qa_hash = hh_chats_processor.get_qa_answers_hash()
+        chat_states = db.get_chat_states()
+        for idx in range(99):
+            hh_chats_processor.save_or_update_chat_state(
+                chat_states,
+                f"https://hh.ru/vacancy/{5000 + idx}",
+                url=f"https://hh.ru/vacancy/{5000 + idx}",
+                qa=f"chatik-open-chat-{2000 + idx}",
+                chat_id=f"{2000 + idx}",
+                company=f"FreshCo {idx}",
+                title=f"Role {idx}",
+                status="waiting",
+                remind_count=0,
+                last_msg_snippet="Отклик на вакансию",
+                next_check_not_before=(now + timedelta(days=5)).isoformat(),
+                qa_hash=qa_hash,
+            )
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+
+            with patch.object(hh_chats_processor, "set_chats_unread_filter", return_value={"confirmed": True}), \
+                 patch.object(hh_chats_processor, "update_stream"), \
+                 patch.object(hh_chats_processor, "notify_user_macos"), \
+                 patch.object(hh_chats_processor, "generate_followup_reminder", return_value="Напоминаю о резюме!"):
+                answered, reminded, _ = hh_chats_processor.process_reminders_phase(
+                    page=page,
+                    llm_client=object(),
+                    model_name="test-model",
+                    resume_text="Senior Java",
+                    qa_cfg={"answers": []},
+                    candidate_cfg={},
+                    history=[],
+                    history_map={},
+                    chat_states=db.get_chat_states(),
+                    now=now,
+                )
+
+            sent = page.evaluate("() => window.__sentMessages")
+            browser.close()
+
+        self.assertEqual(answered, 0)
+        self.assertEqual(reminded, 1)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["chatId"], "9999")
+        persisted = db.get_chat_states()
+        self.assertEqual(persisted["https://hh.ru/vacancy/9999001"]["status"], "reminded")
+        self.assertEqual(persisted["https://hh.ru/vacancy/9999001"]["remind_count"], 1)
+
+    def test_gmail_sent_followups_unlimited_paginates_and_reminds_older_than_14_days(self):
+        """Gmail #sent: без лимита 5/40, пагинирует на стр. 2 и шлёт напоминания даже письмам старше 14 дней без follow-up."""
+        now_base = datetime(2026, 12, 7, 15, 0, 0)
+        month_ru = {11: "нояб.", 12: "дек."}
+
+        def make_entry(idx, days_old):
+            dt = now_base - timedelta(days=days_old)
+            return {
+                "rowTid": f"sent_old_{idx}",
+                "lastMsgId": f"m_old_{idx}",
+                "subject": f"Отклик на вакансию: Java Dev {idx} в OldCo{idx} — Александр Линдеманн",
+                "snippet": "Добрый день! Резюме",
+                "dateStr": f"{dt.day} {month_ru[dt.month]}",
+                "dateTitle": f"{dt.day} {month_ru[dt.month]} {dt.year} г., 12:00",
+                "msgCount": 1,
+                "urlHash": f"#sent/KtbxOld{idx}",
+                "toEmail": f"hr{idx}@oldco{idx}.example.com",
+                "msgs": [{"sender": "contact.lindemann@gmail.com", "body": "Резюме"}],
+            }
+
+        page1_items = [make_entry(i, 9) for i in range(1, 5)]
+        page2_items = [make_entry(5, 10), make_entry(6, 18)]  # 18 дней — ранее не получал follow-up!
+
+        html = f"""
+        <html><body>
+          <div id="toolbar" class="D E G-atb" style="display:none;">
+            <div class="G-atb"><div act="19" role="button" title="Назад к отправленным">Назад</div></div>
+          </div>
+          <div id="pager">
+            <div id="older-btn" role="button" aria-label="Старые">Старые</div>
+          </div>
+          <div role="main">
+            <div id="sent-list"><table><tbody id="sent-body"></tbody></table></div>
+            <div id="thread-view" style="display:none;">
+              <h2 class="hP" id="thread-subj"></h2>
+              <div id="thread-to"></div>
+              <div id="thread-messages"></div>
+            </div>
+          </div>
+          <script>
+            window.__page = 1;
+            window.__pages = {{
+              1: {json.dumps(page1_items, ensure_ascii=False)},
+              2: {json.dumps(page2_items, ensure_ascii=False)}
+            }};
+            function renderSent() {{
+              document.getElementById('sent-list').style.display = 'block';
+              document.getElementById('thread-view').style.display = 'none';
+              document.getElementById('toolbar').style.display = 'none';
+              const targetHash = window.__page === 1 ? '#sent' : '#sent/p2';
+              if (location.hash !== targetHash) history.replaceState(null, '', targetHash);
+              const older = document.getElementById('older-btn');
+              older.setAttribute('aria-disabled', window.__page >= 2 ? 'true' : 'false');
+              const rows = window.__pages[window.__page] || [];
+              const tbody = document.getElementById('sent-body');
+              tbody.innerHTML = rows.map((t, idx) => `
+                <tr class="zA yO" data-legacy-thread-id="${{t.rowTid}}" data-legacy-last-message-id="${{t.lastMsgId}}" data-idx="${{idx}}">
+                  <td class="yX xY"><div class="yW"><span class="bA4"><span class="yP">Кому: ${{t.toEmail}}</span></span></div></td>
+                  <td><span class="bog">${{t.subject}}</span><span class="y2"> - ${{t.snippet}}</span></td>
+                  <td class="xW xY"><span title="${{t.dateTitle}}">${{t.dateStr}}</span></td>
+                </tr>
+              `).join('');
+              tbody.querySelectorAll('tr.zA').forEach((tr) => {{
+                const idx = parseInt(tr.getAttribute('data-idx'), 10);
+                tr.onclick = () => {{
+                  const t = rows[idx];
+                  history.replaceState(null, '', t.urlHash);
+                  document.getElementById('sent-list').style.display = 'none';
+                  document.getElementById('toolbar').style.display = 'block';
+                  document.getElementById('thread-view').style.display = 'block';
+                  document.getElementById('thread-subj').innerText = t.subject;
+                  document.getElementById('thread-to').innerHTML = `<span email="${{t.toEmail}}">${{t.toEmail}}</span>`;
+                  document.getElementById('thread-messages').innerHTML = t.msgs.map(m => `
+                    <div role="listitem"><span class="gD" email="${{m.sender}}">${{m.sender}}</span><div class="a3s aiL">${{m.body}}</div></div>
+                  `).join('');
+                }};
+              }});
+            }}
+            document.getElementById('older-btn').onclick = () => {{
+              if (window.__page < 2) {{ window.__page += 1; renderSent(); }}
+            }};
+            document.querySelector('[act="19"]').onclick = () => {{ renderSent(); }};
+            history.replaceState(null, '', '#sent');
+            renderSent();
+          </script>
+        </body></html>
+        """
+
+        sent_replies = []
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context()
+            context.route(
+                "https://mail.google.com/**",
+                lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html),
+            )
+            page = context.new_page()
+            page.goto("https://mail.google.com/mail/u/0/#sent", wait_until="domcontentloaded")
+
+            with patch.object(gmail_inbox_agent, "reply_to_thread", side_effect=lambda pg, txt, **kw: sent_replies.append(txt) or True), \
+                 patch.object(gmail_inbox_agent, "apply_label_to_thread", return_value=True), \
+                 patch.object(gmail_inbox_agent, "notify_user_macos"):
+                _, page, st = gmail_inbox_agent.process_followups_and_stale_applications(
+                    context=context,
+                    page=page,
+                    cfg={},
+                    followup_min_days=7.0,
+                    timeout_days=14.0,
+                    max_followups=0,
+                    dry_run=False,
+                    streamer=None,
+                    now=now_base,
+                )
+            browser.close()
+
+        self.assertEqual(st["followups_sent"], 6)
+        self.assertEqual(st["auto_rejected"], 0)
+        self.assertEqual(len(sent_replies), 6)
+        persisted = db.get_gmail_threads()
+        self.assertEqual(persisted["KtbxOld6"]["status"], "followed_up")
+        self.assertTrue(persisted["KtbxOld6"]["follow_up_sent"])
+
+    def test_hh_chats_never_reanalyze_unchanged_messages_across_date_and_read_changes(self):
+        """Не переоткрывает и не переанализирует HH-чаты при смене 'Сегодня'/'Вчера'/'Непрочитанные сообщения' и правке Q&A."""
+        now0 = datetime(2026, 12, 7, 15, 0, 0)
+        html = """
+        <html><body>
+          <div data-qa="chatik-chat-list" style="height: 300px; overflow-y: auto;">
+            <a data-qa="chatik-open-chat-555" href="/chat/555" style="display:block;">
+              <span data-qa="chat-cell-title">Senior Java</span>
+              <span data-qa="chat-cell-subtitle">StableCo</span>
+              <span id="card-date" data-qa="chat-cell-creation-time">Сегодня</span>
+              <span id="card-snippet" data-qa="chat-cell-last-message">Рассмотрим ваше\u00a0резюме.</span>
+              <span id="card-badge" data-qa="chatik-info-badges">1</span>
+            </a>
+          </div>
+          <div data-qa="chatik-layout">
+            <div id="chat-header"></div>
+            <div id="chat-messages"></div>
+            <textarea data-qa="text-input"></textarea>
+            <button data-qa="chatik-send-message">Отправить</button>
+          </div>
+          <script>
+            window.__opened = 0;
+            window.__sent = [];
+            window.__msgState = {
+              msgId: '16513383545',
+              headerLine: 'Сегодня',
+              unreadBanner: 'Непрочитанные сообщения',
+              bodyText: 'Рассмотрим ваше резюме.'
+            };
+            function renderChat() {
+              const s = window.__msgState;
+              document.getElementById('chat-header').innerHTML =
+                '<a data-qa="chatik-header-vacancy-link" href="https://hh.ru/vacancy/555001">Senior Java</a>';
+              document.getElementById('chat-messages').innerHTML = `
+                <div data-qa="chatik-chat-message-${s.msgId}" class="incoming">
+                  ${s.headerLine ? `<div>${s.headerLine}</div>` : ''}
+                  ${s.unreadBanner ? `<div>${s.unreadBanner}</div>` : ''}
+                  <div data-qa="bubble" class="incoming">
+                    <span data-qa="chat-bubble-label">Виктория</span>
+                    <span data-qa="chat-bubble-text">${s.bodyText}</span>
+                    <span data-qa="chat-bubble-display-time">17:28</span>
+                  </div>
+                  <div data-qa="date">${s.headerLine || '29 ноября'}</div>
+                </div>
+              `;
+            }
+            document.querySelector('a[data-qa="chatik-open-chat-555"]').onclick = (e) => {
+              e.preventDefault();
+              window.__opened += 1;
+              renderChat();
+            };
+            document.querySelector('[data-qa="chatik-send-message"]').onclick = () => {
+              window.__sent.push(document.querySelector('textarea').value);
+            };
+          </script>
+        </body></html>
+        """
+
+        llm_calls = []
+
+        def fake_analyze(**kwargs):
+            llm_calls.append(kwargs.get("incoming_messages_text"))
+            if len(llm_calls) == 1:
+                return {
+                    "is_rejection": False,
+                    "is_canned_ack": True,
+                    "is_interview_or_meeting": False,
+                    "is_unknown_question": False,
+                    "has_question": False,
+                    "question_summary": "Дежурный автоответ",
+                    "needs_reply": False,
+                    "reply_text": "",
+                }
+            return {
+                "is_rejection": False,
+                "is_canned_ack": False,
+                "is_interview_or_meeting": False,
+                "is_unknown_question": False,
+                "has_question": True,
+                "question_summary": "Новый вопрос про релокацию",
+                "needs_reply": True,
+                "action_type": "send_text",
+                "selected_option": None,
+                "reply_text": "Рассматриваю удалёнку.",
+            }
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+
+            with patch.object(hh_chats_processor, "set_chats_unread_filter", return_value={"confirmed": True}), \
+                 patch.object(hh_chats_processor, "update_stream"), \
+                 patch.object(hh_chats_processor, "notify_user_macos"), \
+                 patch.object(hh_chats_processor, "confirm_or_edit_chat_reply", return_value=(True, "Рассматриваю удалёнку.")), \
+                 patch.object(hh_chats_processor, "generate_followup_reminder", return_value="Напоминаю о резюме!"), \
+                 patch.object(hh_chats_processor, "analyze_and_reply_hh_chat", side_effect=fake_analyze):
+
+                # 1. Первый проход (Phase 1): анализирует через LLM ровно 1 раз
+                hh_chats_processor.process_unread_chats_phase(
+                    page=page, llm_client=object(), model_name="m", resume_text="Java",
+                    qa_cfg={"answers": []}, candidate_cfg={}, history=[], history_urls=set(),
+                    chat_states=db.get_chat_states(), now=now0,
+                )
+                self.assertEqual(len(llm_calls), 1)
+                self.assertEqual(page.evaluate("() => window.__opened"), 1)
+
+                # Имитируем следующий день: чат уже прочитан, 'Сегодня' -> 'Вчера', 'Непрочитанные сообщения' пропали, qa_hash изменился
+                page.evaluate("""() => {
+                  window.__opened = 0;
+                  document.getElementById('card-badge').remove();
+                  document.getElementById('card-date').innerText = 'Вчера';
+                  window.__msgState.headerLine = 'Вчера';
+                  window.__msgState.unreadBanner = '';
+                }""")
+                with patch.object(hh_chats_processor, "get_qa_answers_hash", return_value="changed_qa_hash"):
+                    # 2. Phase 2 на день 2: должен пропустить ДО клика (0 открытий, 0 вызовов LLM)!
+                    ans2, rem2, page = hh_chats_processor.process_reminders_phase(
+                        page=page, llm_client=object(), model_name="m", resume_text="Java",
+                        qa_cfg={"answers": []}, candidate_cfg={}, history=[], history_map={},
+                        chat_states=db.get_chat_states(), now=now0 + timedelta(days=1),
+                    )
+                self.assertEqual((ans2, rem2), (0, 0))
+                self.assertEqual(page.evaluate("() => window.__opened"), 0)
+                self.assertEqual(len(llm_calls), 1)
+
+                # 3. День 9: срок follow-up наступил, 'Вчера' стало '29 ноября', но сообщение то же ->
+                #    открывает только для follow-up, БЕЗ вызова analyze_and_reply_hh_chat!
+                page.evaluate("""() => {
+                  document.getElementById('card-date').innerText = '29 ноября';
+                  window.__msgState.headerLine = '29 ноября';
+                }""")
+                with patch.object(hh_chats_processor, "get_qa_answers_hash", return_value="changed_qa_hash"):
+                    ans3, rem3, page = hh_chats_processor.process_reminders_phase(
+                        page=page, llm_client=object(), model_name="m", resume_text="Java",
+                        qa_cfg={"answers": []}, candidate_cfg={}, history=[], history_map={},
+                        chat_states=db.get_chat_states(), now=now0 + timedelta(days=8),
+                    )
+                self.assertEqual((ans3, rem3), (0, 1))
+                self.assertEqual(len(llm_calls), 1)
+                self.assertEqual(len(page.evaluate("() => window.__sent")), 1)
+
+                # 4. Появилось реально НОВОЕ сообщение от работодателя (новый msgId и текст) -> вызывает LLM 2-й раз!
+                page.evaluate("""() => {
+                  window.__opened = 0;
+                  document.getElementById('card-snippet').innerText = 'Готовы к удалёнке?';
+                  window.__msgState.msgId = '16519999999';
+                  window.__msgState.bodyText = 'Готовы к удалёнке?';
+                }""")
+                ans4, rem4, page = hh_chats_processor.process_reminders_phase(
+                    page=page, llm_client=object(), model_name="m", resume_text="Java",
+                    qa_cfg={"answers": []}, candidate_cfg={}, history=[], history_map={},
+                    chat_states=db.get_chat_states(), now=now0 + timedelta(days=9),
+                )
+                self.assertEqual(ans4, 1)
+                self.assertEqual(len(llm_calls), 2)
+
+            browser.close()
+
+
+class TestHabrResilienceAndAdBlocking(unittest.TestCase):
+    def test_habr_ad_blocker_unblocks_render_blocking_yandex_script_and_preserves_captcha(self):
+        """Реальный Playwright + HTTP-сервер: битый <script src='https://yandex.ru/ads/system/context.js'>async</script>
+        без блокировщика вешает domcontentloaded, а с install_habr_ad_blocker() страница загружается мгновенно."""
+        import http.server
+        import socketserver
+        import threading
+        import browser_resilience
+
+        html_bytes = (
+            "<!doctype html><html><head>"
+            '<script src="https://yandex.ru/ads/system/context.js">async</script>'
+            "</head><body>"
+            '<div class="vacancy-card"><a class="vacancy-card__title-link" href="/vacancies/1000171039">Java Backend Developer</a></div>'
+            "</body></html>"
+        ).encode("utf-8")
+        flaky_attempts = {"count": 0}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/flaky":
+                    flaky_attempts["count"] += 1
+                    if flaky_attempts["count"] == 1:
+                        self.send_response(500)
+                        self.end_headers()
+                        return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_bytes)))
+                self.end_headers()
+                self.wfile.write(html_bytes)
+
+            def log_message(self, format, *args):
+                pass
+
+        with socketserver.TCPServer(("127.0.0.1", 0), Handler) as srv:
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with sync_playwright() as p:
+                    browser = p.chromium.launch(headless=True)
+                    try:
+                        # 1. Имитация зависающей рекламной сети: сначала регистрируем медленный/висящий роут
+                        ctx = browser.new_context()
+                        pending_routes = []
+                        ctx.route("**/*yandex.ru/ads/**", lambda route: pending_routes.append(route))
+
+                        # Без install_habr_ad_blocker страница зависает на domcontentloaded
+                        page = ctx.new_page()
+                        with self.assertRaises(Exception):
+                            page.goto(f"http://127.0.0.1:{port}/vacancies", wait_until="domcontentloaded", timeout=1200)
+                        for r in pending_routes:
+                            try:
+                                r.abort()
+                            except Exception:
+                                pass
+                        pending_routes.clear()
+
+                        # 2. После install_habr_ad_blocker (и повторный вызов идемпотентен) страница открывается мгновенно
+                        self.assertTrue(habr_agent.install_habr_ad_blocker(ctx))
+                        self.assertFalse(habr_agent.install_habr_ad_blocker(ctx))
+
+                        ok, page, reason = browser_resilience.navigate_and_verify(
+                            lambda: page,
+                            f"http://127.0.0.1:{port}/flaky",
+                            max_attempts=2,
+                            timeout_ms=5000,
+                            min_text_len=10,
+                            label="тест Хабр",
+                        )
+                        self.assertTrue(ok, reason)
+                        self.assertEqual(len(page.query_selector_all(".vacancy-card")), 1)
+                        self.assertEqual(len(pending_routes), 0)
+                    finally:
+                        browser.close()
+            finally:
+                srv.shutdown()
+
+        # Проверяем, что SmartCaptcha и сам сайт Хабра не попадают под блокировку
+        self.assertIsNotNone(habr_agent.HABR_BLOCKED_AD_URL_RE.match("https://yandex.ru/ads/system/context.js"))
+        self.assertIsNotNone(habr_agent.HABR_BLOCKED_AD_URL_RE.match("https://an.yandex.ru/system/context.js"))
+        self.assertIsNone(habr_agent.HABR_BLOCKED_AD_URL_RE.match("https://smartcaptcha.yandexcloud.net/captcha.js"))
+        self.assertIsNone(habr_agent.HABR_BLOCKED_AD_URL_RE.match("https://career.habr.com/vacancies?q=Java"))
+
+    def test_attach_streamer_if_needed_avoids_redundant_reattach(self):
+        """_attach_streamer_if_needed не переподключает CDP на той же живой странице."""
+        class FakePage:
+            def is_closed(self):
+                return False
+
+        class FakeStreamer:
+            def __init__(self):
+                self.active_page = None
+                self.cdp_session = None
+                self.attach_calls = 0
+
+            def attach(self, page, context=None):
+                self.attach_calls += 1
+                self.active_page = page
+                self.cdp_session = object()
+
+        p1 = FakePage()
+        p2 = FakePage()
+        st = FakeStreamer()
+        habr_agent._attach_streamer_if_needed(st, p1, "ctx")
+        habr_agent._attach_streamer_if_needed(st, p1, "ctx")
+        self.assertEqual(st.attach_calls, 1)
+        habr_agent._attach_streamer_if_needed(st, p2, "ctx")
+        self.assertEqual(st.attach_calls, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

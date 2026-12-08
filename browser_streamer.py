@@ -20,6 +20,8 @@ SERVER_PORT = int(os.environ.get("PORT", 8000))
 SERVER_URL = f"http://127.0.0.1:{SERVER_PORT}"
 FRAME_ENDPOINT = f"{SERVER_URL}/api/browser/frame"
 
+DEFAULT_IDLE_REFRESH_SEC = 3.0
+
 _active_streamer: Optional['BrowserStreamer'] = None
 
 def get_active_streamer() -> Optional['BrowserStreamer']:
@@ -46,11 +48,33 @@ def dispatch_interaction(event_data: Dict[str, Any]) -> bool:
         return False
     return streamer.handle_interaction(event_data)
 
+def _encode_stream_jpeg(img_bytes: bytes, max_width: int = 720, quality: int = 65) -> Optional[str]:
+    """Преобразует PNG/JPEG байты в компактный viewport JPEG base64 для трансляции в UI."""
+    if not img_bytes:
+        return None
+    try:
+        import io
+        from PIL import Image
+        img = Image.open(io.BytesIO(img_bytes))
+        if img.mode in ("RGBA", "P", "LA"):
+            img = img.convert("RGB")
+        if img.width > max_width:
+            ratio = max_width / float(img.width)
+            img = img.resize((max_width, max(1, int(img.height * ratio))), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality, optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        if img_bytes[:2] == b"\xff\xd8":
+            return base64.b64encode(img_bytes).decode("ascii")
+        return None
+
 def capture_page_screenshot(page, **kwargs) -> Optional[bytes]:
     """
     Безопасно снимает скриншот страницы Playwright без конфликта с активным CDP Screencast:
     если на странице работает Page.startScreencast, временно ставит его на паузу,
-    делает снимок и возобновляет поток в finally. При сбое использует последний кадр CDP.
+    делает снимок, синхронизирует свежий кадр в трансляцию и возобновляет поток в finally.
+    При сбое использует последний кадр CDP.
     """
     if not page:
         return None
@@ -65,7 +89,18 @@ def capture_page_screenshot(page, **kwargs) -> Optional[bytes]:
             paused_cdp = False
 
     try:
-        return page.screenshot(**kwargs)
+        img_bytes = page.screenshot(**kwargs)
+        if img_bytes and streamer and streamer.active_page == page and not getattr(streamer, "_internal_stream_capture", False):
+            try:
+                if not kwargs.get("full_page") and not kwargs.get("clip"):
+                    streamer.update_frame_from_bytes(img_bytes)
+                elif streamer.needs_idle_refresh():
+                    vp_bytes = page.screenshot(type="jpeg", quality=65)
+                    if vp_bytes:
+                        streamer.update_frame_from_bytes(vp_bytes)
+            except Exception:
+                pass
+        return img_bytes
     except Exception:
         if streamer and streamer.latest_frame:
             try:
@@ -76,7 +111,7 @@ def capture_page_screenshot(page, **kwargs) -> Optional[bytes]:
     finally:
         if paused_cdp and streamer:
             try:
-                streamer.resume_screencast()
+                streamer.resume_screencast(capture_if_stale=False)
             except Exception:
                 pass
 
@@ -106,13 +141,85 @@ class BrowserStreamer:
         self.has_new_data = False
         self.interaction_queue = []
         self.last_cdp_frame_time: float = 0.0
+        self.last_frame_time: float = 0.0
+        self.last_activity_time: float = time.time()
         self.last_sent_time: float = 0.0
+        self.last_idle_refresh_attempt: float = 0.0
+        self.idle_refresh_interval: float = DEFAULT_IDLE_REFRESH_SEC
         self.is_screencast_paused: bool = False
+        self._pause_started_at: float = 0.0
+        self._refresh_requested: bool = False
+        self._internal_stream_capture: bool = False
+        self._playwright_thread_id: int = threading.get_ident()
         _active_streamer = self
 
         # Фоновый поток для неблокирующей плавной отправки кадров
         self.sender_thread = threading.Thread(target=self._sender_loop, daemon=True)
         self.sender_thread.start()
+
+    def _is_playwright_thread(self) -> bool:
+        return threading.get_ident() == self._playwright_thread_id
+
+    def request_refresh(self):
+        """Запрашивает принудительное обновление кадра при ближайшем цикле Playwright."""
+        with self.lock:
+            self._refresh_requested = True
+
+    def needs_idle_refresh(self, idle_sec: Optional[float] = None) -> bool:
+        """Возвращает True, если кадр устарел (>= idle_sec без обновлений) или запрошен рефреш."""
+        threshold = self.idle_refresh_interval if idle_sec is None else max(0.5, float(idle_sec))
+        now = time.time()
+        with self.lock:
+            if not self.is_active or self.is_screencast_paused or not self.active_page:
+                return False
+            if now - self.last_idle_refresh_attempt < min(threshold, 1.5):
+                return False
+            if self._refresh_requested:
+                return True
+            if self.last_frame_time > 0 and (now - self.last_frame_time >= threshold):
+                return True
+            return False
+
+    def update_frame_from_bytes(self, img_bytes: bytes, action: Optional[str] = None) -> bool:
+        """Обновляет текущий кадр трансляции из сырых байтов PNG/JPEG."""
+        b64 = _encode_stream_jpeg(img_bytes)
+        if not b64:
+            return False
+        now = time.time()
+        with self.lock:
+            self.latest_frame = b64
+            self.last_frame_time = now
+            self.last_activity_time = now
+            self.has_new_data = True
+            self._refresh_requested = False
+            if action:
+                self.current_action = action
+        return True
+
+    def maybe_refresh_if_idle(self, page=None, idle_sec: Optional[float] = None, force: bool = False) -> bool:
+        """
+        Если на сайте не было обновлений кадра дольше idle_sec (по умолчанию 3с) или поступил запрос refresh_frame,
+        безопасно снимает свежий снимок на потоке Playwright и отправляет его в UI.
+        """
+        if not self._is_playwright_thread():
+            return False
+        target_page = page or self.active_page
+        if not target_page:
+            return False
+        try:
+            if target_page.is_closed():
+                return False
+        except Exception:
+            return False
+
+        if not force and not self.needs_idle_refresh(idle_sec):
+            return False
+
+        with self.lock:
+            self.last_idle_refresh_attempt = time.time()
+            self._refresh_requested = False
+
+        return self.snap_and_send(target_page, force=True)
 
     def lock_to_page(self, page):
         """Блокирует переключение стримера на другие вкладки во время решения капчи или модальных форм."""
@@ -129,6 +236,8 @@ class BrowserStreamer:
     def pause_screencast(self):
         """Временно приостанавливает поток CDP Screencast на время тяжелых вычислений (LLM), чтобы не переполнять сокет."""
         with self.lock:
+            if not self.is_screencast_paused:
+                self._pause_started_at = time.time()
             self.is_screencast_paused = True
             if self.cdp_session:
                 try:
@@ -136,9 +245,33 @@ class BrowserStreamer:
                 except Exception:
                     pass
 
-    def resume_screencast(self):
-        """Возобновляет поток CDP Screencast после завершения тяжелых вычислений (LLM)."""
+    def resume_screencast(self, capture_if_stale: bool = True):
+        """Возобновляет поток CDP Screencast и при необходимости снимает актуальный кадр после длительной паузы."""
         with self.lock:
+            pause_dur = (time.time() - self._pause_started_at) if self._pause_started_at > 0 else 0.0
+            self._pause_started_at = 0.0
+            should_capture = bool(
+                capture_if_stale
+                and self.is_active
+                and self.active_page
+                and self._is_playwright_thread()
+                and (pause_dur >= 0.5 or self._refresh_requested or (self.last_frame_time > 0 and time.time() - self.last_frame_time >= self.idle_refresh_interval))
+            )
+            if should_capture:
+                try:
+                    if not self.active_page.is_closed():
+                        curr_url = getattr(self.active_page, "url", "") or ""
+                        if curr_url and "about:blank" not in curr_url:
+                            self._internal_stream_capture = True
+                            try:
+                                img_bytes = self.active_page.screenshot(type="jpeg", quality=65)
+                                if img_bytes:
+                                    self.update_frame_from_bytes(img_bytes)
+                            finally:
+                                self._internal_stream_capture = False
+                except Exception:
+                    pass
+
             self.is_screencast_paused = False
             if self.cdp_session and self.active_page:
                 try:
@@ -148,7 +281,7 @@ class BrowserStreamer:
                             "quality": 55,
                             "maxWidth": 720,
                             "maxHeight": 1280,
-                            "everyNthFrame": 4
+                            "everyNthFrame": 1
                         })
                 except Exception:
                     pass
@@ -180,13 +313,17 @@ class BrowserStreamer:
             def on_screencast_frame(event):
                 if not self.is_active or self.session_generation != current_gen or self.is_screencast_paused:
                     return
-                self.last_cdp_frame_time = time.time()
+                now = time.time()
+                self.last_cdp_frame_time = now
                 b64_data = event.get("data")
                 session_id = event.get("sessionId")
                 if b64_data:
                     with self.lock:
                         self.latest_frame = b64_data
+                        self.last_frame_time = now
+                        self.last_activity_time = now
                         self.has_new_data = True
+                        self._refresh_requested = False
 
                 # Подтверждаем получение кадра CDP для непрерывного потока
                 if session_id and self.cdp_session and self.session_generation == current_gen:
@@ -208,9 +345,9 @@ class BrowserStreamer:
                 "quality": 55,
                 "maxWidth": 720,
                 "maxHeight": 1280,
-                "everyNthFrame": 4
+                "everyNthFrame": 1
             })
-            print("🎥 [STREAM] CDP Screencast активирован (аппаратный захват кадров 5 FPS).")
+            print("🎥 [STREAM] CDP Screencast активирован (аппаратный захват кадров, до 5 FPS в UI).")
         except Exception as e:
             print(f"ℹ️ [STREAM] CDP Screencast недоступен ({e}), используется режим снимков.")
 
@@ -229,6 +366,7 @@ class BrowserStreamer:
                 print(f"🔒 [STREAM] Стример заблокирован на активной форме/капче. Переключение на другую страницу проигнорировано.")
                 return
 
+            self._playwright_thread_id = threading.get_ident()
             self.active_page = page
             if context is None:
                 context = page.context
@@ -304,45 +442,62 @@ class BrowserStreamer:
                 self.current_score = score
             self.has_new_data = True
 
-    def snap_and_send(self, page=None, action: str = None, force: bool = False):
-        """Принудительно делает снимок экрана и немедленно отправляет в UI."""
+    def snap_and_send(self, page=None, action: str = None, force: bool = False) -> bool:
+        """Принудительно делает снимок экрана (или обновляет устаревший при idle >= 3с) и отправляет в UI."""
         target_page = page or self.active_page
         if not target_page:
-            return
+            return False
         try:
             if target_page.is_closed():
-                return
+                return False
             curr_url = ""
             try:
                 curr_url = target_page.url or ""
             except Exception:
                 pass
             if curr_url and "about:blank" in curr_url:
-                return
+                return False
 
             with self.lock:
                 if action:
                     self.current_action = action
                 if curr_url:
                     self.current_url = curr_url
+                self.last_activity_time = time.time()
                 self.has_new_data = True
 
-            # Если аппаратный CDP Screencast активен, НЕ вызываем page.screenshot(),
-            # так как параллельный вызов Page.captureScreenshot во время активного Page.startScreencast
-            # приводит к сбою сессии/падению Chromium на macOS.
-            if self.cdp_session and self.active_page == target_page:
-                return
+            cdp_active = bool(self.cdp_session and self.active_page == target_page)
+            if cdp_active and not force and not self.needs_idle_refresh():
+                return False
+
+            if not self._is_playwright_thread():
+                self.request_refresh()
+                return False
+
+            paused_cdp = False
+            if cdp_active and not self.is_screencast_paused:
+                try:
+                    self.pause_screencast()
+                    paused_cdp = True
+                    time.sleep(0.04)
+                except Exception:
+                    paused_cdp = False
 
             try:
+                self._internal_stream_capture = True
                 img_bytes = target_page.screenshot(type="jpeg", quality=65)
-                b64 = base64.b64encode(img_bytes).decode("ascii")
-                with self.lock:
-                    self.latest_frame = b64
-                    self.has_new_data = True
+                return self.update_frame_from_bytes(img_bytes, action=action)
             except Exception:
-                pass
+                return False
+            finally:
+                self._internal_stream_capture = False
+                if paused_cdp:
+                    try:
+                        self.resume_screencast(capture_if_stale=False)
+                    except Exception:
+                        pass
         except Exception:
-            pass
+            return False
 
     def handle_interaction(self, event_data: Dict[str, Any]) -> bool:
         """Выполняет клик, ввод текста или скролл на реальной странице Playwright."""
@@ -422,6 +577,15 @@ class BrowserStreamer:
             payload = None
             now = time.time()
             with self.lock:
+                # Если давно (>= 3с) не приходило новых кадров, помечаем необходимость фонового рефреша
+                if (
+                    self.is_active
+                    and not self.is_screencast_paused
+                    and self.last_frame_time > 0
+                    and (now - self.last_frame_time >= self.idle_refresh_interval)
+                ):
+                    self._refresh_requested = True
+
                 # Отправляем при наличии новых данных или каждые 2.0 секунды для keepalive синхронизации состояния
                 if self.has_new_data or (now - self.last_sent_time > 2.0 and self.latest_frame):
                     payload = {
@@ -449,7 +613,15 @@ class BrowserStreamer:
                         incoming = res.get("interactions")
                         if incoming and isinstance(incoming, list):
                             with self.lock:
-                                self.interaction_queue.extend(incoming)
+                                has_refresh = any(i.get("type") == "refresh_frame" for i in self.interaction_queue)
+                                for ev in incoming:
+                                    if ev.get("type") == "refresh_frame":
+                                        self._refresh_requested = True
+                                        if not has_refresh:
+                                            self.interaction_queue.append(ev)
+                                            has_refresh = True
+                                    else:
+                                        self.interaction_queue.append(ev)
                 except Exception:
                     pass
 
@@ -476,10 +648,13 @@ class BrowserStreamer:
                 self.interaction_queue.clear()
 
         executed = 0
+        refresh_requested = False
         for ev in to_process:
             ev_type = ev.get("type", "click")
             try:
-                if ev_type == "click":
+                if ev_type == "refresh_frame":
+                    refresh_requested = True
+                elif ev_type == "click":
                     x = ev.get("x", 0)
                     y = ev.get("y", 0)
                     target_page.mouse.click(x, y)
@@ -514,7 +689,12 @@ class BrowserStreamer:
         if executed > 0:
             try:
                 time.sleep(0.08)
-                self.snap_and_send(target_page, "Действие пользователя выполнено")
+                self.snap_and_send(target_page, "Действие пользователя выполнено", force=True)
+            except Exception:
+                pass
+        elif refresh_requested or self.needs_idle_refresh():
+            try:
+                self.maybe_refresh_if_idle(target_page, force=refresh_requested)
             except Exception:
                 pass
 

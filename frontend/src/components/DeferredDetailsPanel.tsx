@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import type { DayStat } from './DailyStatsCarousel'
 import { StagesModeSwitcher } from './StagesModeSwitcher'
+import { apiFetch } from '@/lib/api'
 
 export interface DeferredItem {
   id: number
@@ -137,7 +138,7 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
   const fetchDeferredMessages = useCallback(async () => {
     setIsLoading(true)
     try {
-      const res = await fetch('/api/deferred_messages?include_manual=true')
+      const res = await apiFetch('/api/deferred_messages?include_manual=true')
       if (res.ok) {
         const json: DeferredResponse = await res.json()
         setData(json)
@@ -222,7 +223,7 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
   const openExternalUrl = async (url: string) => {
     if (!url) return
     try {
-      await fetch('/api/open_url', {
+      await apiFetch('/api/open_url', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url })
@@ -270,7 +271,7 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
     })
 
     try {
-      const res = await fetch(`/api/deferred_messages/${item.id}/manual`, {
+      const res = await apiFetch(`/api/deferred_messages/${item.id}/manual`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ is_manual: nextManual })
@@ -309,7 +310,7 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
     if (isRunning || runningItemId !== null) return
     setRunningItemId(item.id)
     try {
-      const res = await fetch(`/api/deferred_messages/${item.id}/run`, {
+      const res = await apiFetch(`/api/deferred_messages/${item.id}/run`, {
         method: 'POST'
       })
       if (!res.ok) {
@@ -341,7 +342,7 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
     })
 
     try {
-      const res = await fetch(`/api/deferred_messages/${item.id}`, {
+      const res = await apiFetch(`/api/deferred_messages/${item.id}`, {
         method: 'DELETE'
       })
       if (res.ok) {

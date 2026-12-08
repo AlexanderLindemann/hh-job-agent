@@ -235,7 +235,7 @@ function getLlmModuleName(rawText: string, _stageNum: number | null, stageStr?: 
   if (task === 'extract_contacts') {
     return '[Модуль контактов]'
   }
-  if (task === 'visual_proof_audit' || task === 'form_visual_audit' || task === 'overlay_vision_audit') {
+  if (task === 'visual_proof_audit' || task === 'form_visual_audit' || task === 'overlay_vision_audit' || task === 'microbatch_vision_check' || task === 'hh_unread_filter_vision_check') {
     return '[Визуальный аудит]'
   }
   if (task.includes('text_proof') || task.includes('proof_audit')) {
@@ -293,6 +293,12 @@ function getEffectiveLevel(log: LogEntry): 'error' | 'warning' | 'success' | 'st
       return 'info'
     }
     return log.level
+  }
+  if (t.startsWith('[fail]') || t.includes('не подтверждено')) {
+    return 'error'
+  }
+  if (t.startsWith('[ok]') || t.includes(': подтверждено')) {
+    return 'success'
   }
   if (t.includes('❌') || t.includes('ошибка') || t.includes('error') || t.includes('exception') || t.includes('failed')) {
     return 'error'
@@ -496,6 +502,34 @@ function renderLogTextWithLinks(text: string): React.ReactNode {
   })
 }
 
+interface ActionStatusInfo {
+  status: 'ok' | 'fail' | 'wait' | 'skip' | 'vision_header'
+  action: string
+  rest: string
+}
+
+function parseActionStatusLog(cleanText: string): ActionStatusInfo | null {
+  const visionHeader = cleanText.match(/^\[VISION CHECK\]\s*(.+)$/i)
+  if (visionHeader) {
+    return {
+      status: 'vision_header',
+      action: 'VISION CHECK',
+      rest: visionHeader[1].trim()
+    }
+  }
+
+  const m = cleanText.match(/^\[(OK|FAIL|WAIT|SKIP)\]\s+([A-Z0-9_]+)\s*(.*)$/)
+  if (!m) {
+    return null
+  }
+  const tag = m[1].toLowerCase() as 'ok' | 'fail' | 'wait' | 'skip'
+  return {
+    status: tag,
+    action: m[2],
+    rest: m[3].trim()
+  }
+}
+
 interface ProcessedLogItem {
   key: string
   log: LogEntry
@@ -504,6 +538,7 @@ interface ProcessedLogItem {
   cleanText: string
   evalInfo: EvaluationInfo
   vacancyInfo: VacancyInfo | null
+  actionStatusInfo?: ActionStatusInfo | null
   isLlmLog: boolean
   llmModuleName?: string
   llmModel?: string
@@ -736,6 +771,7 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
       const effectiveLvl = getEffectiveLevel(log)
       const evalInfo = parseEvaluationLog(cleanText)
       const vacancyInfo = parseVacancyHeader(cleanText)
+      const actionStatusInfo = parseActionStatusLog(cleanText)
 
       result.push({
         key: `${log.timestamp}-${i}`,
@@ -745,6 +781,7 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
         cleanText,
         evalInfo,
         vacancyInfo,
+        actionStatusInfo,
         isLlmLog: false
       })
     }
@@ -1214,6 +1251,69 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
                         {isExpanded ? '▲' : '...'}
                       </span>
                     </div>
+                  </div>
+                )
+              }
+
+              // 3.5 Action & Vision Status Lines (clean colored dot + uppercase action + concise rest)
+              if (item.actionStatusInfo) {
+                const { status, action, rest } = item.actionStatusInfo
+                const dotColor =
+                  status === 'ok'
+                    ? 'bg-[#6bb587]'
+                    : status === 'fail'
+                    ? 'bg-[#cf6671]'
+                    : status === 'wait' || status === 'vision_header'
+                    ? 'bg-[#7ea2d6]'
+                    : 'bg-neutral-500'
+                const textColor =
+                  status === 'ok'
+                    ? 'text-[#96d8af]'
+                    : status === 'fail'
+                    ? 'text-[#f5a3ab]'
+                    : status === 'wait'
+                    ? 'text-[#a8c3ea]'
+                    : status === 'vision_header'
+                    ? 'text-neutral-200 font-semibold'
+                    : 'text-neutral-400'
+                const tsColor =
+                  status === 'ok'
+                    ? 'text-[#6bb587]'
+                    : status === 'fail'
+                    ? 'text-[#cf6671]'
+                    : status === 'wait' || status === 'vision_header'
+                    ? 'text-[#7ea2d6]'
+                    : 'text-neutral-500'
+
+                return (
+                  <div
+                    key={key}
+                    className={`w-full max-w-full min-w-0 flex items-start gap-2 px-1.5 py-0.5 leading-relaxed font-mono text-[11.5px] ${
+                      status === 'vision_header' ? 'mt-1 text-neutral-200' : 'pl-3'
+                    } animate-log-row`}
+                  >
+                    <span className={`${tsColor} shrink-0 select-none font-mono text-[11px] tabular-nums font-normal`}>
+                      {log.timestamp}
+                    </span>
+
+                    {stageNum !== null && (
+                      <span className="text-neutral-400 shrink-0 select-none font-mono font-medium text-[11px]">
+                        [{stageNum}]
+                      </span>
+                    )}
+
+                    <span className={`w-2 h-2 rounded-full shrink-0 mt-[5px] ${dotColor}`} aria-hidden="true" />
+
+                    <span className="flex-1 min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] select-text">
+                      <span className={`font-semibold tracking-wide mr-1.5 ${status === 'vision_header' ? 'text-[#7ea2d6]' : textColor}`}>
+                        {action}
+                      </span>
+                      {rest && (
+                        <span className={status === 'vision_header' ? 'text-neutral-300 font-normal' : textColor}>
+                          {rest}
+                        </span>
+                      )}
+                    </span>
                   </div>
                 )
               }

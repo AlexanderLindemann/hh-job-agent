@@ -1555,7 +1555,7 @@ def test_shadow_dom_disabled_submit_guard_and_async_autocomplete_dropdown():
                      patch("universal_agent.wait_for_page_hydration"), \
                      patch("universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
                      patch("universal_agent.verify_submission_with_neural_proof", side_effect=fake_proof) as mock_proof, \
-                     patch("form_auditor.audit_step_visually", return_value=(True, [], "OK")), \
+                     patch("form_auditor.audit_step_visually", return_value=(False, ["Should not run"], "Should not run")) as mock_pre_vis, \
                      patch("universal_agent.distill_ats_playbook", return_value=None), \
                      patch("db.get_ats_playbook", return_value=None):
                     ok, reason = universal_agent.run_universal_react_agent(
@@ -1586,7 +1586,7 @@ def test_ashby_yes_no_button_groups_cover_letter_and_na_skip():
     """
     Проверяет:
     1) Извлечение вопроса для кнопочных Yes/No переключателей (как в AshbyHQ) и защиту от ложного is_final_submit на option-кнопке;
-    2) Блокировку отправки, пока required Yes/No группа не выбрана, и сохранение ошибки в form_auditor.audit_step_visually;
+    2) Отправку без pre-submit блокировок (клик по Submit опирается на обратную связь сайта, без вызова audit_step_visually), при этом option-кнопка с ложным is_final_submit не вызывает post-submit proof;
     3) Раскрытие как {COVER_LETTER}, так и {{COVER_LETTER}}, и пропуск 'N/A' для необязательных полей.
     """
     import form_auditor
@@ -1724,7 +1724,7 @@ def test_ashby_yes_no_button_groups_cover_letter_and_na_skip():
                             ],
                         })
                     if step_n["n"] == 2:
-                        # Premature submit while Yes/No groups unselected -> blocked by DOM Pre-Verification
+                        # Premature submit proceeds to the site; site ignores submit -> post-submit proof returns False
                         return _make_llm_response({
                             "thought": "Try submitting early",
                             "action": "click",
@@ -1778,7 +1778,7 @@ def test_ashby_yes_no_button_groups_cover_letter_and_na_skip():
                      patch("universal_agent.wait_for_page_hydration"), \
                      patch("universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
                      patch("universal_agent.verify_submission_with_neural_proof", side_effect=fake_proof) as mock_proof, \
-                     patch("form_auditor.audit_step_visually", return_value=(True, [], "OK")), \
+                     patch("form_auditor.audit_step_visually", return_value=(False, ["Should not run"], "Should not run")) as mock_pre_vis, \
                      patch("universal_agent.distill_ats_playbook", return_value=None), \
                      patch("db.get_ats_playbook", return_value=None):
                     ok, reason = universal_agent.run_universal_react_agent(
@@ -1801,14 +1801,184 @@ def test_ashby_yes_no_button_groups_cover_letter_and_na_skip():
                 assert page.locator("#req-cover").input_value() == "Experienced Senior Java Engineer."
                 assert page.locator("#q1-no").get_attribute("aria-pressed") == "true"
                 assert page.locator("#q2-yes").get_attribute("aria-pressed") == "true"
-                # Proof called only once on real Submit (not on step 2 blocked or step 3 option button!)
-                assert mock_proof.call_count == 1, mock_proof.call_count
+                # Pre-flight audit_step_visually must NOT be called; Proof called on step 2 & step 5 (NOT step 3 option button!)
+                assert mock_pre_vis.call_count == 0, mock_pre_vis.call_count
+                assert mock_proof.call_count == 2, mock_proof.call_count
             finally:
                 browser.close()
     finally:
         if os.path.exists(pdf_path):
             os.remove(pdf_path)
     print("✓ test_ashby_yes_no_button_groups_cover_letter_and_na_skip")
+
+
+def test_submit_bypasses_preflight_vision_and_resets_cache_on_site_validation_error():
+    """
+    Проверяет сквозную цепочку без pre-submit блокировок:
+    1) Pre-flight audit_step_visually не вызывается перед нажатием Submit даже при заполнении кастомного combobox;
+    2) Если сайт отклоняет отправку с ошибкой валидации (has_validation_errors=True), кэш vision_confirmed_fields сбрасывается,
+       и агент может перезаполнить поле без пропуска по S0_vision_confirmed и успешно отправить форму.
+    """
+    from vision_inspector import SubmissionAuditResult
+
+    html_form = """
+    <html><body>
+      <form id="app-form">
+        <div id="site-banner" style="display:none;color:red;"></div>
+        <div class="field">
+          <label for="email">Email*</label>
+          <input id="email" type="text" required />
+        </div>
+        <div class="field">
+          <label for="hear">How did you hear about this job?*</label>
+          <button id="hear" type="button" role="combobox" aria-expanded="false">Select...</button>
+          <ul id="hear-menu" role="listbox" style="display:none;">
+            <li role="option" onclick="document.getElementById('hear').innerText='External job board'; document.getElementById('hear-menu').style.display='none';">External job board</li>
+          </ul>
+        </div>
+        <button id="submit-btn" type="submit">Submit application</button>
+      </form>
+      <div id="done" style="display:none;">Thank you for applying!</div>
+      <script>
+        document.getElementById('hear').addEventListener('click', () => {
+          document.getElementById('hear-menu').style.display = 'block';
+        });
+        document.getElementById('app-form').addEventListener('submit', (e) => {
+          e.preventDefault();
+          const em = document.getElementById('email').value.trim();
+          const hr = document.getElementById('hear').innerText.trim();
+          if (em !== 'valid@example.com' || hr !== 'External job board') {
+            const b = document.getElementById('site-banner');
+            b.innerText = 'Validation error: please provide corporate email valid@example.com';
+            b.style.display = 'block';
+            return;
+          }
+          document.getElementById('app-form').style.display = 'none';
+          document.getElementById('done').style.display = 'block';
+        });
+      </script>
+    </body></html>
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 900})
+                page.set_content(html_form)
+                step_n = {"n": 0}
+                prompts_seen = []
+
+                def fake_llm(client, model, messages, **kwargs):
+                    prompts_seen.append(messages[0]["content"])
+                    step_n["n"] += 1
+                    cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
+                    el_email = next(e for e in cur_els if "email" in (e.get("label") or "").lower())
+                    el_hear = next(e for e in cur_els if e.get("isCombobox"))
+                    el_sub = next(e for e in cur_els if e.get("tag") == "button" and e.get("type") == "submit")
+
+                    if step_n["n"] == 1:
+                        return _make_llm_response({
+                            "thought": "Fill email and select source",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": el_email["id"], "value": "bad@example.com", "action": "fill"},
+                                {"element_id": el_hear["id"], "value": "External job board", "action": "select"},
+                            ],
+                        })
+                    if step_n["n"] == 2:
+                        return _make_llm_response({
+                            "thought": "Submit application",
+                            "action": "click",
+                            "element_id": el_sub["id"],
+                            "value": "",
+                            "is_advancing": True,
+                            "is_final_submit": True,
+                        })
+                    if step_n["n"] == 3:
+                        # After site rejected submit, fix email via batch_fill — must NOT be skipped by S0_vision_confirmed!
+                        return _make_llm_response({
+                            "thought": "Fix email per site error banner",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": el_email["id"], "value": "valid@example.com", "action": "fill"},
+                            ],
+                        })
+                    return _make_llm_response({
+                        "thought": "Resubmit application",
+                        "action": "click",
+                        "element_id": el_sub["id"],
+                        "value": "",
+                        "is_advancing": True,
+                        "is_final_submit": True,
+                    })
+
+                def fake_microbatch_vis(pg, exec_items, *args, **kwargs):
+                    return {
+                        "page_state": "form",
+                        "items": [
+                            {
+                                "element_id": it.get("element_id"),
+                                "action": it.get("action_name"),
+                                "field": it.get("field_label"),
+                                "status": "confirmed",
+                                "note": "Подтверждено",
+                            }
+                            for it in exec_items
+                        ],
+                    }
+
+                def fake_proof(client, model_name, pg, vision_model="mock"):
+                    is_done = pg.evaluate("() => document.getElementById('done').style.display === 'block'")
+                    if is_done:
+                        return SubmissionAuditResult(True, "Thank you for applying!", "Submitted")
+                    banner = pg.evaluate("() => document.getElementById('site-banner').innerText")
+                    return SubmissionAuditResult(
+                        False,
+                        "Validation Error",
+                        f"Ошибки валидации: {banner}",
+                        has_validation_errors=True,
+                        error_details=banner,
+                    )
+
+                with patch("universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("universal_agent.get_llm_client", return_value=object()), \
+                     patch("universal_agent.safe_chat_completion", side_effect=fake_llm), \
+                     patch("universal_agent.wait_for_page_hydration"), \
+                     patch("universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("universal_agent.verify_microbatch_visually", side_effect=fake_microbatch_vis), \
+                     patch("universal_agent.verify_submission_with_neural_proof", side_effect=fake_proof) as mock_proof, \
+                     patch("form_auditor.audit_step_visually", return_value=(False, ["Hallucinated: field is not answered"], "Should never run")) as mock_pre_vis, \
+                     patch("universal_agent.distill_ats_playbook", return_value=None), \
+                     patch("db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "valid@example.com", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="Backend Engineer",
+                        company="Agoda",
+                        max_steps=6,
+                        dry_run=False,
+                        lang="en",
+                    )
+
+                assert ok is True, reason
+                assert "Thank you for applying!" in reason, reason
+                assert mock_pre_vis.call_count == 0, f"Pre-flight Vision must not be called, got {mock_pre_vis.call_count}"
+                assert mock_proof.call_count == 2, mock_proof.call_count
+                assert page.locator("#email").input_value() == "valid@example.com"
+                assert "please provide corporate email" in prompts_seen[2]
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_submit_bypasses_preflight_vision_and_resets_cache_on_site_validation_error")
 
 
 if __name__ == "__main__":
@@ -1830,4 +2000,5 @@ if __name__ == "__main__":
     test_format_elements_prioritizes_main_apply_links_over_giant_nav()
     test_shadow_dom_disabled_submit_guard_and_async_autocomplete_dropdown()
     test_ashby_yes_no_button_groups_cover_letter_and_na_skip()
+    test_submit_bypasses_preflight_vision_and_resets_cache_on_site_validation_error()
     print("\n🎉 ALL UNIVERSAL AGENT TESTS PASSED!")

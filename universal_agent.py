@@ -10,7 +10,7 @@ import sys
 import json
 import time
 import re
-from typing import Tuple, Optional, Dict, Any, List
+from typing import Tuple, Optional, Dict, Any, List, Set
 
 import db
 from llm import (
@@ -26,6 +26,25 @@ from captcha_solver import is_any_captcha_on_page, check_and_solve_captcha
 from vision_inspector import diagnose_and_unblock_overlay, audit_submission_visual_proof, advise_stuck_agent_visually
 from browser_streamer import get_active_streamer, update_stream, capture_page_screenshot
 from dropdown_handler import select_dropdown_option
+from form_auditor import (
+    verify_microbatch_visually,
+    format_microbatch_vision_report,
+    compute_focus_clip_for_eids,
+    capture_unchecked_checkbox_sample,
+)
+from ats_action_skills import (
+    MAX_MICROBATCH_ACTIONS,
+    MAX_CHECKBOX_MICROBATCH,
+    ActionResult,
+    build_element_signature,
+    classify_action_module,
+    execute_text_fill,
+    execute_toggle_check,
+    execute_dropdown_or_autocomplete,
+    execute_option_or_nav_click,
+    execute_upload_cv,
+    execute_page_scroll,
+)
 
 _FIND_AGENT_EL_JS = """
 const _findAgentEl = (id, root = document) => {
@@ -417,8 +436,8 @@ EXTRACT_DOM_JS = """(startId) => {
     }
 
     function findFieldError(el) {
-        // 1. Проверяем браузерную валидацию HTML5 (универсально на уровне браузера на любом языке)
-        if (el.validity && !el.validity.valid && el.validationMessage) {
+        // 1. Проверяем реальные ошибки формата HTML5 (не шумим 🚨 ERROR на untouched required valueMissing — для них есть [REQUIRED])
+        if (el.validity && !el.validity.valid && !el.validity.valueMissing && el.validationMessage) {
             return el.validationMessage;
         }
 
@@ -518,10 +537,14 @@ EXTRACT_DOM_JS = """(startId) => {
         }
         
         let isVis = false;
+        const isComboboxRole = (
+            roleLower === 'combobox' ||
+            Boolean(el.closest('[class*="select__control" i], [class*="select__value-container" i]'))
+        );
         try {
             if (typeof el.checkVisibility === 'function') {
                 isVis = el.checkVisibility({
-                    checkOpacity: !isToggle,
+                    checkOpacity: !(isToggle || isComboboxRole),
                     checkVisibilityCSS: true
                 });
             } else {
@@ -549,6 +572,20 @@ EXTRACT_DOM_JS = """(startId) => {
         if (!isVis && !isFile && !hasVisibleLabel) continue;
         if (!isFile && !hasVisibleLabel && (rect.width <= 0 || rect.height <= 0)) continue;
 
+        const origTag = el.tagName.toLowerCase();
+        const sameSelectCtrlEarly = el.closest('[class*="control" i], .select-shell');
+        const btnAriaEarly = (el.getAttribute('aria-label') || '').toLowerCase();
+        const inIndicatorsEarly = Boolean(el.closest('[class*="indicators" i]'));
+        const isIndicatorBtnOfCombobox = Boolean(
+            origTag === 'button' &&
+            sameSelectCtrlEarly &&
+            sameSelectCtrlEarly.querySelector('input[role="combobox"]') &&
+            (inIndicatorsEarly || btnAriaEarly.includes('toggle') || btnAriaEarly.includes('clear'))
+        );
+        if (isIndicatorBtnOfCombobox) {
+            continue;
+        }
+
         idx++;
         el.setAttribute('data-agent-id', String(idx));
 
@@ -564,11 +601,11 @@ EXTRACT_DOM_JS = """(startId) => {
 
         // Распознавание кастомных combobox / pickers (включая селекторы кода страны телефона и autocomplete select-инпуты)
         const placeholderRe = /^(select|choose|none|--|no selection|bitte wahlen|bitte wählen|выберите|выбрать|wybierz|sélectionner|seleccionar|kies|\\?)/i;
-        const origTag = el.tagName.toLowerCase();
         const clsStr = (typeof el.className === 'string' ? el.className : '').toLowerCase();
-        const phoneWrap = el.closest('.iti, .react-tel-input, .PhoneInput, [class*="phone-input" i], [class*="tel-input" i]');
+        const phoneWrap = el.closest('.iti, .react-tel-input, .PhoneInput, [class*="phone-input" i], [class*="tel-input" i], [class*="phone" i]');
+        const hasSiblingTelInput = Boolean(phoneWrap && phoneWrap.querySelector('input[type="tel"], input[name*="phone" i], input[id*="phone" i]'));
         const isPhoneCountryPicker = Boolean(
-            (phoneWrap && origTag !== 'input') ||
+            (hasSiblingTelInput && origTag !== 'input') ||
             clsStr.includes('selected-flag') ||
             clsStr.includes('phoneinputcountry') ||
             clsStr.includes('country-code')
@@ -629,16 +666,35 @@ EXTRACT_DOM_JS = """(startId) => {
                 val = text;
             }
         } else if (isCombobox && origTag === 'input' && !val) {
-            const cbWrap = el.closest('[class*="control" i], [class*="select" i], [class*="combobox" i]') || el.parentElement;
-            if (cbWrap && countFormControls(cbWrap) <= 1) {
-                const chip = cbWrap.querySelector('[class*="single-value" i], [class*="singleValue" i], [class*="selected" i], [class*="chip" i]');
+            const chipSel = '[class*="single-value" i], [class*="singleValue" i], [class*="selected-value" i], [class*="selectedValue" i], [class*="chip" i], .iti__selected-dial-code, .selected-flag[title]';
+            const ctrlRoots = [];
+            const explicitCtrl = el.closest('[class*="value-container" i], [class*="control" i], .iti, .react-tel-input, .PhoneInput');
+            if (explicitCtrl && countFormControls(explicitCtrl) <= 2) ctrlRoots.push(explicitCtrl);
+            let anc = el.parentElement;
+            for (let depth = 0; depth < 4 && anc && anc !== document.body; depth++) {
+                if (countFormControls(anc) <= (hasSiblingTelInput ? 2 : 1)) {
+                    ctrlRoots.push(anc);
+                }
+                anc = anc.parentElement;
+            }
+            for (const cbWrap of ctrlRoots) {
+                const chip = cbWrap.querySelector(chipSel);
                 if (chip && isNodeVisible(chip)) {
-                    const chipTxt = (chip.innerText || chip.textContent || '').trim().replace(/\\s+/g, ' ');
+                    const chipTxt = (chip.innerText || chip.textContent || chip.getAttribute('title') || '').trim().replace(/\\s+/g, ' ');
                     if (chipTxt && !placeholderRe.test(chipTxt)) {
                         val = chipTxt;
+                        break;
                     }
                 }
             }
+        }
+        const isPhonePrefix = Boolean(
+            isPhoneCountryPicker ||
+            (isCombobox && hasSiblingTelInput) ||
+            (isCombobox && /^\\+\\d{1,4}$/.test(val))
+        );
+        if (isCombobox && val && error && el.validity && el.validity.valueMissing && error === el.validationMessage) {
+            error = '';
         }
 
         const isFormControl = (
@@ -671,6 +727,7 @@ EXTRACT_DOM_JS = """(startId) => {
         let isOptionButton = false;
         let groupRequired = false;
         let groupKey = '';
+        let groupLabel = '';
         let groupHasSelection = false;
         let optionSelected = false;
         if (origTag === 'button' && !isCombobox && !isToggle && typeLower !== 'submit' && text && text.length <= 40) {
@@ -678,6 +735,7 @@ EXTRACT_DOM_JS = """(startId) => {
             if (optGrp && optGrp.label && optGrp.label !== text) {
                 isOptionButton = true;
                 groupKey = optGrp.label.slice(0, 80);
+                groupLabel = optGrp.label.slice(0, 120);
                 groupRequired = (
                     Boolean(optGrp.labelRequired) ||
                     optGrp.groupEl.getAttribute('aria-required') === 'true' ||
@@ -696,9 +754,31 @@ EXTRACT_DOM_JS = """(startId) => {
                     if (qTxt && qTxt !== label && qTxt.length >= 4 && qTxt.length <= 240) {
                         label = `${qTxt}: ${label}`;
                         groupKey = qTxt.slice(0, 80);
+                        groupLabel = qTxt.slice(0, 120);
                         groupRequired = isLabelElementRequired(qLbl) || fs.getAttribute('aria-required') === 'true' || isReq;
                         const peerRadios = Array.from(fs.querySelectorAll('input[type="radio"]'));
                         groupHasSelection = peerRadios.some(r => r.checked || r.getAttribute('aria-checked') === 'true');
+                    }
+                }
+            }
+        } else if (isToggle && origTag === 'input' && typeLower === 'checkbox' && name) {
+            const cbRoot = el.getRootNode ? el.getRootNode() : document;
+            const peers = Array.from((cbRoot.querySelectorAll ? cbRoot : document).querySelectorAll(`input[type="checkbox"][name="${CSS.escape(name)}"]`));
+            if (peers.length >= 2) {
+                groupKey = name.slice(0, 80);
+                groupRequired = isReq;
+                groupHasSelection = peers.some(c => c.checked || c.getAttribute('aria-checked') === 'true');
+                if (groupHasSelection && error && el.validity && el.validity.valueMissing && error === el.validationMessage) {
+                    error = '';
+                }
+                const fsCb = el.closest('fieldset, [role="group"], [class*="checkbox-group" i], [class*="field" i]');
+                if (fsCb) {
+                    const qHead = fsCb.querySelector('legend, [id$="-label"], .label, [class*="question" i], [class*="title" i]');
+                    const qTxt = qHead && !qHead.contains(el)
+                        ? (qHead.innerText || qHead.textContent || '').trim().replace(/\\s+/g, ' ')
+                        : '';
+                    if (qTxt && qTxt !== label && qTxt.length <= 160) {
+                        groupLabel = qTxt;
                     }
                 }
             }
@@ -735,10 +815,12 @@ EXTRACT_DOM_JS = """(startId) => {
             isOptionButton: isOptionButton,
             groupRequired: groupRequired,
             groupKey: groupKey,
+            groupLabel: groupLabel,
             groupHasSelection: groupHasSelection,
             error: error,
             expects: expects,
             isCombobox: isCombobox,
+            isPhonePrefix: isPhonePrefix,
             options: options,
             inNavOrFooter: inNavOrFooter,
             y: absY,
@@ -820,12 +902,12 @@ EXTRACT_DOM_JS = """(startId) => {
     };
 }"""
 
-def wait_for_page_hydration(page, timeout_sec: int = 8):
+def wait_for_page_hydration(page, timeout_sec: int = 8, min_text_len: int = 300):
     """
     Ожидает исчезновения спиннеров/загрузчиков и гидратации динамических SPA через единый browser_resilience.
     """
     import browser_resilience
-    browser_resilience.wait_for_page_ready(page, timeout_sec=timeout_sec, min_text_len=300)
+    browser_resilience.wait_for_page_ready(page, timeout_sec=timeout_sec, min_text_len=min_text_len)
 
 def extract_semantic_state(page) -> Tuple[List[dict], Dict[int, Any], List[str], dict]:
     all_items = []
@@ -855,7 +937,12 @@ def extract_semantic_state(page) -> Tuple[List[dict], Dict[int, Any], List[str],
 
     return all_items, frame_map, all_alerts, scroll_info
 
-def format_elements_for_llm(elements: List[dict], max_elements: int = 140, open_dropdown: Optional[dict] = None) -> str:
+def format_elements_for_llm(
+    elements: List[dict],
+    max_elements: int = 140,
+    open_dropdown: Optional[dict] = None,
+    checkbox_group_states: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> str:
     if len(elements) <= max_elements:
         chosen = elements
     else:
@@ -928,7 +1015,36 @@ def format_elements_for_llm(elements: List[dict], max_elements: int = 140, open_
             f"(not all options may fit in viewport — use 'select' on the combobox to auto-search/scroll, "
             f"or type into the search input if present)."
         )
+    seen_cb_groups: Set[str] = set()
     for e in chosen:
+        gkey = e.get("groupKey") or ""
+        if (
+            gkey
+            and gkey not in seen_cb_groups
+            and (e.get("type") or "").lower() == "checkbox"
+        ):
+            seen_cb_groups.add(gkey)
+            peers = [p for p in elements if p.get("groupKey") == gkey and (p.get("type") or "").lower() == "checkbox"]
+            if len(peers) >= 2:
+                chk_labels = [(p.get("label") or "").strip() for p in peers if p.get("checked")]
+                unchk_count = len(peers) - len(chk_labels)
+                g_title = (e.get("groupLabel") or gkey).strip()[:90]
+                g_state = (checkbox_group_states or {}).get(gkey) or {}
+                if g_state.get("status") == "complete":
+                    st_tag = " [STATUS: COMPLETE — all matching options selected]"
+                elif g_state.get("status") == "in_progress":
+                    miss = ", ".join(g_state.get("missing") or [])
+                    st_tag = f" [STATUS: IN_PROGRESS — still select matching: {miss}]" if miss else " [STATUS: IN_PROGRESS — check remaining matching options]"
+                elif chk_labels:
+                    st_tag = " [STATUS: PARTIAL — check if any other options genuinely match candidate profile]"
+                elif e.get("groupRequired"):
+                    st_tag = " [*REQUIRED_GROUP_EMPTY* — select ALL options matching candidate profile]"
+                else:
+                    st_tag = ""
+                chk_preview = ", ".join(chk_labels[:6]) + (f" (+{len(chk_labels)-6})" if len(chk_labels) > 6 else "")
+                lines.append(
+                    f"[CHECKBOX GROUP '{g_title}' | checked={len(chk_labels)} ({chk_preview or 'none'}), unchecked={unchk_count}{st_tag}]"
+                )
         eid = e["id"]
         parts = [f"[{eid}] <{e['tag']}>"]
         if e.get("type"):
@@ -936,12 +1052,16 @@ def format_elements_for_llm(elements: List[dict], max_elements: int = 140, open_
         if e.get("href"):
             parts.append(f"href='{e['href']}'")
         if e.get("label"):
-            parts.append(f"label='{e['label'][:70]}'")
+            parts.append(f"label='{e['label'][:160]}'")
         if e.get("isCombobox"):
             if e.get("expanded"):
                 parts.append("[COMBOBOX_OPEN]")
             else:
                 parts.append("[COMBOBOX_PICKER: CLICK or SELECT to choose option]")
+        if e.get("isPhonePrefix"):
+            parts.append("[PHONE_COUNTRY_PREFIX: part of Phone field, NOT general address]")
+        if e.get("visionConfirmed"):
+            parts.append(f"[VISION_CONFIRMED: '{str(e['visionConfirmed'])[:35]}' — DO NOT RE-EDIT]")
         if e.get("expects"):
             parts.append(f"[EXPECTS: {e['expects']}]")
         if e.get("error"):
@@ -976,14 +1096,14 @@ def format_elements_for_llm(elements: List[dict], max_elements: int = 140, open_
                     parts.append(f"[FILLED: '{val_str}']")
             elif e.get("isCombobox") and e.get("placeholder"):
                 parts.append(f"[UNSELECTED placeholder='{e['placeholder'][:40]}']")
-            elif e.get("required"):
+            elif e.get("required") and not e.get("visionConfirmed"):
                 parts.append("*REQUIRED_EMPTY*")
             if e.get("checked"):
                 parts.append("[CHECKED]")
         if e.get("text") and e.get("text") != e.get("label"):
             parts.append(f"text='{e['text'][:50]}'")
         if e.get("options"):
-            parts.append(f"options={e['options'][:6]}")
+            parts.append(f"options={e['options'][:18]}")
         if e.get("inViewport"):
             parts.append("[IN_VIEW]")
         elif e.get("y") is not None:
@@ -1258,12 +1378,17 @@ def _finalize_playbook_learning(
             outcome: str,
             ev_entry_url: str,
             ev_final_url: str,
-        ):
+            reuse_distilled: Optional[Dict[str, Any]] = None,
+        ) -> Optional[Dict[str, Any]]:
             if not pb_key or not events_subset:
-                return
+                return None
             existing_rec = db.get_ats_playbook_by_key(pb_key)
             if scope != "full" and existing_rec and existing_rec.get("scope") == "full":
-                return
+                return None
+            if reuse_distilled is not None and existing_rec and existing_rec.get("scope") == scope:
+                db.record_ats_playbook_outcome(pb_key, outcome, steps_count=steps_taken)
+                upserted_keys.add(pb_key)
+                return reuse_distilled
             existing_pb = (existing_rec or {}).get("playbook")
             run_metrics = {
                 "steps_taken": steps_taken,
@@ -1273,7 +1398,7 @@ def _finalize_playbook_learning(
                 "prev_success_count": (existing_rec or {}).get("success_count"),
                 "prev_fail_count": (existing_rec or {}).get("fail_count"),
             }
-            distilled = distill_ats_playbook(
+            distilled = reuse_distilled or distill_ats_playbook(
                 client=client,
                 model_name=model_name,
                 target_domain=domain or ats_family,
@@ -1296,6 +1421,7 @@ def _finalize_playbook_learning(
                 )
                 upserted_keys.add(pb_key)
                 print(f"🧠 [Playbook Memory] Сохранён {scope}-плейбук '{pb_key}' (шагов: {steps_taken}, исход: {outcome})")
+            return distilled
 
         if is_confirmed and not dry_run:
             entry_domain, entry_family = db.normalize_ats_domain_and_family(entry_url)
@@ -1319,7 +1445,7 @@ def _finalize_playbook_learning(
                         "navigation", entry_events, "success",
                         entry_url, form_events[0].get("url_before") or final_url,
                     )
-                _upsert_distilled(
+                dom_distilled = _upsert_distilled(
                     f"domain:{form_domain}", form_domain, form_family,
                     "full", form_events, "success",
                     form_events[0].get("url_before") or final_url, final_url,
@@ -1329,9 +1455,10 @@ def _finalize_playbook_learning(
                         f"ats:{form_family}", form_domain, form_family,
                         "full", form_events, "success",
                         form_events[0].get("url_before") or final_url, final_url,
+                        reuse_distilled=dom_distilled,
                     )
             elif form_domain:
-                _upsert_distilled(
+                dom_distilled = _upsert_distilled(
                     f"domain:{form_domain}", form_domain, form_family,
                     "full", trajectory_history, "success",
                     entry_url, final_url,
@@ -1341,6 +1468,7 @@ def _finalize_playbook_learning(
                         f"ats:{form_family}", form_domain, form_family,
                         "full", trajectory_history, "success",
                         entry_url, final_url,
+                        reuse_distilled=dom_distilled,
                     )
         else:
             nav_events = [
@@ -1369,16 +1497,19 @@ def _finalize_playbook_learning(
                 ]
                 if form_events:
                     if f"domain:{form_domain}" not in upserted_keys:
-                        _upsert_distilled(
+                        part_distilled = _upsert_distilled(
                             f"domain:{form_domain}", form_domain, form_family,
                             "navigation", form_events, "partial",
                             form_events[0].get("url_before") or final_url, final_url,
                         )
+                    else:
+                        part_distilled = None
                     if form_family and f"ats:{form_family}" not in upserted_keys:
                         _upsert_distilled(
                             f"ats:{form_family}", form_domain, form_family,
                             "navigation", form_events, "partial",
                             form_events[0].get("url_before") or final_url, final_url,
+                            reuse_distilled=part_distilled,
                         )
 
         for pb_key, meta in used_playbooks.items():
@@ -1401,57 +1532,10 @@ def _finalize_playbook_learning(
 
 
 def _perform_file_upload(active_page, target_frame, loc, target_el: dict, upload_path: str) -> Tuple[bool, str]:
-    """
-    Безопасно прикрепляет файл резюме к элементу формы:
-    - Для <input type='file'> напрямую вызывает set_input_files.
-    - Запрещает кликать по навигационным ссылкам <a href='...'>, <button type='submit'> или обычным <input>/<textarea>/<select>,
-      чтобы галлюцинированный upload не перезагружал страницу и не сбрасывал заполненную форму.
-    """
-    if not upload_path or not os.path.exists(upload_path):
-        return False, f"Resume file not found: {upload_path}"
-
-    f_tag = (target_el.get("tag") or "").lower()
-    f_type = (target_el.get("type") or "").lower()
-    f_href = (target_el.get("href") or "").strip()
-
-    if f_tag == "input" and f_type == "file":
-        try:
-            if target_el.get("label"):
-                target_frame.locator(f'label:has-text("{target_el["label"][:30]}")').first.scroll_into_view_if_needed(timeout=1000)
-        except Exception:
-            pass
-        loc.set_input_files(upload_path, timeout=5000)
-        return True, "CV attached"
-
-    if f_tag in ("input", "textarea", "select", "combobox"):
-        return False, f"Element is <{f_tag} type='{f_type}'>, not a file input"
-
-    if f_tag == "a" and f_href and not f_href.startswith("#"):
-        return False, f"Element is a navigation link (href='{f_href}'), not a file upload trigger"
-
-    if f_type == "submit":
-        return False, "Element is a submit button, not a file upload trigger"
-
-    file_input = target_frame.locator('input[type="file"]')
-    if file_input.count() == 1:
-        file_input.first.set_input_files(upload_path, timeout=5000)
-        return True, "CV attached"
-
-    if file_input.count() > 1:
-        # Ищем ближайший input[type=file] в предках триггера
-        for ancestor_depth in (1, 2, 3):
-            try:
-                scoped = loc.locator(f'xpath={"../" * ancestor_depth}input[@type="file"]').first
-                if scoped.count() > 0:
-                    scoped.set_input_files(upload_path, timeout=5000)
-                    return True, "CV attached"
-            except Exception:
-                pass
-
-    with active_page.expect_file_chooser(timeout=3000) as fc_info:
-        loc.click(force=True)
-    fc_info.value.set_files(upload_path)
-    return True, "CV attached"
+    """Тонкая обёртка над ats_action_skills.execute_upload_cv для обратной совместимости."""
+    eid = int((target_el or {}).get("id") or 0)
+    res = execute_upload_cv(active_page, target_frame, loc, eid, target_el or {}, upload_path)
+    return res.ok, res.detail
 
 
 def _is_toggle_checked_in_dom(target_frame, eid: int) -> Optional[bool]:
@@ -1486,98 +1570,18 @@ def _is_element_disabled(target_frame, eid: int, target_el: Optional[dict] = Non
 
 
 def _perform_check(target_frame, loc, eid: int, target_el: dict, want_checked: bool = True) -> Tuple[bool, str]:
-    """
-    Надёжно переключает checkbox / radio / role='checkbox' (включая 1x1px sr-only элементы),
-    проверяя фактическое изменение состояния в DOM после действия.
-    """
-    cur_state = _is_toggle_checked_in_dom(target_frame, eid)
-    if cur_state is not None and cur_state == want_checked:
-        return True, "already checked" if want_checked else "already unchecked"
-
-    # 0. Если передан скрытый aria-hidden companion <input> у Radix/shadcn/HeadlessUI — переключаем связанный [role="checkbox"|"radio"|"switch"]
-    try:
-        switched_via_peer = target_frame.evaluate("""(id) => {
-""" + _FIND_AGENT_EL_JS + """
-            const el = _findAgentEl(id);
-            if (!el) return false;
-            const st = window.getComputedStyle(el);
-            const isHiddenPeer = el.getAttribute('aria-hidden') === 'true' || st.pointerEvents === 'none' || parseFloat(st.opacity || '1') <= 0.05;
-            if (isHiddenPeer && el.parentElement) {
-                const peer = el.parentElement.querySelector('[role="checkbox"], [role="radio"], [role="switch"]');
-                if (peer) {
-                    peer.scrollIntoView({block: 'center'});
-                    peer.click();
-                    return true;
-                }
-            }
-            return false;
-        }""", eid)
-        if switched_via_peer and _is_toggle_checked_in_dom(target_frame, eid) == want_checked:
-            return True, "checked" if want_checked else "unchecked"
-    except Exception:
-        pass
-
-    # 1. Стандартный check/uncheck Playwright
-    try:
-        if want_checked:
-            loc.check(timeout=1500, force=True)
-        else:
-            loc.uncheck(timeout=1500, force=True)
-    except Exception:
-        pass
-
-    if _is_toggle_checked_in_dom(target_frame, eid) == want_checked:
-        return True, "checked" if want_checked else "unchecked"
-
-    # 2. Прямой JS el.click() (работает для 1x1 sr-only input и не задевает <a>-ссылки внутри <label>)
-    try:
-        target_frame.evaluate("""(id) => {
-""" + _FIND_AGENT_EL_JS + """
-            const el = _findAgentEl(id);
-            if (el) {
-                el.scrollIntoView({block: 'center'});
-                el.click();
-            }
-        }""", eid)
-    except Exception:
-        pass
-
-    if _is_toggle_checked_in_dom(target_frame, eid) == want_checked:
-        return True, "checked" if want_checked else "unchecked"
-
-    # 3. Клик по верхнему левому углу связанного <label> (индикатор чекбокса, вдали от ссылок)
-    try:
-        el_id = target_frame.evaluate("(id) => {\n" + _FIND_AGENT_EL_JS + "\nreturn _findAgentEl(id)?.id || '';\n}", eid)
-        label_candidates = []
-        if el_id:
-            label_candidates.append(target_frame.locator(f'label[for="{el_id}"]').first)
-        label_candidates.append(loc.locator("xpath=ancestor::label[1]").first)
-        label_candidates.append(loc.locator("xpath=following-sibling::label[1]").first)
-        for lbl_loc in label_candidates:
-            try:
-                if lbl_loc and lbl_loc.count() > 0:
-                    lbl_loc.scroll_into_view_if_needed(timeout=1000)
-                    lbl_loc.click(position={"x": 6, "y": 6}, timeout=1500, force=True)
-                    if _is_toggle_checked_in_dom(target_frame, eid) == want_checked:
-                        return True, "checked" if want_checked else "unchecked"
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-    if _is_toggle_checked_in_dom(target_frame, eid) == want_checked:
-        return True, "checked" if want_checked else "unchecked"
-
-    # 4. Обычный force-click по самому элементу (для кастомных role="checkbox")
-    try:
-        loc.click(timeout=1500, force=True)
-    except Exception:
-        pass
-
-    final_state = _is_toggle_checked_in_dom(target_frame, eid)
-    if final_state == want_checked:
-        return True, "checked" if want_checked else "unchecked"
-    return False, f"Checkbox state remained {final_state} (wanted {want_checked})"
+    """Тонкая обёртка над ats_action_skills.execute_toggle_check с перебором 6 стратегий."""
+    active_page = getattr(target_frame, "page", None)
+    res = execute_toggle_check(
+        active_page=active_page,
+        target_frame=target_frame,
+        loc=loc,
+        eid=eid,
+        target_el=target_el,
+        want_checked=want_checked,
+        find_el_js=_FIND_AGENT_EL_JS,
+    )
+    return res.ok, res.detail
 
 
 def _perform_select(
@@ -1681,8 +1685,8 @@ def run_universal_react_agent(
     """
     Автономный ReAct-агент: воспринимает страницу, анализирует семантическое дерево
     и последовательно заполняет и отправляет отклик на ЛЮБОМ сайте вне зависимости от языка.
-    Переиспользует единую базу знаний (build_candidate_knowledge_context / build_qa_knowledge_context)
-    и визуальный аудит формы (form_auditor.audit_step_visually), как в LinkedIn.
+    Переиспользует единую базу знаний (build_candidate_knowledge_context / build_qa_knowledge_context),
+    микро-пакетную проверку Vision (form_auditor.verify_microbatch_visually) и post-submit аудит (verify_submission_with_neural_proof).
     """
     cfg = load_config()
     client = get_llm_client(cfg.get("lm_studio_url", "http://127.0.0.1:1235/v1"))
@@ -1823,6 +1827,213 @@ def run_universal_react_agent(
 
     last_action = ""
     last_url = active_page.url
+    prev_has_form_inputs: Optional[bool] = None
+    session_failed_strategies: Dict[Tuple[str, str], Set[str]] = {}
+    vision_confirmed_fields: Dict[str, str] = {}
+    vision_unconfirmed_sigs: Set[str] = set()
+    checkbox_group_states: Dict[str, Dict[str, Any]] = {}
+    cached_dropdown_options: Dict[str, List[str]] = {}
+    unchecked_checkbox_ref_bytes: Optional[bytes] = None
+
+    def _build_checkbox_group_contexts(exec_items: List[Dict[str, Any]], cur_elements: List[dict]) -> List[Dict[str, Any]]:
+        """Собирает состояние затронутых групп чекбоксов (для проверки Vision + Q&A: в процессе или завершено)."""
+        if not exec_items or not cur_elements:
+            return []
+        done_toggle_eids = {
+            x.get("element_id")
+            for x in exec_items
+            if (x.get("action_name") or "").upper() == "TOGGLE_CHECK"
+            and x.get("dom_status") in ("DONE", "DOM_CHANGED")
+            and x.get("element_id") is not None
+        }
+        if not done_toggle_eids and not any((x.get("action_name") or "").upper() == "TOGGLE_CHECK" for x in exec_items):
+            return []
+        touched_gkeys = []
+        for x in exec_items:
+            if (x.get("action_name") or "").upper() != "TOGGLE_CHECK":
+                continue
+            el_m = next((e for e in cur_elements if e.get("id") == x.get("element_id")), None)
+            if el_m and el_m.get("groupKey") and el_m["groupKey"] not in touched_gkeys:
+                touched_gkeys.append(el_m["groupKey"])
+        contexts = []
+        for gkey in touched_gkeys:
+            peers = [p for p in cur_elements if p.get("groupKey") == gkey and (p.get("type") or "").lower() == "checkbox"]
+            if len(peers) < 2:
+                continue
+            chk_labels = []
+            unchk_labels = []
+            q_label = gkey
+            for p in peers:
+                if p.get("groupLabel"):
+                    q_label = p["groupLabel"]
+                lbl = (p.get("label") or p.get("text") or "").strip()
+                if not lbl:
+                    continue
+                if p.get("checked") or p.get("id") in done_toggle_eids:
+                    chk_labels.append(lbl)
+                else:
+                    unchk_labels.append(lbl)
+            contexts.append({
+                "group_key": gkey,
+                "question": q_label,
+                "checked_labels": chk_labels,
+                "unchecked_labels": unchk_labels,
+            })
+        return contexts
+
+    def _prepare_visual_before_context(
+        target_eids: List[int], *, has_toggle: bool = False
+    ) -> Tuple[Optional[bytes], Optional[Dict[str, float]], Optional[int], Optional[bytes]]:
+        nonlocal unchecked_checkbox_ref_bytes
+        if not target_eids:
+            return None, None, None, unchecked_checkbox_ref_bytes
+        try:
+            sy, clip = compute_focus_clip_for_eids(active_page, target_eids)
+            before_bytes = (
+                capture_page_screenshot(active_page, type="png", clip=clip)
+                if clip
+                else None
+            )
+            if has_toggle:
+                live_ref = capture_unchecked_checkbox_sample(active_page, exclude_eids=tuple(target_eids))
+                if live_ref:
+                    unchecked_checkbox_ref_bytes = live_ref
+            return before_bytes, clip, sy, unchecked_checkbox_ref_bytes
+        except Exception:
+            return None, None, None, unchecked_checkbox_ref_bytes
+
+    def _apply_vision_checkpoint(
+        exec_items: List[Dict[str, Any]],
+        cur_elements: List[dict],
+        *,
+        before_crop_bytes: Optional[bytes] = None,
+        focus_clip: Optional[Dict[str, float]] = None,
+        focus_scroll_top: Optional[int] = None,
+        unchecked_ref_bytes: Optional[bytes] = None,
+    ) -> Tuple[str, Optional[Tuple[bool, str]]]:
+        """Запускает Vision Checkpoint и обновляет vision_confirmed / vision_unconfirmed / failed_strategies."""
+        if not exec_items or active_page.url != step_url_before:
+            return "", None
+        cb_group_ctx = _build_checkbox_group_contexts(exec_items, cur_elements)
+        cand_summary_txt = f"{dossier_context[:950]}\n{qa_context[:750]}" if cb_group_ctx else ""
+        has_nav_action = any((x.get("action_name") or "").upper() == "NAV_CLICK" for x in exec_items)
+        vis_rep = verify_microbatch_visually(
+            active_page,
+            exec_items,
+            client,
+            vision_model=vision_model,
+            before_crop_bytes=None if has_nav_action else before_crop_bytes,
+            focus_clip=None if has_nav_action else focus_clip,
+            focus_scroll_top=None if has_nav_action else focus_scroll_top,
+            unchecked_ref_bytes=None if has_nav_action else unchecked_ref_bytes,
+            checkbox_group_contexts=cb_group_ctx or None,
+            candidate_summary=cand_summary_txt,
+        )
+        if not vis_rep:
+            return "", None
+
+        # Если DOM-действие отработало (DONE/DOM_CHANGED), но Vision увидел unconfirmed/in_progress —
+        # возможно, сайт всё ещё обрабатывает ответ сервера (асинхронная вставка/валидация/загрузка).
+        # Ждём до 3 секунд, запрашиваем свежую картинку и перепроверяем Vision ТОЛЬКО если кадр реально изменился.
+        prev_sha = vis_rep.get("_screenshot_sha256")
+        if prev_sha and str(vis_rep.get("page_state") or "").lower() != "submitted_confirmation":
+            exec_by_eid = {x.get("element_id"): x for x in exec_items if x.get("element_id") is not None}
+            has_delayed_unconfirmed = any(
+                isinstance(v_it, dict)
+                and str(v_it.get("status") or "").lower().strip() in ("unconfirmed", "in_progress")
+                and (exec_by_eid.get(v_it.get("element_id")) or {}).get("dom_status") in ("DONE", "DOM_CHANGED")
+                for v_it in (vis_rep.get("items") or [])
+            )
+            if has_delayed_unconfirmed:
+                try:
+                    import hashlib
+                    from browser_resilience import wait_for_visual_settle
+                    active_page.wait_for_timeout(3000)
+                    wait_for_visual_settle(active_page, min_quiet_ms=250, max_wait_ms=1500)
+                    doc_h = int(
+                        active_page.evaluate(
+                            "() => Math.max(document.body?.scrollHeight || 0, document.documentElement?.scrollHeight || 0)"
+                        )
+                        or 0
+                    )
+                    recheck_bytes = (
+                        capture_page_screenshot(active_page, type="png", full_page=True)
+                        if 0 < doc_h <= 4500
+                        else capture_page_screenshot(active_page, type="png")
+                    )
+                    if recheck_bytes:
+                        new_sha = hashlib.sha256(recheck_bytes).hexdigest()
+                        if new_sha != prev_sha:
+                            print("🔄 [VISION CHECK] Страница обновилась после ожидания (3с) — повторно проверяем кадр нейросетью...")
+                            vis_rep_retry = verify_microbatch_visually(
+                                active_page,
+                                exec_items,
+                                client,
+                                vision_model=vision_model,
+                                before_crop_bytes=None if has_nav_action else before_crop_bytes,
+                                focus_clip=None if has_nav_action else focus_clip,
+                                focus_scroll_top=None if has_nav_action else focus_scroll_top,
+                                unchecked_ref_bytes=None if has_nav_action else unchecked_ref_bytes,
+                                checkbox_group_contexts=cb_group_ctx or None,
+                                candidate_summary=cand_summary_txt,
+                            )
+                            if vis_rep_retry:
+                                vis_rep = vis_rep_retry
+                except Exception:
+                    pass
+
+        vis_txt = format_microbatch_vision_report(vis_rep)
+        if vis_txt:
+            print(vis_txt)
+        if str(vis_rep.get("page_state") or "").lower() == "submitted_confirmation":
+            audit_res = verify_submission_with_neural_proof(client, model_name, active_page, vision_model=vision_model)
+            is_conf = audit_res.is_confirmed if hasattr(audit_res, "is_confirmed") else audit_res[0]
+            proof_q = audit_res.proof_quote if hasattr(audit_res, "proof_quote") else audit_res[1]
+            if is_conf and str(proof_q or "").lower() != "none":
+                return vis_txt, (True, proof_q)
+        for v_it in (vis_rep.get("items") or []):
+            if not isinstance(v_it, dict):
+                continue
+            v_status = str(v_it.get("status") or "").lower().strip()
+            v_eid = v_it.get("element_id")
+            matched_exec = next((x for x in exec_items if x.get("element_id") == v_eid), None)
+            v_el = next((e for e in cur_elements if e.get("id") == v_eid), None)
+            if not matched_exec or not v_el:
+                continue
+            sig_v = build_element_signature(v_el)
+            if v_status == "confirmed":
+                conf_txt = str(matched_exec.get("selected_value") or matched_exec.get("intended_value") or matched_exec.get("detail") or "confirmed")
+                vision_confirmed_fields[sig_v] = conf_txt
+                vision_unconfirmed_sigs.discard(sig_v)
+                if v_el.get("isPhonePrefix"):
+                    vision_confirmed_fields["__phone_prefix__"] = conf_txt
+            elif v_status == "unconfirmed":
+                vision_confirmed_fields.pop(sig_v, None)
+                vision_unconfirmed_sigs.add(sig_v)
+                if v_el.get("isPhonePrefix"):
+                    vision_confirmed_fields.pop("__phone_prefix__", None)
+                if matched_exec.get("dom_status") in ("DONE", "DOM_CHANGED"):
+                    session_failed_strategies.setdefault(
+                        (sig_v, matched_exec["action_name"]), set()
+                    ).add(matched_exec.get("strategy_id") or "")
+                    db.record_action_strategy_outcome(
+                        active_page.url,
+                        matched_exec["action_name"],
+                        matched_exec.get("strategy_id") or "S1",
+                        success=False,
+                        error_text=f"vision unconfirmed: {v_it.get('note', '')}",
+                    )
+        for cg in (vis_rep.get("checkbox_groups") or []):
+            if not isinstance(cg, dict) or not cg.get("group_key"):
+                continue
+            gk = str(cg["group_key"])
+            checkbox_group_states[gk] = {
+                "status": str(cg.get("status") or "").lower().strip() or "in_progress",
+                "missing": [str(m).strip() for m in (cg.get("missing_matching_options") or []) if str(m).strip()],
+                "note": str(cg.get("note") or "").strip(),
+                "question": str(cg.get("question") or gk).strip(),
+            }
+        return vis_txt, None
 
     for step in range(1, max_steps + 1):
         if streamer:
@@ -1924,17 +2135,26 @@ def run_universal_react_agent(
             pending_step_event["has_form_after"] = has_form_inputs
             pending_step_event["errors_after"] = cur_errors_count
             pending_step_event["is_progress"] = _compute_step_progress(pending_step_event, visited_urls=visited_urls)
+            if (
+                last_action == "advancing_click"
+                and not pending_step_event["is_progress"]
+                and has_form_inputs
+                and active_page.url == pending_step_event.get("url_before")
+                and vision_confirmed_fields
+            ):
+                vision_confirmed_fields.clear()
             if active_page.url:
                 visited_urls.add(active_page.url)
             pending_step_event = None
 
         # 3. Мультимодальная проверка доказательства отправки (Visual Proof of Submission)
-        # Запускаем после финальной отправки (если сменился URL) либо после advancing_click,
-        # если на открывшейся странице НЕТ полей формы (например, 1-клик отклик без анкеты).
+        # Запускаем после финальной отправки, advancing_click без формы, либо при любом исчезновении формы / переходе на /confirmation
         should_check_proof = (
             step > 1 and (
                 (last_action == "submit" and active_page.url != last_url) or
                 (last_action == "advancing_click" and not has_form_inputs) or
+                (active_page.url != last_url and not has_form_inputs) or
+                (prev_has_form_inputs is True and not has_form_inputs) or
                 (step == max_steps and last_action in ("submit", "advancing_click"))
             )
         )
@@ -1956,6 +2176,8 @@ def run_universal_react_agent(
                 if last_action == "submit" or not has_form_inputs:
                     latest_vision_observation = audit_reason.strip()
 
+        prev_has_form_inputs = has_form_inputs
+
         # Расчет пространственного положения страницы и необходимости скролла
         cur_y = scroll_info.get("scrollY", 0)
         win_h = scroll_info.get("viewportHeight", 800)
@@ -1975,7 +2197,61 @@ def run_universal_react_agent(
             if audit_reason and audit_reason.strip() and audit_reason.strip().lower() != "none":
                 latest_vision_observation = audit_reason.strip()
 
-        formatted_elements = format_elements_for_llm(elements, open_dropdown=scroll_info.get("openDropdown"))
+        for e in elements:
+            e_sig = build_element_signature(e)
+            if not e.get("options") and cached_dropdown_options.get(e_sig):
+                e["options"] = cached_dropdown_options[e_sig]
+            conf_val = vision_confirmed_fields.get(e_sig) or (
+                vision_confirmed_fields.get("__phone_prefix__") if e.get("isPhonePrefix") else None
+            )
+            if conf_val:
+                if e.get("error"):
+                    vision_confirmed_fields.pop(e_sig, None)
+                    if e.get("isPhonePrefix"):
+                        vision_confirmed_fields.pop("__phone_prefix__", None)
+                else:
+                    e["visionConfirmed"] = conf_val
+
+        formatted_elements = format_elements_for_llm(
+            elements,
+            open_dropdown=scroll_info.get("openDropdown"),
+            checkbox_group_states=checkbox_group_states,
+        )
+        # Верхние незаполненные обязательные поля (сортированы по y сверху вниз), чтобы агент не перескакивал через поля вроде BY SUBMITTING...
+        unfilled_req_sorted: List[dict] = []
+        seen_top_gkeys: Set[str] = set()
+        for e in sorted(elements, key=lambda item: (item.get("y") if item.get("y") is not None else 999999, item.get("id", 0))):
+            if e.get("disabled"):
+                continue
+            gk = e.get("groupKey") or ""
+            if gk:
+                if gk in seen_top_gkeys:
+                    continue
+                if e.get("groupRequired") and not e.get("groupHasSelection"):
+                    seen_top_gkeys.add(gk)
+                    unfilled_req_sorted.append(e)
+            else:
+                is_t = (e.get("type") or "").lower() in ("checkbox", "radio") or (e.get("role") or "").lower() in ("checkbox", "radio", "switch")
+                is_missing = (
+                    (e.get("required") and not (e.get("checked") if is_t else e.get("value")) and not e.get("visionConfirmed"))
+                    or bool(e.get("error"))
+                )
+                if is_missing:
+                    unfilled_req_sorted.append(e)
+        topmost_req_str = (
+            ", ".join(
+                f"[{e['id']}] '{(e.get('groupLabel') or e.get('label') or '')[:42]}' (y={e.get('y')}px)"
+                for e in unfilled_req_sorted[:4]
+            )
+            if unfilled_req_sorted
+            else "None"
+        )
+        valid_id_sample = [e["id"] for e in elements]
+        valid_id_hint = (
+            f"{valid_id_sample[0]}..{valid_id_sample[-1]} ({len(valid_id_sample)} elements; ALWAYS read current [id] from INTERACTIVE ELEMENTS below — never reuse IDs from previous steps)"
+            if valid_id_sample
+            else "none"
+        )
         print(f"\n🌐 [Universal Agent] Шаг {step} | URL: {active_page.url[:80]} | Элементов: {len(elements)} | Скролл: {cur_y}/{doc_h}px ({scroll_pct}%)")
         update_stream(action=f"🤖 Шаг {step}/{max_steps}: анализ формы ({len(elements)} эл.)...", url=active_page.url, page=active_page)
 
@@ -2071,6 +2347,7 @@ def run_universal_react_agent(
         # 4. Формируем промпт агенту (единая база знаний и полная независимость от языка сайта)
         current_playbook_rec = _get_playbook_for_url(active_page.url)
         playbook_context = format_ats_playbook_for_prompt(current_playbook_rec)
+        telemetry_context = db.format_action_telemetry_for_prompt(active_page.url)
 
         has_file_upload = any(
             (e.get("type") or "").lower() == "file" or e.get("expects") == "RESUME_FILE"
@@ -2117,12 +2394,17 @@ PAGE CONTEXT:
 - Page Height: {doc_h}px, Viewport: {win_h}px
 - Scroll Position: {cur_y}px / {doc_h}px ({scroll_pct}% scrolled)
 - Scroll Guidance: {scroll_guidance}
+- Topmost Unfilled Required Fields (MUST FILL TOP-TO-BOTTOM BEFORE LOWER FIELDS): {topmost_req_str}
+- Current Element IDs in DOM: {valid_id_hint}
 - Page Alerts / Notices: {alerts if alerts else 'None'}
 - Visible Page Text Excerpt: "{page_text_snippet or 'None'}"
 - Latest Vision Observation: {latest_vision_observation if latest_vision_observation else 'None'}
 
 LEARNED SITE PLAYBOOK (EXPERIENCE FROM PREVIOUS RUNS ON THIS SITE/ATS):
 {playbook_context}
+
+LEARNED ACTION STRATEGY TELEMETRY (WHAT WORKED / FAILED ON THIS ATS):
+{telemetry_context}
 
 EXECUTION TRAJECTORY (ALL PREVIOUS STEPS LOG):
 {formatted_trajectory}
@@ -2141,16 +2423,21 @@ DECISION RULES:
    - If LEARNED SITE PLAYBOOK above lists navigation, form-filling, or submit hints from previous runs, follow them directly to minimize wasted steps (unless the current DOM/page clearly differs from the playbook, or unless following it would lead to registration/login).
 1. TRAJECTORY & DEADLOCK REFLECTION:
    - Review the EXECUTION TRAJECTORY above carefully!
+   - If the page ALREADY shows a confirmation / "Thank You" / "We've received your application" screen (even if previous steps had errors), return `"action": "confirm_submitted"` immediately — NEVER return `"abort"` on a confirmation screen!
    - If actions are repeatedly failing, form elements are missing, or the page is stuck on an error, WAF challenge, or CAPTCHA without active application form fields:
-     Set action to "abort" and explain the deadlock in "thought".
+     Set action to "abort" and explain the deadlock in "thought" (or use "back" / "refresh" if navigation/page state broke).
    - If the vacancy is already closed or the page is broken: Set action to "abort".
 2. INITIAL NAVIGATION vs FORM FILLING (STRICT PRIORITY):
    - PRIORITY A — APPLICATION FORM PRESENT: If INTERACTIVE ELEMENTS already contain an application form (Name, Email, Phone, Resume, Consent, Submit) AND Main Heading (H1) / URL already corresponds to the target role (or there is no specific job-title link better matching "{vacancy_title}"), FILL THE FORM IMMEDIATELY using `batch_fill`! NEVER leave an active application form page by clicking header/footer/category links (e.g. "Fintech", "E-Com", "About", "Blog").
    - PRIORITY B — MULTI-VACANCY CAREERS DIRECTORY: Only when you are on a general careers listing page (no specific vacancy H1) that displays multiple explicit JOB TITLE links (e.g. "Java Developer", "Frontend Developer", "QA Engineer") and one job-title link closely matches "{vacancy_title}", click that specific job link (`"is_advancing": true, "is_final_submit": false`). Otherwise, if the page has a general/custom application form, fill that form via `batch_fill`.
    - PRIORITY C — SINGLE VACANCY PAGE WITHOUT FORM: If you are on a job description page with NO form inputs yet, first click the primary interactive Apply button/link for THIS vacancy (e.g. "Apply", "Apply Now", "Откликнуться", "Bewerben") that leads to an application form or portal (`"is_advancing": true, "is_final_submit": false`). ONLY if there is NO web application form and NO non-email Apply button, click a direct recruiter contact link (`mailto:...`, `https://t.me/...`, `https://telegram.me/...`, `tg://...`) in INTERACTIVE ELEMENTS.
-3. BATCH FILL (STRONGLY RECOMMENDED FOR FORM FIELDS):
+3. BATCH FILL & TOP-TO-BOTTOM ORDER (STRONGLY RECOMMENDED FOR FORM FIELDS):
+   - Always fill the TOPMOST unfilled required fields first (check `Topmost Unfilled Required Fields` and smallest `[y=...px]` — NEVER skip over upper `*REQUIRED_EMPTY*` fields like privacy/consent dropdowns to jump further down!).
+   - NEVER reuse old `element_id` numbers from `EXECUTION TRAJECTORY` — element IDs are freshly assigned on EVERY turn; ALWAYS read exact `[id]` directly from `INTERACTIVE ELEMENTS`!
    - When multiple input fields, textareas, file uploads, checkboxes, or selects are present on the form:
-     Fill ALL of them in a SINGLE STEP using action "batch_fill" with the "fields" array!
+     Fill them in concise MICRO-BATCHES of up to {MAX_MICROBATCH_ACTIONS} fields (or up to {MAX_CHECKBOX_MICROBATCH} checkboxes when checking a multi-checkbox skill/interest group) using `"action": "batch_fill"`.
+     For multi-checkbox groups (`[CHECKBOX GROUP ...]`), check ALL options matching candidate profile (up to {MAX_CHECKBOX_MICROBATCH} per step); continue until `[CHECKBOX GROUP]` reaches `[STATUS: COMPLETE]` (or Vision reports `missing_matching_options` is empty). Do NOT check unrelated skills/technologies the candidate does not have!
+     Prefer uploading the CV first (it may auto-fill fields), then simple text inputs together, then dropdowns/checkboxes in small groups of 3-5 (or up to {MAX_CHECKBOX_MICROBATCH} checkboxes).
      ONLY include `"action": "upload"` when a file input (`[EXPECTS: RESUME_FILE]` or `type='file'`) or an explicit Upload/Attach CV button is actually listed in INTERACTIVE ELEMENTS. NEVER invent an upload action on navigation links or unrelated elements!
      For long motivation / cover letter / "about me" fields, you MAY pass "{{{{COVER_LETTER}}}}" as the value — it will automatically expand to the full prepared cover letter verbatim (saving tokens and avoiding JSON truncation).
      Do NOT fill OPTIONAL (non-required) company-specific or open-ended fields (e.g. "Have you built anything in <Product>?", "Additional notes") with placeholder junk like "N/A", "None", or "-" — simply OMIT optional fields when the candidate has no genuine answer!
@@ -2178,6 +2465,7 @@ DECISION RULES:
      * Alternatively, you can "click" the combobox first to open it, inspect `[OPEN DROPDOWN DETECTED]` and the revealed search input or options, and then "fill" the search input or "click"/"select" an option on the next step.
      * If a previous "select" reported `Available options: [...]` because the target option does not exist in that list, NEVER repeat the same missing value — immediately pick a matching valid option from the reported `Available options`!
      * For location / city autocomplete fields (e.g. `Select location`), typing only a country name may yield 0 options — if an autocomplete yields 0 options, search by a specific **city name** from the candidate profile (e.g. "Da Nang", "Ho Chi Minh", "Hanoi") or "Remote", and ALWAYS click/select a dropdown option rather than leaving plain typed text!
+     * For legal / privacy / policy confirmation `*REQUIRED_EMPTY*` comboboxes (e.g. `"BY SUBMITTING YOUR APPLICATION YOU CONFIRM YOU'VE READ OUR *"`, `"Acknowledge/Confirm"`, terms/gdpr dropdowns): NEVER skip them as disclaimer text! Immediately use `"action": "select"` with `"Acknowledge/Confirm"` or `"Confirm"` (or `"click"` if unsure — the selector auto-matches the confirmation option or opens exact options).
    - COUNTRY SELECTION RULE (CRITICAL):
      * For foreign / international / English-language vacancies: prefer **Vietnam** (`Vietnam`, `Viet Nam`, `Вьетнам`, `+84`) if present in the options.
      * For Russian / Russian-language vacancies (without foreign relocation): prefer **Russia** (`Russia`, `Russian Federation`, `Россия`, `+7`) if present in the options.
@@ -2187,10 +2475,10 @@ DECISION RULES:
    - [EXPECTS: URL] & LINK FIELDS: Match the field's meaning! For a Resume/CV link ("Ссылка на резюме", "Resume link", "CV URL"), ALWAYS fill {cv_url} (NEVER GitHub). For LinkedIn, fill {linkedin}. For GitHub / Social links ("Ссылки на соцсети"), fill {github} (or {linkedin}). For generic Website/Portfolio, fill {portfolio}. NEVER write "yes"/"no".
    - [EXPECTS: RESUME_FILE]: Use action 'upload' to attach {pdf_path}.
    - [EXPECTS: EMAIL]: Fill {email}.
-   - [EXPECTS: PHONE]: If a separate "Phone country code" combobox/dropdown exists next to the phone field, ALWAYS select the matching country (`Vietnam` / `+84` for international, `Russia` / `+7` for RU) in that dropdown FIRST (before filling the phone number in `batch_fill`), and then fill {phone} (or {phone_digits} if country code is already shown in the selector).
+   - [EXPECTS: PHONE]: Note that a `Country` / `Phone country code` combobox marked `[PHONE_COUNTRY_PREFIX]` right next to/above `Phone*` is the **phone number prefix** (e.g., `Vietnam +84`), NOT a separate mailing address country! Select the matching country (`Vietnam` / `+84` for international, `Russia` / `+7` for RU) in that dropdown FIRST, and then fill {phone_digits} (local digits without repeating the `+84` prefix if the prefix selector is separate, or {phone} if there is no separate prefix selector). Once `[PHONE_COUNTRY_PREFIX]` is `[FILLED: ...]` or `[VISION_CONFIRMED: ...]`, DO NOT re-select or touch it again!
 8. CONSENT CHECKBOXES: Check affirmative consent/privacy checkboxes; leave optional newsletter/marketing checkboxes unchecked.
 9. AVOID LOOPS & PROCEED TO SUBMIT:
-   - If fields are already filled (marked [FILLED: ...]) or checked ([CHECKED]), DO NOT re-fill them!
+   - If fields are marked `[FILLED: ...]`, `[CHECKED]`, or `[VISION_CONFIRMED: ...]`, DO NOT re-fill or re-select them! Only touch them if there is an active 🚨 `[ERROR: ...]` or Vision explicitly reported `НЕ ПОДТВЕРЖДЕНО` on the previous step!
    - Do NOT invent or scroll looking for Q&A questions (e.g. test readiness, salary, relocation) that are not present in INTERACTIVE ELEMENTS. Only answer questions that actually appear on the form.
    - If clicking a button to open the form or go to the next step (Next / Continue / Далее / Weiter / Dalej / Suivant), set `"is_advancing": true` and `"is_final_submit": false`.
    - When all required fields are filled and the final Submit button (Submit / Send / Отправить / Absenden / Wyślij / Envoyer) is visible and NOT `[DISABLED]`, click it IMMEDIATELY and set `"is_advancing": true` and `"is_final_submit": true`!
@@ -2202,7 +2490,7 @@ DECISION RULES:
 Respond strictly in valid JSON:
 {{
   "thought": "<concise reflection on trajectory and reasoning for this step>",
-  "action": "batch_fill" | "click" | "fill" | "upload" | "select" | "check" | "scroll" | "wait" | "skip_auth" | "abort",
+  "action": "batch_fill" | "click" | "fill" | "upload" | "select" | "check" | "scroll" | "back" | "refresh" | "confirm_submitted" | "wait" | "skip_auth" | "abort",
   "requires_auth_or_registration": false | true,
   "element_id": <int or null>,
   "value": "<text to fill, option to select, direction to scroll, or empty>",
@@ -2295,6 +2583,62 @@ Respond strictly in valid JSON:
                 outcome_meta["final_url"] = active_page.url
             return False, skip_reason
 
+        if action == "confirm_submitted":
+            print(f"🔍 [CONFIRM_SUBMITTED] Проверка страницы подтверждения по решению нейросети...")
+            audit_res = verify_submission_with_neural_proof(client, model_name, active_page, vision_model=vision_model)
+            is_confirmed = audit_res.is_confirmed if hasattr(audit_res, "is_confirmed") else audit_res[0]
+            proof_quote = audit_res.proof_quote if hasattr(audit_res, "proof_quote") else audit_res[1]
+            audit_reason = audit_res.audit_reason if hasattr(audit_res, "audit_reason") else audit_res[2]
+            if is_confirmed and str(proof_quote or "").lower() != "none":
+                record_step(
+                    step, thought, "CONFIRM_SUBMITTED", f"Confirmed: {proof_quote}", audit_reason,
+                    action_type="submit", url_before=step_url_before, url_after=active_page.url,
+                    has_form_before=has_form_inputs, errors_before=cur_errors_count,
+                    step_success=True, confirmed_submission=True,
+                )
+                trajectory_history[-1]["is_progress"] = True
+                _finalize_playbook_learning(
+                    client=client, model_name=model_name,
+                    entry_url=entry_url, final_url=active_page.url,
+                    trajectory_history=trajectory_history, used_playbooks=used_playbooks,
+                    is_confirmed=True, dry_run=dry_run, steps_taken=step,
+                )
+                return True, f"Отклик подтверждён нейросетью: {proof_quote}"
+            latest_vision_observation = f"confirm_submitted rejected: {audit_reason}"
+            record_step(
+                step, thought, "CONFIRM_SUBMITTED", f"Not confirmed: {audit_reason}", latest_vision_observation,
+                action_type="wait", url_before=step_url_before, url_after=active_page.url,
+                has_form_before=has_form_inputs, errors_before=cur_errors_count, step_success=False,
+            )
+            last_action = "confirm_submitted"
+            last_url = active_page.url
+            continue
+
+        if action in ("back", "refresh"):
+            nav_act = "PAGE_BACK" if action == "back" else "PAGE_REFRESH"
+            print(f"  ▶ [{nav_act}] '{active_page.url[:60]}'")
+            try:
+                if action == "back":
+                    active_page.go_back(timeout=10000)
+                else:
+                    active_page.reload(timeout=15000)
+                wait_for_page_hydration(active_page, timeout_sec=6)
+                record_step(
+                    step, thought, nav_act, f"Navigated ({nav_act}) -> {active_page.url[:60]}", "",
+                    action_type="click", url_before=step_url_before, url_after=active_page.url,
+                    has_form_before=has_form_inputs, errors_before=cur_errors_count, step_success=True,
+                )
+            except Exception as e_nav:
+                record_step(
+                    step, thought, nav_act, f"FAILED: {str(e_nav)[:80]}", "",
+                    action_type="click", url_before=step_url_before, url_after=active_page.url,
+                    has_form_before=has_form_inputs, errors_before=cur_errors_count, step_success=False,
+                )
+            latest_vision_observation = ""
+            last_action = action
+            last_url = active_page.url
+            continue
+
         if action == "abort":
             print(f"🛑 [Universal Agent] Нейросеть приняла семантическое решение прекратить отклик: {thought}")
             record_step(
@@ -2324,88 +2668,68 @@ Respond strictly in valid JSON:
             continue
 
         # ---------------------------------------------------------
-        # ДЕЙСТВИЕ: Скролл страницы (SCROLL)
+        # ДЕЙСТВИЕ: Скролл страницы (PAGE_SCROLL) через Action-модуль со стратегиями
         # ---------------------------------------------------------
         if action == "scroll":
-            last_action = "scroll"
             scroll_dir = str(decision.get("direction") or val or "down").lower().strip()
-            if eid and eid in frame_map:
-                try:
-                    loc = frame_map[eid].locator(f'[data-agent-id="{eid}"]').first
-                    loc.scroll_into_view_if_needed(timeout=2500)
-                    print(f"📜 [Universal Agent] Проскроллено к элементу id={eid}")
-                    record_step(
-                        step, thought, f"SCROLL id={eid}", f"Scrolled element id={eid} into view", "",
-                        action_type="scroll", url_before=step_url_before, has_form_before=has_form_inputs,
-                        errors_before=cur_errors_count, step_success=True,
+            s_frame = frame_map.get(eid) if (eid and eid in frame_map) else None
+            s_loc = s_frame.locator(f'[data-agent-id="{eid}"]').first if s_frame else None
+            s_el = next((e for e in elements if e["id"] == eid), None) if eid else None
+            scroll_res = execute_page_scroll(
+                active_page,
+                target_frame=s_frame,
+                loc=s_loc,
+                eid=eid if s_frame else None,
+                target_el=s_el,
+                direction=scroll_dir,
+                cur_y=cur_y,
+                find_el_js=_FIND_AGENT_EL_JS,
+                url=active_page.url,
+                session_failed_strategies=session_failed_strategies,
+            )
+            print(scroll_res.format_log_line())
+            if scroll_res.ok:
+                last_action = "scroll"
+                vis_scroll_note = ""
+                if eid is not None and s_el is not None:
+                    vis_scroll_rep = verify_microbatch_visually(
+                        active_page,
+                        [{
+                            "element_id": eid,
+                            "action_name": "PAGE_SCROLL",
+                            "field_label": scroll_res.field_label,
+                            "intended_value": scroll_dir,
+                            "dom_status": scroll_res.status,
+                            "detail": scroll_res.detail,
+                            "strategy_id": scroll_res.strategy_id,
+                            "y": s_el.get("y"),
+                        }],
+                        client,
+                        vision_model=vision_model,
                     )
-                except Exception as e_sc:
-                    record_step(
-                        step, thought, f"SCROLL id={eid}", f"Scroll error: {e_sc}", "",
-                        action_type="scroll", url_before=step_url_before, has_form_before=has_form_inputs,
-                        errors_before=cur_errors_count, step_success=False,
-                    )
+                    if vis_scroll_rep:
+                        vis_scroll_note = format_microbatch_vision_report(vis_scroll_rep)
+                        print(vis_scroll_note)
+                record_step(
+                    step, thought, f"SCROLL {scroll_dir.upper()}", f"{scroll_res.strategy_id}: {scroll_res.detail}", vis_scroll_note,
+                    action_type="scroll", url_before=step_url_before, has_form_before=has_form_inputs,
+                    errors_before=cur_errors_count, step_success=True,
+                )
+                latest_vision_observation = vis_scroll_note
             else:
-                if scroll_dir in ("bottom", "end"):
-                    active_page.evaluate("() => window.scrollTo({top: document.body.scrollHeight, behavior: 'smooth'})")
-                elif scroll_dir in ("top", "start"):
-                    active_page.evaluate("() => window.scrollTo({top: 0, behavior: 'smooth'})")
-                elif scroll_dir == "up":
-                    active_page.evaluate("() => window.scrollBy({top: -Math.round(window.innerHeight * 0.75), behavior: 'smooth'})")
-                else:  # down
-                    active_page.evaluate("() => window.scrollBy({top: Math.round(window.innerHeight * 0.75), behavior: 'smooth'})")
-                active_page.wait_for_timeout(800)
-                new_y = active_page.evaluate("() => Math.round(window.scrollY)")
-                max_y = active_page.evaluate("() => Math.round(document.body.scrollHeight)")
-                if new_y is not None and abs(int(new_y) - int(cur_y)) < 10:
-                    # Если window не скроллится (например, форма внутри overflow-y контейнера), скроллим крупнейший скролл-контейнер
-                    container_scrolled = active_page.evaluate("""(dir) => {
-                        const scrollers = Array.from(document.querySelectorAll('*')).filter(el => {
-                            if (el === document.body || el === document.documentElement) return false;
-                            if (el.scrollHeight <= el.clientHeight + 50) return false;
-                            const ov = window.getComputedStyle(el).overflowY;
-                            return ov === 'auto' || ov === 'scroll' || ov === 'overlay';
-                        }).sort((a, b) => (b.clientHeight * b.clientWidth) - (a.clientHeight * a.clientWidth));
-                        const box = scrollers[0];
-                        if (!box) return null;
-                        const prevTop = box.scrollTop;
-                        if (dir === 'bottom' || dir === 'end') box.scrollTop = box.scrollHeight;
-                        else if (dir === 'top' || dir === 'start') box.scrollTop = 0;
-                        else if (dir === 'up') box.scrollTop -= Math.round(box.clientHeight * 0.75);
-                        else box.scrollTop += Math.round(box.clientHeight * 0.75);
-                        return Math.abs(box.scrollTop - prevTop) >= 10 ? {top: Math.round(box.scrollTop), max: Math.round(box.scrollHeight)} : null;
-                    }""", scroll_dir)
-                    if container_scrolled:
-                        print(f"📜 [Universal Agent] Проскроллен контейнер {scroll_dir} ({container_scrolled['top']}px / {container_scrolled['max']}px)")
-                        record_step(
-                            step, thought, f"SCROLL {scroll_dir.upper()}", f"Scrolled inner container {scroll_dir} to {container_scrolled['top']}px / {container_scrolled['max']}px", "",
-                            action_type="scroll", url_before=step_url_before, has_form_before=has_form_inputs,
-                            errors_before=cur_errors_count, step_success=True,
-                        )
-                        last_action = "scroll"
-                    else:
-                        print(f"⚠️ [Universal Agent] Скролл {scroll_dir} не изменил позицию ({new_y}px / {max_y}px)")
-                        record_step(
-                            step, thought, f"SCROLL {scroll_dir.upper()}",
-                            f"NO-OP FAILED: Page is already at {new_y}px / {max_y}px and cannot scroll {scroll_dir}. Stop scrolling and click the visible Submit/Apply button!", "",
-                            action_type="scroll", url_before=step_url_before, has_form_before=has_form_inputs,
-                            errors_before=cur_errors_count, step_success=False,
-                        )
-                        last_action = "noop_scroll"
-                else:
-                    print(f"📜 [Universal Agent] Проскроллено {scroll_dir} (текущая позиция: {new_y}px / {max_y}px)")
-                    record_step(
-                        step, thought, f"SCROLL {scroll_dir.upper()}", f"Scrolled {scroll_dir} to {new_y}px / {max_y}px", "",
-                        action_type="scroll", url_before=step_url_before, has_form_before=has_form_inputs,
-                        errors_before=cur_errors_count, step_success=True,
-                    )
-                    last_action = "scroll"
+                last_action = "noop_scroll"
+                record_step(
+                    step, thought, f"SCROLL {scroll_dir.upper()}",
+                    f"NO-OP FAILED: {scroll_res.detail}. Stop scrolling and interact with visible fields or Submit/Apply button!", "",
+                    action_type="scroll", url_before=step_url_before, has_form_before=has_form_inputs,
+                    errors_before=cur_errors_count, step_success=False,
+                )
+                latest_vision_observation = ""
             last_url = active_page.url
-            latest_vision_observation = ""
             continue
 
         # ---------------------------------------------------------
-        # ДЕЙСТВИЕ: Пакетное заполнение полей формы (BATCH_FILL)
+        # ДЕЙСТВИЕ: Микро-пакетное заполнение полей формы (BATCH_FILL)
         # ---------------------------------------------------------
         if action == "batch_fill":
             fields_to_fill = decision.get("fields") or []
@@ -2442,27 +2766,82 @@ Respond strictly in valid JSON:
                     latest_vision_observation = ""
                     continue
 
+            total_planned = len(fields_to_fill)
+            all_cb_batch = total_planned > 0 and all(
+                classify_action_module(
+                    str(it.get("action") or "fill").lower().strip(),
+                    next((e for e in elements if e["id"] == it.get("element_id")), {}),
+                ) == "TOGGLE_CHECK"
+                for it in fields_to_fill[:MAX_CHECKBOX_MICROBATCH]
+            )
+            eff_batch_cap = MAX_CHECKBOX_MICROBATCH if all_cb_batch else MAX_MICROBATCH_ACTIONS
+            microbatch_items = fields_to_fill[:eff_batch_cap]
+            if total_planned > eff_batch_cap:
+                print(f"🧩 [MICRO-BATCH] Берём первые {eff_batch_cap} из {total_planned} действий (остальные после проверки Vision/DOM)")
+            else:
+                print(f"🧩 [MICRO-BATCH] Выполнение {len(microbatch_items)} действий:")
+
+            mb_form_eids = [
+                int(it["element_id"])
+                for it in microbatch_items
+                if it.get("element_id") in frame_map
+                and classify_action_module(
+                    str(it.get("action") or "fill").lower().strip(),
+                    next((e for e in elements if e["id"] == it.get("element_id")), {}),
+                ) != "NAV_CLICK"
+            ]
+            mb_has_toggle = any(
+                classify_action_module(str(it.get("action") or "fill").lower().strip(), next((e for e in elements if e["id"] == it.get("element_id")), {})) == "TOGGLE_CHECK"
+                for it in microbatch_items
+            )
+            mb_before_bytes, mb_focus_clip, mb_focus_sy, mb_unchecked_ref = (
+                _prepare_visual_before_context(mb_form_eids, has_toggle=mb_has_toggle)
+                if mb_form_eids
+                else (None, None, None, None)
+            )
+
             filled_count = 0
             fail_count = 0
             batch_results = []
             outcomes_by_eid: Dict[Any, Dict[str, Any]] = {}
-            for item in fields_to_fill:
+            executed_for_vision: List[Dict[str, Any]] = []
+            batch_stopped_reason = ""
+
+            for item in microbatch_items:
                 f_eid = item.get("element_id")
                 f_val = item.get("value", "")
                 f_act = str(item.get("action") or "fill").lower().strip()
                 if f_eid not in frame_map:
                     fail_count += 1
-                    err_m = "element_id not found in DOM"
-                    batch_results.append(f"FAIL id={f_eid}: {err_m}")
+                    cur_id_span = f"{elements[0]['id']}..{elements[-1]['id']}" if elements else "empty"
+                    err_m = f"element_id={f_eid} not found in CURRENT DOM (re-read fresh IDs {cur_id_span} from INTERACTIVE ELEMENTS!)"
+                    batch_results.append(f"FAIL id={f_eid}: stale/missing ID")
                     outcomes_by_eid[f_eid] = {"status": "fail", "error": err_m}
+                    print(f"  [FAIL] ACTION id={f_eid} | element_id not in current DOM ({cur_id_span})")
                     continue
                 f_frame = frame_map[f_eid]
                 f_loc = f_frame.locator(f'[data-agent-id="{f_eid}"]').first
                 f_el = next((e for e in elements if e["id"] == f_eid), {})
-                f_tag = f_el.get("tag", "")
-                f_type = (f_el.get("type") or "").lower()
-                f_role = (f_el.get("role") or "").lower()
                 f_expects = f_el.get("expects", "")
+                mod_name = classify_action_module(f_act, f_el)
+                f_sig = build_element_signature(f_el)
+                already_vis_conf = vision_confirmed_fields.get(f_sig) or (
+                    vision_confirmed_fields.get("__phone_prefix__") if f_el.get("isPhonePrefix") else None
+                )
+                if already_vis_conf and not f_el.get("error"):
+                    res = ActionResult(
+                        status="SKIPPED",
+                        action_name=mod_name,
+                        element_id=f_eid,
+                        field_label=f_el.get("label") or f_el.get("text") or "",
+                        intended_value=str(f_val),
+                        strategy_id="S0_vision_confirmed",
+                        detail=f"already confirmed by Vision ('{str(already_vis_conf)[:25]}')",
+                    )
+                    print(res.format_log_line())
+                    batch_results.append(f"SKIP id={f_eid}: {res.detail}")
+                    outcomes_by_eid[f_eid] = {"status": "skip", "value_hint": str(f_val)}
+                    continue
 
                 try:
                     f_loc.scroll_into_view_if_needed(timeout=1500)
@@ -2470,127 +2849,169 @@ Respond strictly in valid JSON:
                     pass
 
                 try:
-                    if f_act == "upload" or f_type == "file" or f_expects == "RESUME_FILE":
+                    if mod_name == "UPLOAD_CV":
                         upload_path = pdf_path if os.path.exists(pdf_path) else str(f_val)
-                        up_ok, up_msg = _perform_file_upload(active_page, f_frame, f_loc, f_el, upload_path)
-                        if up_ok:
-                            filled_count += 1
-                            batch_results.append(f"UPLOAD id={f_eid}: {up_msg}")
-                            outcomes_by_eid[f_eid] = {"status": "ok"}
-                            print(f"📎 [Universal Agent Batch] Файл резюме прикреплен к [{f_eid}]: {upload_path}")
-                        else:
-                            fail_count += 1
-                            batch_results.append(f"FAIL id={f_eid}: {up_msg}")
-                            outcomes_by_eid[f_eid] = {"status": "fail", "error": up_msg}
-                            print(f"⚠️ [Universal Agent Batch] Отклонен upload для [{f_eid}]: {up_msg}")
-                    elif f_act == "check" or f_type in ("checkbox", "radio") or f_role in ("checkbox", "radio", "switch"):
+                        res = execute_upload_cv(active_page, f_frame, f_loc, f_eid, f_el, upload_path)
+                    elif mod_name == "TOGGLE_CHECK":
                         want_checked = str(f_val).lower().strip() not in ("false", "off", "no", "uncheck", "0")
-                        chk_ok, chk_msg = _perform_check(f_frame, f_loc, f_eid, f_el, want_checked=want_checked)
-                        if chk_ok:
-                            if chk_msg in ("already checked", "already unchecked"):
-                                batch_results.append(f"SKIP id={f_eid}: {chk_msg}")
-                                outcomes_by_eid[f_eid] = {"status": "skip"}
-                            else:
-                                filled_count += 1
-                                batch_results.append(f"CHECK id={f_eid}: {chk_msg}")
-                                outcomes_by_eid[f_eid] = {"status": "ok"}
-                        else:
-                            fail_count += 1
-                            batch_results.append(f"FAIL id={f_eid}: {chk_msg}")
-                            outcomes_by_eid[f_eid] = {"status": "fail", "error": chk_msg}
-                            print(f"⚠️ [Universal Agent Batch] Не удалось отметить чекбокс [{f_eid}]: {chk_msg}")
-                    elif f_act == "select" or f_el.get("isCombobox") or f_tag == "select":
-                        sel_ok, sel_msg = _perform_select(
+                        res = execute_toggle_check(
+                            active_page, f_frame, f_loc, f_eid, f_el,
+                            want_checked=want_checked,
+                            find_el_js=_FIND_AGENT_EL_JS,
+                            url=active_page.url,
+                            force_retry=(f_sig in vision_unconfirmed_sigs),
+                            session_failed_strategies=session_failed_strategies,
+                        )
+                    elif mod_name in ("DROPDOWN_PICK", "AUTOCOMPLETE_PICK"):
+                        res = execute_dropdown_or_autocomplete(
                             active_page, f_frame, f_loc, f_eid, f_el, str(f_val),
+                            find_el_js=_FIND_AGENT_EL_JS,
                             llm_client=client, model_name=model_name,
                             candidate_context=dossier_context, qa_context=qa_context,
+                            url=active_page.url,
+                            action_name=mod_name,
+                            keep_open_on_in_progress=True,
+                            session_failed_strategies=session_failed_strategies,
                         )
-                        if sel_ok:
-                            if sel_msg.startswith("Already selected"):
-                                batch_results.append(f"SKIP id={f_eid}: {sel_msg}")
-                                outcomes_by_eid[f_eid] = {"status": "skip", "value_hint": str(f_val)}
-                            else:
-                                filled_count += 1
-                                batch_results.append(f"SELECT id={f_eid}: {sel_msg}")
-                                outcomes_by_eid[f_eid] = {"status": "ok", "value_hint": str(f_val)}
-                        else:
-                            fail_count += 1
-                            batch_results.append(f"FAIL id={f_eid}: {sel_msg}")
-                            outcomes_by_eid[f_eid] = {"status": "fail", "error": sel_msg, "value_hint": str(f_val)}
-                            print(f"⚠️ [Universal Agent Batch] Не удалось выбрать '{f_val}' в [{f_eid}]: {sel_msg}")
-                    elif f_act == "click" or f_el.get("isOptionButton") or (f_tag == "button" and f_type != "submit" and not f_el.get("isCombobox")):
-                        if f_el.get("isOptionButton") and f_el.get("checked"):
-                            batch_results.append(f"SKIP id={f_eid}: already selected")
-                            outcomes_by_eid[f_eid] = {"status": "skip"}
-                            continue
-                        try:
-                            f_loc.click(timeout=3000)
-                        except Exception:
-                            try:
-                                f_loc.click(timeout=2000, force=True)
-                            except Exception:
-                                f_frame.evaluate("""(id) => {
-""" + _FIND_AGENT_EL_JS + """
-                                    const el = _findAgentEl(id);
-                                    if (el) el.click();
-                                }""", f_eid)
-                        filled_count += 1
-                        opt_txt = f_el.get("text") or str(f_val)
-                        batch_results.append(f"CLICK id={f_eid}: {str(opt_txt)[:25]}")
-                        outcomes_by_eid[f_eid] = {"status": "ok"}
-                    else:  # fill
-                        if f_tag not in ("input", "textarea") and not f_el.get("contenteditable"):
-                            fail_count += 1
-                            err_nf = f"Cannot fill <{f_tag}> (use click/select/check)"
-                            batch_results.append(f"FAIL id={f_eid}: {err_nf}")
-                            outcomes_by_eid[f_eid] = {"status": "fail", "error": err_nf}
-                            continue
+                    elif mod_name in ("OPTION_CLICK", "NAV_CLICK"):
+                        res = execute_option_or_nav_click(
+                            active_page, f_frame, f_loc, f_eid, f_el, str(f_val),
+                            find_el_js=_FIND_AGENT_EL_JS,
+                            url=active_page.url,
+                            action_name=mod_name,
+                            session_failed_strategies=session_failed_strategies,
+                        )
+                    else:  # TEXT_FILL / DATE_PICK
                         f_val = _expand_cover_letter_placeholder(f_val, cover_letter)
                         if not f_el.get("required") and _is_placeholder_na(f_val):
-                            batch_results.append(f"SKIP id={f_eid}: omitted placeholder '{str(f_val).strip()}' on optional field")
-                            outcomes_by_eid[f_eid] = {"status": "skip"}
-                            continue
-                        if f_expects == "URL" and str(f_val).lower() in ["yes", "no", "true", "false", "y", "n"]:
-                            f_val = linkedin
-                        cur_f_val = str(f_el.get("value", "")).strip()
-                        new_f_val = str(f_val).strip()
-                        if cur_f_val and new_f_val and cur_f_val == new_f_val:
-                            batch_results.append(f"SKIP id={f_eid}: already has value")
-                            outcomes_by_eid[f_eid] = {"status": "skip"}
-                            continue
-                        try:
-                            f_loc.fill(str(f_val), timeout=3000)
-                        except Exception:
-                            f_frame.evaluate("""([id, v]) => {
-""" + _FIND_AGENT_EL_JS + """
-                                const el = _findAgentEl(id);
-                                if (el) {
-                                    el.value = v;
-                                    el.dispatchEvent(new Event('input', {bubbles: true}));
-                                    el.dispatchEvent(new Event('change', {bubbles: true}));
-                                }
-                            }""", [f_eid, str(f_val)])
-                        filled_count += 1
-                        batch_results.append(f"FILL id={f_eid}: {str(f_val)[:25]}")
-                        outcomes_by_eid[f_eid] = {"status": "ok"}
+                            res = ActionResult(
+                                status="SKIPPED", action_name=mod_name, element_id=f_eid,
+                                field_label=f_el.get("label") or "", intended_value=str(f_val),
+                                strategy_id="guard_na", detail=f"omitted placeholder '{str(f_val).strip()}' on optional field",
+                            )
+                        else:
+                            if f_expects == "URL" and str(f_val).lower() in ["yes", "no", "true", "false", "y", "n"]:
+                                f_val = linkedin
+                            res = execute_text_fill(
+                                active_page, f_frame, f_loc, f_eid, f_el, str(f_val),
+                                find_el_js=_FIND_AGENT_EL_JS,
+                                url=active_page.url,
+                                action_name=mod_name,
+                                force_retry=(f_sig in vision_unconfirmed_sigs),
+                                session_failed_strategies=session_failed_strategies,
+                            )
                 except Exception as e_b:
+                    res = ActionResult(
+                        status="FAILED_RETRYABLE", action_name=mod_name, element_id=f_eid,
+                        field_label=f_el.get("label") or "", intended_value=str(f_val),
+                        strategy_id="exception", detail=str(e_b)[:80],
+                    )
+
+                print(res.format_log_line())
+                if res.opened_options:
+                    cached_dropdown_options[f_sig] = list(res.opened_options)[:18]
+
+                eff_avail_opts = list(res.opened_options or cached_dropdown_options.get(f_sig) or [])[:18]
+                if res.status == "SKIPPED":
+                    batch_results.append(f"SKIP id={f_eid}: {res.detail}")
+                    outcomes_by_eid[f_eid] = {"status": "skip", "value_hint": str(f_val)}
+                    if res.action_name in ("DROPDOWN_PICK", "AUTOCOMPLETE_PICK") and f_sig in vision_unconfirmed_sigs:
+                        executed_for_vision.append({
+                            "element_id": f_eid,
+                            "action_name": res.action_name,
+                            "field_label": res.field_label,
+                            "intended_value": res.intended_value,
+                            "selected_value": res.selected_value or str(f_el.get("value") or ""),
+                            "available_options": eff_avail_opts,
+                            "dom_status": res.status,
+                            "detail": res.detail,
+                            "strategy_id": res.strategy_id,
+                            "y": f_el.get("y"),
+                        })
+                elif res.ok:
+                    filled_count += 1
+                    batch_results.append(f"{res.action_name} id={f_eid}: {res.detail}")
+                    outcomes_by_eid[f_eid] = {"status": "ok", "value_hint": res.selected_value or str(f_val)}
+                    executed_for_vision.append({
+                        "element_id": f_eid,
+                        "action_name": res.action_name,
+                        "field_label": res.field_label,
+                        "intended_value": res.intended_value,
+                        "selected_value": res.selected_value,
+                        "available_options": eff_avail_opts,
+                        "dom_status": res.status,
+                        "detail": res.detail,
+                        "strategy_id": res.strategy_id,
+                        "y": f_el.get("y"),
+                    })
+                else:
                     fail_count += 1
-                    err_b = str(e_b)[:80]
-                    batch_results.append(f"FAIL id={f_eid}: {err_b}")
-                    outcomes_by_eid[f_eid] = {"status": "fail", "error": err_b}
+                    batch_results.append(f"FAIL id={f_eid} ({res.action_name}): {res.detail}")
+                    outcomes_by_eid[f_eid] = {"status": "fail", "error": res.detail, "value_hint": str(f_val)}
+                    executed_for_vision.append({
+                        "element_id": f_eid,
+                        "action_name": res.action_name,
+                        "field_label": res.field_label,
+                        "intended_value": res.intended_value,
+                        "selected_value": res.selected_value,
+                        "available_options": eff_avail_opts,
+                        "dom_status": res.status,
+                        "detail": res.detail,
+                        "strategy_id": res.strategy_id,
+                        "y": f_el.get("y"),
+                    })
+
+                if active_page.url != step_url_before:
+                    batch_stopped_reason = "URL changed during batch"
+                    break
+                if res.status == "IN_PROGRESS":
+                    batch_stopped_reason = f"{res.action_name} open/in-progress"
+                    break
+                if res.dom_changed:
+                    batch_stopped_reason = f"{res.action_name} triggered DOM barrier"
+                    break
+
+            if batch_stopped_reason:
+                print(f"  ⏸️ [MICRO-BATCH] Пауза чанка ({batch_stopped_reason}) для обновления DOM/Vision")
 
             print(f"✅ [Universal Agent Batch] Успешно заполнено {filled_count} полей формы за один шаг!" + (f" (ошибок: {fail_count})" if fail_count else ""))
-            update_stream(action=f"✍️ Шаг {step}: заполнено {filled_count} полей формы", url=active_page.url, page=active_page)
-            batch_meta = _summarize_batch_meta(fields_to_fill, elements, outcomes_by_eid=outcomes_by_eid)
+            update_stream(action=f"✍️ Шаг {step}: {filled_count} ок / {fail_count} ош.", url=active_page.url, page=active_page)
+
+            vision_checkpoint_summary, conf_res = _apply_vision_checkpoint(
+                executed_for_vision,
+                elements,
+                before_crop_bytes=mb_before_bytes,
+                focus_clip=mb_focus_clip,
+                focus_scroll_top=mb_focus_sy,
+                unchecked_ref_bytes=mb_unchecked_ref,
+            )
+            if conf_res is not None:
+                _, proof_q = conf_res
+                record_step(
+                    step, thought, f"BATCH_FILL ({filled_count} fields)", "CONFIRMED", vision_checkpoint_summary,
+                    action_type="batch_fill", url_before=step_url_before, url_after=active_page.url,
+                    has_form_before=has_form_inputs, errors_before=cur_errors_count,
+                    step_success=True, filled_count=filled_count, confirmed_submission=True,
+                )
+                _finalize_playbook_learning(
+                    client=client, model_name=model_name,
+                    entry_url=entry_url, final_url=active_page.url,
+                    trajectory_history=trajectory_history, used_playbooks=used_playbooks,
+                    is_confirmed=True, dry_run=dry_run, steps_taken=step,
+                )
+                return True, f"Отправлено и подтверждено нейросетью: {proof_q}"
+
+            batch_meta = _summarize_batch_meta(microbatch_items, elements, outcomes_by_eid=outcomes_by_eid)
+            trunc_note = f" | Planned {total_planned}, executed micro-batch {len(microbatch_items)}." if total_planned > eff_batch_cap else ""
             record_step(
-                step, thought, f"BATCH_FILL ({filled_count} fields)", "; ".join(batch_results) or "No fields modified", "",
-                action_type="batch_fill", url_before=step_url_before,
+                step, thought, f"BATCH_FILL ({filled_count} fields)", ("; ".join(batch_results) or "No fields modified") + trunc_note, vision_checkpoint_summary,
+                action_type="batch_fill", url_before=step_url_before, url_after=active_page.url,
                 has_form_before=has_form_inputs, errors_before=cur_errors_count,
                 element_meta=batch_meta, step_success=(filled_count > 0), filled_count=filled_count,
             )
             last_action = "batch_fill"
             last_url = active_page.url
-            latest_vision_observation = ""
+            latest_vision_observation = vision_checkpoint_summary
             active_page.wait_for_timeout(1000)
             continue
 
@@ -2648,64 +3069,8 @@ Respond strictly in valid JSON:
             is_final_submit = False
             is_advancing_decision = False
 
-        # Проверка нажатия кнопки перехода или финальной отправки (языко-независимо по семантике LLM + Vision аудит)
-        # Не блокируем навигацию по ссылкам <a href="..."> (например, выбор конкретной вакансии в списке),
-        # даже если ниже на странице есть резервная форма с обязательными полями.
         is_advancing_button = is_final_submit or is_advancing_decision
         is_nav_link = (target_tag == "a" and bool(target_el.get("href")) and not is_final_submit)
-        if is_advancing_button and action == "click" and not is_nav_link:
-            # 1. Проверяем наличие незаполненных обязательных полей в DOM (для чекбоксов/радио смотрим только checked, т.к. value в HTML часто 'on')
-            def _is_req_element_empty(el_item: dict) -> bool:
-                if el_item.get("groupKey"):
-                    return bool(el_item.get("groupRequired")) and not el_item.get("groupHasSelection")
-                if not el_item.get("required"):
-                    return False
-                is_tog = (
-                    (el_item.get("type") or "").lower() in ("checkbox", "radio")
-                    or (el_item.get("role") or "").lower() in ("checkbox", "radio", "switch")
-                )
-                if is_tog:
-                    return not el_item.get("checked")
-                return not el_item.get("value") and not el_item.get("checked")
-
-            empty_reqs = []
-            seen_empty_groups = set()
-            for e in elements:
-                if not _is_req_element_empty(e):
-                    continue
-                gk = e.get("groupKey")
-                if gk:
-                    if gk in seen_empty_groups:
-                        continue
-                    seen_empty_groups.add(gk)
-                empty_reqs.append(e)
-            if empty_reqs:
-                err_req = f"Попытка перехода, но {len(empty_reqs)} обязательных полей еще не заполнены: {[e.get('label') for e in empty_reqs[:3]]}"
-                print(f"⚠️ [Universal Agent Pre-Verification] {err_req}")
-                record_step(
-                    step, thought, f"CLICK id={eid}", f"BLOCKED: {err_req}. Fill required fields first!", latest_vision_observation,
-                    action_type="click", url_before=step_url_before, has_form_before=has_form_inputs,
-                    errors_before=cur_errors_count, step_success=False,
-                )
-                latest_vision_observation = ""
-                last_action = action
-                last_url = active_page.url
-                continue
-
-            # 2. Проверяем наличие активных ошибок валидации на странице
-            error_fields = [e for e in elements if e.get("error")]
-            if error_fields:
-                err_notice = f"Попытка перехода заблокирована: на форме {len(error_fields)} ошибок валидации: {[e.get('error') for e in error_fields[:3]]}"
-                print(f"⛔ [Universal Agent Pre-Verification] {err_notice}")
-                record_step(
-                    step, thought, f"CLICK id={eid}", f"BLOCKED: {err_notice}. Fix errors before advancing!", latest_vision_observation,
-                    action_type="click", url_before=step_url_before, has_form_before=has_form_inputs,
-                    errors_before=cur_errors_count, step_success=False,
-                )
-                latest_vision_observation = ""
-                last_action = action
-                last_url = active_page.url
-                continue
 
         if action == "click" and not is_nav_link and _is_element_disabled(target_frame, eid, target_el):
             btn_name = target_el.get("label") or target_el.get("text") or str(eid)
@@ -2725,43 +3090,15 @@ Respond strictly in valid JSON:
             last_url = active_page.url
             continue
 
-        if is_advancing_button and action == "click" and not is_nav_link:
-            # 3. Перед финальной отправкой выполняем визуальный pre-flight аудит формы (сначала скроллим форму в кадр)
-            if is_final_submit:
-                try:
-                    loc.scroll_into_view_if_needed(timeout=2000)
-                except Exception:
-                    pass
-                try:
-                    from form_auditor import audit_step_visually
-                    print(f"👁️ [Universal Agent] Pre-flight Vision проверка формы перед нажатием кнопки отправки [{eid}]...")
-                    update_stream(action="👁️ Pre-flight Vision аудит формы перед отправкой...", url=active_page.url, page=active_page)
-                    is_vis_clean, vis_errs, vis_summary = audit_step_visually(active_page, client, vision_model)
-                    if not is_vis_clean and vis_errs:
-                        vis_err_txt = "; ".join(vis_errs[:3])
-                        print(f"⛔ [Universal Agent Vision Pre-Check] Отправка отложена — зрение выявило ошибки/пропуски: {vis_err_txt}")
-                        latest_vision_observation = f"Pre-submit visual check found issues: {vis_err_txt} ({vis_summary})"
-                        record_step(
-                            step, thought, f"CLICK id={eid}", f"BLOCKED by visual audit: {vis_err_txt}. Fix before submitting!", latest_vision_observation,
-                            action_type="click", url_before=step_url_before, has_form_before=has_form_inputs,
-                            errors_before=cur_errors_count, step_success=False,
-                        )
-                        last_action = action
-                        last_url = active_page.url
-                        continue
-                    print(f"✅ [Universal Agent] Pre-flight Vision проверка пройдена — нажимаем кнопку отправки [{eid}]...")
-                except Exception:
-                    pass
-
-            if is_final_submit and dry_run:
-                ss_path = f"dry_run_form_ready_{int(time.time())}.png"
-                try:
-                    capture_page_screenshot(active_page, path=ss_path, full_page=True)
-                    print(f"📸 [Universal Agent DRY RUN] Форма полностью заполнена и сохранена: {ss_path}")
-                except Exception:
-                    pass
-                print(f"🎉 [Universal Agent DRY RUN] Все обязательные поля заполнены. Кнопка отправки [{eid}] валидирована нейросетью!")
-                return True, f"DRY RUN: Все обязательные поля успешно заполнены. Кнопка отправки [{eid}] валидирована нейросетью ({thought})."
+        if is_advancing_button and action == "click" and not is_nav_link and is_final_submit and dry_run:
+            ss_path = f"dry_run_form_ready_{int(time.time())}.png"
+            try:
+                capture_page_screenshot(active_page, path=ss_path, full_page=True)
+                print(f"📸 [Universal Agent DRY RUN] Форма полностью заполнена и сохранена: {ss_path}")
+            except Exception:
+                pass
+            print(f"🎉 [Universal Agent DRY RUN] Все обязательные поля заполнены. Кнопка отправки [{eid}] валидирована нейросетью!")
+            return True, f"DRY RUN: Все обязательные поля успешно заполнены. Кнопка отправки [{eid}] валидирована нейросетью ({thought})."
 
         step_success = True
         err_msg = ""
@@ -2774,9 +3111,28 @@ Respond strictly in valid JSON:
 
         pages_before_click = set(active_page.context.pages) if (action == "click" and active_page.context) else set()
 
+        single_executed_for_vision: Optional[List[Dict[str, Any]]] = None
+        target_sig = build_element_signature(target_el)
+        is_single_form_action = (
+            action in ("upload", "select", "fill", "check")
+            or is_combobox
+            or target_tag == "select"
+            or (action == "click" and ((target_tag == "input" and target_type in ("checkbox", "radio")) or target_role in ("checkbox", "radio", "switch")))
+        )
+        s_is_toggle = (
+            action == "check"
+            or (target_tag == "input" and target_type in ("checkbox", "radio"))
+            or target_role in ("checkbox", "radio", "switch")
+        )
+        sg_before_bytes, sg_focus_clip, sg_focus_sy, sg_unchecked_ref = (
+            _prepare_visual_before_context([eid], has_toggle=s_is_toggle)
+            if (is_single_form_action and not is_advancing_button)
+            else (None, None, None, None)
+        )
+
         try:
-            # 1. Обработка клика / чекбокса
-            if action in ("click", "check"):
+            # 1. Обработка клика / чекбокса (но не combobox — его обрабатывает ветка 3)
+            if action == "click" or (action == "check" and not is_combobox and target_tag != "select"):
                 if action == "click" and target_tag == "a" and on_known_platform_redirect is not None:
                     try:
                         raw_href = (loc.get_attribute("href") or target_el.get("href") or "").strip()
@@ -2786,28 +3142,38 @@ Respond strictly in valid JSON:
                     except Exception:
                         pass
 
-                if (target_tag == "input" and target_type in ("checkbox", "radio")) or target_role in ("checkbox", "radio", "switch") or (action == "check"):
+                if (target_tag == "input" and target_type in ("checkbox", "radio")) or target_role in ("checkbox", "radio", "switch") or (action == "check" and not is_combobox and target_tag != "select"):
                     want_checked = str(val).lower().strip() not in ("false", "off", "no", "uncheck", "0")
-                    chk_ok, chk_msg = _perform_check(target_frame, loc, eid, target_el, want_checked=want_checked)
-                    if not chk_ok:
+                    chk_res = execute_toggle_check(
+                        active_page, target_frame, loc, eid, target_el,
+                        want_checked=want_checked,
+                        find_el_js=_FIND_AGENT_EL_JS,
+                        url=active_page.url,
+                        force_retry=(target_sig in vision_unconfirmed_sigs),
+                        session_failed_strategies=session_failed_strategies,
+                    )
+                    print(chk_res.format_log_line())
+                    single_executed_for_vision = [{
+                        "element_id": eid, "action_name": chk_res.action_name,
+                        "field_label": chk_res.field_label, "intended_value": chk_res.intended_value,
+                        "dom_status": chk_res.status, "detail": chk_res.detail,
+                        "strategy_id": chk_res.strategy_id, "y": target_el.get("y"),
+                    }]
+                    if not chk_res.ok:
                         step_success = False
-                        err_msg = chk_msg[:80]
-                        print(f"⚠️ [Universal Agent] Не удалось переключить чекбокс [{eid}]: {err_msg}")
+                        err_msg = chk_res.detail[:80]
                 else:
-                    try:
-                        loc.click(timeout=3000)
-                    except Exception as e_clk:
-                        try:
-                            loc.click(timeout=2000, force=True)
-                        except Exception:
-                            target_frame.evaluate("""(id) => {
-""" + _FIND_AGENT_EL_JS + """
-                                const el = _findAgentEl(id);
-                                if (el) {
-                                    el.scrollIntoView({block: 'center', inline: 'center'});
-                                    el.click();
-                                }
-                            }""", eid)
+                    click_res = execute_option_or_nav_click(
+                        active_page, target_frame, loc, eid, target_el, str(val),
+                        find_el_js=_FIND_AGENT_EL_JS,
+                        url=active_page.url,
+                        action_name="OPTION_CLICK" if target_el.get("isOptionButton") else "NAV_CLICK",
+                        session_failed_strategies=session_failed_strategies,
+                    )
+                    print(click_res.format_log_line())
+                    if not click_res.ok:
+                        step_success = False
+                        err_msg = click_res.detail[:80]
 
                 # Если клик (например, "Откликнуться" / "Apply") открыл форму в новой вкладке — переключаемся на нее!
                 if action == "click" and active_page.context:
@@ -2847,30 +3213,52 @@ Respond strictly in valid JSON:
             elif action == "upload":
                 try:
                     upload_path = pdf_path if os.path.exists(pdf_path) else str(val)
-                    up_ok, up_msg = _perform_file_upload(active_page, target_frame, loc, target_el, upload_path)
-                    if up_ok:
+                    up_res = execute_upload_cv(active_page, target_frame, loc, eid, target_el, upload_path)
+                    print(up_res.format_log_line())
+                    single_executed_for_vision = [{
+                        "element_id": eid, "action_name": up_res.action_name,
+                        "field_label": up_res.field_label, "intended_value": up_res.intended_value,
+                        "dom_status": up_res.status, "detail": up_res.detail,
+                        "strategy_id": up_res.strategy_id, "y": target_el.get("y"),
+                    }]
+                    if up_res.ok:
                         print(f"📎 [Universal Agent] Файл резюме прикреплен: {upload_path}")
                     else:
                         step_success = False
-                        err_msg = up_msg[:80]
-                        print(f"⚠️ [Universal Agent] Отклонен upload для [{eid}]: {err_msg}")
+                        err_msg = up_res.detail[:80]
                 except Exception as e_up:
                     step_success = False
                     err_msg = str(e_up)[:80]
 
             # 3. Выбор из списка / комбобокса (или FILL в combobox/picker)
             elif action == "select" or is_combobox or target_tag == "select" or (action == "fill" and target_type == "button"):
-                sel_ok, sel_msg = _perform_select(
+                sel_mod = classify_action_module("select", target_el)
+                sel_res = execute_dropdown_or_autocomplete(
                     active_page, target_frame, loc, eid, target_el, str(val),
+                    find_el_js=_FIND_AGENT_EL_JS,
                     llm_client=client, model_name=model_name,
                     candidate_context=dossier_context, qa_context=qa_context,
+                    url=active_page.url,
+                    action_name=sel_mod,
+                    keep_open_on_in_progress=True,
+                    session_failed_strategies=session_failed_strategies,
                 )
-                if sel_ok:
-                    print(f"✅ [Universal Agent] {sel_msg} в [{eid}]!")
+                print(sel_res.format_log_line())
+                if sel_res.opened_options:
+                    cached_dropdown_options[target_sig] = list(sel_res.opened_options)[:18]
+                single_executed_for_vision = [{
+                    "element_id": eid, "action_name": sel_res.action_name,
+                    "field_label": sel_res.field_label, "intended_value": sel_res.intended_value,
+                    "selected_value": sel_res.selected_value,
+                    "available_options": list(sel_res.opened_options or cached_dropdown_options.get(target_sig) or [])[:18],
+                    "dom_status": sel_res.status, "detail": sel_res.detail,
+                    "strategy_id": sel_res.strategy_id, "y": target_el.get("y"),
+                }]
+                if sel_res.ok:
+                    print(f"✅ [Universal Agent] {sel_res.detail} в [{eid}]!")
                 else:
                     step_success = False
-                    err_msg = sel_msg[:80]
-                    print(f"⚠️ [Universal Agent] {err_msg}")
+                    err_msg = sel_res.detail[:350]
 
             # 4. Заполнение обычного текстового поля
             elif action == "fill":
@@ -2887,23 +3275,26 @@ Respond strictly in valid JSON:
                     last_action = action
                     last_url = active_page.url
                     continue
-                try:
-                    loc.fill(str(val), timeout=3000)
-                except Exception:
-                    try:
-                        loc.fill(str(val), timeout=1500, force=True)
-                    except Exception:
-                        target_frame.evaluate("""([id, v]) => {
-""" + _FIND_AGENT_EL_JS + """
-                            const el = _findAgentEl(id);
-                            if (el) {
-                                el.value = v;
-                                el.dispatchEvent(new Event('input', {bubbles: true}));
-                                el.dispatchEvent(new Event('change', {bubbles: true}));
-                            }
-                        }""", [eid, str(val)])
-                
-                if "press enter" in target_label or "press enter" in (target_el.get("text") or "").lower():
+                fill_mod = classify_action_module("fill", target_el)
+                fill_res = execute_text_fill(
+                    active_page, target_frame, loc, eid, target_el, str(val),
+                    find_el_js=_FIND_AGENT_EL_JS,
+                    url=active_page.url,
+                    action_name=fill_mod,
+                    force_retry=(target_sig in vision_unconfirmed_sigs),
+                    session_failed_strategies=session_failed_strategies,
+                )
+                print(fill_res.format_log_line())
+                single_executed_for_vision = [{
+                    "element_id": eid, "action_name": fill_res.action_name,
+                    "field_label": fill_res.field_label, "intended_value": fill_res.intended_value,
+                    "dom_status": fill_res.status, "detail": fill_res.detail,
+                    "strategy_id": fill_res.strategy_id, "y": target_el.get("y"),
+                }]
+                if not fill_res.ok:
+                    step_success = False
+                    err_msg = fill_res.detail[:80]
+                elif "press enter" in target_label or "press enter" in (target_el.get("text") or "").lower():
                     try:
                         loc.press("Enter")
                     except Exception:
@@ -2926,15 +3317,40 @@ Respond strictly in valid JSON:
         step_action_type = "submit" if is_final_submit else action
 
         if step_success:
+            single_vis_summary = ""
+            if single_executed_for_vision and not is_advancing_button and active_page.url == step_url_before:
+                single_vis_summary, conf_res = _apply_vision_checkpoint(
+                    single_executed_for_vision,
+                    elements,
+                    before_crop_bytes=sg_before_bytes,
+                    focus_clip=sg_focus_clip,
+                    focus_scroll_top=sg_focus_sy,
+                    unchecked_ref_bytes=sg_unchecked_ref,
+                )
+                if conf_res is not None:
+                    _, proof_q = conf_res
+                    record_step(
+                        step, thought, f"{action.upper()} id={eid}", "CONFIRMED", single_vis_summary,
+                        action_type=step_action_type, url_before=step_url_before, url_after=active_page.url,
+                        has_form_before=has_form_inputs, errors_before=cur_errors_count,
+                        element_meta=target_meta, step_success=True, confirmed_submission=True,
+                    )
+                    _finalize_playbook_learning(
+                        client=client, model_name=model_name,
+                        entry_url=entry_url, final_url=active_page.url,
+                        trajectory_history=trajectory_history, used_playbooks=used_playbooks,
+                        is_confirmed=True, dry_run=dry_run, steps_taken=step,
+                    )
+                    return True, f"Отправлено и подтверждено нейросетью: {proof_q}"
             if not (is_final_submit and not dry_run):
                 record_step(
                     step, thought, f"{action.upper()} id={eid} val={val!r}" if val else f"{action.upper()} id={eid}",
-                    "SUCCESS", latest_vision_observation,
+                    "SUCCESS", single_vis_summary or latest_vision_observation,
                     action_type=step_action_type, url_before=step_url_before, url_after=active_page.url,
                     has_form_before=has_form_inputs, errors_before=cur_errors_count,
                     element_meta=target_meta, step_success=True, opened_new_tab=opened_new_tab_this_step,
                 )
-            latest_vision_observation = ""
+            latest_vision_observation = single_vis_summary
             if is_advancing_button:
                 if is_final_submit:
                     last_action = "submit"
@@ -2966,8 +3382,8 @@ Respond strictly in valid JSON:
             if is_final_submit and not dry_run:
                 print(f"📤 [Universal Agent] Клик по кнопке отправки [{eid}] выполнен. Ожидаем ответ сайта и запускаем Post-submit аудит...")
                 update_stream(action="📤 Заявка отправлена — проверка подтверждения нейросетью...", url=active_page.url, page=active_page)
-                active_page.wait_for_timeout(4000)
-                wait_for_page_hydration(active_page, timeout_sec=8)
+                active_page.wait_for_timeout(2500)
+                wait_for_page_hydration(active_page, timeout_sec=6, min_text_len=20)
 
                 if on_known_platform_redirect is not None:
                     try:
@@ -3005,8 +3421,8 @@ Respond strictly in valid JSON:
                 ):
                     print("⏳ [Universal Agent] Форма в процессе отправки (спиннер/ожидание ответа сайта) — ждём ещё 5 сек и перепроверяем...")
                     update_stream(action="⏳ Ожидание завершения отправки формой...", url=active_page.url, page=active_page)
-                    active_page.wait_for_timeout(5000)
-                    wait_for_page_hydration(active_page, timeout_sec=8)
+                    active_page.wait_for_timeout(4500)
+                    wait_for_page_hydration(active_page, timeout_sec=6, min_text_len=20)
                     if on_known_platform_redirect is not None:
                         try:
                             from platform_router import detect_platform
@@ -3047,6 +3463,11 @@ Respond strictly in valid JSON:
                     print(f"🎉 [Universal Agent LIVE] Отправка подтверждена нейросетью!\n   Доказательство: '{proof_quote}'")
                     return True, f"Отправлено и подтверждено нейросетью: {proof_quote}"
                 else:
+                    if not getattr(audit_res, "is_pending", False) and not getattr(audit_res, "is_captcha", False):
+                        if vision_confirmed_fields:
+                            vision_confirmed_fields.clear()
+                        if getattr(audit_res, "has_validation_errors", False):
+                            print(f"⚠️ [Universal Agent] Сайт отклонил отправку (ошибки валидации) — передаём обратную связь агенту для исправления.")
                     if audit_reason:
                         latest_vision_observation = audit_reason
                     record_step(

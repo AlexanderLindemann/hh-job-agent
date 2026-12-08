@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react'
 import { FileText, Check, HelpCircle, ArrowUp } from 'lucide-react'
+import { apiFetch } from '@/lib/api'
 
 export interface VacancyItem {
   title: string
@@ -100,7 +101,7 @@ const DayCard: React.FC<DayCardProps> = ({
       if (onManualApply && selectedPlatform) {
         await onManualApply(v.url, selectedPlatform, v)
       } else {
-        const res = await fetch('/api/vacancies/mark_manual', {
+        const res = await apiFetch('/api/vacancies/mark_manual', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

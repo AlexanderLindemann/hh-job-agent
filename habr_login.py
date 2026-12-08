@@ -32,6 +32,11 @@ def run_habr_login():
             headless=is_headless,
             viewport={"width": 1080, "height": 1920}
         )
+        try:
+            from habr_agent import install_habr_ad_blocker
+            install_habr_ad_blocker(context)
+        except Exception:
+            pass
 
         page = context.new_page()
         print("🌐 Открываем страницу входа на Хабр Карьеру...")

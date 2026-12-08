@@ -1,0 +1,130 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+import app_server
+import llm
+
+
+class TestRemoteBridgeAndCrossPlatform(unittest.TestCase):
+    def test_health_and_pna_preflight_for_vercel_origin(self):
+        client = TestClient(app_server.app)
+
+        # Preflight OPTIONS с публичного Vercel origin + Private Network Access
+        preflight = client.options(
+            "/api/status",
+            headers={
+                "Origin": "https://hh-job-agent.vercel.app",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "x-bridge-token",
+                "Access-Control-Request-Private-Network": "true",
+            },
+        )
+        self.assertEqual(preflight.status_code, 200)
+        self.assertEqual(
+            preflight.headers.get("access-control-allow-origin"),
+            "https://hh-job-agent.vercel.app",
+        )
+        self.assertEqual(
+            preflight.headers.get("access-control-allow-private-network"),
+            "true",
+        )
+
+        # /api/health открыт для обнаружения моста с Vercel без токена
+        health = client.get(
+            "/api/health",
+            headers={"Origin": "https://hh-job-agent.vercel.app"},
+        )
+        self.assertEqual(health.status_code, 200)
+        data = health.json()
+        self.assertEqual(data["status"], "ok")
+        self.assertTrue(data["requires_token"])
+
+    def test_external_origin_requires_bridge_token_while_localhost_does_not(self):
+        client = TestClient(app_server.app)
+
+        # Локальный origin проходит без токена
+        local_res = client.get(
+            "/api/status",
+            headers={"Origin": "http://127.0.0.1:8000"},
+        )
+        self.assertEqual(local_res.status_code, 200)
+
+        # Внешний Vercel origin без токена -> 401 с CORS и PNA заголовками
+        denied_res = client.get(
+            "/api/status",
+            headers={"Origin": "https://hh-job-agent.vercel.app"},
+        )
+        self.assertEqual(denied_res.status_code, 401)
+        self.assertEqual(
+            denied_res.headers.get("access-control-allow-origin"),
+            "https://hh-job-agent.vercel.app",
+        )
+        self.assertEqual(
+            denied_res.headers.get("access-control-allow-private-network"),
+            "true",
+        )
+
+        # Внешний Vercel origin с неверным токеном -> 401
+        wrong_res = client.get(
+            "/api/status",
+            headers={
+                "Origin": "https://hh-job-agent.vercel.app",
+                "X-Bridge-Token": "wrong-token",
+            },
+        )
+        self.assertEqual(wrong_res.status_code, 401)
+
+        # Внешний Vercel origin с валидным токеном -> 200
+        ok_res = client.get(
+            "/api/status",
+            headers={
+                "Origin": "https://hh-job-agent.vercel.app",
+                "X-Bridge-Token": app_server.BRIDGE_TOKEN,
+            },
+        )
+        self.assertEqual(ok_res.status_code, 200)
+        self.assertIn("is_running", ok_res.json())
+
+    def test_websocket_auth_for_external_origin(self):
+        client = TestClient(app_server.app)
+
+        # Без токена с Vercel origin соединение должно быть отклонено
+        with self.assertRaises(Exception):
+            with client.websocket_connect(
+                "/ws",
+                headers={"Origin": "https://hh-job-agent.vercel.app"},
+            ) as ws:
+                ws.receive_json()
+
+        # С валидным токеном через query ?token= должен прийти init payload
+        with client.websocket_connect(
+            f"/ws?token={app_server.BRIDGE_TOKEN}",
+            headers={"Origin": "https://hh-job-agent.vercel.app"},
+        ) as ws:
+            msg = ws.receive_json()
+            self.assertEqual(msg.get("type"), "init")
+            self.assertIn("stages", msg)
+
+    def test_cross_platform_hardware_inference_lock_and_python_resolver(self):
+        with llm.hardware_inference_lock("google/gemma-4-26b-a4b-qat"):
+            lock_path = os.path.join(tempfile.gettempdir(), "hh_job_agent_gpu.lock")
+            self.assertTrue(os.path.exists(lock_path))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            win_py = root / ".venv" / "Scripts" / "python.exe"
+            win_py.parent.mkdir(parents=True)
+            win_py.write_text("", encoding="utf-8")
+
+            with patch.object(app_server.sys, "platform", "win32"):
+                resolved = app_server._resolve_python_executable(root)
+                self.assertEqual(Path(resolved), win_py)
+
+
+if __name__ == "__main__":
+    unittest.main()

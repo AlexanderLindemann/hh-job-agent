@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { AlertTriangle, Copy, Check, RefreshCw, ExternalLink, X, CheckCircle2, Clock3, ShieldCheck } from 'lucide-react'
+import { apiFetch } from '@/lib/api'
 
 export interface RecurringErrorItem {
   id: number
@@ -101,7 +102,7 @@ export const RecurringErrorsWidget: React.FC<{ isRunning?: boolean }> = ({ isRun
   const fetchErrors = useCallback(async () => {
     setIsLoading(true)
     try {
-      const res = await fetch('/api/recurring_errors?min_count=2')
+      const res = await apiFetch('/api/recurring_errors?min_count=2')
       if (res.ok) {
         const json: RecurringErrorsResponse = await res.json()
         setData(json)
@@ -204,7 +205,7 @@ export const RecurringErrorsWidget: React.FC<{ isRunning?: boolean }> = ({ isRun
     setResolveError(null)
     setIsResolving(true)
     try {
-      const res = await fetch('/api/recurring_errors/resolve', {
+      const res = await apiFetch('/api/recurring_errors/resolve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ error_signature: sig, resolution_note: cleanedNote })
@@ -226,7 +227,7 @@ export const RecurringErrorsWidget: React.FC<{ isRunning?: boolean }> = ({ isRun
   const handleDismissVerified = async (sig: string) => {
     if (!sig) return
     try {
-      const res = await fetch('/api/recurring_errors/dismiss', {
+      const res = await apiFetch('/api/recurring_errors/dismiss', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ error_signature: sig })

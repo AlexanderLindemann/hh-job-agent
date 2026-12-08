@@ -40,8 +40,9 @@ def cleanup_stale_singleton_lock(data_dir):
 
 def notify_user_macos(title, message):
     try:
-        os.system(f'osascript -e \'display notification "{message}" with title "{title}"\'')
-        os.system('osascript -e "beep 2"')
+        from captcha_solver import notify_macos, alert_sound
+        notify_macos(title, message, min_interval_sec=0.0)
+        alert_sound(min_interval_sec=0.0)
     except Exception:
         pass
 
@@ -238,6 +239,257 @@ def is_applicant_quick_question(text: str) -> bool:
         "работодатель ответит на них в чате"
     ])
 
+_HH_MODAL_SELECTOR = (
+    '[data-qa="modal-container"], [data-qa="vacancy-response-popup"], '
+    '[class*="magritte-modal-container"], [class*="magritte-modal"], '
+    '.bloko-modal, [role="dialog"], form#RESPONSE_MODAL_FORM_ID, '
+    'form[data-qa*="vacancy-response"]'
+)
+
+
+def _find_visible_hh_modal(page):
+    """Возвращает видимый внешний контейнер модалки отклика HH (включая футер с кнопкой отправки), игнорируя скрытые порталы."""
+    if not page:
+        return None
+    try:
+        candidates = page.query_selector_all(_HH_MODAL_SELECTOR)
+    except Exception:
+        candidates = []
+
+    preferred = []
+    fallback = []
+    for el in candidates:
+        try:
+            if not el or not el.is_visible():
+                continue
+            qa = (el.get_attribute("data-qa") or "").lower()
+            el_id = (el.get_attribute("id") or "").upper()
+            if qa in ("vacancy-response-popup", "modal-container") or el_id == "RESPONSE_MODAL_FORM_ID" or "vacancy-response" in qa:
+                preferred.append(el)
+            else:
+                fallback.append(el)
+        except Exception:
+            continue
+
+    target = preferred[0] if preferred else (fallback[0] if fallback else None)
+    if not target:
+        return None
+    try:
+        outer_handle = target.evaluate_handle("""el => {
+            const outer = el.closest('[role="dialog"], [data-qa="modal-container"], [class*="magritte-modal-container"], .bloko-modal');
+            if (outer && outer !== el) {
+                const st = window.getComputedStyle(outer);
+                const r = outer.getBoundingClientRect();
+                if (st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0) {
+                    return outer;
+                }
+            }
+            return el;
+        }""")
+        outer_el = outer_handle.as_element() if outer_handle else None
+        if outer_el and outer_el.is_visible():
+            return outer_el
+    except Exception:
+        pass
+    return target
+
+
+def dismiss_hh_promo_or_survey_modal(page, llm_client=None, model_name="qwen/qwen3.5-9b") -> bool:
+    """
+    Закрывает по крестику (×) всплывающие промо-окна HH (подключение hh PRO, поднятие резюме,
+    платные услуги) и опросы площадки, не затрагивая форму отклика, капчу или подтверждение региона.
+    Классификация выполняется строго через LLM по тексту/структуре модалки (без списков ключевых слов).
+    """
+    if not page or not llm_client:
+        return False
+    try:
+        has_cap, _ = is_any_captcha_on_page(page)
+        if has_cap:
+            return False
+
+        modal_info = page.evaluate("""() => {
+            const selectors = '[role="dialog"], [data-qa="modal-container"], [class*="magritte-modal-container"], [class*="magritte-modal"], .bloko-modal';
+            const nodes = Array.from(document.querySelectorAll(selectors)).filter(el => {
+                const st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 60 && r.height > 60;
+            });
+            if (!nodes.length) return null;
+
+            // Оставляем самые внешние/верхние контейнеры (если один внутри другого — берём внешний, затем сортируем по zIndex)
+            const topDialogs = nodes.filter(n => !nodes.some(other => other !== n && n.contains(other)));
+            const pool = topDialogs.length ? topDialogs : nodes;
+            pool.sort((a, b) => {
+                const za = parseInt(window.getComputedStyle(a).zIndex || '0', 10) || 0;
+                const zb = parseInt(window.getComputedStyle(b).zIndex || '0', 10) || 0;
+                return za - zb;
+            });
+            const top = pool[pool.length - 1];
+
+            // Структурно не трогаем форму отклика, анкету работодателя, регион-подтверждение и капчу
+            if (top.querySelector(
+                '[data-qa="vacancy-response-popup"], [data-qa="vacancy-response-submit-popup"], ' +
+                'form#RESPONSE_MODAL_FORM_ID, [data-qa="vacancy-response-popup-form-letter-input"], ' +
+                '[data-qa="relocation-warning-confirm"], [name^="task_"], ' +
+                '.AdvancedCaptcha, .smart-captcha-popup'
+            )) {
+                return { is_protected_form: true };
+            }
+            const topQa = (top.getAttribute('data-qa') || '').toLowerCase();
+            if (topQa === 'vacancy-response-popup') {
+                return { is_protected_form: true };
+            }
+
+            // Помечаем кнопку закрытия (крестик) внутри модалки или ближайшего overlay-контейнера
+            document.querySelectorAll('[data-hh-promo-close]').forEach(el => el.removeAttribute('data-hh-promo-close'));
+            const searchRoot = top.closest('[data-qa="modal-overlay"], [class*="magritte-modal-overlay"]') || top;
+            const closeSelectors = [
+                '[data-qa="modal-close"]',
+                '[data-qa="response-popup-close"]',
+                '[data-qa*="close"]',
+                '[data-qa*="dismiss"]',
+                'button[aria-label*="Закрыть" i]',
+                'button[aria-label*="Close" i]',
+                '.bloko-modal-close-button'
+            ];
+            let closeBtn = null;
+            for (const sel of closeSelectors) {
+                const cand = searchRoot.querySelector(sel);
+                if (cand) {
+                    const cr = cand.getBoundingClientRect();
+                    const cs = window.getComputedStyle(cand);
+                    if (cs.display !== 'none' && cs.visibility !== 'hidden' && cr.width > 0 && cr.height > 0) {
+                        closeBtn = cand;
+                        break;
+                    }
+                }
+            }
+            if (!closeBtn) {
+                const tr = top.getBoundingClientRect();
+                const allBtns = Array.from(top.querySelectorAll('button, [role="button"]'));
+                for (const b of allBtns) {
+                    const br = b.getBoundingClientRect();
+                    const bs = window.getComputedStyle(b);
+                    if (bs.display === 'none' || bs.visibility === 'hidden' || br.width === 0 || br.height === 0) continue;
+                    const txt = (b.innerText || '').trim();
+                    const hasSvg = Boolean(b.querySelector('svg'));
+                    if (hasSvg && txt.length <= 2 && br.top <= tr.top + 90 && br.right >= tr.right - 90) {
+                        closeBtn = b;
+                        break;
+                    }
+                }
+            }
+            if (closeBtn) {
+                closeBtn.setAttribute('data-hh-promo-close', '1');
+            }
+            const modalText = (top.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 1200);
+            return {
+                is_protected_form: false,
+                text: modalText,
+                has_close_btn: Boolean(closeBtn)
+            };
+        }""")
+        if not modal_info or modal_info.get("is_protected_form"):
+            return False
+
+        modal_text = (modal_info.get("text") or "").strip()
+        if not modal_text:
+            return False
+
+        cls_prompt = f"""You are inspecting a popup/modal overlay on HeadHunter (hh.ru) that appeared during or after a job application.
+
+Modal visible text:
+{modal_text}
+
+Decide whether this modal is:
+- TRUE (`should_close_promo_or_survey: true`): a platform promotional upsell / paid services / subscription banner (e.g. hh PRO, paid boost, career services, advertising) OR a platform feedback/satisfaction survey popup that blocks the page and should be closed with the X button;
+- FALSE (`should_close_promo_or_survey: false`): a job application form, employer screening questions, cover letter dialog, relocation confirmation, login/auth prompt, CAPTCHA, or application error dialog that must NOT be closed.
+
+Respond strictly in valid JSON:
+{{"should_close_promo_or_survey": true | false, "reason": "<short Russian reason>"}}"""
+
+        resp = safe_chat_completion(
+            client=llm_client,
+            model=model_name,
+            messages=[{"role": "user", "content": cls_prompt}],
+            temperature=0.0,
+            max_tokens=150,
+            task_name="Классификация модалки HH",
+        )
+        raw = (resp.choices[0].message.content or "").strip()
+        m = re.search(r'\{.*\}', raw, re.DOTALL)
+        if not m:
+            return False
+        parsed = json.loads(m.group(0))
+        if not parsed.get("should_close_promo_or_survey"):
+            return False
+
+        reason = (parsed.get("reason") or "").strip()
+        close_btn = page.query_selector('[data-hh-promo-close="1"]')
+        closed = False
+        if close_btn:
+            try:
+                close_btn.click(force=True, timeout=3000)
+                closed = True
+            except Exception:
+                try:
+                    close_btn.evaluate("el => el.click()")
+                    closed = True
+                except Exception:
+                    pass
+        if not closed:
+            try:
+                page.keyboard.press("Escape")
+                closed = True
+            except Exception:
+                pass
+        if closed:
+            page.wait_for_timeout(450)
+            print(f"🧹 [HH Modal] Закрыто промо/опросное окно: {reason or 'рекламный баннер / опрос площадки'}")
+            return True
+    except Exception as e_promo:
+        print(f"⚠️ [HH Modal] Ошибка проверки промо-окна: {e_promo}")
+    return False
+
+
+def _wait_for_hh_apply_outcome(page, before_pages, timeout_ms: int = 5500):
+    """Ожидает появления модалки отклика, перехода на /vacancy_response, 1-клик бейджа, капчи или новой вкладки."""
+    wait_for_page_stability(page, timeout_ms=min(timeout_ms, 4000))
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    post_click_selectors = (
+        'text="Вы откликнулись"',
+        '[data-qa="vacancy-response-link-top-again"]',
+        '[data-qa="vacancy-response-already-applied"]',
+        'button:has-text("Отклик другим резюме")',
+        'a:has-text("Отклик другим резюме")',
+        '[data-qa="relocation-warning-confirm"]',
+        'button:has-text("Всё равно откликнуться")',
+        'button:has-text("Все равно откликнуться")',
+    )
+    while time.monotonic() < deadline:
+        try:
+            if page.is_closed():
+                return
+            if any(p not in before_pages and not p.is_closed() for p in page.context.pages):
+                return
+            if "/vacancy_response" in (page.url or "").lower():
+                return
+            if _find_visible_hh_modal(page):
+                page.wait_for_timeout(200)
+                return
+            has_cap, _ = is_any_captcha_on_page(page)
+            if has_cap:
+                return
+            for sel in post_click_selectors:
+                el = page.query_selector(sel)
+                if el and el.is_visible():
+                    return
+        except Exception:
+            pass
+        page.wait_for_timeout(250)
+
+
 def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg, lang="ru"):
     """
     Автоматически находит и заполняет опросники работодателя (100% LLM + полная база qa_answers.json):
@@ -250,11 +502,8 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
     try:
         qa_cfg = load_qa_answers()
         # Если открыто модальное окно на странице вакансии — ищем строго внутри модалки!
-        modal_container = page.query_selector(
-            '[data-qa="modal-container"], [class*="magritte-modal-container"], '
-            '[data-qa="vacancy-response-popup"], .bloko-modal, [role="dialog"]'
-        )
-        scope = modal_container if (modal_container and modal_container.is_visible() and "/vacancy_response" not in page.url) else page
+        modal_container = _find_visible_hh_modal(page)
+        scope = modal_container if (modal_container and "/vacancy_response" not in (page.url or "").lower()) else page
 
         # 1. Текстовые и числовые поля (исключая поле сопроводительного письма)
         text_inputs = scope.query_selector_all(
@@ -558,11 +807,8 @@ def detect_and_heal_form_errors(page, llm_client, model_name, resume_text, qa_cf
     и семантически устраняет их с помощью LLM перед отправкой или после клика Submit.
     """
     try:
-        modal_container = page.query_selector(
-            '[data-qa="modal-container"], [class*="magritte-modal-container"], '
-            '[data-qa="vacancy-response-popup"], .bloko-modal, [role="dialog"], form#RESPONSE_MODAL_FORM_ID'
-        )
-        is_modal_open = bool(modal_container and modal_container.is_visible())
+        modal_container = _find_visible_hh_modal(page)
+        is_modal_open = bool(modal_container)
         is_response_page = "/vacancy_response" in (page.url or "").lower()
         if not is_modal_open and not is_response_page:
             return False
@@ -594,11 +840,8 @@ def review_and_correct_questionnaire(page, llm_client, model_name, resume_text, 
     и резюме соискателя, и при необходимости обновляет поля перед кликом 'Откликнуться'.
     """
     try:
-        modal_container = page.query_selector(
-            '[data-qa="modal-container"], [class*="magritte-modal-container"], '
-            '[data-qa="vacancy-response-popup"], .bloko-modal, [role="dialog"]'
-        )
-        scope = modal_container if (modal_container and modal_container.is_visible() and "/vacancy_response" not in page.url) else page
+        modal_container = _find_visible_hh_modal(page)
+        scope = modal_container if (modal_container and "/vacancy_response" not in (page.url or "").lower()) else page
 
         inputs = scope.query_selector_all(
             'textarea[name*="question"], input[name*="question"], [data-qa*="question-input"], '
@@ -1302,15 +1545,17 @@ def resolve_modal_action_button_neural(
     modal_el=None,
     client=None,
     model_name="qwen/qwen3.5-9b",
-    vision_model=None
+    vision_model=None,
+    excluded_button_keys=None
 ):
     """
     100% нейросетевой резолвер кнопки отправки/перехода (Submit / Next / Proceed / Save):
     Полностью исключает захардкоженные списки ключевых слов ('Откликнуться', 'Сохранить и продолжить', 'Отправить', 'Submit').
     
-    1. Находит все видимые интерактивные кнопки внутри активного модального окна (или страницы).
+    1. Находит все видимые интерактивные кнопки внутри активного модального окна (или страницы),
+       отделяя карточки/триггеры выбора резюме от кнопок действий формы по DOM-атрибутам.
     2. Если кнопка всего одна — возвращает её.
-    3. Если кнопок несколько — запрашивает Qwen3.5-9B, которая семантически определяет целевую кнопку действия.
+    3. Если кнопок несколько — запрашивает локальную LLM, которая семантически определяет целевую кнопку действия.
     4. Если LLM недоступна — использует первую активную submit/primary кнопку.
     Возвращает: (button_element, action_type, button_text)
     """
@@ -1323,18 +1568,9 @@ def resolve_modal_action_button_neural(
             scope = None
 
     if not scope:
-        modal_container = page.query_selector(
-            '[data-qa="modal-container"], [data-qa="vacancy-response-popup"], '
-            '[class*="magritte-modal-container"], [class*="magritte-modal"], '
-            '.bloko-modal, [role="dialog"], form#RESPONSE_MODAL_FORM_ID, '
-            'form[data-qa*="vacancy-response"]'
-        )
+        modal_container = _find_visible_hh_modal(page)
         if modal_container:
-            try:
-                if modal_container.is_visible():
-                    scope = modal_container
-            except Exception:
-                scope = None
+            scope = modal_container
 
     if not scope:
         if "/vacancy_response" not in (page.url or "").lower():
@@ -1344,6 +1580,16 @@ def resolve_modal_action_button_neural(
     try:
         btn_payload = scope.evaluate("""(container) => {
             let root = container;
+            if (root && typeof root.closest === 'function') {
+                const outer = root.closest('[role="dialog"], [data-qa="modal-container"], [class*="magritte-modal-container"], .bloko-modal');
+                if (outer) {
+                    const ost = window.getComputedStyle(outer);
+                    const or = outer.getBoundingClientRect();
+                    if (ost.display !== 'none' && ost.visibility !== 'hidden' && or.width > 0 && or.height > 0) {
+                        root = outer;
+                    }
+                }
+            }
             if (!root || typeof root.querySelectorAll !== 'function') {
                 root = document.querySelector(
                     '[data-qa="modal-container"], [data-qa="vacancy-response-popup"], ' +
@@ -1380,6 +1626,14 @@ def resolve_modal_action_button_neural(
             filledQuestions += checkedRadios.length;
 
             let btns = Array.from(root.querySelectorAll('button, input[type="submit"], [role="button"], a.magritte-button, a[class*="button"]'));
+            if (root !== document && !btns.some(b => (b.getAttribute('type') || '').toLowerCase() === 'submit')) {
+                const extraSubmits = Array.from(document.querySelectorAll(
+                    'button[type="submit"][data-qa*="vacancy-response"], button[form="RESPONSE_MODAL_FORM_ID"], input[type="submit"][form="RESPONSE_MODAL_FORM_ID"]'
+                ));
+                for (const eb of extraSubmits) {
+                    if (!btns.includes(eb)) btns.push(eb);
+                }
+            }
             if (btns.length === 0 && root !== document) {
                 btns = Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"], a.magritte-button, a[class*="button"]'));
             }
@@ -1403,14 +1657,38 @@ def resolve_modal_action_button_neural(
                 }
                 if (!txt) continue;
 
+                const tag = b.tagName.toLowerCase();
+                const role = (b.getAttribute('role') || '').toLowerCase();
+                const typeAttr = (b.getAttribute('type') || '').toLowerCase();
+                const qaAttr = b.getAttribute('data-qa') || '';
+                const qaLow = qaAttr.toLowerCase();
+                const isResumeSelector = Boolean(
+                    b.querySelector('[data-qa="resume-title"], [data-qa*="resume-item"], [data-qa*="applicant-resume"]') ||
+                    qaLow.includes('resume') ||
+                    b.closest('[data-qa*="resume-select"], [data-qa*="resume-list"]') ||
+                    role === 'combobox' ||
+                    b.getAttribute('aria-haspopup') !== null ||
+                    b.getAttribute('aria-expanded') !== null
+                );
+                const isUtilityNonSubmit = Boolean(
+                    qaLow === 'generate-cover-letter' ||
+                    qaLow === 'response-popup-close' ||
+                    qaLow.includes('modal-close') ||
+                    qaLow.includes('popup-close')
+                );
+
                 idx++;
                 const bid = `__modal_act_btn_${idx}`;
                 b.setAttribute('data-neural-btn-id', bid);
                 candidates.push({
                     id: bid,
+                    tag: tag,
+                    role: role,
                     text: txt,
-                    type: b.getAttribute('type') || 'button',
-                    qa: b.getAttribute('data-qa') || '',
+                    type: typeAttr || (tag === 'button' ? 'button' : tag),
+                    qa: qaAttr,
+                    is_resume_selector: isResumeSelector,
+                    is_utility_non_submit: isUtilityNonSubmit,
                     disabled: Boolean(b.disabled || b.getAttribute('aria-disabled') === 'true')
                 });
             }
@@ -1430,11 +1708,43 @@ def resolve_modal_action_button_neural(
         if not active_btns:
             return None, "none", ""
 
-        # Если кнопка всего одна — берем её напрямую
+        # Отсекаем карточки/триггеры выбора резюме (их уже обработал select_resume_in_modal)
+        non_resume_btns = [b for b in active_btns if not b.get("is_resume_selector")]
+        if non_resume_btns:
+            active_btns = non_resume_btns
+
+        # Отсекаем служебные кнопки генерации письма и закрытия (они не отправляют отклик)
+        non_utility_btns = [b for b in active_btns if not b.get("is_utility_non_submit")]
+        if non_utility_btns:
+            active_btns = non_utility_btns
+
+        if excluded_button_keys:
+            non_excluded = [
+                b for b in active_btns
+                if (b.get("qa", ""), b.get("text", "")) not in excluded_button_keys
+            ]
+            if non_excluded:
+                active_btns = non_excluded
+
+        # Если кнопка всего одна — берем её напрямую, но не автокликаем служебную утилиту (например generate-cover-letter)
         if len(active_btns) == 1:
             b = active_btns[0]
+            if b.get("is_utility_non_submit"):
+                return None, "none", ""
             elem = page.query_selector(f'[data-neural-btn-id="{b["id"]}"]')
             return elem, "submit", b["text"]
+
+        llm_btns = [
+            {
+                "id": b["id"],
+                "tag": b.get("tag", ""),
+                "type": b.get("type", ""),
+                "qa": b.get("qa", ""),
+                "text": b["text"],
+            }
+            for b in active_btns
+        ]
+        valid_ids = {b["id"] for b in active_btns}
 
         # Если кнопок несколько — арбитраж через локальную нейросеть
         if client:
@@ -1446,10 +1756,12 @@ Current form state:
 - Cover letter filled: {form_context.get("has_cover_letter", False)}
 
 Here are visible candidate action buttons from an active modal dialog / application step on a job portal:
-{json.dumps(active_btns, ensure_ascii=False, indent=2)}
+{json.dumps(llm_btns, ensure_ascii=False, indent=2)}
 
 Which button is the primary SUBMIT / SAVE / PROCEED action to advance or complete the application?
 Important:
+- Prefer the real form submission `<button>` (especially `type="submit"` or primary submit `data-qa` attribute).
+- NEVER select a close/cancel button (`close`), an AI cover-letter generator button (`generate-cover-letter`), or any non-submit card/dropdown.
 - If questionnaire/form fields are already answered (filled_questions > 0) or a cover letter is filled, choose the primary button that submits the application WITH the answers/letter, NOT a secondary option that skips/discards the test or answers.
 - Only choose a "skip test / apply without test" button if answered fields are 0 and there is no regular submit button to complete the application.
 Respond strictly with valid JSON:
@@ -1471,7 +1783,7 @@ Respond strictly with valid JSON:
                 if bm:
                     b_info = json.loads(bm.group(0))
                     t_id = b_info.get("button_id")
-                    if t_id:
+                    if t_id and t_id in valid_ids:
                         elem = page.query_selector(f'[data-neural-btn-id="{t_id}"]')
                         if elem and elem.is_visible():
                             b_txt = b_info.get("button_text") or elem.inner_text().strip()
@@ -1668,6 +1980,8 @@ def apply_with_letter_in_modal(
                 page.wait_for_timeout(2000)
 
             page.wait_for_timeout(500)
+            # Закрываем возможный промо-баннер (hh PRO / платные услуги) или опрос площадки перед проверкой результата
+            dismiss_hh_promo_or_survey_modal(page, llm_client=llm_client, model_name=model_name)
             print(f"🔍 [Нейропроверка] Проверка статуса экрана через {vision_model} ({context_label})...")
             update_stream(action=f"Нейропроверка экрана ({context_label})", page=page)
             audit_res = audit_submission_visual_proof(
@@ -1719,8 +2033,7 @@ def apply_with_letter_in_modal(
         except Exception:
             pass
         apply_btn.click()
-        wait_for_page_stability(page, timeout_ms=4000)
-        page.wait_for_timeout(1000)
+        _wait_for_hh_apply_outcome(page, before_pages, timeout_ms=5500)
         update_stream(action="Открытие формы отклика...", page=page)
 
         # 3. Проверяем, не отправился ли отклик сразу после клика (мгновенный 1-клик отклик)
@@ -1786,8 +2099,8 @@ def apply_with_letter_in_modal(
         if handle_relocation_warning(page):
             page.wait_for_timeout(1500)
             update_stream(action="Подтверждено согласие на другой регион", page=page)
-            has_active_modal = page.query_selector('[data-qa="modal-container"], .bloko-modal, [class*="magritte-modal"], [role="dialog"]')
-            if not (has_active_modal and has_active_modal.is_visible()):
+            has_active_modal = _find_visible_hh_modal(page)
+            if not has_active_modal:
                 print("⏳ [Фиксация события] Согласие на регион подтверждено, модалка закрыта. Отправлено на подтверждение нейросети...")
                 update_stream(action="Зафиксирован отклик — отправлено на подтверждение нейросети...", page=page)
                 is_ok_reg, reason_reg = check_submission_with_neural_proof("после согласия на регион")
@@ -1797,6 +2110,7 @@ def apply_with_letter_in_modal(
 
         submit_clicked_at_least_once = False
         retried_closed_modal = False
+        excluded_button_keys = set()
 
         # 7. Заполнение модального окна отклика / опросника (до 4 шагов при наличии вопросов)
         for step in range(1, 5):
@@ -1811,9 +2125,10 @@ def apply_with_letter_in_modal(
                     return False, f"Капча не решена на шаге {step}: {cap_step_desc}"
                 page.wait_for_timeout(1000)
 
-            modal = page.query_selector('[data-qa="modal-container"], .bloko-modal, [class*="magritte-modal"], [role="dialog"]')
-            is_full_page_response = "/vacancy_response" in page.url.lower()
-            if not (modal and modal.is_visible()) and not is_full_page_response:
+            dismiss_hh_promo_or_survey_modal(page, llm_client=llm_client, model_name=model_name)
+            modal = _find_visible_hh_modal(page)
+            is_full_page_response = "/vacancy_response" in (page.url or "").lower()
+            if not modal and not is_full_page_response:
                 if submit_clicked_at_least_once:
                     page.wait_for_timeout(1000)
                     print("⏳ [Фиксация события] Модальное окно закрылось после отправки. Отправлено на подтверждение нейросети...")
@@ -1845,9 +2160,9 @@ def apply_with_letter_in_modal(
                                 retry_apply_btn.scroll_into_view_if_needed()
                             except Exception:
                                 pass
+                            reopen_pages = set(page.context.pages)
                             retry_apply_btn.click()
-                            wait_for_page_stability(page, timeout_ms=4000)
-                            page.wait_for_timeout(1000)
+                            _wait_for_hh_apply_outcome(page, reopen_pages, timeout_ms=5500)
                             if not check_and_solve_captcha(page, "При повторном открытии модалки", client=llm_client, vision_model=vision_model):
                                 return False, "Капча не решена при повторном открытии формы"
                             handle_relocation_warning(page)
@@ -1873,6 +2188,11 @@ def apply_with_letter_in_modal(
                     is_ok_badge, reason_badge = check_submission_with_neural_proof(f"проверка без модалки шаг {step}")
                     if is_ok_badge:
                         return True, reason_badge
+
+                    # Модальное окно могло открыться с задержкой, пока выполнялась нейропроверка
+                    if step < 4 and (_find_visible_hh_modal(page) or "/vacancy_response" in (page.url or "").lower()):
+                        print("🔄 [Восстановление HH] Модальное окно отклика открылось с задержкой — переходим к обработке формы...")
+                        continue
 
                     error_reporter.report_failure_incident(
                         platform="hh",
@@ -1945,23 +2265,20 @@ def apply_with_letter_in_modal(
             update_stream(action="Опросник работодателя заполнен", page=page)
 
             # 5. Нейросетевое распознавание и заполнение любых групп выбора в модалке (100% LLM, без ключевых слов)
-            modal = page.query_selector(
-                '[data-qa="modal-container"], [data-qa="vacancy-response-popup"], '
-                '[class*="magritte-modal-container"], [class*="magritte-modal"], '
-                '.bloko-modal, [role="dialog"], form#RESPONSE_MODAL_FORM_ID'
-            )
-            if modal and modal.is_visible():
+            modal = _find_visible_hh_modal(page)
+            if modal:
                 if handle_modal_choices_neural(page, modal, llm_client, model_name, candidate_cfg, resume_text, qa_cfg, lang=lang):
                     page.wait_for_timeout(500)
                     update_stream(action="Параметры анкеты заполнены нейросетью", page=page)
 
-            # 6. Интеллектуальный поиск целевой кнопки действия (100% LLM Qwen3.5-9B без ключевых слов)
+            # 6. Интеллектуальный поиск целевой кнопки действия (100% LLM без ключевых слов)
             submit_btn, action_type, btn_txt = resolve_modal_action_button_neural(
                 page=page,
                 modal_el=modal,
                 client=llm_client,
                 model_name=model_name,
-                vision_model=vision_model
+                vision_model=vision_model,
+                excluded_button_keys=excluded_button_keys,
             )
 
             # Pre-flight проверка готовности формы перед отправкой
@@ -1977,18 +2294,39 @@ def apply_with_letter_in_modal(
                     page.wait_for_timeout(1000)
 
                 btn_label = btn_txt or (submit_btn.inner_text() or "").strip()
+                btn_qa = ""
+                btn_type_attr = ""
+                try:
+                    btn_qa = (submit_btn.get_attribute("data-qa") or "").strip()
+                    btn_type_attr = (submit_btn.get_attribute("type") or "").strip().lower()
+                except Exception:
+                    pass
                 print(f"👉 Нажимаем целевую кнопку формы: '{btn_label}' (тип: {action_type})...")
                 try:
                     submit_btn.scroll_into_view_if_needed()
                 except Exception:
                     pass
-                submit_btn.click()
+                before_submit_pages = set(page.context.pages)
+                try:
+                    submit_btn.click(timeout=10000)
+                except Exception as e_click:
+                    if dismiss_hh_promo_or_survey_modal(page, llm_client=llm_client, model_name=model_name):
+                        print(f"🔄 [HH Modal] Перекрывающее окно закрыто после сбоя клика — повторяем шаг {step}...")
+                        continue
+                    raise e_click
                 submit_clicked_at_least_once = True
                 update_stream(action=f"Отправка формы: '{btn_label}'", page=page)
 
-                # Ожидаем завершения отправки/навигации, если форма перезагрузила страницу
-                wait_for_page_stability(page, timeout_ms=5000)
-                page.wait_for_timeout(1000)
+                # Ожидаем закрытия модалки / перехода / ответа сервера после клика
+                wait_for_page_stability(page, timeout_ms=4000)
+                for _ in range(6):
+                    if page.is_closed():
+                        break
+                    if any(p not in before_submit_pages and not p.is_closed() for p in page.context.pages):
+                        break
+                    if not _find_visible_hh_modal(page) or "/vacancy_response" in (page.url or "").lower():
+                        break
+                    page.wait_for_timeout(450)
 
                 # Проверяем капчу сразу после отправки
                 if not check_and_solve_captcha(page, "После отправки отклика", client=llm_client, vision_model=vision_model):
@@ -2021,9 +2359,9 @@ def apply_with_letter_in_modal(
                                 new_apply_btn.scroll_into_view_if_needed()
                             except Exception:
                                 pass
+                            reopen_xml_pages = set(page.context.pages)
                             new_apply_btn.click()
-                            wait_for_page_stability(page, timeout_ms=4000)
-                            page.wait_for_timeout(1000)
+                            _wait_for_hh_apply_outcome(page, reopen_xml_pages, timeout_ms=5500)
                             if not check_and_solve_captcha(page, "После повторного открытия формы", client=llm_client, vision_model=vision_model):
                                 return False, "Капча не решена после восстановления формы"
                             handle_relocation_warning(page)
@@ -2044,9 +2382,14 @@ def apply_with_letter_in_modal(
                 print("⏳ [Фиксация отклика] Зафиксировано нажатие кнопки отправки формы. Отправлено на подтверждение нейросети...")
                 update_stream(action="Зафиксирован отклик — отправлено на подтверждение нейросети...", page=page)
 
-                # Проверяем подтверждение отклика строго через нейросеть
-                for check_attempt in range(1, 4):
-                    page.wait_for_timeout(1000)
+                # Проверяем подтверждение отклика строго через нейросеть:
+                # если модалка ещё открыта, не гоняем 3 одинаковых Vision-запроса подряд — делаем 1 проверку,
+                # лечим валидацию или исключаем ошибочно нажатую не-submit кнопку на следующем шаге.
+                modal_still_open = bool(_find_visible_hh_modal(page))
+                max_checks = 2 if modal_still_open else 4
+                for check_attempt in range(1, max_checks):
+                    if check_attempt > 1:
+                        page.wait_for_timeout(1000)
                     try:
                         is_ok, reason = check_submission_with_neural_proof(f"после клика кнопки формы (попытка {check_attempt})")
                         if is_ok:
@@ -2058,7 +2401,7 @@ def apply_with_letter_in_modal(
                             return False, reason
 
                         # Если нейропроверка зафиксировала ошибки валидации / красные рамки:
-                        if any(k in reason.lower() for k in ["error", "red border", "active", "tooltip", "visibly displayed", "required"]):
+                        if any(k in reason.lower() for k in ["error", "red border", "tooltip", "visibly displayed", "required", "валидац", "обязательн"]):
                             has_cap_err, _ = is_any_captcha_on_page(page)
                             if has_cap_err:
                                 print("🛑 [Нейропроверка] На странице капча — повторный клик отправки заблокирован.")
@@ -2076,16 +2419,17 @@ def apply_with_letter_in_modal(
                                             pass
                                         submit_btn.click()
                                         page.wait_for_timeout(1500)
+                                        continue
+                        if _find_visible_hh_modal(page):
+                            if btn_type_attr != "submit":
+                                excluded_button_keys.add((btn_qa, btn_label))
+                            break
                     except Exception as e_check:
                         print(f"⚠️ [Нейропроверка] Исключение при проверке отклика: {e_check}")
 
             else:
-                modal = page.query_selector(
-                    '[data-qa="modal-container"], [data-qa="modal-overlay"], '
-                    '[data-qa="vacancy-response-popup"], [class*="magritte-modal-container"], '
-                    '[class*="magritte-modal"], .bloko-modal, [role="dialog"], form#RESPONSE_MODAL_FORM_ID'
-                )
-                if modal and modal.is_visible():
+                modal = _find_visible_hh_modal(page)
+                if modal:
                     # Модалка открыта! Нейросетевое заполнение опций и устранение ошибок валидации (100% LLM, без ключевых слов)
                     if handle_modal_choices_neural(page, modal, llm_client, model_name, candidate_cfg, resume_text, qa_cfg, lang=lang):
                         page.wait_for_timeout(1000)
@@ -2207,11 +2551,8 @@ def main():
         print(f"🔄 Предыдущие неуспешные попытки отклика: {len(failed_urls)} вакансий (не пропускаем, пробуем отправить снова)")
     print("=" * 70)
 
-    try:
-        from check_llm_status import check_llm_health
-        check_llm_health(auto_fix=True)
-    except Exception as e_llm:
-        print(f"⚠️ Ошибка проверки статуса нейросетей: {e_llm}")
+    from check_llm_status import ensure_llm_ready_or_exit
+    ensure_llm_ready_or_exit("HeadHunter")
 
     llm_client = get_llm_client(cfg.get("lm_studio_url"))
     applications_count = 0

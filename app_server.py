@@ -16,6 +16,13 @@ import asyncio
 import signal
 import subprocess
 import gc
+import plistlib
+import shutil
+import tempfile
+import secrets
+import argparse
+import inspect
+from urllib.parse import urlparse, parse_qs
 from typing import List, Optional, Dict, Any
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -23,7 +30,7 @@ from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from pydantic import BaseModel
 from logger import _matches_url, update_application_log
 import browser_resilience
@@ -34,10 +41,79 @@ os.chdir(PROJECT_DIR)
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
-PYTHON_EXEC = str(PROJECT_DIR / ".venv" / "bin" / "python")
+def _resolve_python_executable(project_dir: Path) -> str:
+    """Возвращает путь к Python из .venv для текущей ОС или sys.executable."""
+    candidates = (
+        [project_dir / ".venv" / "Scripts" / "python.exe", project_dir / ".venv" / "Scripts" / "python"]
+        if sys.platform == "win32"
+        else [project_dir / ".venv" / "bin" / "python3", project_dir / ".venv" / "bin" / "python"]
+    )
+    for cand in candidates:
+        if cand.exists():
+            return str(cand)
+    return sys.executable
+
+PYTHON_EXEC = _resolve_python_executable(PROJECT_DIR)
 EXECUTION_LOG_PATH = PROJECT_DIR / "pipeline_execution.log"
 LAUNCH_LOG_PATH = PROJECT_DIR / "app_launch.log"
+BRIDGE_TOKEN_PATH = PROJECT_DIR / ".bridge_token"
 SERVER_START_TIME = time.time()
+
+def _load_or_create_bridge_token() -> str:
+    """Загружает или создаёт постоянный токен сопряжения для внешних веб-клиентов (Vercel)."""
+    env_token = os.environ.get("JOB_AGENT_BRIDGE_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    if BRIDGE_TOKEN_PATH.exists():
+        try:
+            saved = BRIDGE_TOKEN_PATH.read_text(encoding="utf-8").strip()
+            if saved:
+                return saved
+        except Exception:
+            pass
+    token = secrets.token_urlsafe(24)
+    try:
+        BRIDGE_TOKEN_PATH.write_text(token, encoding="utf-8")
+        if sys.platform != "win32":
+            os.chmod(BRIDGE_TOKEN_PATH, 0o600)
+    except Exception:
+        pass
+    return token
+
+BRIDGE_TOKEN = _load_or_create_bridge_token()
+
+def _is_local_origin(origin: str) -> bool:
+    if not origin:
+        return True
+    try:
+        host = (urlparse(origin).hostname or "").lower()
+        return host in ("localhost", "127.0.0.1", "::1")
+    except Exception:
+        return False
+
+def _get_configured_allowed_origins() -> List[str]:
+    origins = [
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+    ]
+    env_origins = os.environ.get("JOB_AGENT_ALLOWED_ORIGINS", "")
+    for item in env_origins.split(","):
+        cleaned = item.strip().rstrip("/")
+        if cleaned and cleaned not in origins:
+            origins.append(cleaned)
+    cfg_path = PROJECT_DIR / "config.json"
+    if cfg_path.exists():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            for item in cfg.get("allowed_origins", []) or []:
+                cleaned = str(item).strip().rstrip("/")
+                if cleaned and cleaned not in origins:
+                    origins.append(cleaned)
+        except Exception:
+            pass
+    return origins
 
 NO_CACHE_HEADERS = {
     "Cache-Control": "no-cache, no-store, must-revalidate, max-age=0",
@@ -300,7 +376,7 @@ def cleanup_browser_processes():
             try:
                 target = os.readlink(str(lock_f))
                 parts = target.split("-")
-                if len(parts) >= 2 and parts[-1].isdigit():
+                if len(parts) >= 2 and parts[-1].isdigit() and sys.platform != "win32":
                     pid = int(parts[-1])
                     os.kill(pid, 0)
                     # Процесс браузера еще работает! Не трогаем его блокировки!
@@ -314,6 +390,99 @@ def cleanup_browser_processes():
                     f.unlink()
                 except Exception:
                     pass
+
+def _read_bundle_short_version(bundle_path: Path) -> Optional[str]:
+    """Читает CFBundleShortVersionString из Info.plist приложения или клона macOS."""
+    plist_path = bundle_path / "Contents" / "Info.plist"
+    if not plist_path.exists():
+        return None
+    try:
+        with open(plist_path, "rb") as f:
+            data = plistlib.load(f)
+        ver = data.get("CFBundleShortVersionString")
+        return str(ver) if ver else None
+    except Exception:
+        return None
+
+
+def _is_google_chrome_running() -> bool:
+    """Проверяет, запущен ли системный Google Chrome."""
+    if sys.platform == "win32":
+        return False
+    try:
+        res = subprocess.run(
+            ["pgrep", "-x", "Google Chrome"],
+            capture_output=True,
+            timeout=3,
+        )
+        return res.returncode == 0
+    except Exception:
+        return True
+
+
+def cleanup_chrome_code_sign_clones(
+    clone_root: Optional[Path] = None,
+    chrome_app_path: Path = Path("/Applications/Google Chrome.app"),
+    min_age_seconds: int = 120,
+) -> int:
+    """
+    Удаляет накопленные временные APFS-клоны Google Chrome (com.google.Chrome.code_sign_clone).
+    Всегда удаляет клоны от устаревших версий Chrome; для текущей версии при запущенном Chrome
+    сохраняет самый свежий клон и любые клоны моложе min_age_seconds.
+    """
+    if sys.platform != "darwin" and clone_root is None:
+        return 0
+
+    if clone_root is None:
+        clone_root = Path(tempfile.gettempdir()).parent / "X" / "com.google.Chrome.code_sign_clone"
+
+    if not clone_root.exists() or not clone_root.is_dir():
+        return 0
+
+    current_version = _read_bundle_short_version(chrome_app_path)
+    chrome_running = _is_google_chrome_running()
+    now = time.time()
+
+    entries = [p for p in clone_root.iterdir() if p.is_dir() and p.name.startswith("code_sign_clone.")]
+    if not entries:
+        return 0
+
+    keep_path: Optional[Path] = None
+    if chrome_running and current_version:
+        current_entries = []
+        for entry in entries:
+            ver = _read_bundle_short_version(entry / "Google Chrome.app.bundle")
+            if ver == current_version:
+                try:
+                    current_entries.append((entry.stat().st_mtime, entry))
+                except OSError:
+                    pass
+        if current_entries:
+            current_entries.sort(key=lambda item: item[0], reverse=True)
+            keep_path = current_entries[0][1]
+
+    removed = 0
+    for entry in entries:
+        if keep_path is not None and entry == keep_path:
+            continue
+        try:
+            mtime = entry.stat().st_mtime
+        except OSError:
+            continue
+
+        ver = _read_bundle_short_version(entry / "Google Chrome.app.bundle")
+        is_old_version = bool(current_version and ver and ver != current_version)
+        if not is_old_version and (now - mtime) < min_age_seconds:
+            continue
+
+        try:
+            shutil.rmtree(entry, ignore_errors=True)
+            if not entry.exists():
+                removed += 1
+        except Exception:
+            pass
+
+    return removed
 
 def release_all_system_resources():
     """
@@ -369,7 +538,15 @@ def release_all_system_resources():
         except Exception:
             pass
 
-    # 3. Сборка мусора Python
+    # 3. Очистка устаревших и дублирующихся APFS-клонов Google Chrome
+    try:
+        removed_clones = cleanup_chrome_code_sign_clones()
+        if removed_clones:
+            print(f"🧹 Очищено временных клонов Google Chrome: {removed_clones}")
+    except Exception:
+        pass
+
+    # 4. Сборка мусора Python
     gc.collect()
 
 def load_json_file(file_path: Path, default=None):
@@ -517,6 +694,7 @@ class PipelineManager:
         self.current_stage: Optional[str] = None
         self.current_process: Optional[asyncio.subprocess.Process] = None
         self.stop_requested = False
+        self.llm_fatal_abort = False
         self.logs_buffer: List[Dict[str, Any]] = []
         self.max_buffer_size = 2000
         self._last_input_time = 0.0
@@ -602,6 +780,9 @@ class PipelineManager:
 
     async def add_interaction(self, item: Dict[str, Any]):
         async with self.interactions_lock:
+            if item.get("type") == "refresh_frame":
+                if any(p.get("type") == "refresh_frame" for p in self.pending_interactions):
+                    return
             self.pending_interactions.append(item)
 
     async def pop_interactions(self) -> List[Dict[str, Any]]:
@@ -804,7 +985,8 @@ class PipelineManager:
                 os.environ,
                 PYTHONUNBUFFERED="1",
                 AGENT_HEADLESS="0" if is_login else os.environ.get("AGENT_HEADLESS", "1"),
-                BROWSER_STREAM="1"
+                BROWSER_STREAM="1",
+                LLM_PREFLIGHT_VERIFIED="0" if is_login else "1"
             )
             cmd_to_run = list(command)
             if is_login:
@@ -893,6 +1075,8 @@ class PipelineManager:
                 return True
             else:
                 self.stage_statuses[stage_id] = "error"
+                if not is_login and ret_code == 2:
+                    self.llm_fatal_abort = True
                 fail_msg = f"❌ Окно авторизации закрыто или завершилось с кодом {ret_code}: {stage_id}" if is_login else f"❌ Этап завершился с кодом ошибки {ret_code}: {stage_id}"
                 await self.broadcast_log(fail_msg, stage_id, "error")
                 await self.broadcast_stats()
@@ -923,6 +1107,7 @@ class PipelineManager:
         try:
             self.is_running = True
             self.stop_requested = False
+            self.llm_fatal_abort = False
             for s in STAGES_CONFIG:
                 self.stage_statuses[s] = "idle"
 
@@ -932,29 +1117,66 @@ class PipelineManager:
             cleanup_browser_processes()
             await asyncio.sleep(1)
 
-            # Автоматическая проверка и запуск локального сервера нейросетей перед стартом
-            await self.broadcast_log("🧠 Проверка локальных нейросетей (LM Studio)...", None, "info")
+            # Автоматическая проверка и запуск локального сервера + модели нейросетей перед стартом
+            await self.broadcast_log("🧠 Проверка локальных нейросетей (LM Studio / Bionic)...", None, "info")
             try:
-                from check_llm_status import get_llm_detailed_status
-                llm_stat = await asyncio.to_thread(get_llm_detailed_status, auto_fix=True, run_inference=False)
-                if llm_stat.get("server_online"):
-                    await self.broadcast_log("✅ Локальный сервер нейросетей активен (порт 1235)", None, "success")
-                else:
-                    await self.broadcast_log("⚠️ Сервер LM Studio недоступен. Запустите LM Studio на порту 1235.", None, "warning")
+                import importlib
+                import check_llm_status
+                importlib.reload(check_llm_status)
+                llm_stat = await asyncio.to_thread(
+                    check_llm_status.get_llm_detailed_status,
+                    auto_fix=True,
+                    run_inference=True
+                )
+                await self.broadcast_llm_activity()
+                if not llm_stat.get("server_online"):
+                    await self.broadcast_log(
+                        "🛑 Сервер LM Studio / Bionic недоступен (порт 1235). Запуск остановлен — работа без нейросети невозможна.",
+                        None,
+                        "error"
+                    )
+                    return
+                if not llm_stat.get("ready"):
+                    text_info = (llm_stat.get("models") or {}).get("text") or {}
+                    model_label = text_info.get("name") or "LLM"
+                    reason = llm_stat.get("error") or text_info.get("error") or "модель не загрузилась в память или не отвечает на тест"
+                    await self.broadcast_log(
+                        f"🛑 Локальная нейросеть '{model_label}' не готова к работе: {reason}. Запуск остановлен — работа без LLM невозможна.",
+                        None,
+                        "error"
+                    )
+                    return
+                text_info = (llm_stat.get("models") or {}).get("text") or {}
+                await self.broadcast_log(
+                    f"✅ Локальная нейросеть '{text_info.get('name', 'LLM')}' активна и прошла тест ({text_info.get('speed_tok_s', 0)} ток/с)",
+                    None,
+                    "success"
+                )
             except Exception as e_llm:
-                await self.broadcast_log(f"⚠️ Ошибка проверки LLM: {e_llm}", None, "warning")
+                await self.broadcast_log(
+                    f"🛑 Ошибка предполётной проверки LLM: {e_llm}. Запуск остановлен.",
+                    None,
+                    "error"
+                )
+                return
 
             self.stats_task = asyncio.create_task(self._stats_monitor_loop())
 
             for stage_id in stage_ids:
-                if self.stop_requested:
+                if self.stop_requested or self.llm_fatal_abort:
                     break
                 if stage_id not in STAGES_CONFIG:
                     continue
 
                 cmd_to_exec = (custom_commands or {}).get(stage_id) or STAGES_CONFIG[stage_id]["command"]
                 success = await self.run_single_stage_process(stage_id, cmd_to_exec)
-                if not success and self.stop_requested:
+                if not success and (self.stop_requested or self.llm_fatal_abort):
+                    if self.llm_fatal_abort:
+                        await self.broadcast_log(
+                            "🛑 Пайплайн остановлен: локальная нейросеть перестала отвечать или не смогла загрузиться.",
+                            None,
+                            "error"
+                        )
                     break
                 # Небольшая пауза между этапами
                 await asyncio.sleep(2)
@@ -1088,7 +1310,12 @@ async def idle_shutdown_monitor():
     Автоматически завершает работу сервера, когда окно Studio закрыто:
     если нет активных WebSocket-клиентов (вкладок/окон) более IDLE_TIMEOUT_SECONDS
     и пайплайн не запущен — сервер штатно выключается для освобождения ресурсов.
+    В режиме --bridge / JOB_AGENT_KEEP_ALIVE=1 автозавершение отключено, чтобы локальный
+    мост всегда ожидал подключения браузерного фронтенда.
     """
+    if os.environ.get("JOB_AGENT_KEEP_ALIVE") == "1" or "--bridge" in sys.argv:
+        return
+
     IDLE_TIMEOUT_SECONDS = 30
     INITIAL_GRACE_PERIOD = 60
     server_started_at = time.time()
@@ -1122,6 +1349,7 @@ async def idle_shutdown_monitor():
             print("💤 Автоматическое завершение сервера для освобождения памяти и порта 8000.")
             try:
                 cleanup_browser_processes()
+                cleanup_chrome_code_sign_clones()
             except Exception:
                 pass
             os.kill(os.getpid(), signal.SIGTERM)
@@ -1133,16 +1361,91 @@ async def lifespan(app: FastAPI):
     yield
     task.cancel()
 
+class BridgeAuthMiddleware:
+    """Проверяет X-Bridge-Token / ?token= для запросов с внешних веб-источников (например, Vercel)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = scope.get("method", "GET").upper()
+        path = scope.get("path", "")
+        if method == "OPTIONS" or not path.startswith("/api/") or path == "/api/health":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {k.lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
+        origin = headers.get(b"origin", "")
+        require_token = os.environ.get("JOB_AGENT_REQUIRE_TOKEN") == "1" or (
+            bool(origin) and not _is_local_origin(origin)
+        )
+
+        if require_token:
+            provided = headers.get(b"x-bridge-token", "").strip()
+            if not provided:
+                qs = parse_qs(scope.get("query_string", b"").decode("utf-8", errors="ignore"))
+                provided = (qs.get("token", [""])[0] or "").strip()
+            if not provided or not secrets.compare_digest(provided, BRIDGE_TOKEN):
+                resp = JSONResponse({"detail": "Bridge token required"}, status_code=401)
+                await resp(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
+
+
+class PrivateNetworkAccessMiddleware:
+    """Добавляет Access-Control-Allow-Private-Network: true для Chrome при запросах с HTTPS-сайта на 127.0.0.1."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_pna(message):
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers", []))
+                has_pna = any(k.lower() == b"access-control-allow-private-network" for k, _ in headers)
+                if not has_pna:
+                    headers.append((b"access-control-allow-private-network", b"true"))
+                    message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_pna)
+
+
 # FastAPI App
 app = FastAPI(title="HH Job Agent Studio API", lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Порядок middleware: BridgeAuth (внутри) -> CORSMiddleware -> PrivateNetworkAccess (снаружи)
+app.add_middleware(BridgeAuthMiddleware)
+_cors_kwargs: Dict[str, Any] = {
+    "allow_origins": _get_configured_allowed_origins(),
+    "allow_origin_regex": r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$|^https://[a-zA-Z0-9-]+\.vercel\.app$",
+    "allow_credentials": True,
+    "allow_methods": ["*"],
+    "allow_headers": ["*"],
+}
+if "allow_private_network" in inspect.signature(CORSMiddleware.__init__).parameters:
+    _cors_kwargs["allow_private_network"] = True
+app.add_middleware(CORSMiddleware, **_cors_kwargs)
+app.add_middleware(PrivateNetworkAccessMiddleware)
+
+@app.get("/api/health")
+def bridge_health():
+    """Открытый health-check для обнаружения локального агента из браузера."""
+    return {
+        "status": "ok",
+        "app": "hh-job-agent",
+        "platform": sys.platform,
+        "requires_token": True,
+    }
 
 class RunRequest(BaseModel):
     stages: Optional[List[str]] = None
@@ -1263,12 +1566,16 @@ def delete_qa_answer(req: QaDeleteRequest):
 
 @app.post("/api/open_url")
 def open_url(req: OpenUrlRequest):
-    import subprocess
     import webbrowser
     url = req.url.strip()
     if url.startswith(("http://", "https://", "tg://", "mailto:")):
         try:
-            subprocess.Popen(["open", url])
+            if sys.platform == "darwin":
+                subprocess.Popen(["open", url])
+            elif sys.platform == "win32":
+                os.startfile(url)
+            else:
+                subprocess.Popen(["xdg-open", url])
             return {"status": "ok"}
         except Exception:
             webbrowser.open(url)
@@ -1651,6 +1958,24 @@ def compute_daily_stats():
             return "Gmail"
         return "Другое"
 
+    generic_companies = {
+        "",
+        "it-компания",
+        "из поисковой выдачи",
+        "работодатель",
+        "компания",
+        "неизвестно",
+        "unknown",
+    }
+    repeat_skip_statuses = {
+        "УЖЕ ОТКЛИКНУЛИСЬ",
+        "УЖЕ_ОТКЛИКНУЛИСЬ",
+        "РАНЕЕ ОТКАЗ",
+    }
+
+    def _norm_stat_text(val: Any) -> str:
+        return " ".join(str(val or "").replace("\xa0", " ").split()).strip().lower()
+
     days = defaultdict(lambda: {
         "applied": 0,
         "scanned": 0,
@@ -1661,17 +1986,50 @@ def compute_daily_stats():
         })
     })
 
+    # Отбираем не более одной записи на каждую уникальную вакансию (по паре company+title или canonical_url),
+    # исключая шум парсера Telegram и повторные маркеры уже откликнутых/отклонённых вакансий.
+    best_by_key = {}
     vacancies = db.get_all_vacancies()
-    for item in vacancies:
+    for idx, item in enumerate(vacancies):
         raw_dt = item.get("applied_at", "")
-        if not raw_dt:
-            continue
-        d = raw_dt[:10]
-        if not d or len(d) != 10:
+        if not raw_dt or len(raw_dt[:10]) != 10:
             continue
         plat = simplify_plat(item.get("platform") or item.get("url") or "")
         status_raw = str(item.get("status") or "").strip()
         status_upper = status_raw.upper()
+        reason_raw = str(item.get("reason") or "").strip()
+
+        is_manual = "ВРУЧНУЮ" in status_upper or bool(item.get("is_manual") or item.get("manual"))
+        is_applied = is_manual or "УСПЕШНО" in status_upper or "ОТПРАВЛЕН" in status_upper
+        if plat == "Telegram" and not is_applied:
+            continue
+        if not is_applied and status_upper in repeat_skip_statuses:
+            continue
+
+        is_error = not is_applied and (
+            "ОШИБК" in status_upper
+            or "НЕ УДАЛОСЬ" in status_upper
+            or "FAIL" in status_upper
+            or "ERROR" in status_upper
+            or "ОШИБК" in reason_raw.upper()
+        )
+        prio = 0 if is_applied else (1 if is_error else 2)
+
+        norm_co = _norm_stat_text(item.get("company"))
+        norm_ti = _norm_stat_text(item.get("title"))
+        vac_url = (item.get("url") or "").strip()
+        if norm_co not in generic_companies and norm_ti:
+            dedup_key = ("tc", norm_co, norm_ti)
+        else:
+            dedup_key = ("url", db.canonical_url(vac_url) or vac_url or str(idx))
+
+        prev = best_by_key.get(dedup_key)
+        if prev is None or (prio, raw_dt) < (prev[0], prev[1]):
+            best_by_key[dedup_key] = (prio, raw_dt, plat, is_applied, is_error, is_manual, item)
+
+    for _, raw_dt, plat, is_applied, is_error, is_manual, item in best_by_key.values():
+        d = raw_dt[:10]
+        status_raw = str(item.get("status") or "").strip()
         reason_raw = str(item.get("reason") or "").strip()
         vac_url = (item.get("url") or "").strip()
 
@@ -1680,10 +2038,6 @@ def compute_daily_stats():
         details_val = item.get("details") or ""
         if isinstance(details_val, list):
             details_val = "\n".join(str(s) for s in details_val)
-
-        is_manual = "ВРУЧНУЮ" in status_upper or bool(item.get("is_manual") or item.get("manual"))
-        is_applied = is_manual or "УСПЕШНО" in status_upper or "ОТПРАВЛЕН" in status_upper
-        is_error = not is_applied and ("ОШИБК" in status_upper or "НЕ УДАЛОСЬ" in status_upper or "FAIL" in status_upper or "ERROR" in status_upper or "ОШИБК" in reason_raw.upper())
 
         days[d]["scanned"] += 1
         days[d]["platforms"][plat]["scanned"] += 1
@@ -2165,6 +2519,79 @@ def get_llm_status():
     except Exception as e:
         return {"error": str(e)}
 
+@app.get("/api/available_models")
+def get_available_models():
+    """Список LLM-моделей, установленных в Bionic/LM Studio, и текущая активная модель."""
+    try:
+        import importlib
+        import check_llm_status
+        importlib.reload(check_llm_status)
+        models = check_llm_status.list_available_models()
+        cfg = check_llm_status.load_config()
+        return {"models": models, "current": cfg.get("model_name", "")}
+    except Exception as e:
+        return {"models": [], "current": "", "error": str(e)}
+
+class SwitchModelRequest(BaseModel):
+    model_key: str
+
+@app.post("/api/switch_model")
+async def switch_model(req: SwitchModelRequest):
+    """Переключение активной нейросети: выгрузка старой модели из памяти и загрузка новой.
+    Стримит стадии через ndjson: {"type":"stage",...} затем {"type":"result",...}."""
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    def progress_cb(stage: str, label: str):
+        loop.call_soon_threadsafe(
+            queue.put_nowait,
+            json.dumps({"type": "stage", "stage": stage, "label": label}, ensure_ascii=False) + "\n"
+        )
+
+    def _run_switch():
+        try:
+            import importlib
+            import check_llm_status
+            importlib.reload(check_llm_status)
+            import llm_tracker
+            ok, message = check_llm_status.switch_active_model(req.model_key, progress_cb=progress_cb)
+            res = {"switched": ok, "message": message}
+            if ok:
+                status = check_llm_status.get_llm_detailed_status(auto_fix=False, run_inference=False)
+                res["status"] = status
+            res["activity"] = llm_tracker.get_runtime_state()
+            loop.call_soon_threadsafe(
+                queue.put_nowait,
+                json.dumps({"type": "result", "data": res}, ensure_ascii=False) + "\n"
+            )
+        except Exception as e:
+            err_res = {"switched": False, "message": str(e)}
+            loop.call_soon_threadsafe(
+                queue.put_nowait,
+                json.dumps({"type": "result", "data": err_res}, ensure_ascii=False) + "\n"
+            )
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    async def event_generator():
+        task = asyncio.create_task(asyncio.to_thread(_run_switch))
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield item
+        finally:
+            if not task.done():
+                await task
+            await pipeline_mgr.broadcast_llm_activity()
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="application/x-ndjson",
+        headers=NO_CACHE_HEADERS
+    )
+
 @app.post("/api/run")
 async def run_pipeline(req: RunRequest):
     for cs in load_custom_stages():
@@ -2199,7 +2626,8 @@ async def shutdown_server():
 @app.post("/api/cleanup")
 def force_cleanup():
     cleanup_browser_processes()
-    return {"status": "cleaned"}
+    removed_clones = cleanup_chrome_code_sign_clones()
+    return {"status": "cleaned", "removed_chrome_clones": removed_clones}
 
 @app.post("/api/login")
 async def launch_login(req: LoginRequest):
@@ -2269,6 +2697,16 @@ async def get_latest_screenshot():
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
+    origin = websocket.headers.get("origin", "")
+    require_token = os.environ.get("JOB_AGENT_REQUIRE_TOKEN") == "1" or (
+        bool(origin) and not _is_local_origin(origin)
+    )
+    if require_token:
+        provided = (websocket.query_params.get("token") or "").strip()
+        if not provided or not secrets.compare_digest(provided, BRIDGE_TOKEN):
+            await websocket.close(code=4401)
+            return
+
     await websocket.accept()
     pipeline_mgr.connected_websockets.append(websocket)
     try:
@@ -2400,6 +2838,17 @@ if dist_path.exists():
 
 if __name__ == "__main__":
     import uvicorn
-    port = int(os.environ.get("PORT", 8000))
-    print(f"🚀 Запуск HH Job Agent Studio на http://localhost:{port}")
-    uvicorn.run("app_server:app", host="127.0.0.1", port=port, reload=False)
+    parser = argparse.ArgumentParser(description="HH Job Agent Studio Backend")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8000)))
+    parser.add_argument("--host", type=str, default=os.environ.get("HOST", "127.0.0.1"))
+    parser.add_argument(
+        "--bridge",
+        action="store_true",
+        help="Режим локального моста для внешнего фронтенда (отключает автозавершение при простое)",
+    )
+    args, _ = parser.parse_known_args()
+    if args.bridge:
+        os.environ["JOB_AGENT_KEEP_ALIVE"] = "1"
+    print(f"🚀 Запуск HH Job Agent Studio на http://{args.host}:{args.port}")
+    print(f"🔑 Bridge Token (для подключения с Vercel): {BRIDGE_TOKEN}")
+    uvicorn.run("app_server:app", host=args.host, port=args.port, reload=False)

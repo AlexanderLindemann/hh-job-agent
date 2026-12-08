@@ -232,6 +232,22 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_ats_playbooks_domain ON ats_playbooks(domain);
         CREATE INDEX IF NOT EXISTS idx_ats_playbooks_family ON ats_playbooks(ats_family);
 
+        CREATE TABLE IF NOT EXISTS ats_action_telemetry (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            domain TEXT NOT NULL,
+            ats_family TEXT DEFAULT '',
+            action_name TEXT NOT NULL,
+            strategy_id TEXT NOT NULL,
+            success_count INTEGER DEFAULT 0,
+            fail_count INTEGER DEFAULT 0,
+            last_error TEXT DEFAULT '',
+            updated_at TEXT,
+            UNIQUE(domain, ats_family, action_name, strategy_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_ats_telemetry_domain ON ats_action_telemetry(domain, action_name);
+        CREATE INDEX IF NOT EXISTS idx_ats_telemetry_family ON ats_action_telemetry(ats_family, action_name);
+
         CREATE TABLE IF NOT EXISTS error_incidents (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             error_signature TEXT UNIQUE NOT NULL,
@@ -257,6 +273,16 @@ def init_db():
 
         CREATE INDEX IF NOT EXISTS idx_error_incidents_status ON error_incidents(status);
         CREATE INDEX IF NOT EXISTS idx_error_incidents_count ON error_incidents(occurrence_count);
+
+        CREATE TABLE IF NOT EXISTS telegram_seen_posts (
+            post_key TEXT PRIMARY KEY NOT NULL,
+            channel TEXT DEFAULT '',
+            post_link TEXT DEFAULT '',
+            reason TEXT DEFAULT '',
+            seen_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_tg_seen_channel ON telegram_seen_posts(channel);
         """)
         existing_cols = {
             row["name"] for row in conn.execute("PRAGMA table_info(error_incidents)").fetchall()
@@ -882,21 +908,46 @@ def save_gmail_thread(thread_id: str, data: Dict[str, Any]):
         ))
 
 def save_gmail_threads(threads: Dict[str, Dict[str, Any]]):
-    """Массово сохраняет словарь обработанных цепочек Gmail."""
-    for tid, d in threads.items():
-        save_gmail_thread(tid, d)
+    """Массово сохраняет словарь обработанных цепочек Gmail в одной транзакции."""
+    if not threads:
+        return
+    known = {"status", "company", "subject", "processed_at"}
+    now_iso = datetime.now().isoformat()
+    with get_connection() as conn:
+        for thread_id, data in threads.items():
+            if not thread_id or not data:
+                continue
+            tid = str(thread_id).strip()
+            extra = {k: v for k, v in data.items() if k not in known}
+            conn.execute("""
+                INSERT INTO gmail_threads (thread_id, status, company, subject, processed_at, extra_data)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(thread_id) DO UPDATE SET
+                    status = COALESCE(excluded.status, gmail_threads.status),
+                    company = COALESCE(excluded.company, gmail_threads.company),
+                    subject = COALESCE(excluded.subject, gmail_threads.subject),
+                    processed_at = COALESCE(excluded.processed_at, gmail_threads.processed_at),
+                    extra_data = COALESCE(excluded.extra_data, gmail_threads.extra_data)
+            """, (
+                tid,
+                data.get("status"),
+                data.get("company"),
+                data.get("subject"),
+                data.get("processed_at") or now_iso,
+                json.dumps(extra, ensure_ascii=False) if extra else None
+            ))
 
 def clear_gmail_inbox_threads() -> int:
     """
     Удаляет из таблицы gmail_threads записи, относящиеся к разбору Входящих
-    (сохраняя записи follow_up / auto_rejected_timeout из Отправленных).
+    (сохраняя записи follow_up / auto_rejected_timeout / employer_replied / no_reply_skipped из Отправленных).
     Возвращает количество удалённых записей.
     """
     with get_connection() as conn:
         cur = conn.execute("""
             DELETE FROM gmail_threads
             WHERE status IS NULL
-               OR status NOT IN ('followed_up', 'auto_rejected_timeout')
+               OR status NOT IN ('followed_up', 'auto_rejected_timeout', 'employer_replied', 'no_reply_skipped')
         """)
         return cur.rowcount
 
@@ -1658,6 +1709,159 @@ def record_ats_playbook_outcome(playbook_key: str, outcome: str, steps_count: in
         """, (succ, part, fail, new_avg, int(steps_count or 0), int(steps_count or 0), now, playbook_key))
 
 
+def record_action_strategy_outcome(
+    url_or_domain: Optional[str],
+    action_name: str,
+    strategy_id: str,
+    success: bool,
+    error_text: str = "",
+) -> None:
+    """Фиксирует успех/сбой конкретной стратегии Action-модуля по домену и семейству ATS."""
+    act = (action_name or "").strip().upper()
+    strat = (strategy_id or "").strip()
+    if not act or not strat:
+        return
+    domain, ats_family = normalize_ats_domain_and_family(url_or_domain)
+    if not domain or domain == "about":
+        return
+
+    now = datetime.now().isoformat()
+    clean_err = (error_text or "").strip()[:300]
+    targets = [(domain, ats_family or "")]
+    if ats_family:
+        targets.append(("__ats_family__", ats_family))
+
+    with get_connection() as conn:
+        for tgt_dom, tgt_fam in targets:
+            conn.execute(
+                """
+                INSERT INTO ats_action_telemetry (
+                    domain, ats_family, action_name, strategy_id,
+                    success_count, fail_count, last_error, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(domain, ats_family, action_name, strategy_id) DO UPDATE SET
+                    success_count = ats_action_telemetry.success_count + excluded.success_count,
+                    fail_count = ats_action_telemetry.fail_count + excluded.fail_count,
+                    last_error = CASE WHEN excluded.last_error != '' THEN excluded.last_error ELSE ats_action_telemetry.last_error END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    tgt_dom,
+                    tgt_fam,
+                    act,
+                    strat,
+                    1 if success else 0,
+                    0 if success else 1,
+                    "" if success else clean_err,
+                    now,
+                ),
+            )
+
+
+def get_preferred_strategies_for_domain(
+    url_or_domain: Optional[str],
+    action_name: str,
+    default_order: Optional[List[str]] = None,
+) -> List[str]:
+    """
+    Возвращает стратегии Action-модуля в порядке приоритета для сайта/ATS:
+    проверенные успешные идут первыми, неиспробованные сохраняют базовый порядок,
+    а стабильно проваливающиеся (fail >= 2 при 0 успехов) сдвигаются в конец.
+    """
+    base = list(dict.fromkeys(default_order or []))
+    act = (action_name or "").strip().upper()
+    domain, ats_family = normalize_ats_domain_and_family(url_or_domain)
+    if not act or not domain or domain == "about":
+        return base
+
+    stats: Dict[str, Tuple[int, int, int]] = {}
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT strategy_id, success_count, fail_count,
+                   CASE WHEN domain = ? THEN 2 ELSE 1 END AS specificity
+            FROM ats_action_telemetry
+            WHERE action_name = ? AND (domain = ? OR (ats_family != '' AND ats_family = ?))
+            """,
+            (domain, act, domain, ats_family or ""),
+        ).fetchall()
+
+    for r in rows:
+        sid = r["strategy_id"]
+        succ = int(r["success_count"] or 0)
+        fail = int(r["fail_count"] or 0)
+        spec = int(r["specificity"] or 1)
+        prev = stats.get(sid)
+        if not prev or spec > prev[2]:
+            stats[sid] = (succ, fail, spec)
+        elif spec == prev[2]:
+            stats[sid] = (prev[0] + succ, prev[1] + fail, spec)
+
+    for sid in stats:
+        if sid not in base:
+            base.append(sid)
+
+    if not stats:
+        return base
+
+    base_idx = {sid: i for i, sid in enumerate(base)}
+
+    def _rank_key(sid: str):
+        succ, fail, _ = stats.get(sid, (0, 0, 0))
+        if succ == 0 and fail == 0:
+            tier = 1
+            score = 0.0
+        elif succ > 0 and succ >= fail:
+            tier = 0
+            score = -((succ + 1.0) / (succ + fail + 2.0)) - (succ * 0.01)
+        elif succ > 0:
+            tier = 2
+            score = -((succ + 1.0) / (succ + fail + 2.0))
+        elif fail >= 2:
+            tier = 4
+            score = float(fail)
+        else:
+            tier = 3
+            score = float(fail)
+        return (tier, score, base_idx.get(sid, 999))
+
+    return sorted(base, key=_rank_key)
+
+
+def format_action_telemetry_for_prompt(url_or_domain: Optional[str]) -> str:
+    """Короткая сводка успешных и провальных стратегий действий для промпта планировщика."""
+    domain, ats_family = normalize_ats_domain_and_family(url_or_domain)
+    if not domain or domain == "about":
+        return "None"
+
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT action_name, strategy_id, SUM(success_count) AS succ, SUM(fail_count) AS fail
+            FROM ats_action_telemetry
+            WHERE domain = ? OR (ats_family != '' AND ats_family = ? AND domain = '__ats_family__')
+            GROUP BY action_name, strategy_id
+            HAVING (succ + fail) > 0
+            ORDER BY action_name, succ DESC, fail ASC
+            """,
+            (domain, ats_family or ""),
+        ).fetchall()
+
+    if not rows:
+        return "None"
+
+    by_action: Dict[str, List[str]] = {}
+    for r in rows:
+        act = r["action_name"]
+        sid = r["strategy_id"]
+        succ = int(r["succ"] or 0)
+        fail = int(r["fail"] or 0)
+        by_action.setdefault(act, []).append(f"{sid} ({succ} ok / {fail} fail)")
+
+    lines = [f"- {act}: {', '.join(items[:4])}" for act, items in by_action.items()]
+    return "\n".join(lines[:6])
+
+
 # --- Helper functions for Recurring Error Incidents ---
 
 def _row_to_error_incident(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
@@ -1808,7 +2012,13 @@ def get_recurring_error_incidents(
         if status == "open":
             rows = conn.execute("""
                 SELECT * FROM error_incidents
-                WHERE status = 'open' AND (occurrence_count >= ? OR COALESCE(regression_count, 0) > 0)
+                WHERE status = 'open'
+                  AND (
+                    occurrence_count >= ?
+                    OR COALESCE(regression_count, 0) > 0
+                    OR last_extra_json LIKE '%"immediate_report": true%'
+                    OR last_extra_json LIKE '%"immediate_report":true%'
+                  )
                 ORDER BY COALESCE(regression_count, 0) DESC, occurrence_count DESC, last_seen_at DESC
                 LIMIT ?
             """, (max(1, int(min_occurrences)), max(1, int(limit)))).fetchall()
@@ -1956,6 +2166,51 @@ def get_and_refresh_verification_incidents(
             item["verify_target_runs"] = min_runs
             result.append(item)
     return result
+
+
+def mark_telegram_posts_seen(entries: List[Dict[str, str]]) -> int:
+    """Сохраняет проанализированные посты Telegram (не-вакансии, дубли), чтобы не проверять их повторно."""
+    if not entries:
+        return 0
+    now_iso = datetime.now().isoformat()
+    saved = 0
+    with get_connection() as conn:
+        for item in entries:
+            p_key = (item.get("post_key") or "").strip()
+            if not p_key:
+                continue
+            channel = (item.get("channel") or "").strip()
+            post_link = (item.get("post_link") or "").strip()
+            reason = (item.get("reason") or "").strip()[:200]
+            cur = conn.execute(
+                """
+                INSERT INTO telegram_seen_posts (post_key, channel, post_link, reason, seen_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(post_key) DO UPDATE SET
+                    post_link = CASE WHEN excluded.post_link != '' THEN excluded.post_link ELSE telegram_seen_posts.post_link END,
+                    reason = CASE WHEN excluded.reason != '' THEN excluded.reason ELSE telegram_seen_posts.reason END,
+                    seen_at = excluded.seen_at
+                """,
+                (p_key, channel, post_link, reason, now_iso),
+            )
+            if cur.rowcount > 0:
+                saved += 1
+    return saved
+
+
+def get_seen_telegram_post_keys() -> Set[str]:
+    """Возвращает множество всех ранее проанализированных ключей и ссылок постов Telegram."""
+    keys: Set[str] = set()
+    with get_connection() as conn:
+        cur = conn.execute("SELECT post_key, post_link FROM telegram_seen_posts")
+        for r in cur.fetchall():
+            pk = (r["post_key"] or "").strip()
+            pl = (r["post_link"] or "").strip()
+            if pk:
+                keys.add(pk)
+            if pl:
+                keys.add(pl)
+    return keys
 
 
 # Автоматическая инициализация схемы при импорте

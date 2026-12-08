@@ -1,10 +1,11 @@
 #!/Users/aleksandrlindemann/Desktop/hh-job-agent/.venv/bin/python
 import os
+import re
 import sys
 import json
 import time
 import subprocess
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 from urllib.request import Request, urlopen
 from urllib.error import URLError
 
@@ -119,18 +120,248 @@ def try_autostart_server(port=1235):
         print(f"⚠️ Не удалось автоматически запустить сервер: {e}")
         return False
 
-def try_autoload_model(model_name):
+def _clean_lms_error(raw_text: str) -> str:
+    """Извлекает читаемое сообщение об ошибке из вывода lms CLI (без ANSI/спиннеров)."""
+    if not raw_text:
+        return ""
+    no_ansi = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", raw_text)
+    lines = []
+    for chunk in no_ansi.replace("\r", "\n").splitlines():
+        s = chunk.strip()
+        if not s or s.startswith("Loading "):
+            continue
+        lines.append(s)
+    if not lines:
+        return ""
+    joined = " ".join(lines)
+    # Выделяем блок CAUSE, если он есть в выводе Bionic/oMLX
+    if "CAUSE" in joined:
+        idx = joined.find("CAUSE")
+        joined = joined[idx:]
+    return re.sub(r"\s+", " ", joined).strip()[:500]
+
+
+def _get_loaded_llm_instances() -> list:
+    """Возвращает список загруженных в память LLM-инстансов из `lms ps --json` (без эмбеддингов)."""
     if not os.path.exists(LMS_BIN):
+        return []
+    try:
+        ps_res = subprocess.run([LMS_BIN, "ps", "--json"], capture_output=True, text=True, timeout=5)
+        if ps_res.returncode == 0:
+            data = json.loads(ps_res.stdout)
+            if isinstance(data, list):
+                return [item for item in data if isinstance(item, dict) and item.get("type") == "llm"]
+    except Exception:
+        pass
+    return []
+
+
+def _verify_model_loaded_in_lms(model_key: str) -> bool:
+    """Проверяет по `lms ps --json`, что целевая LLM реально загружена в память."""
+    if not model_key:
         return False
+    target = model_key.strip().lower()
+    for item in _get_loaded_llm_instances():
+        mk = (item.get("modelKey") or "").strip().lower()
+        ident = (item.get("identifier") or "").strip().lower()
+        if target in (mk, ident) or (mk and (target in mk or mk in target)):
+            return True
+    return False
+
+
+def _unload_other_llms(keep_model_key: Optional[str] = None) -> int:
+    """Выгружает из памяти все загруженные LLM, кроме keep_model_key. Эмбеддинги не трогает."""
+    unloaded = 0
+    keep_low = (keep_model_key or "").strip().lower()
+    for item in _get_loaded_llm_instances():
+        mk = (item.get("modelKey") or "").strip()
+        ident = (item.get("identifier") or mk).strip()
+        if not ident:
+            continue
+        if keep_low and (mk.lower() == keep_low or ident.lower() == keep_low):
+            continue
+        try:
+            subprocess.run([LMS_BIN, "unload", ident], capture_output=True, text=True, timeout=30)
+            unloaded += 1
+        except Exception:
+            pass
+    if unloaded > 0:
+        time.sleep(1.5)
+    return unloaded
+
+
+def _is_model_loaded_in_metadata(
+    model_id: str,
+    metadata: dict,
+    is_up: bool,
+    loaded_ids: list,
+    bionic_online: bool
+) -> bool:
+    """Проверяет фактическую загрузку модели в память по /api/v0/models и lms ps (не по /v1/models)."""
+    if not bionic_online or not model_id:
+        return False
+    for mid, mdata in metadata.items():
+        if model_id in mid or mid in model_id:
+            if mdata.get("state") == "loaded" or mdata.get("status") in ("idle", "busy", "ready"):
+                return True
+    # /v1/models возвращает все скачанные модели, поэтому используем его ТОЛЬКО если metadata пуста
+    if is_up and not metadata:
+        return any(model_id in mid or mid in model_id for mid in loaded_ids)
+    return False
+
+
+def try_autoload_model_with_reason(model_name: str, unload_others: bool = True) -> Tuple[bool, str]:
+    """Пытается загрузить модель в память Bionic/LM Studio. Возвращает (ok, reason_on_fail)."""
+    if not os.path.exists(LMS_BIN):
+        return False, "CLI-утилита lms не найдена (~/.lmstudio/bin/lms)"
+
+    if unload_others:
+        unloaded = _unload_other_llms(keep_model_key=model_name)
+        if unloaded > 0:
+            print(f"🧹 [LM Studio] Выгружено конкурирующих моделей из памяти: {unloaded}")
+
+    if _verify_model_loaded_in_lms(model_name):
+        return True, ""
+
     print(f"🔄 [LM Studio] Модель '{model_name}' не загружена в память. Загружаем через Metal/Apple Silicon...")
     try:
         cmd = [LMS_BIN, "load", model_name, "--identifier", model_name, "-y"]
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        time.sleep(2)
-        return p.returncode == 0
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+        time.sleep(1.5)
+        raw_err = "\n".join(part for part in (p.stderr, p.stdout) if part)
+        clean_err = _clean_lms_error(raw_err)
+        if p.returncode != 0:
+            reason = clean_err or f"lms load завершился с кодом {p.returncode}"
+            print(f"❌ [LM Studio] Ошибка загрузки '{model_name}': {reason}")
+            return False, reason
+        if not _verify_model_loaded_in_lms(model_name):
+            reason = clean_err or (
+                f"Модель '{model_name}' не появилась в `lms ps --json` "
+                "(вероятно, не хватает свободной RAM под лимитом oMLX/Memory Guard)"
+            )
+            print(f"❌ [LM Studio] Не удалось загрузить '{model_name}': {reason}")
+            return False, reason
+        return True, ""
+    except subprocess.TimeoutExpired:
+        reason = f"Таймаут загрузки модели '{model_name}' (> 4 минут)"
+        print(f"⚠️ {reason}")
+        return False, reason
     except Exception as e:
-        print(f"⚠️ Не удалось автоматически загрузить модель: {e}")
-        return False
+        reason = str(e)
+        print(f"⚠️ Не удалось автоматически загрузить модель: {reason}")
+        return False, reason
+
+
+def try_autoload_model(model_name, unload_others: bool = True):
+    ok, _ = try_autoload_model_with_reason(model_name, unload_others=unload_others)
+    return ok
+
+def list_available_models():
+    """Список LLM-моделей, установленных в Bionic/LM Studio, с флагом загруженности в память.
+    Эмбеддинг-модели в список не входят (они служебные для RAG)."""
+    models = []
+    if not os.path.exists(LMS_BIN):
+        return models
+    try:
+        res = subprocess.run([LMS_BIN, "ls", "--json"], capture_output=True, text=True, timeout=10)
+        if res.returncode != 0:
+            return models
+        ls_data = json.loads(res.stdout)
+    except Exception:
+        return models
+
+    loaded_keys = set()
+    try:
+        ps_res = subprocess.run([LMS_BIN, "ps", "--json"], capture_output=True, text=True, timeout=5)
+        if ps_res.returncode == 0:
+            for item in json.loads(ps_res.stdout):
+                if item.get("type") == "llm":
+                    loaded_keys.add(item.get("identifier") or item.get("modelKey"))
+    except Exception:
+        pass
+
+    for item in ls_data:
+        if item.get("type") != "llm":
+            continue
+        key = item.get("modelKey")
+        if not key:
+            continue
+        size_bytes = item.get("sizeBytes") or 0
+        quant = item.get("quantization")
+        quant_name = quant.get("name") if isinstance(quant, dict) else None
+        models.append({
+            "key": key,
+            "display_name": item.get("displayName") or key,
+            "short_name": get_model_short_name(key),
+            "size_formatted": f"{round(size_bytes / (1024**3), 2)} GB" if size_bytes else None,
+            "quantization": quant_name,
+            "vision": bool(item.get("vision")),
+            "tool_use": bool(item.get("trainedForToolUse")),
+            "loaded": key in loaded_keys,
+        })
+    return models
+
+def switch_active_model(target_key: str, progress_cb: Optional[Callable[[str, str], None]] = None):
+    """Переключение активной нейросети: выгрузка старой LLM из памяти и загрузка новой.
+
+    Модель-эмбеддинг (RAG) остаётся в памяти — она лёгкая и нужна для поиска.
+    progress_cb(stage, label) вызывается на каждой стадии.
+    Возвращает (ok, message).
+    """
+    available = list_available_models()
+    target = next((m for m in available if m["key"] == target_key), None)
+    if target is None:
+        return False, f"Модель '{target_key}' не найдена в Bionic"
+
+    def emit(stage, label):
+        if progress_cb:
+            try:
+                progress_cb(stage, label)
+            except Exception:
+                pass
+
+    # 1. Выгружаем все загруженные LLM из памяти (кроме эмбеддинга)
+    emit("unloading", "Выгружаем старую нейросеть из памяти...")
+    _unload_other_llms(keep_model_key=None)
+
+    # 2. Загружаем новую модель (крупные модели могут грузиться несколько минут)
+    emit("loading", f"Загружаем {target['display_name']}...")
+    try:
+        p = subprocess.run(
+            [LMS_BIN, "load", target_key, "--identifier", target_key, "-y"],
+            capture_output=True, text=True, timeout=240
+        )
+        raw_out = "\n".join(part for part in (p.stderr, p.stdout) if part)
+        clean_out = _clean_lms_error(raw_out)
+        if p.returncode != 0:
+            return False, f"Не удалось загрузить модель '{target_key}': {clean_out[:240]}"
+    except subprocess.TimeoutExpired:
+        return False, f"Загрузка модели '{target_key}' заняла больше 4 минут"
+    time.sleep(2)
+
+    # 2b. Проверяем, что модель реально в памяти: `lms load` иногда падает с ошибкой,
+    # но всё равно возвращает код 0 (например, при нехватке RAM)
+    if not _verify_model_loaded_in_lms(target_key):
+        detail = f": {clean_out[:220]}" if clean_out else ""
+        return False, (
+            f"Модель '{target_key}' не загрузилась в память{detail} "
+            "(возможно, не хватает свободной RAM — проверьте, что старая нейросеть выгружена)"
+        )
+
+    # 3. Обновляем config.json, чтобы агенты использовали новую модель
+    emit("config", "Обновляем config.json...")
+    try:
+        cfg = load_config()
+        cfg["model_name"] = target_key
+        cfg["vision_model"] = target_key
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+    except Exception as e:
+        return False, f"Модель загружена, но не удалось обновить config.json: {e}"
+
+    emit("done", "Переключение завершено")
+    return True, f"Активная модель переключена на {target['display_name']}"
 
 def run_test_inference(base_url, model_name, model_type: Optional[str] = None):
     try:
@@ -169,8 +400,8 @@ def run_test_inference(base_url, model_name, model_type: Optional[str] = None):
         content = (msg.content or "").strip()
         reasoning = (getattr(msg, "reasoning_content", "") or "").strip()
         final_ans = content
+        # Резервное удаление regex-ов (оставлено на случай нестандартного вывода без <think>)
         if not final_ans:
-            import re
             cleaned = re.sub(r'<think>.*?</think>', '', reasoning, flags=re.DOTALL).strip()
             final_ans = cleaned or (reasoning.split('\n')[-1].strip() if reasoning else "OK")
 
@@ -224,6 +455,8 @@ def get_model_short_name(model_name: str) -> str:
     if not model_name:
         return "Unknown"
     lower = model_name.lower()
+    if "qwen4" in lower or "qwen-4" in lower:
+        return "Qwen 4"
     if "qwen3.8" in lower or "qwen-3.8" in lower:
         return "Qwen 3.8"
     if "qwen3.6" in lower or "qwen-3.6" in lower:
@@ -335,38 +568,33 @@ def get_llm_detailed_status(
     metadata, lms_ok = get_lmstudio_metadata(lm_url, server_up=is_up)
     bionic_online = bool(is_up or lms_ok)
 
-    def is_model_actually_loaded(model_id):
-        if not bionic_online:
-            return False
-        # Проверяем по state в /api/v0/models или статусу в lms ps
-        for mid, mdata in metadata.items():
-            if model_id in mid or mid in model_id:
-                if mdata.get("state") == "loaded" or mdata.get("status") in ("idle", "busy", "ready"):
-                    return True
-        # Резервный поиск в models_list только если metadata пуста
-        if is_up and not metadata:
-            return any(model_id in mid or mid in model_id for mid in loaded_ids)
-        return False
-
-    is_text_loaded = is_model_actually_loaded(text_model)
-    is_vision_loaded = is_model_actually_loaded(vision_model)
+    is_text_loaded = _is_model_loaded_in_metadata(text_model, metadata, is_up, loaded_ids, bionic_online)
+    is_vision_loaded = _is_model_loaded_in_metadata(vision_model, metadata, is_up, loaded_ids, bionic_online)
+    autoload_error = ""
+    inference_error = ""
 
     if auto_fix and is_up:
         need_text = target_model in (None, "all", "text")
         need_vision = target_model in (None, "all", "vision")
         if (need_text or (is_unified and need_vision)) and not is_text_loaded:
             emit("loading", "Загрузка модели...")
-            if try_autoload_model(text_model):
+            ok_load, load_err = try_autoload_model_with_reason(text_model, unload_others=True)
+            if ok_load:
                 metadata, lms_ok = get_lmstudio_metadata(lm_url, server_up=is_up)
                 bionic_online = bool(is_up or lms_ok)
-                is_text_loaded = is_model_actually_loaded(text_model)
-                is_vision_loaded = is_model_actually_loaded(vision_model)
+                is_text_loaded = _is_model_loaded_in_metadata(text_model, metadata, is_up, loaded_ids, bionic_online)
+                is_vision_loaded = _is_model_loaded_in_metadata(vision_model, metadata, is_up, loaded_ids, bionic_online)
+            else:
+                autoload_error = load_err
         if need_vision and not is_unified and not is_vision_loaded:
             emit("loading", "Загрузка Vision...")
-            if try_autoload_model(vision_model):
+            ok_v_load, v_load_err = try_autoload_model_with_reason(vision_model, unload_others=False)
+            if ok_v_load:
                 metadata, lms_ok = get_lmstudio_metadata(lm_url, server_up=is_up)
                 bionic_online = bool(is_up or lms_ok)
-                is_vision_loaded = is_model_actually_loaded(vision_model)
+                is_vision_loaded = _is_model_loaded_in_metadata(vision_model, metadata, is_up, loaded_ids, bionic_online)
+            elif not autoload_error:
+                autoload_error = v_load_err
 
     def find_meta(model_id):
         if model_id in metadata:
@@ -428,6 +656,9 @@ def get_llm_detailed_status(
         }
     }
 
+    text_inference_ok = not run_inference
+    vision_inference_ok = not run_inference
+
     if run_inference and is_up:
         test_text = target_model in (None, "all", "text")
         test_vision = target_model in (None, "all", "vision")
@@ -439,6 +670,8 @@ def get_llm_detailed_status(
                 m_type = target_model if target_model in ("text", "vision") else "text"
                 ok, res = run_test_inference(lm_url, text_model, model_type=m_type)
                 if ok and isinstance(res, dict):
+                    text_inference_ok = True
+                    vision_inference_ok = True
                     lat = res.get("elapsed_sec", 0.0)
                     spd = res.get("speed_tok_s", 0.0)
                     text_info["latency_sec"] = lat
@@ -447,25 +680,56 @@ def get_llm_detailed_status(
                     vision_info["latency_sec"] = lat
                     vision_info["speed_tok_s"] = spd
                     vision_info["checked_at"] = checked_ts
+                else:
+                    text_inference_ok = False
+                    vision_inference_ok = False
+                    inference_error = str(res)
+                    text_info["status"] = "error"
+                    text_info["error"] = inference_error
+                    vision_info["status"] = "error"
+                    vision_info["error"] = inference_error
         else:
             if test_text and is_text_loaded:
                 emit("prompting", "Тест промпта...")
                 ok, res = run_test_inference(lm_url, text_model, model_type="text")
                 if ok and isinstance(res, dict):
+                    text_inference_ok = True
                     text_info["latency_sec"] = res.get("elapsed_sec", 0.0)
                     text_info["speed_tok_s"] = res.get("speed_tok_s", 0.0)
                     text_info["checked_at"] = checked_ts
+                else:
+                    text_inference_ok = False
+                    inference_error = str(res)
+                    text_info["status"] = "error"
+                    text_info["error"] = inference_error
+            elif not test_text:
+                text_inference_ok = is_text_loaded
+
             if test_vision and is_vision_loaded:
                 emit("prompting", "Тест Vision...")
                 v_ok, v_res = run_test_inference(lm_url, vision_model, model_type="vision")
                 if v_ok and isinstance(v_res, dict):
+                    vision_inference_ok = True
                     vision_info["latency_sec"] = v_res.get("elapsed_sec", 0.0)
                     vision_info["speed_tok_s"] = v_res.get("speed_tok_s", 0.0)
                     vision_info["checked_at"] = checked_ts
+                else:
+                    vision_inference_ok = False
+                    if not inference_error:
+                        inference_error = str(v_res)
+                    vision_info["status"] = "error"
+                    vision_info["error"] = str(v_res)
+            elif not test_vision:
+                vision_inference_ok = is_vision_loaded
+
+    if autoload_error and not text_info.get("error") and not is_text_loaded:
+        text_info["error"] = autoload_error
+        if is_unified and not is_vision_loaded:
+            vision_info["error"] = autoload_error
 
     emit("done", "Готово")
-    overall_ready = bool(is_up and is_text_loaded)
-    both_ready = bool(is_up and is_text_loaded and is_vision_loaded)
+    overall_ready = bool(is_up and is_text_loaded and (text_inference_ok if run_inference else True))
+    both_ready = bool(overall_ready and is_vision_loaded and (vision_inference_ok if run_inference else True))
 
     return {
         "server_online": is_up,
@@ -474,6 +738,9 @@ def get_llm_detailed_status(
         "server_url": lm_url,
         "ready": overall_ready,
         "both_ready": both_ready,
+        "error": autoload_error or inference_error or "",
+        "autoload_error": autoload_error,
+        "inference_error": inference_error,
         "loaded_models_count": len(loaded_ids) or len(metadata),
         "models": {
             "text": text_info,
@@ -481,7 +748,7 @@ def get_llm_detailed_status(
         }
     }
 
-def check_llm_health(auto_fix=True, prompt_on_fail=False):
+def check_llm_health(auto_fix=True, prompt_on_fail=False, run_inference=True):
     cfg = load_config()
     lm_url = cfg.get("lm_studio_url", "http://127.0.0.1:1235/v1")
     model_name = cfg.get("model_name", "qwen/qwen3.5-9b")
@@ -510,28 +777,53 @@ def check_llm_health(auto_fix=True, prompt_on_fail=False):
         return False
 
     loaded_model_ids = [m.get("id") for m in models_list if isinstance(m, dict)]
-    is_loaded = any(model_name in mid or mid in model_name for mid in loaded_model_ids)
+    metadata, lms_ok = get_lmstudio_metadata(lm_url, server_up=is_up)
+    bionic_online = bool(is_up or lms_ok)
 
+    # Проверяем реальную загрузку в память через /api/v0/models + lms ps (а не по списку /v1/models)
+    is_loaded = _is_model_loaded_in_metadata(model_name, metadata, is_up, loaded_model_ids, bionic_online)
+
+    autoload_err = ""
     if not is_loaded and auto_fix:
-        if try_autoload_model(model_name):
+        ok_load, autoload_err = try_autoload_model_with_reason(model_name, unload_others=True)
+        if ok_load:
             _, models_list = is_server_responding(lm_url)
             loaded_model_ids = [m.get("id") for m in models_list if isinstance(m, dict)]
-            is_loaded = any(model_name in mid or mid in model_name for mid in loaded_model_ids)
+            metadata, lms_ok = get_lmstudio_metadata(lm_url, server_up=is_up)
+            bionic_online = bool(is_up or lms_ok)
+            is_loaded = _is_model_loaded_in_metadata(model_name, metadata, is_up, loaded_model_ids, bionic_online)
 
-    from captcha_solver import resolve_vision_model
-    vision_model = resolve_vision_model(cfg_model=cfg.get("vision_model", ""), lm_studio_url=lm_url)
-    is_vision_loaded = False
-    if vision_model:
-        is_vision_loaded = any(vision_model in mid or mid in vision_model for mid in loaded_model_ids)
-        if not is_vision_loaded and auto_fix:
-            if try_autoload_model(vision_model):
+    raw_vision_cfg = (cfg.get("vision_model") or "").strip()
+    is_unified = (raw_vision_cfg.lower() == model_name.strip().lower())
+    vision_model = model_name
+    if not is_unified:
+        try:
+            from captcha_solver import resolve_vision_model
+            vision_model = resolve_vision_model(cfg_model=raw_vision_cfg, lm_studio_url=lm_url)
+            is_unified = (vision_model.strip().lower() == model_name.strip().lower())
+        except Exception:
+            vision_model = raw_vision_cfg or model_name
+            is_unified = (vision_model.strip().lower() == model_name.strip().lower())
+
+    is_vision_loaded = is_loaded if is_unified else False
+    if not is_unified and vision_model:
+        is_vision_loaded = _is_model_loaded_in_metadata(vision_model, metadata, is_up, loaded_model_ids, bionic_online)
+        if not is_vision_loaded and auto_fix and is_loaded:
+            if try_autoload_model(vision_model, unload_others=False):
                 _, models_list = is_server_responding(lm_url)
                 loaded_model_ids = [m.get("id") for m in models_list if isinstance(m, dict)]
-                is_vision_loaded = any(vision_model in mid or mid in vision_model for mid in loaded_model_ids)
+                metadata, lms_ok = get_lmstudio_metadata(lm_url, server_up=is_up)
+                bionic_online = bool(is_up or lms_ok)
+                is_vision_loaded = _is_model_loaded_in_metadata(vision_model, metadata, is_up, loaded_model_ids, bionic_online)
 
     if not is_loaded:
-        print(f"\n⚠️ Модель '{model_name}' НЕ загружена в память LM Studio.")
+        err_suffix = f" Причина: {autoload_err}" if autoload_err else ""
+        print(f"\n❌ Модель '{model_name}' НЕ загружена в память LM Studio.{err_suffix}")
         return False
+
+    if not run_inference:
+        print(f"\n✅ Модель '{model_name}' загружена в память и готова к работе.")
+        return True
 
     ok, res = run_test_inference(lm_url, model_name, model_type="text")
     if not ok:
@@ -544,6 +836,17 @@ def check_llm_health(auto_fix=True, prompt_on_fail=False):
         print(f"   • {vision_model} (Vision): Готова к визуальному аудиту и капче")
     else:
         print(f"   • {vision_model} (Vision): Не загружена в память LM Studio (опционально)")
+    return True
+
+
+def ensure_llm_ready_or_exit(stage_name: str = "") -> bool:
+    """Предстартовая проверка LLM для агентов. Останавливает процесс (exit code 2), если нейросеть недоступна."""
+    already_verified = os.environ.get("LLM_PREFLIGHT_VERIFIED") == "1"
+    ready = check_llm_health(auto_fix=True, run_inference=not already_verified)
+    if not ready:
+        prefix = f"[{stage_name}] " if stage_name else ""
+        print(f"\n🛑 {prefix}Запуск остановлен: локальная нейросеть недоступна или не загрузилась в память. Работа без LLM невозможна.")
+        sys.exit(2)
     return True
 
 if __name__ == "__main__":

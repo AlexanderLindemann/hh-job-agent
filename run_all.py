@@ -10,7 +10,12 @@ if PROJECT_DIR not in sys.path:
 import json
 import time
 import argparse
+import subprocess
+from pathlib import Path
 import db
+
+def _run_stage_script(*script_args: str) -> int:
+    return subprocess.run([sys.executable, "-u", *script_args], cwd=PROJECT_DIR, check=False).returncode
 
 def load_json(path, default=None):
     if default is None:
@@ -25,13 +30,13 @@ def load_json(path, default=None):
 
 def cleanup_browser_processes():
     """Безопасно очищает устаревшие блокировки профилей браузеров от завершившихся процессов."""
-    for p in PROJECT_DIR.glob("*browser_data"):
+    for p in Path(PROJECT_DIR).glob("*browser_data"):
         lock_f = p / "SingletonLock"
         if lock_f.is_symlink():
             try:
                 target = os.readlink(str(lock_f))
                 parts = target.split("-")
-                if len(parts) >= 2 and parts[-1].isdigit():
+                if len(parts) >= 2 and parts[-1].isdigit() and sys.platform != "win32":
                     pid = int(parts[-1])
                     os.kill(pid, 0)
                     continue
@@ -64,15 +69,10 @@ def main():
     cleanup_browser_processes()
     time.sleep(1)
 
-    # Предварительная проверка готовности локальной нейросети
-    try:
-        from check_llm_status import check_llm_health
-        llm_ready = check_llm_health(auto_fix=True)
-        if not llm_ready:
-            print("⚠️ ВНИМАНИЕ: Локальная нейросеть недоступна. Автопилот продолжит работу в базовом режиме эвристик.")
-            time.sleep(2)
-    except Exception as e:
-        print(f"⚠️ Ошибка проверки LLM: {e}")
+    # Предварительная проверка готовности локальной нейросети (без LLM работа запрещена)
+    from check_llm_status import ensure_llm_ready_or_exit
+    ensure_llm_ready_or_exit("Автопилот")
+    os.environ["LLM_PREFLIGHT_VERIFIED"] = "1"
 
     history_before = db.get_vacancies_count()
 
@@ -80,7 +80,7 @@ def main():
     print("\n" + "=" * 70)
     print("🔹 ЭТАП 0: Анализ прошедшей работы за 24 часа и повторная отправка неуспешных откликов...")
     print("=" * 70)
-    os.system("./.venv/bin/python -u retry_failed_agent.py")
+    _run_stage_script("retry_failed_agent.py")
 
     # Пауза и очистка перед следующим этапом
     cleanup_browser_processes()
@@ -91,7 +91,7 @@ def main():
         print("\n" + "=" * 70)
         print("🔹 ЭТАП 1: Обработка чатов и авто-отклики на HeadHunter (hh.ru)...")
         print("=" * 70)
-        os.system("./.venv/bin/python -u search_and_apply.py --no-retry")
+        _run_stage_script("search_and_apply.py", "--no-retry")
 
         # Пауза и очистка перед следующим этапом
         cleanup_browser_processes()
@@ -102,7 +102,7 @@ def main():
         print("\n" + "=" * 70)
         print("🔹 ЭТАП 2: Поиск и авто-отклики на Хабр Карьере (career.habr.com)...")
         print("=" * 70)
-        os.system("./.venv/bin/python -u habr_agent.py")
+        _run_stage_script("habr_agent.py")
 
         # Пауза и очистка перед следующим этапом
         cleanup_browser_processes()
@@ -113,7 +113,7 @@ def main():
         print("\n" + "=" * 70)
         print("🔹 ЭТАП 3: Поиск и авто-отклики на GetMatch (getmatch.ru)...")
         print("=" * 70)
-        os.system("./.venv/bin/python -u getmatch_agent.py")
+        _run_stage_script("getmatch_agent.py")
 
         # Пауза и очистка перед следующим этапом
         cleanup_browser_processes()
@@ -124,7 +124,7 @@ def main():
         print("\n" + "=" * 70)
         print("🔹 ЭТАП 4: Поиск и сбор контактов в очередь на Hirify.me...")
         print("=" * 70)
-        os.system("./.venv/bin/python -u hirify_agent.py")
+        _run_stage_script("hirify_agent.py")
 
         # Пауза и очистка перед следующим этапом
         cleanup_browser_processes()
@@ -135,7 +135,7 @@ def main():
         print("\n" + "=" * 70)
         print("🔹 ЭТАП 5: Поиск и сбор вакансий в каналах Telegram (Java)...")
         print("=" * 70)
-        os.system("./.venv/bin/python -u telegram_job_agent.py")
+        _run_stage_script("telegram_job_agent.py")
 
         # Пауза и очистка перед следующим этапом
         cleanup_browser_processes()
@@ -149,7 +149,7 @@ def main():
         print("\n" + "=" * 70)
         print("🔹 Пакетный отклик на сторонних сайтах (ATS) из очереди...")
         print("=" * 70)
-        os.system("./.venv/bin/python -u ats_handler.py")
+        _run_stage_script("ats_handler.py")
 
         # Пауза и очистка перед следующим этапом
         cleanup_browser_processes()
@@ -160,7 +160,7 @@ def main():
         print("\n" + "=" * 70)
         print("🔹 ЭТАП 6: Проверка входящих писем Gmail (отказы, ответы с резюме, внимание)...")
         print("=" * 70)
-        os.system("./.venv/bin/python -u gmail_inbox_agent.py")
+        _run_stage_script("gmail_inbox_agent.py")
 
         # Пауза и очистка перед следующим этапом
         cleanup_browser_processes()
@@ -171,7 +171,7 @@ def main():
         print("\n" + "=" * 70)
         print("🔹 ЭТАП 7: Поиск и авто-отклики на LinkedIn (Easy Apply + ATS Handler)...")
         print("=" * 70)
-        os.system("./.venv/bin/python -u linkedin_agent.py")
+        _run_stage_script("linkedin_agent.py")
 
         # Пауза и очистка
         cleanup_browser_processes()

@@ -77,10 +77,7 @@ def notify_user_macos(title, message):
     try:
         notify_macos(title, message)
     except Exception:
-        try:
-            os.system(f'osascript -e \'display notification "{message}" with title "{title}"\' 2>/dev/null')
-        except Exception:
-            pass
+        pass
 
 def human_scroll(page, target_selector=None, total_pixels=1200, step_min=180, step_max=320):
     """
@@ -654,6 +651,10 @@ def run_linkedin_agent():
     resume_text = cfg.get("resume", "")
     model_name = cfg.get("model_name", "qwen/qwen3.5-9b")
     lm_studio_url = cfg.get("lm_studio_url", "http://127.0.0.1:1235/v1")
+
+    from check_llm_status import ensure_llm_ready_or_exit
+    ensure_llm_ready_or_exit("LinkedIn")
+
     llm_client = get_llm_client(lm_studio_url)
 
     cover_letters = cfg.get("cover_letters", {})

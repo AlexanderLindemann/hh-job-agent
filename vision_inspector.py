@@ -67,6 +67,12 @@ def diagnose_and_unblock_overlay(
         return False, "Клиент LLM или Vision-модель не инициализированы"
 
     try:
+        from browser_resilience import wait_for_visual_settle
+        wait_for_visual_settle(page, min_quiet_ms=250, max_wait_ms=2500)
+    except Exception:
+        pass
+
+    try:
         # Делаем снимок безопасно (с паузой активного CDP Screencast) для максимальной четкости текста
         from browser_streamer import capture_page_screenshot
         screenshot_bytes = capture_page_screenshot(page, type="png")
@@ -317,40 +323,133 @@ def audit_submission_visual_proof(
     page_url = page.url if hasattr(page, "url") else ""
     page_title = page.title() if hasattr(page, "title") else ""
 
-    # Извлекаем фрагмент текста со страницы и модальных окон
+    # Извлекаем текст и метаданные одним мгновенным JS-evaluate (без 30с автоожиданий Playwright на эфемерных элементах)
     text_sample = ""
+    dom_meta = None
     try:
-        body = (page.inner_text("body") or "").strip()
-        modal_text = ""
-        try:
-            modals = page.locator('[role="dialog"], .modal, [class*="modal" i], [class*="popup" i], [class*="overlay" i]')
-            if modals.count() > 0:
-                for mi in range(modals.count()):
-                    m = modals.nth(mi)
-                    if m.is_visible():
-                        modal_text += "\n[ACTIVE MODAL / OVERLAY]:\n" + (m.inner_text() or "")
-        except Exception:
-            pass
-        text_sample = (modal_text + "\n" + body)[:3000].replace('\n\n', '\n')
+        if hasattr(page, "evaluate"):
+            raw_meta = page.evaluate("""() => {
+                const isVis = (el) => {
+                    if (!el) return false;
+                    const s = window.getComputedStyle(el);
+                    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') <= 0.05) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 4 && r.height > 4;
+                };
+                const body = (document.body ? (document.body.innerText || '') : '').trim();
+                const modalTexts = [];
+                let hasVisibleDialog = false;
+                let dialogScrollTop = null;
+                document.querySelectorAll('[role="dialog"], .modal, [class*="modal" i], [class*="popup" i], [class*="overlay" i]').forEach(m => {
+                    if (!isVis(m)) return;
+                    hasVisibleDialog = true;
+                    const mt = (m.innerText || '').trim();
+                    if (mt) modalTexts.push(mt.slice(0, 1200));
+                    if (dialogScrollTop === null) {
+                        const r = m.getBoundingClientRect();
+                        if (r.top < 0 || r.top > window.innerHeight - 60) {
+                            dialogScrollTop = Math.max(0, window.scrollY + r.top - 80);
+                        }
+                    }
+                });
+                const seenAlerts = [];
+                let errScrollY = null;
+                const vh = window.innerHeight || 800;
+                const sy = window.scrollY || window.pageYOffset || 0;
+                document.querySelectorAll('[role="alert"], [aria-invalid="true"]').forEach(al => {
+                    if (!isVis(al)) return;
+                    const r = al.getBoundingClientRect();
+                    const t = (al.innerText || '').trim();
+                    if (t && seenAlerts.length < 10 && !seenAlerts.includes(t.slice(0, 250))) {
+                        seenAlerts.push(t.slice(0, 250));
+                    }
+                    if (errScrollY === null && (r.top < 0 || r.top > vh - 50)) {
+                        errScrollY = Math.max(0, sy + r.top - 120);
+                    }
+                });
+                return {
+                    body,
+                    modalText: modalTexts.join('\\n[ACTIVE MODAL / OVERLAY]:\\n'),
+                    alerts: seenAlerts,
+                    hasVisibleDialog,
+                    dialogScrollTop,
+                    scrollY: sy,
+                    errScrollY,
+                };
+            }""")
+            if isinstance(raw_meta, dict):
+                dom_meta = raw_meta
+    except Exception:
+        dom_meta = None
+
+    try:
+        if dom_meta is not None:
+            body = (dom_meta.get("body") or "").strip()
+            modal_text = f"\n[ACTIVE MODAL / OVERLAY]:\n{dom_meta['modalText']}" if dom_meta.get("modalText") else ""
+            alerts_list = dom_meta.get("alerts") or []
+            alert_text = ("\n[VISIBLE ALERTS / INVALID FIELDS]:\n" + "\n".join(alerts_list)) if alerts_list else ""
+        else:
+            body = (page.inner_text("body") or "").strip()
+            modal_text = ""
+            alert_text = ""
+        body_excerpt = body if len(body) <= 2800 else (body[:1400] + "\n...\n" + body[-1400:])
+        text_sample = (modal_text + alert_text + "\n" + body_excerpt)[:3200].replace('\n\n', '\n')
     except Exception:
         pass
 
     # 1. Визуальный аудит через Qwen2.5-VL (Компьютерное зрение)
     b64_img = None
+    top_b64_img = None
+    err_b64_img = None
     if vision_model:
         try:
-            # Если активно модальное окно или плашка подтверждения, центрируем в область видимости
-            try:
-                active_dialog = page.query_selector('[role="dialog"], .modal, [class*="modal" i], [class*="popup" i], [class*="overlay" i]')
-                if active_dialog and active_dialog.is_visible():
-                    active_dialog.scroll_into_view_if_needed(timeout=1000)
-            except Exception:
-                pass
+            from browser_resilience import wait_for_visual_settle
+            wait_for_visual_settle(page, min_quiet_ms=250, max_wait_ms=2000)
+        except Exception:
+            pass
+        try:
+            has_visible_dialog = bool(dom_meta.get("hasVisibleDialog")) if dom_meta is not None else False
+            if dom_meta is not None and dom_meta.get("dialogScrollTop") is not None and hasattr(page, "evaluate"):
+                try:
+                    page.evaluate("(y) => window.scrollTo({top: y, behavior: 'auto'})", dom_meta["dialogScrollTop"])
+                except Exception:
+                    pass
 
             from browser_streamer import capture_page_screenshot
-            screenshot_bytes = capture_page_screenshot(page, type="png")
+            screenshot_bytes = capture_page_screenshot(page, type="png", timeout=6000)
             if screenshot_bytes:
                 b64_img = prepare_high_quality_screenshot_b64(screenshot_bytes)
+
+            # Если модалка закрыта и страница прокручена вниз — снимаем также верх страницы (там обычно плашка "Вы откликнулись" / статус)
+            if not has_visible_dialog and hasattr(page, "evaluate"):
+                cur_sy = dom_meta.get("scrollY", 0) if dom_meta is not None else 0
+                if dom_meta is None:
+                    try:
+                        cur_sy = page.evaluate("() => window.scrollY || window.pageYOffset || 0")
+                    except Exception:
+                        cur_sy = 0
+                if isinstance(cur_sy, (int, float)) and cur_sy > 150:
+                    try:
+                        page.evaluate("() => window.scrollTo({top: 0, behavior: 'auto'})")
+                        if hasattr(page, "wait_for_timeout"):
+                            page.wait_for_timeout(150)
+                        top_bytes = capture_page_screenshot(page, type="png", timeout=6000)
+                        if top_bytes and top_bytes != screenshot_bytes:
+                            top_b64_img = prepare_high_quality_screenshot_b64(top_bytes)
+                    except Exception:
+                        pass
+                # Если на длинной форме есть видимый [role="alert"] или [aria-invalid="true"] вне уже снятых кадров — снимаем его для Vision
+                err_scroll_y = dom_meta.get("errScrollY") if dom_meta is not None else None
+                if err_scroll_y is not None and (not isinstance(cur_sy, (int, float)) or cur_sy <= 150 or err_scroll_y > 600):
+                    try:
+                        page.evaluate("(y) => window.scrollTo({top: y, behavior: 'auto'})", err_scroll_y)
+                        if hasattr(page, "wait_for_timeout"):
+                            page.wait_for_timeout(150)
+                        err_bytes = capture_page_screenshot(page, type="png", timeout=6000)
+                        if err_bytes and err_bytes != screenshot_bytes:
+                            err_b64_img = prepare_high_quality_screenshot_b64(err_bytes)
+                    except Exception:
+                        pass
         except Exception as e_ss:
             logger(f"⚠️ [Visual Proof Audit] Не удалось сделать скриншот: {e_ss}")
 
@@ -390,6 +489,18 @@ Respond strictly in valid JSON:
 }}"""
 
         try:
+            user_content = [
+                {"type": "text", "text": v_prompt},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}}
+            ]
+            if top_b64_img and top_b64_img != b64_img:
+                user_content.append(
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{top_b64_img}"}}
+                )
+            if err_b64_img and err_b64_img != b64_img and err_b64_img != top_b64_img:
+                user_content.append(
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{err_b64_img}"}}
+                )
             resp = safe_chat_completion(
                 client=client,
                 model=vision_model,
@@ -397,10 +508,7 @@ Respond strictly in valid JSON:
                     {"role": "system", "content": "You are a strict, objective visual auditor. Output strictly valid JSON."},
                     {
                         "role": "user",
-                        "content": [
-                            {"type": "text", "text": v_prompt},
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}}
-                        ]
+                        "content": user_content
                     }
                 ],
                 temperature=0.1,
@@ -603,6 +711,12 @@ def advise_stuck_agent_visually(
         return ""
 
     try:
+        from browser_resilience import wait_for_visual_settle
+        wait_for_visual_settle(page, min_quiet_ms=250, max_wait_ms=2500)
+    except Exception:
+        pass
+
+    try:
         from browser_streamer import capture_page_screenshot
         use_full_page = False
         try:
@@ -663,3 +777,157 @@ Reply with plain concise text (no markdown headers)."""
     except Exception as e_adv:
         logger(f"⚠️ [Vision Advisor] Ошибка Vision-подсказки: {e_adv}")
         return ""
+
+
+def verify_hh_unread_filter_visually(
+    page,
+    client,
+    expected_enabled: bool = True,
+    vision_model: Optional[str] = None,
+    logger=print,
+) -> Dict[str, Any]:
+    """
+    Визуально подтверждает через Vision AI, что фильтр/галочка «Только непрочитанные»
+    на hh.ru/chat находится в нужном состоянии (включена или выключена) и ничто не перекрывает её.
+    """
+    if not vision_model or str(vision_model).lower() == "auto":
+        try:
+            from captcha_solver import resolve_vision_model
+            vision_model = resolve_vision_model(client=client)
+        except Exception:
+            vision_model = None
+
+    if not client or not vision_model:
+        return {
+            "checked": False,
+            "confirmed": None,
+            "checkbox_visible": None,
+            "is_unread_checkbox_checked": None,
+            "blocking_overlay": False,
+            "reason": "Клиент LLM или Vision-модель недоступны",
+        }
+
+    try:
+        from browser_resilience import wait_for_visual_settle
+        wait_for_visual_settle(page, min_quiet_ms=200, max_wait_ms=2000)
+    except Exception:
+        pass
+
+    try:
+        from browser_streamer import capture_page_screenshot
+        screenshot_bytes = capture_page_screenshot(page, type="png")
+        if not screenshot_bytes:
+            return {
+                "checked": False,
+                "confirmed": None,
+                "checkbox_visible": None,
+                "is_unread_checkbox_checked": None,
+                "blocking_overlay": False,
+                "reason": "Не удалось получить скриншот страницы",
+            }
+        b64_img = prepare_high_quality_screenshot_b64(screenshot_bytes)
+    except Exception as e_ss:
+        return {
+            "checked": False,
+            "confirmed": None,
+            "checkbox_visible": None,
+            "is_unread_checkbox_checked": None,
+            "blocking_overlay": False,
+            "reason": f"Ошибка создания скриншота: {e_ss}",
+        }
+
+    expected_state_desc = (
+        "CHECKED / ENABLED (active checkmark inside the checkbox box, filtering only unread chats)"
+        if expected_enabled
+        else "UNCHECKED / DISABLED (empty checkbox box, showing all chats)"
+    )
+
+    v_prompt = f"""You are a strict visual QA inspector checking the HeadHunter (hh.ru/chat) messenger interface.
+Look closely at the top-left area of the chat list panel where the filter checkbox «Только непрочитанные» ("Only unread") is located, as well as the chat list below it.
+
+EXPECTED STATE FOR «Только непрочитанные»:
+{expected_state_desc}
+
+Determine carefully from the screenshot:
+1. Is the «Только непрочитанные» filter/checkbox visible on screen? (`checkbox_visible`)
+2. Is the «Только непрочитанные» checkbox VISUALLY checked (filled/colored box with a checkmark icon inside)? (`is_unread_checkbox_checked`)
+   - An empty/white/outlined square without a checkmark means `is_unread_checkbox_checked=false`.
+   - A colored/filled square with a checkmark means `is_unread_checkbox_checked=true`.
+3. Is there any modal popup, cookie banner, or captcha blocking the chat list / filter? (`blocking_overlay`)
+4. Does the visible state match the expected state (`is_unread_checkbox_checked == {str(expected_enabled).lower()}` and `checkbox_visible == true` and `blocking_overlay == false`)? (`confirmed`)
+
+Respond strictly in valid JSON:
+{{
+  "checkbox_visible": true | false,
+  "is_unread_checkbox_checked": true | false,
+  "blocking_overlay": true | false,
+  "confirmed": true | false,
+  "reason": "<concise explanation in Russian>"
+}}"""
+
+    try:
+        resp = safe_chat_completion(
+            client=client,
+            model=vision_model,
+            messages=[
+                {"role": "system", "content": "You are an objective visual UI inspector. Output strictly valid JSON."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": v_prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
+                    ],
+                },
+            ],
+            temperature=0.1,
+            max_tokens=250,
+            retries=1,
+            task_name="hh_unread_filter_vision_check",
+        )
+        raw_content = resp.choices[0].message.content or ""
+        data = parse_general_json(raw_content)
+        if not data or not isinstance(data, dict):
+            return {
+                "checked": False,
+                "confirmed": None,
+                "checkbox_visible": None,
+                "is_unread_checkbox_checked": None,
+                "blocking_overlay": False,
+                "reason": "Некорректный JSON от Vision-модели",
+            }
+
+        checkbox_visible = bool(data.get("checkbox_visible", True))
+        is_checked = bool(data.get("is_unread_checkbox_checked", False))
+        blocking_overlay = bool(data.get("blocking_overlay", False))
+        reason = str(data.get("reason") or "").strip()
+        confirmed = bool(
+            checkbox_visible
+            and not blocking_overlay
+            and (is_checked == bool(expected_enabled))
+            and bool(data.get("confirmed", True))
+        )
+        if confirmed:
+            logger(f"👁️ [Vision Filter Audit] Подтверждено: «Только непрочитанные» = {expected_enabled} ({reason})")
+        else:
+            logger(
+                f"⚠️ [Vision Filter Audit] Не подтверждено: ожидалось={expected_enabled}, "
+                f"видимо={checkbox_visible}, отмечено={is_checked}, перекрыто={blocking_overlay} ({reason})"
+            )
+        return {
+            "checked": True,
+            "confirmed": confirmed,
+            "checkbox_visible": checkbox_visible,
+            "is_unread_checkbox_checked": is_checked,
+            "blocking_overlay": blocking_overlay,
+            "reason": reason,
+        }
+    except Exception as e_vis:
+        logger(f"⚠️ [Vision Filter Audit] Ошибка Vision-проверки фильтра: {e_vis}")
+        return {
+            "checked": False,
+            "confirmed": None,
+            "checkbox_visible": None,
+            "is_unread_checkbox_checked": None,
+            "blocking_overlay": False,
+            "reason": f"Ошибка Vision-проверки: {e_vis}",
+        }

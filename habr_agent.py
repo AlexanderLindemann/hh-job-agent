@@ -22,11 +22,43 @@ from captcha_solver import check_and_solve_captcha, is_any_captcha_on_page
 from vision_inspector import audit_submission_visual_proof
 from form_auditor import neural_select_job_apply_button
 from browser_streamer import BrowserStreamer, update_stream
+import browser_resilience
 import db
 
 CONFIG_PATH = os.path.abspath("./config.json")
 QA_PATH = os.path.abspath("./qa_answers.json")
 HABR_USER_DATA_DIR = os.path.abspath("./habr_browser_data")
+
+HABR_BLOCKED_AD_URL_RE = re.compile(
+    r"^https?://(?:[^/]+\.)?(?:yandex\.ru/ads|an\.yandex\.ru|ads\.adfox\.ru|adfox\.yandex\.ru|yastatic\.net/pcode/adfox)/",
+    re.IGNORECASE,
+)
+
+
+def install_habr_ad_blocker(context) -> bool:
+    """Блокирует сторонние рекламные скрипты (в т.ч. yandex.ru/ads с битым async-тегом на Хабре),
+    которые блокируют DOMContentLoaded при таймауте рекламной сети."""
+    if not context or getattr(context, "_habr_ad_blocker_installed", False):
+        return False
+    try:
+        context.route(HABR_BLOCKED_AD_URL_RE, lambda route: route.abort())
+        setattr(context, "_habr_ad_blocker_installed", True)
+        return True
+    except Exception:
+        return False
+
+
+def _attach_streamer_if_needed(streamer, page, context=None):
+    """Подключает стример к странице только если активная страница или CDP-сессия изменились."""
+    if not streamer or not page:
+        return
+    try:
+        if page.is_closed():
+            return
+    except Exception:
+        return
+    if streamer.active_page != page or not streamer.cdp_session:
+        streamer.attach(page, context)
 
 def cleanup_stale_singleton_lock(data_dir):
     lock_file = os.path.join(data_dir, "SingletonLock")
@@ -65,8 +97,9 @@ def ensure_active_page(context, page=None):
 
 def notify_user_macos(title, message):
     try:
-        os.system(f'osascript -e \'display notification "{message}" with title "{title}"\'')
-        os.system('osascript -e "beep 2"')
+        from captcha_solver import notify_macos, alert_sound
+        notify_macos(title, message, min_interval_sec=0.0)
+        alert_sound(min_interval_sec=0.0)
     except Exception:
         pass
 
@@ -312,8 +345,7 @@ def submit_habr_application_on_page(
                 except Exception:
                     pass
             page = ensure_active_page(context, page)
-            if streamer and page:
-                streamer.attach(page, context)
+            _attach_streamer_if_needed(streamer, page, context)
             return False, "Сторонний сайт работодателя недоступен (таймаут сети или сбой на сервере компании)", "Хабр Карьера (ATS)"
 
         print(f"🌐 Открылся сторонний сайт работодателя: {target_page.url}")
@@ -346,8 +378,7 @@ def submit_habr_application_on_page(
             except Exception:
                 pass
         page = ensure_active_page(context, page)
-        if streamer and page:
-            streamer.attach(page, context)
+        _attach_streamer_if_needed(streamer, page, context)
         if not ok and ext_meta.get("status") == "skipped_auth":
             return False, ats_reason, "skipped_auth"
         return ok, ats_reason, "Хабр Карьера (ATS)"
@@ -417,6 +448,9 @@ def main():
     print(f"⏱️  Интервал между откликами: >= 12 секунд (соблюдение лимитов Хабра)")
     print("=" * 70)
 
+    from check_llm_status import ensure_llm_ready_or_exit
+    ensure_llm_ready_or_exit("Хабр Карьера")
+
     llm_client = get_llm_client(cfg.get("lm_studio_url"))
     applications_count = 0
 
@@ -442,6 +476,7 @@ def main():
             ]
         }
         context = p.chromium.launch_persistent_context(**kwargs)
+        install_habr_ad_blocker(context)
         if storage_state_arg and os.path.exists(storage_state_arg):
             try:
                 with open(storage_state_arg, "r", encoding="utf-8") as f:
@@ -462,12 +497,16 @@ def main():
         Stealth().apply_stealth_sync(page)
 
         streamer = BrowserStreamer(stage_name="Хабр Карьера")
-        streamer.attach(page, context)
+        _attach_streamer_if_needed(streamer, page, context)
+
+        def get_valid_page():
+            nonlocal page
+            page = ensure_active_page(context, page)
+            _attach_streamer_if_needed(streamer, page, context)
+            return page
 
         for query in queries:
-            page = ensure_active_page(context, page)
-            if streamer and page:
-                streamer.attach(page, context)
+            page = get_valid_page()
             print(f"\n🌐 Поиск вакансий на Хабре по запросу: '{query}'")
             consecutive_history_pages = 0
             stop_query_due_to_period = False
@@ -476,33 +515,30 @@ def main():
                 if stop_query_due_to_period:
                     break
 
-                page = ensure_active_page(context, page)
-                if streamer and page:
-                    streamer.attach(page, context)
+                page = get_valid_page()
 
                 search_url = build_habr_search_url(query, page_num=page_idx)
                 print(f"\n📄 [Хабр | '{query}'] Страница {page_idx}...")
                 print(f"🔗 URL: {search_url}")
 
-                try:
-                    resp = page.goto(search_url, wait_until="domcontentloaded")
-                    page.wait_for_timeout(1500)
-                    if resp and resp.status >= 500:
-                        print(f"⚠️ Хабр Карьера вернула HTTP {resp.status} для {search_url}. Пропускаем...")
-                        break
-                    elif resp and resp.status >= 400:
-                        print(f"⚠️ Хабр Карьера вернула HTTP {resp.status} для {search_url}.")
-                        break
-                except Exception as e:
-                    print(f"⚠️ Ошибка загрузки страницы: {e}")
-                    page = ensure_active_page(context, page)
-                    if streamer and page:
-                        streamer.attach(page, context)
+                nav_ok, page, nav_reason = browser_resilience.navigate_and_verify(
+                    get_valid_page,
+                    search_url,
+                    max_attempts=3,
+                    timeout_ms=35000,
+                    min_text_len=50,
+                    label="страницы поиска Хабр",
+                )
+                if not nav_ok or not page:
+                    print(f"⚠️ Ошибка загрузки страницы: {nav_reason}")
+                    page = get_valid_page()
                     break
+                page.wait_for_timeout(1500)
 
                 vacancy_links = []
                 seen_on_page = set()
                 already_in_hist_count = 0
+                old_streak = 0
 
                 cards = page.query_selector_all('.vacancy-card')
                 if cards:
@@ -541,9 +577,13 @@ def main():
                                     pub_dt = datetime.fromisoformat(dt_raw)
                                     diff_days = (datetime.now(pub_dt.tzinfo) - pub_dt).total_seconds() / 86400.0
                                     if diff_days > max_days:
-                                        print(f"⏱️ Достигнута граница периода поиска ({max_days} дн.): вакансия '{title}' опубликована {pub_dt.strftime('%d.%m.%Y')} ({diff_days:.1f} дн. назад). Завершаем поиск по запросу '{query}'.")
-                                        stop_query_due_to_period = True
-                                        break
+                                        old_streak += 1
+                                        if old_streak >= 2:
+                                            print(f"⏱️ Граница периода ({max_days} дн.): '{title}' от {pub_dt.strftime('%d.%m.%Y')} ({diff_days:.1f} дн.). Завершаем '{query}'.")
+                                            stop_query_due_to_period = True
+                                            break
+                                        continue
+                                    old_streak = 0
                                 except Exception:
                                     pass
 
@@ -595,16 +635,25 @@ def main():
                     consecutive_history_pages = 0
 
                 for idx, item in enumerate(vacancy_links, start=1):
-                    page = ensure_active_page(context, page)
-                    if streamer and page:
-                        streamer.attach(page, context)
+                    page = get_valid_page()
                     print("\n" + "-" * 70)
                     print(f"[{applications_count + 1}] 🎯 Вакансия: {item['title']}")
                     print(f"🔗 Ссылка: {item['url']}")
                     update_stream(action=f"Открытие: {item['title'][:40]}", url=item["url"], title=item["title"])
 
                     try:
-                        page.goto(item["url"], wait_until="domcontentloaded")
+                        vac_ok, page, vac_reason = browser_resilience.navigate_and_verify(
+                            get_valid_page,
+                            item["url"],
+                            max_attempts=3,
+                            timeout_ms=35000,
+                            min_text_len=50,
+                            label="вакансии Хабр",
+                        )
+                        if not vac_ok or not page:
+                            print(f"⚠️ Ошибка загрузки вакансии {item['url']}: {vac_reason}")
+                            page = get_valid_page()
+                            continue
                         page.wait_for_timeout(1500)
 
                         # 1. Семантический AI-анализ доступности отклика и статуса через LLM
@@ -630,8 +679,17 @@ def main():
                             continue
 
                         if apply_type == "none" or not apply_btn:
-                            print(f"ℹ️ Кнопка отклика не найдена или вакансия закрыта ({sel_reason}). Пропускаем.")
+                            print(f"ℹ️ Вакансия закрыта / нет кнопки отклика ({sel_reason}). Сохраняем и пропускаем.")
                             applied_urls.add(item["url"])
+                            log_application(
+                                platform="Хабр Карьера",
+                                title=item["title"],
+                                company=extract_habr_company(page) or item.get("company", ""),
+                                url=item["url"],
+                                score=0,
+                                status="ПРОПУЩЕНО (закрыта)",
+                                reason=sel_reason
+                            )
                             continue
 
                         company = extract_habr_company(page)
@@ -690,9 +748,7 @@ def main():
                                 playwright_instance=p,
                                 check_button_state=False
                             )
-                            page = ensure_active_page(context, page)
-                            if streamer and page:
-                                streamer.attach(page, context)
+                            page = get_valid_page()
 
                             if not ok and habr_platform == "Хабр Карьера":
                                 try:
