@@ -700,14 +700,15 @@ def report_failure_incident(
         )
         occ = int(rec.get("occurrence_count") or 0)
         reg = int(rec.get("regression_count") or 0)
-        if occ >= min_occurrences_for_report or reg > 0:
+        is_immediate = bool((extra or {}).get("immediate_report"))
+        if occ >= min_occurrences_for_report or reg > 0 or is_immediate:
             out_file = generate_recurring_error_report(
                 out_path=report_path,
                 min_occurrences=min_occurrences_for_report,
             )
             tag = f"РЕГРЕССИЯ #{reg}" if reg > 0 else f"#{occ}"
             print(
-                f"📝 [Error Reporter] Повторяющаяся ошибка ({tag}): {sig} -> "
+                f"📝 [Error Reporter] Зафиксирована ошибка ({tag}): {sig} -> "
                 f"отчёт для облачной LLM обновлён: {out_file}"
             )
         else:

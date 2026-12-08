@@ -32,6 +32,7 @@ scratch/
 
 # Browser auth/session states (private cookies & tokens)
 *_auth_state.json
+.bridge_token
 
 # Runtime state & generated reports
 llm_runtime_state.json

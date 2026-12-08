@@ -66,8 +66,9 @@ def cleanup_stale_singleton_lock(data_dir):
 
 def notify_user_macos(title, message):
     try:
-        os.system(f'osascript -e \'display notification "{message}" with title "{title}"\'')
-        os.system('osascript -e "beep 2"')
+        from captcha_solver import notify_macos, alert_sound
+        notify_macos(title, message, min_interval_sec=0.0)
+        alert_sound(min_interval_sec=0.0)
     except Exception:
         pass
 
@@ -581,6 +582,9 @@ def main():
     print(f"🌐 Внешние ATS: автоматическое заполнение форм и прикрепление резюме")
     print("=" * 70)
 
+    from check_llm_status import ensure_llm_ready_or_exit
+    ensure_llm_ready_or_exit("GetMatch")
+
     llm_client = get_llm_client(cfg.get("lm_studio_url"))
     applications_count = 0
     current_page = 1
@@ -748,8 +752,17 @@ def main():
                             continue
 
                         if apply_type == "none" or not apply_btn:
-                            print(f"ℹ️ Кнопка отклика не найдена или вакансия закрыта ({sel_reason}). Пропускаем.")
+                            print(f"ℹ️ Вакансия закрыта / нет кнопки отклика ({sel_reason}). Сохраняем и пропускаем.")
                             _mark_url_seen(item["url"], applied_urls)
+                            log_application(
+                                platform="GetMatch",
+                                title=item["title"],
+                                company=extract_getmatch_company(page),
+                                url=item["url"],
+                                score=0,
+                                status="ПРОПУЩЕНО (закрыта)",
+                                reason=sel_reason
+                            )
                             continue
 
                         company = extract_getmatch_company(page)

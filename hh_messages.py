@@ -22,6 +22,8 @@ def cleanup_stale_singleton_lock(data_dir):
             pass
 
 def process_hh_negotiations():
+    from check_llm_status import ensure_llm_ready_or_exit
+    ensure_llm_ready_or_exit("Чаты HeadHunter")
     cfg = load_json(CONFIG_PATH)
     qa_cfg = load_json(QA_PATH)
     settled, _ = db.get_settled_and_failed_urls()

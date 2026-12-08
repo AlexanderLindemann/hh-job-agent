@@ -1,14 +1,27 @@
 import os
+import sys
 import json
 import re
 import time
-import fcntl
+import tempfile
+import threading
 import contextlib
 from openai import OpenAI
 import llm_tracker
 
-LAST_VISION_TS_FILE = "/tmp/hh_job_agent_last_vision.time"
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+LAST_VISION_TS_FILE = os.path.join(tempfile.gettempdir(), "hh_job_agent_last_vision.time")
 VISION_COOLDOWN_SEC = 7.0
+_INFERENCE_THREAD_LOCK = threading.Lock()
 
 def _load_configured_models() -> tuple[str, str]:
     """Читает настроенные имена текстовой и vision-модели из config.json / окружения."""
@@ -65,7 +78,7 @@ def is_vision_model(model_name: str) -> bool:
         "pixtral", "internvl", "paligemma", "smolvlm", "glm-4v", "deepseek-vl",
         "cogvlm", "phi-3-vision", "phi-4-multimodal", "gemma-3", "gemma-4",
         "gemma 4", "gemma4", "qwen3.5", "qwen3_5", "qwen3.6", "qwen3.8",
-        "inkling", "nemotron-3-nano-omni", "omni", "molmo"
+        "qwen4", "qwen4_moe", "inkling", "nemotron-3-nano-omni", "omni", "molmo"
     )
     if any(sig in lower for sig in vision_signatures):
         return True
@@ -119,6 +132,27 @@ def mark_vision_completed():
     except Exception:
         pass
 
+def _acquire_file_lock(lock_file) -> None:
+    """Захватывает межпроцессную блокировку файла (POSIX fcntl / Windows msvcrt)."""
+    if fcntl is not None:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+    elif msvcrt is not None and sys.platform == "win32":
+        lock_file.seek(0)
+        lock_file.write(" ")
+        lock_file.flush()
+        lock_file.seek(0)
+        msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+
+
+def _release_file_lock(lock_file) -> None:
+    """Освобождает межпроцессную блокировку файла."""
+    if fcntl is not None:
+        fcntl.flock(lock_file, fcntl.LOCK_UN)
+    elif msvcrt is not None and sys.platform == "win32":
+        lock_file.seek(0)
+        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 @contextlib.contextmanager
 def hardware_inference_lock(model_name: str, is_vision_call: bool = None):
     """
@@ -127,7 +161,7 @@ def hardware_inference_lock(model_name: str, is_vision_call: bool = None):
     2. В режиме двух раздельных моделей выдерживает cooldown между Vision и Text.
     3. В режиме единой мультимодальной модели пропускает 7с cooldown (конфликта моделей нет).
     """
-    lock_path = "/tmp/hh_job_agent_gpu.lock"
+    lock_path = os.path.join(tempfile.gettempdir(), "hh_job_agent_gpu.lock")
     unified = is_unified_model_mode(model_name)
     vision_active = bool(is_vision_call) if is_vision_call is not None else is_vision_model(model_name)
 
@@ -135,29 +169,43 @@ def hardware_inference_lock(model_name: str, is_vision_call: bool = None):
     if not unified and not vision_active:
         wait_for_vision_cooldown()
 
-    # Захватываем эксклюзивный межпроцессный замок на время инференса
+    # Захватываем внутрипроцессный и эксклюзивный межпроцессный замок на время инференса
     lock_file = None
-    try:
-        lock_file = open(lock_path, "w")
-        fcntl.flock(lock_file, fcntl.LOCK_EX)
-        if not unified and not vision_active:
-            wait_for_vision_cooldown()
-        yield
-    finally:
-        if not unified and vision_active:
-            mark_vision_completed()
-        if lock_file is not None:
-            try:
-                fcntl.flock(lock_file, fcntl.LOCK_UN)
-            except Exception:
-                pass
-            try:
-                lock_file.close()
-            except Exception:
-                pass
+    with _INFERENCE_THREAD_LOCK:
+        try:
+            lock_file = open(lock_path, "a+", encoding="utf-8")
+            _acquire_file_lock(lock_file)
+            if not unified and not vision_active:
+                wait_for_vision_cooldown()
+            yield
+        finally:
+            if not unified and vision_active:
+                mark_vision_completed()
+            if lock_file is not None:
+                try:
+                    _release_file_lock(lock_file)
+                except Exception:
+                    pass
+                try:
+                    lock_file.close()
+                except Exception:
+                    pass
 
 def get_llm_client(base_url="http://127.0.0.1:1235/v1"):
     return OpenAI(base_url=base_url, api_key="lm-studio", timeout=240.0)
+
+def is_model_unloaded_error(err_str: str) -> bool:
+    """Определяет ошибки выгруженной или незагруженной модели на сервере Bionic/LM Studio."""
+    low = (err_str or "").lower()
+    return any(k in low for k in (
+        "failed to load model",
+        "model is not loaded",
+        "no models loaded",
+        "model has been unloaded",
+        "model unloaded",
+        "model not found",
+    ))
+
 
 def safe_chat_completion(client, **kwargs):
     """
@@ -194,6 +242,7 @@ def safe_chat_completion(client, **kwargs):
 
     attempt = 0
     max_attempts = max_retries
+    model_reload_attempted = False
 
     while attempt < max_attempts:
         try:
@@ -275,6 +324,27 @@ def safe_chat_completion(client, **kwargs):
                         continue
                 except Exception:
                     pass
+
+            # 3b. Если модель выгрузилась или не загрузилась в память, пробуем выгрузить конфликтующие LLM и загрузить её
+            if is_model_unloaded_error(err_str):
+                if not model_reload_attempted:
+                    model_reload_attempted = True
+                    try:
+                        from check_llm_status import try_autoload_model_with_reason
+                        with hardware_inference_lock(model, is_vision_call=has_images):
+                            ok_reload, reload_err = try_autoload_model_with_reason(model, unload_others=True)
+                        if ok_reload:
+                            print(f"✅ [LLM Recovery] Модель '{model}' восстановлена в памяти, повторяем запрос...")
+                            time.sleep(1.0)
+                            attempt += 1
+                            if attempt >= max_attempts:
+                                max_attempts = attempt + 1
+                            continue
+                        print(f"🛑 [LLM Recovery] Не удалось загрузить '{model}': {reload_err}")
+                    except Exception as rec_err:
+                        print(f"🛑 [LLM Recovery] Ошибка автовосстановления '{model}': {rec_err}")
+                # Повторные ретраи без загруженной модели бессмысленны — сразу фиксируем ошибку
+                attempt = max_attempts - 1
 
             # 4. Общий случай временной ошибки / перегрузки
             if attempt < max_attempts - 1:
@@ -2656,7 +2726,8 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
         "has_question": False,
         "question_summary": "Сбой анализа LLM (нейтральный статус)",
         "needs_reply": False,
-        "reply_text": ""
+        "reply_text": "",
+        "llm_error": True,
     }
 
 

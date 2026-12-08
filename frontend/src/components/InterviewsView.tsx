@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
 import { type BotInterview } from './InterviewsModal'
+import { apiFetch } from '@/lib/api'
 
 interface InterviewsViewProps {
   interviews: BotInterview[]
@@ -15,7 +16,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
 
   const handleOpenUrl = async (url: string) => {
     try {
-      await fetch('/api/open_url', {
+      await apiFetch('/api/open_url', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url })
@@ -35,7 +36,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
     }
 
     try {
-      const res = await fetch('/api/interviews/delete', {
+      const res = await apiFetch('/api/interviews/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -67,7 +68,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
       onUpdateInterviews([])
     }
     try {
-      const res = await fetch('/api/interviews/clear', {
+      const res = await apiFetch('/api/interviews/clear', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' }
       })

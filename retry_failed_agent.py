@@ -41,8 +41,9 @@ def cleanup_stale_singleton_lock(data_dir):
 
 def notify_user_macos(title, message):
     try:
-        os.system(f'osascript -e \'display notification "{message}" with title "{title}"\'')
-        os.system('osascript -e "beep 1"')
+        from captcha_solver import notify_macos, alert_sound
+        notify_macos(title, message, min_interval_sec=0.0)
+        alert_sound(min_interval_sec=0.0)
     except Exception:
         pass
 
@@ -190,11 +191,8 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
     default_pdf_ru = cv_files.get("ru", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_ru.pdf")
     default_pdf_en = cv_files.get("en", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_en.pdf")
 
-    try:
-        from check_llm_status import check_llm_health
-        check_llm_health(auto_fix=True)
-    except Exception as e_llm:
-        print(f"⚠️ Ошибка проверки статуса нейросетей: {e_llm}")
+    from check_llm_status import ensure_llm_ready_or_exit
+    ensure_llm_ready_or_exit("Повтор неуспешных откликов")
 
     llm_client = get_llm_client(cfg.get("lm_studio_url"))
     model_name = cfg.get("model_name", "qwen/qwen3.5-9b")

@@ -1029,6 +1029,9 @@ def main():
     parser.add_argument("--item-id", type=int, default=None, help="Запуск отклика только для конкретной записи очереди по ID")
     args, _ = parser.parse_known_args()
 
+    from check_llm_status import ensure_llm_ready_or_exit
+    ensure_llm_ready_or_exit("ATS Engine")
+
     cfg = load_config()
     is_headless = True
     if args.headful:

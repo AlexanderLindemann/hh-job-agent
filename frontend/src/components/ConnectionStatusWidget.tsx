@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { Server } from 'lucide-react'
+import { apiFetch, getDisplayServerAddress } from '@/lib/api'
 
 export interface DiagnosticsData {
   status: string
@@ -32,7 +33,7 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
   const fetchDiagnostics = async () => {
     setIsLoading(true)
     try {
-      const res = await fetch('/api/diagnostics')
+      const res = await apiFetch('/api/diagnostics')
       if (res.ok) {
         const json = await res.json()
         setData(json)
@@ -75,7 +76,7 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
     setIsRebuilding(true)
     setStatusMessage('Сборка интерфейса...')
     try {
-      const res = await fetch('/api/rebuild_frontend', { method: 'POST' })
+      const res = await apiFetch('/api/rebuild_frontend', { method: 'POST' })
       const resJson = await res.json()
       if (resJson.status === 'success') {
         setStatusMessage('Готово! Перезагрузка...')
@@ -110,7 +111,7 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
     }
     if (!confirm('Выключить сервер Studio и завершить приложение?')) return
     try {
-      await fetch('/api/shutdown', { method: 'POST' })
+      await apiFetch('/api/shutdown', { method: 'POST' })
     } catch {
       // Игнорируем сетевые ошибки, так как сервер завершается немедленно
     }
@@ -176,7 +177,7 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
         {/* Левая часть: хост и порт */}
         <div className="flex items-center gap-1.5 shrink-0">
           <Server className={`w-3.5 h-3.5 shrink-0 ${isOpen ? 'text-neutral-950' : 'text-neutral-400'}`} />
-          <span>127.0.0.1:{data?.port || 8000}</span>
+          <span>{getDisplayServerAddress().split(':')[0]}:{data?.port || getDisplayServerAddress().split(':')[1] || 8000}</span>
         </div>
 
         <span className={`shrink-0 ${isOpen ? 'text-neutral-300' : 'text-neutral-700'}`}>|</span>
@@ -202,7 +203,7 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
           <div className="flex items-center justify-between">
             <span className="text-neutral-500">Сервер:</span>
             <div className="flex items-center gap-1.5">
-              <span className="text-neutral-950 font-bold">127.0.0.1:{data?.port || 8000}</span>
+              <span className="text-neutral-950 font-bold">{getDisplayServerAddress().split(':')[0]}:{data?.port || getDisplayServerAddress().split(':')[1] || 8000}</span>
               <span className="text-neutral-400 text-[10px]">PID {data?.pid || '—'}</span>
             </div>
           </div>

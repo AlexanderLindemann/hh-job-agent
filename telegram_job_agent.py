@@ -33,7 +33,6 @@ from playwright_stealth import Stealth
 
 import db
 import browser_resilience
-from logger import log_application
 from browser_streamer import BrowserStreamer, get_active_streamer
 from llm import (
     get_llm_client,
@@ -649,6 +648,7 @@ def extract_channel_posts(page, clean_target: str, max_posts: int = 80) -> list[
 
             const ts = b.getAttribute('data-timestamp') || b.getAttribute('data-time') || '';
             const mid = b.getAttribute('data-mid') || '';
+            if (mid && /^-?\\d+$/.test(mid) && parseInt(mid, 10) <= 0) continue;
 
             let sender = '';
             const senderEl = b.querySelector('.name .peer-title, .bubble-title .peer-title, .peer-title');
@@ -690,6 +690,7 @@ def extract_channel_posts(page, clean_target: str, max_posts: int = 80) -> list[
 
 def _enqueue_and_log_vacancy(
     post: dict,
+    clean_target: str,
     ch_label: str,
     title: str,
     company: str,
@@ -763,29 +764,19 @@ def _enqueue_and_log_vacancy(
             print(f"⚠️ Ошибка добавления '{title}' в multichannel_queue: {e_q}")
             return False, False
 
-    # Если все найденные контакты уже отработаны ранее
+    # Если все найденные контакты уже отработаны ранее — фиксируем только в telegram_seen_posts (без статистики вакансий)
     if skip_reason:
         print(f"⚡ [Пропуск отклика]: {skip_reason}")
         applied_hashes.add(post_hash)
+        applied_hashes.add(post_link)
         if c_norm and t_norm:
             processed_vacancies.add((c_norm, t_norm))
-        log_application(
-            platform=f"Telegram ({ch_label})",
-            title=title,
-            company=company,
-            url=post_hash,
-            score=score,
-            lang=lang,
-            status="Пропущено (диалог уже существует)",
-            reason=skip_reason,
-            verdict=verdict,
-            ext_urls=[u[1] for u in raw_contacts.get("ext_urls", [])],
-            extra_data={
-                "tg_contacts": raw_contacts.get("tg_contacts", []),
-                "emails": raw_contacts.get("emails", []),
-                "diagnosed": True,
-            },
-        )
+        db.mark_telegram_posts_seen([{
+            "post_key": post_hash,
+            "channel": clean_target,
+            "post_link": post_link,
+            "reason": f"already_contacted:{skip_reason}",
+        }])
         return False, True
 
     # Контакты не найдены или поддерживается только запрещённый мессенджер MAX
@@ -793,34 +784,16 @@ def _enqueue_and_log_vacancy(
         any("max.ru" in str(u).lower() for u in (raw_contacts.get("other") or []))
         or "мессенджер max" in (post.get("text") or "").lower()
     )
-    if has_max:
-        status_str = "Пропущено (мессенджер MAX)"
-        reason_str = "Вакансия предлагает взаимодействие через мессенджер MAX, который недоступен у соискателя"
-        is_diag = True
-    else:
-        status_str = "НЕ УДАЛОСЬ ОТКЛИКНУТЬСЯ"
-        reason_str = "Контакты рекрутера или внешняя ссылка для отклика не найдены в посте"
-        is_diag = False
-
+    reason_key = "max_messenger" if has_max else "no_contacts"
     applied_hashes.add(post_hash)
-    log_application(
-        platform=f"Telegram ({ch_label})",
-        title=title,
-        company=company,
-        url=post_hash,
-        score=score,
-        lang=lang,
-        status=status_str,
-        reason=reason_str,
-        verdict=verdict,
-        ext_urls=[u[1] for u in raw_contacts.get("ext_urls", [])],
-        extra_data={
-            "tg_contacts": raw_contacts.get("tg_contacts", []),
-            "emails": raw_contacts.get("emails", []),
-            "diagnosed": is_diag,
-        },
-    )
-    return False, is_diag
+    applied_hashes.add(post_link)
+    db.mark_telegram_posts_seen([{
+        "post_key": post_hash,
+        "channel": clean_target,
+        "post_link": post_link,
+        "reason": reason_key,
+    }])
+    return False, has_max
 
 
 def get_telegram_substages_config() -> tuple[list, list]:
@@ -939,25 +912,25 @@ def process_telegram_channel(
 
     # 1. Фильтрация по периоду и уже обработанным постам (без эвристик текста)
     fresh_unseen = []
+    old_cnt = 0
+    already_seen_cnt = 0
     for post in reversed(posts):
         if not is_telegram_post_within_period(post, tg_period):
-            t_disp = post.get("time_title") or post.get("group_date") or post.get("time_text") or "ранее"
-            print(f"⏳ Пост {post['post_link']} датирован '{t_disp}' (старше {tg_period} дн.). Пропускаем.")
             skp_cnt += 1
+            old_cnt += 1
             continue
 
         p_hash = post["post_hash"]
         p_link = post["post_link"]
         if p_hash in applied_hashes or p_link in applied_hashes or p_link in queued_vac_urls:
+            already_seen_cnt += 1
             continue
 
         fresh_unseen.append(post)
 
+    print(f"📋 @{clean_target}: извлечено {len(posts)} (новых: {len(fresh_unseen)}, в истории: {already_seen_cnt}, старше {tg_period} дн.: {old_cnt})")
     if not fresh_unseen:
-        print(f"ℹ️ В @{clean_target} нет новых необработанных сообщений за период {tg_period} дн.")
         return queued_cnt, skp_cnt, prc_cnt
-
-    print(f"🔎 Новых сообщений для пакетного LLM-анализа в @{clean_target}: {len(fresh_unseen)}")
 
     # 2. Пакетная семантическая классификация сообщений через LLM (без эвристик)
     for batch_start in range(0, len(fresh_unseen), TRIAGE_BATCH_SIZE):
@@ -992,14 +965,22 @@ def process_telegram_channel(
                 except Exception:
                     pass
 
+        seen_to_persist = []
         for idx, post in enumerate(batch):
             t_item = triage_by_idx.get(idx)
             if not t_item:
                 continue
 
             if not t_item.get("is_vacancy"):
-                # Болтовня, резюме соискателя или нерелевантный пост — запоминаем только в этой сессии
+                # Болтовня, резюме соискателя или нерелевантный пост — сохраняем в БД, чтобы не проверять повторно
                 applied_hashes.add(post["post_hash"])
+                applied_hashes.add(post["post_link"])
+                seen_to_persist.append({
+                    "post_key": post["post_hash"],
+                    "channel": clean_target,
+                    "post_link": post["post_link"],
+                    "reason": (t_item.get("reason") or "not_vacancy"),
+                })
                 continue
 
             prc_cnt += 1
@@ -1010,8 +991,15 @@ def process_telegram_channel(
             c_norm = company.lower().strip()
             t_norm = title.lower().strip()
             if c_norm and t_norm and company != ch_label and (c_norm, t_norm) in processed_vacancies:
-                print(f"⚡ [Дедупликация] Вакансия '{title}' ({company}) уже обработана ранее.")
+                print(f"⚡ [Дубль] '{title}' ({company}) — уже обработана ранее.")
                 applied_hashes.add(post["post_hash"])
+                applied_hashes.add(post["post_link"])
+                seen_to_persist.append({
+                    "post_key": post["post_hash"],
+                    "channel": clean_target,
+                    "post_link": post["post_link"],
+                    "reason": f"duplicate:{company}:{title}",
+                })
                 skp_cnt += 1
                 continue
 
@@ -1062,6 +1050,7 @@ def process_telegram_channel(
                     pdf_path = default_pdf_en if lang == "en" else default_pdf_ru
                     ok_q, skp_q = _enqueue_and_log_vacancy(
                         post=post,
+                        clean_target=clean_target,
                         ch_label=ch_label,
                         title=title,
                         company=company,
@@ -1101,21 +1090,15 @@ def process_telegram_channel(
             if score < min_score:
                 print(f"⏭️ Пропуск (скор {score} < {min_score})")
                 applied_hashes.add(post["post_hash"])
+                applied_hashes.add(post["post_link"])
                 if c_norm and t_norm and company != ch_label:
                     processed_vacancies.add((c_norm, t_norm))
-                log_application(
-                    platform=f"Telegram ({ch_label})",
-                    title=title,
-                    company=company,
-                    url=post["post_hash"],
-                    score=score,
-                    lang=lang,
-                    status="Пропущено",
-                    reason=f"Низкий скор ({score}/{min_score}): {verdict}",
-                    verdict=verdict,
-                    ext_urls=btn_urls,
-                    extra_data={},
-                )
+                seen_to_persist.append({
+                    "post_key": post["post_hash"],
+                    "channel": clean_target,
+                    "post_link": post["post_link"],
+                    "reason": f"low_score:{score}/{min_score}",
+                })
                 skp_cnt += 1
                 continue
 
@@ -1155,6 +1138,7 @@ def process_telegram_channel(
 
             ok_q, skp_q = _enqueue_and_log_vacancy(
                 post=post,
+                clean_target=clean_target,
                 ch_label=ch_label,
                 title=title,
                 company=company,
@@ -1178,7 +1162,21 @@ def process_telegram_channel(
             elif skp_q:
                 skp_cnt += 1
 
+        if seen_to_persist:
+            db.mark_telegram_posts_seen(seen_to_persist)
+
     return queued_cnt, skp_cnt, prc_cnt
+
+
+def load_telegram_seen_hashes(history: list, queued_vac_urls: set) -> set:
+    """Собирает единое множество обработанных постов Telegram из истории, очереди и таблицы telegram_seen_posts."""
+    hashes = set(
+        item.get("url") for item in history
+        if isinstance(item, dict) and item.get("url")
+    )
+    hashes |= set(queued_vac_urls or set())
+    hashes |= db.get_seen_telegram_post_keys()
+    return hashes
 
 
 def run_telegram_job_agent():
@@ -1196,6 +1194,9 @@ def run_telegram_job_agent():
     print(f"⏱️ Период поиска сообщений: {tg_period} (дней/режим)")
     print("=" * 70)
 
+    from check_llm_status import ensure_llm_ready_or_exit
+    ensure_llm_ready_or_exit("Telegram каналы")
+
     cfg = load_json(CONFIG_PATH)
     if args.dry_run:
         cfg["dry_run"] = True
@@ -1204,11 +1205,7 @@ def run_telegram_job_agent():
     contacts_cache = load_telegram_contacts_cache()
     queued_vac_urls = db.get_queued_vac_urls("telegram")
 
-    applied_hashes = set(
-        item.get("url") for item in history
-        if isinstance(item, dict) and item.get("url")
-    )
-    applied_hashes |= queued_vac_urls
+    applied_hashes = load_telegram_seen_hashes(history, queued_vac_urls)
 
     contacted_tgs = set()
     contacted_emails = set()

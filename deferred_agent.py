@@ -17,12 +17,11 @@ from logger import log_application
 from browser_streamer import get_active_streamer, BrowserStreamer
 
 def notify_user_macos(title: str, message: str):
-    """Отправляет нативное уведомление macOS со звуковым сигналом."""
+    """Отправляет нативное уведомление ОС со звуковым сигналом."""
     try:
-        clean_msg = message.replace('"', '\\"')
-        clean_title = title.replace('"', '\\"')
-        os.system(f'osascript -e \'display notification "{clean_msg}" with title "{clean_title}"\'')
-        os.system('osascript -e "beep 1"')
+        from captcha_solver import notify_macos, alert_sound
+        notify_macos(title, message, min_interval_sec=0.0)
+        alert_sound(min_interval_sec=0.0)
     except Exception:
         pass
 
@@ -292,6 +291,9 @@ def main():
         help="Запуск браузера с отображением окна"
     )
     args, _ = parser.parse_known_args()
+
+    from check_llm_status import ensure_llm_ready_or_exit
+    ensure_llm_ready_or_exit(f"Отложенные ({args.channel})")
 
     streamer = get_active_streamer()
     created_streamer = False

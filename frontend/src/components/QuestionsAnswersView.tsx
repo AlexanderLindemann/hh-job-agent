@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react'
+import { apiFetch } from '@/lib/api'
 
 export interface QaItem {
   keywords: string[]
@@ -41,7 +42,7 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
     try {
       setIsLoading(true)
       setErrorMessage(null)
-      const res = await fetch('/api/qa')
+      const res = await apiFetch('/api/qa')
       const ct = res.headers.get('content-type') || ''
       if (!res.ok || !ct.includes('application/json')) {
         throw new Error(`Сервер вернул статус ${res.status}. Убедитесь, что сервер перезапущен.`)
@@ -78,7 +79,7 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
     setSaveStatuses((prev) => ({ ...prev, [idx]: 'saving' }))
 
     try {
-      const res = await fetch('/api/qa/update', {
+      const res = await apiFetch('/api/qa/update', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -128,7 +129,7 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
   const handleDelete = async (idx: number) => {
     if (!confirm('Удалить этот вопрос и ответ из базы?')) return
     try {
-      const res = await fetch('/api/qa/delete', {
+      const res = await apiFetch('/api/qa/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ index: idx })
@@ -155,7 +156,7 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
         .map((k) => k.trim().toLowerCase())
         .filter(Boolean)
 
-      const res = await fetch('/api/qa/update', {
+      const res = await apiFetch('/api/qa/update', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

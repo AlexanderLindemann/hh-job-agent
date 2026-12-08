@@ -67,8 +67,9 @@ def cleanup_stale_singleton_lock(data_dir):
 
 def notify_user_macos(title, message):
     try:
-        os.system(f'osascript -e \'display notification "{message}" with title "{title}"\'')
-        os.system('osascript -e "beep 2"')
+        from captcha_solver import notify_macos, alert_sound
+        notify_macos(title, message, min_interval_sec=0.0)
+        alert_sound(min_interval_sec=0.0)
     except Exception:
         pass
 
@@ -459,6 +460,15 @@ def route_and_dedupe_contacts(context, tg_list: list, email_list: list, url_list
 
     return clean_tgs, clean_emails, clean_urls
 
+def load_hirify_seen_urls(retry_failed: bool = False) -> set:
+    """Возвращает все URL вакансий Hirify, уже сохранённые в истории или очереди отложенных сообщений."""
+    settled, failed = db.get_settled_and_failed_urls()
+    queued = db.get_queued_vac_urls("hirify")
+    if retry_failed:
+        return set(settled) | set(queued)
+    return set(settled) | set(failed) | set(queued)
+
+
 def run_hirify_agent():
     hirify_period = "1"
     if "--period" in sys.argv:
@@ -476,12 +486,10 @@ def run_hirify_agent():
     if "--dry-run" in sys.argv:
         cfg["dry_run"] = True
     qa_cfg = load_json(QA_PATH)
-    history = db.get_all_vacancies()
-    settled, failed = db.get_settled_and_failed_urls()
-    if "--retry-failed" in sys.argv:
-        applied_urls = set(settled)
-    else:
-        applied_urls = set(settled) | set(failed)
+    applied_urls = load_hirify_seen_urls(retry_failed=("--retry-failed" in sys.argv))
+
+    from check_llm_status import ensure_llm_ready_or_exit
+    ensure_llm_ready_or_exit("Hirify.me")
 
     llm_client = get_llm_client(cfg.get("lm_studio_url"))
     model_name = cfg.get("model_name", "qwen/qwen3.5-9b")
@@ -645,6 +653,7 @@ def run_hirify_agent():
                 valid_vacancies = []
                 seen_on_page = set()
                 seen_in_history_on_page = 0
+                paid_on_page = 0
                 old_on_page = 0
                 for card in cards:
                     href = card.get_attribute("href")
@@ -659,30 +668,29 @@ def run_hirify_agent():
                     time_str = extract_time_str(card)
                     is_fresh, time_reason = is_within_24_hours(time_str, period=hirify_period)
                     if not is_fresh:
-                        print(f"⏳ Вакансия опубликована {time_reason} ({time_str}): {href}. Пропускаем по периоду {hirify_period} дн.")
+                        print(f"⏳ Старше {hirify_period} дн. ({time_str}): {href}")
                         skipped_count += 1
                         old_on_page += 1
                         old_vacancies_streak += 1
                         if old_vacancies_streak >= 5:
-                            print(f"⏳ 5 вакансий подряд старше порога {hirify_period} дн. Завершаем сбор по запросу '{query}'.")
+                            print(f"⏳ 5 вакансий подряд старше {hirify_period} дн. Завершаем '{query}'.")
                             stop_all_pages = True
                             break
                         continue
                     elif time_str:
                         old_vacancies_streak = 0
 
-                    # 2. Проверяем историю откликов
+                    # 2. Проверяем историю откликов и очередь multichannel_queue
                     if full_url in applied_urls or href in applied_urls or (canon_url and canon_url in applied_urls):
-                        print(f"⏩ Уже откликались ранее: {href}")
                         skipped_count += 1
                         seen_in_history_on_page += 1
                         continue
 
                     # 3. Проверяем блюр компании (платная вакансия)
                     if is_paid_or_blurred(card):
-                        print(f"🔒 [Hirify] Платная вакансия (заблюрена компания): {href} — пропускаем")
                         applied_urls.add(full_url)
                         applied_urls.add(href)
+                        paid_on_page += 1
                         skipped_count += 1
                         continue
 
@@ -692,7 +700,10 @@ def run_hirify_agent():
                         "time_str": time_str
                     })
 
-                print(f"📋 Отобрано подходящих свежих бесплатных вакансий: {len(valid_vacancies)} (устаревших на стр.: {old_on_page})")
+                print(
+                    f"📋 Отобрано свежих бесплатных: {len(valid_vacancies)} "
+                    f"(в истории/очереди: {seen_in_history_on_page}, платных: {paid_on_page}, устаревших: {old_on_page})"
+                )
 
                 if not stop_all_pages and len(valid_vacancies) == 0:
                     if seen_in_history_on_page > 0 or old_on_page > 0:

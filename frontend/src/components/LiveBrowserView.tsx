@@ -3,6 +3,7 @@ import {
   ShieldCheck,
   Eye
 } from 'lucide-react'
+import { apiFetch, authorizedMediaUrl } from '@/lib/api'
 
 export interface BrowserLiveState {
   url?: string
@@ -41,9 +42,10 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
     let cancelled = false
     const fetchFallback = async () => {
       try {
-        const res = await fetch(`/api/browser/latest_screenshot?t=${Date.now()}`)
+        const url = `/api/browser/latest_screenshot?t=${Date.now()}`
+        const res = await apiFetch(url)
         if (!cancelled && res.ok) {
-          setLatestScreenshotUrl(`/api/browser/latest_screenshot?t=${Date.now()}`)
+          setLatestScreenshotUrl(authorizedMediaUrl(url))
           setImageError(false)
         }
       } catch {
@@ -55,6 +57,29 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
       cancelled = true
     }
   }, [isRunning, currentStage, browserState?.frame])
+
+  // Re-request a fresh browser frame after 3s without frame updates while pipeline is running
+  useEffect(() => {
+    if (!isRunning) return
+    let cancelled = false
+    const requestRefresh = async () => {
+      if (cancelled) return
+      try {
+        await apiFetch('/api/browser/interact', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'refresh_frame' })
+        })
+      } catch {
+        // ignore
+      }
+    }
+    const intervalId = setInterval(requestRefresh, 3000)
+    return () => {
+      cancelled = true
+      clearInterval(intervalId)
+    }
+  }, [isRunning, browserState?.frame])
 
   const activeUrl = browserState?.url || (isRunning ? 'https://hh.ru/applicant/resumes' : '')
 
@@ -84,7 +109,7 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
     setTimeout(() => setClickRipple(null), 600)
 
     try {
-      await fetch('/api/browser/interact', {
+      await apiFetch('/api/browser/interact', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -338,17 +338,23 @@ def select_dropdown_option(
     model_name: str = "qwen/qwen3.5-9b",
     candidate_context: str = "",
     qa_context: str = "",
+    preferred_strategies: Optional[List[str]] = None,
+    keep_open_on_in_progress: bool = False,
+    meta_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
     """
     Поэтапный универсальный выбор пункта в нативном <select> или кастомном выпадающем списке.
+    При передаче meta_out заполняет метаданные выбранной стратегии и промежуточного состояния.
     """
     f_tag = (target_el.get("tag") or "").lower()
     val_str = str(val_str or "").strip()
     if not val_str:
+        if isinstance(meta_out, dict):
+            meta_out.update({"strategy_id": "none", "in_progress": False, "opened_options": []})
         return False, "Empty option value"
 
     if f_tag == "select":
-        return _handle_native_select(
+        ok_nat, msg_nat = _handle_native_select(
             target_frame=target_frame,
             loc=loc,
             eid=eid,
@@ -360,6 +366,9 @@ def select_dropdown_option(
             candidate_context=candidate_context,
             qa_context=qa_context,
         )
+        if isinstance(meta_out, dict):
+            meta_out.update({"strategy_id": "S1_native_select", "in_progress": False, "opened_options": []})
+        return ok_nat, msg_nat
 
     field_label = (target_el.get("label") or target_el.get("placeholder") or "").strip()
 
@@ -393,16 +402,28 @@ def select_dropdown_option(
                     return true;
                 };
                 let txt = (el.innerText || el.textContent || el.value || '').trim().replace(/\\s+/g, ' ');
-                // React-Select / custom wrapper chip: input.value часто пуст, а выбранное значение в соседнем singleValue
+                // React-Select / custom wrapper chip: input.value часто пуст, а singleValue лежит на 1-3 уровня выше
+                // (.select__value-container / .select__control), а не внутри .select__input-container.
                 let hasChip = false;
-                const wrap = el.closest('[class*="control" i], [class*="select" i], [class*="combobox" i], [class*="dropdown" i], .iti, .react-tel-input, .PhoneInput') || el.parentElement;
-                if (!txt && wrap) {
-                    const chip = wrap.querySelector('[class*="single-value" i], [class*="singleValue" i], [class*="selected-value" i], [class*="selectedValue" i], .iti__selected-dial-code, .selected-flag[title]');
-                    if (chip && isVis(chip)) {
-                        const cTxt = (chip.innerText || chip.textContent || chip.getAttribute('title') || '').trim().replace(/\\s+/g, ' ');
-                        if (cTxt && !placeholderRe.test(cTxt)) {
-                            txt = cTxt;
-                            hasChip = true;
+                const chipSel = '[class*="single-value" i], [class*="singleValue" i], [class*="selected-value" i], [class*="selectedValue" i], .iti__selected-dial-code, .selected-flag[title]';
+                const controlRoots = [];
+                const explicitCtrl = el.closest('[class*="value-container" i], [class*="control" i], .iti, .react-tel-input, .PhoneInput');
+                if (explicitCtrl) controlRoots.push(explicitCtrl);
+                let anc = el.parentElement;
+                for (let depth = 0; depth < 4 && anc && anc !== document.body; depth++) {
+                    controlRoots.push(anc);
+                    anc = anc.parentElement;
+                }
+                if (!txt) {
+                    for (const root of controlRoots) {
+                        const chip = root.querySelector(chipSel);
+                        if (chip && isVis(chip)) {
+                            const cTxt = (chip.innerText || chip.textContent || chip.getAttribute('title') || '').trim().replace(/\\s+/g, ' ');
+                            if (cTxt && !placeholderRe.test(cTxt)) {
+                                txt = cTxt;
+                                hasChip = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -440,6 +461,8 @@ def select_dropdown_option(
     before_text = before_st.get("text", "")
     already_committed = (not before_st.get("isTextInput")) or before_st.get("hasChip") or before_st.get("isAgentSelected")
     if already_committed and before_text and not before_st.get("isPlaceholder") and before_text.lower() == val_str.lower():
+        if isinstance(meta_out, dict):
+            meta_out.update({"strategy_id": "S0_already_selected", "in_progress": False, "opened_options": []})
         return True, f"Already selected '{val_str}'"
 
     def _clear_and_isolate_tags():
@@ -748,14 +771,21 @@ def select_dropdown_option(
         matches_chosen = bool(chosen_tokens and all(t in after_tokens for t in chosen_tokens)) or bool(
             val_tokens and all(t in after_tokens for t in val_tokens)
         )
+        # Защита от ложного подтверждения (напр. выбор '+212' вместо 'Vietnam +84'):
+        # при наличии непустого текста требуем пересечение хотя бы по одному токену выбранной опции.
+        overlap_pool = set(chosen_tokens) | set(val_tokens)
+        has_token_overlap = bool(overlap_pool and (after_tokens & overlap_pool))
         closed_cleanly = (not st_after.get("expanded")) or (not st_after.get("anyListboxVisible"))
-        if not st_after.get("isPlaceholder") and (matches_chosen or (text_changed and closed_cleanly)):
-            return True
-        if closed_cleanly and text_changed:
+        if not st_after.get("isPlaceholder"):
+            if matches_chosen:
+                return True
+            if text_changed and closed_cleanly and (has_token_overlap or not after_text):
+                return True
+        if closed_cleanly and text_changed and (has_token_overlap or not after_text):
             return True
         return False
 
-    def _click_and_verify_option(opt_idx: int, chosen_text: str) -> Tuple[bool, dict]:
+    def _click_and_verify_option(opt_idx: int, chosen_text: str) -> Tuple[bool, dict, str]:
         marked = target_frame.evaluate(
             """(idx) => {
 """ + find_el_js + """
@@ -769,7 +799,7 @@ def select_dropdown_option(
             opt_idx,
         )
         if not marked:
-            return False, {}
+            return False, {}, "S1_click_option"
 
         opt_loc = target_frame.locator('[data-agent-select-target="1"]').first
         try:
@@ -777,34 +807,16 @@ def select_dropdown_option(
         except Exception:
             pass
 
-        click_ok = False
-        for force_flag in (False, True):
-            try:
-                opt_loc.click(timeout=2000, force=force_flag)
-                click_ok = True
-                break
-            except Exception:
-                pass
-        if not click_ok:
-            try:
-                target_frame.evaluate(
-                    """() => {
-""" + find_el_js + """
-                    const o = _queryAllDeep('[data-agent-select-target="1"]')[0];
-                    if (!o) return;
-                    o.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, cancelable: true}));
-                    o.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true}));
-                    o.dispatchEvent(new PointerEvent('pointerup', {bubbles: true, cancelable: true}));
-                    o.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true}));
-                    o.click();
-                }"""
-                )
-            except Exception:
-                pass
+        def _try_s1_click() -> bool:
+            for force_flag in (False, True):
+                try:
+                    opt_loc.click(timeout=2000, force=force_flag)
+                    return True
+                except Exception:
+                    pass
+            return False
 
-        active_page.wait_for_timeout(350)
-        after_st = _read_trigger_state()
-        if not _is_verified(after_st, chosen_text):
+        def _try_s2_pointer() -> bool:
             try:
                 target_frame.evaluate(
                     """() => {
@@ -819,30 +831,104 @@ def select_dropdown_option(
                     o.click();
                 }"""
                 )
-                active_page.wait_for_timeout(200)
-                after_st = _read_trigger_state()
-                if not _is_verified(after_st, chosen_text):
-                    active_page.keyboard.press("Enter")
-                    active_page.wait_for_timeout(250)
-                    after_st = _read_trigger_state()
+                return True
             except Exception:
-                pass
+                return False
 
-        if _is_verified(after_st, chosen_text):
-            # Отложенная проверка против мгновенного сброса React/валидацией формы
-            active_page.wait_for_timeout(450)
-            settled_st = _read_trigger_state()
-            if _is_verified(settled_st, chosen_text):
+        def _try_s3_keyboard_enter() -> bool:
+            try:
+                if _find_search_input():
+                    s_loc = target_frame.locator('[data-agent-search-target="1"]').first
+                    try:
+                        s_loc.focus(timeout=800)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        loc.focus(timeout=800)
+                    except Exception:
+                        pass
+
+                # Наводим мышь на целевую опцию, чтобы React-Select/ARIA перевёл фокус прямо на неё
                 try:
-                    target_frame.evaluate(
-                        "(id) => {\n" + find_el_js + "\n_findAgentEl(id)?.setAttribute('data-agent-selected', '1');\n}",
-                        eid,
-                    )
+                    opt_loc.hover(timeout=800)
+                    active_page.wait_for_timeout(60)
                 except Exception:
                     pass
-                return True, settled_st
-            return False, settled_st
-        return False, after_st
+
+                max_arrows = min(max(opt_idx + 2, 3), 18)
+                norm_chosen = " ".join(_norm_tokens(chosen_text))
+                matched_focus = False
+                for _ in range(max_arrows):
+                    focused_match = target_frame.evaluate(
+                        """(targetNorm) => {
+""" + find_el_js + """
+                        const activeBox = _queryAllDeep('[data-agent-dd-active="1"]')[0] || document;
+                        const cur = activeBox.querySelector('[aria-selected="true"], [data-highlighted], [class*="is-focused" i], [class*="focused" i], [class*="active" i]');
+                        if (!cur) return false;
+                        const txt = (cur.innerText || cur.textContent || '').trim().toLowerCase().replace(/[^a-z0-9а-яё+]+/gi, ' ').trim();
+                        return !!txt && txt === targetNorm;
+                    }""",
+                        norm_chosen,
+                    )
+                    if focused_match:
+                        matched_focus = True
+                        break
+                    active_page.keyboard.press("ArrowDown")
+                    active_page.wait_for_timeout(80)
+
+                if not matched_focus:
+                    return False
+
+                active_page.keyboard.press("Enter")
+                return True
+            except Exception:
+                return False
+
+        default_strats = ["S1_click_option", "S2_pointer_dispatch", "S3_keyboard_enter"]
+        strat_order = list(preferred_strategies or []) + [s for s in default_strats if s not in (preferred_strategies or [])]
+        strat_order = [s for s in strat_order if s in default_strats] or default_strats
+
+        last_st: dict = {}
+        last_sid = strat_order[0]
+        for sid in strat_order:
+            last_sid = sid
+            ran = False
+            if sid == "S1_click_option":
+                ran = _try_s1_click()
+            elif sid == "S2_pointer_dispatch":
+                ran = _try_s2_pointer()
+            elif sid == "S3_keyboard_enter":
+                ran = _try_s3_keyboard_enter()
+            if not ran:
+                continue
+
+            active_page.wait_for_timeout(350)
+            after_st = _read_trigger_state()
+            last_st = after_st
+            if _is_verified(after_st, chosen_text):
+                active_page.wait_for_timeout(450)
+                settled_st = _read_trigger_state()
+                if _is_verified(settled_st, chosen_text):
+                    try:
+                        target_frame.evaluate(
+                            """(id) => {
+""" + find_el_js + """
+                            const el = _findAgentEl(id);
+                            if (el) {
+                                el.setAttribute('data-agent-selected', '1');
+                                if (typeof el.blur === 'function') el.blur();
+                                el.dispatchEvent(new Event('change', {bubbles: true}));
+                                el.dispatchEvent(new FocusEvent('blur', {bubbles: true}));
+                            }
+                        }""",
+                            eid,
+                        )
+                    except Exception:
+                        pass
+                    return True, settled_st, sid
+                last_st = settled_st
+        return False, last_st, last_sid
 
     def _search_and_collect(query_str: str) -> Tuple[bool, List[str], List[str]]:
         """Вводит поисковый запрос, ждёт появления асинхронного списка, изолирует его и собирает опции."""
@@ -877,6 +963,13 @@ def select_dropdown_option(
                 filtered_collected, filtered_real = [], []
             else:
                 search_used = True
+            # Если запрос вида "Vietnam +84" не нашёл опций при поиске (сайт ищет только по названию страны), пробуем без "+84"
+            if not filtered_real and typed_ok:
+                clean_q = re.sub(r"\s*\(?\+\d+\)?\s*$", "", val_str).strip()
+                if clean_q and clean_q.lower() != val_str.lower():
+                    _, clean_col, clean_real = _search_and_collect(clean_q)
+                    if clean_real:
+                        filtered_collected, filtered_real = clean_col, clean_real
             if filtered_real:
                 raw_collected = filtered_collected
                 real_options = filtered_real
@@ -950,34 +1043,64 @@ def select_dropdown_option(
         # Стадия 4: Клик и двухфазная анти-сброс верификация
         if chosen_raw_idx is not None and 0 <= chosen_raw_idx < len(raw_collected):
             chosen_text = raw_collected[chosen_raw_idx]
-            ok_sel, after_st = _click_and_verify_option(chosen_raw_idx, chosen_text)
+            ok_sel, after_st, used_strat = _click_and_verify_option(chosen_raw_idx, chosen_text)
             if ok_sel:
+                if isinstance(meta_out, dict):
+                    meta_out.update({"strategy_id": used_strat, "in_progress": False, "opened_options": real_options[:15]})
                 return True, f"Selected '{chosen_text}'"
 
-            # Если выбор сбросился («через мгновение пропал») — одна повторная попытка переоткрыть и выбрать
+            # Если выбор сбросился — одна повторная попытка переоткрыть и выбрать
             _open_and_isolate_dropdown(click_trigger=True)
             retry_collected = _collect_options_from_active_dropdown()
             retry_idx = _find_exact_match_index(retry_collected, chosen_text)
             if retry_idx is not None:
-                ok_retry, after_st = _click_and_verify_option(retry_idx, retry_collected[retry_idx])
+                ok_retry, after_st, used_strat_retry = _click_and_verify_option(retry_idx, retry_collected[retry_idx])
                 if ok_retry:
+                    if isinstance(meta_out, dict):
+                        meta_out.update({"strategy_id": used_strat_retry, "in_progress": False, "opened_options": real_options[:15]})
                     return True, f"Selected '{retry_collected[retry_idx]}'"
+                used_strat = used_strat_retry
+
+            # Если список остался открытым и включён режим промежуточного состояния — оставляем для Vision / следующего шага
+            still_open = bool((after_st or {}).get("anyListboxVisible") or (after_st or {}).get("expanded"))
+            if keep_open_on_in_progress and still_open and real_options:
+                if isinstance(meta_out, dict):
+                    meta_out.update({
+                        "strategy_id": used_strat,
+                        "in_progress": True,
+                        "opened_options": real_options[:20],
+                    })
+                opts_hint = f" Available options ({len(real_options)}): {real_options[:20]}"
+                return False, f"Dropdown open with options, awaiting pick/confirm.{opts_hint}"
 
             try:
                 active_page.keyboard.press("Escape")
                 active_page.wait_for_timeout(150)
             except Exception:
                 pass
+            if isinstance(meta_out, dict):
+                meta_out.update({"strategy_id": used_strat, "in_progress": False, "opened_options": real_options[:20]})
             opts_hint = f" Available options ({len(real_options)}): {real_options[:20]}" if real_options else ""
             return False, f"Clicked '{chosen_text}' but selection did not stick (field still shows '{after_st.get('text', '')}').{opts_hint}"
 
         # Опция не найдена
+        report_opts = real_options if real_options else raw_collected
+        if keep_open_on_in_progress and report_opts:
+            if isinstance(meta_out, dict):
+                meta_out.update({
+                    "strategy_id": "S1_search_open",
+                    "in_progress": True,
+                    "opened_options": report_opts[:25],
+                })
+            opts_hint = f" Available options ({len(report_opts)}): {report_opts[:25]}"
+            return False, f"Option '{val_str}' not matched directly, dropdown stays open.{opts_hint}"
         try:
             active_page.keyboard.press("Escape")
             active_page.wait_for_timeout(150)
         except Exception:
             pass
-        report_opts = real_options if real_options else raw_collected
+        if isinstance(meta_out, dict):
+            meta_out.update({"strategy_id": "S1_search_open", "in_progress": False, "opened_options": report_opts[:25]})
         if search_used and not had_initial_options and not report_opts:
             return (
                 False,

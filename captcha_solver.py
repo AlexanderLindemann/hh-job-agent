@@ -9,7 +9,7 @@ _last_notification_text = ""
 _last_alert_sound_time = 0.0
 
 def notify_macos(title: str, text: str, min_interval_sec: float = 25.0):
-    """Показывает системное всплывающее уведомление в macOS с защитой от спама."""
+    """Показывает системное всплывающее уведомление (macOS / Linux) с защитой от спама."""
     global _last_notification_time, _last_notification_text
     now = time.time()
     if (now - _last_notification_time) < min_interval_sec:
@@ -17,20 +17,35 @@ def notify_macos(title: str, text: str, min_interval_sec: float = 25.0):
     _last_notification_time = now
     _last_notification_text = text
     try:
-        script = f'display notification "{text}" with title "{title}"'
-        subprocess.run(["osascript", "-e", script], check=False)
+        if sys.platform == "darwin":
+            safe_text = str(text).replace('"', '\\"')
+            safe_title = str(title).replace('"', '\\"')
+            script = f'display notification "{safe_text}" with title "{safe_title}"'
+            subprocess.run(["osascript", "-e", script], check=False)
+        elif sys.platform.startswith("linux"):
+            subprocess.run(["notify-send", str(title), str(text)], check=False)
     except Exception:
         pass
 
 def alert_sound(min_interval_sec: float = 15.0):
-    """Звуковой сигнал на macOS (два бипа) с защитой от частого повтора."""
+    """Звуковой сигнал (macOS / Windows / терминал) с защитой от частого повтора."""
     global _last_alert_sound_time
     now = time.time()
     if (now - _last_alert_sound_time) < min_interval_sec:
         return
     _last_alert_sound_time = now
     try:
-        os.system('osascript -e "beep 2" 2>/dev/null &')
+        if sys.platform == "darwin":
+            subprocess.Popen(
+                ["osascript", "-e", "beep 2"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        elif sys.platform == "win32":
+            import winsound
+            winsound.MessageBeep()
+        else:
+            print("\a", end="", flush=True)
     except Exception:
         pass
 

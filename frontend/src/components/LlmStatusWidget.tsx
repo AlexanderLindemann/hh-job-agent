@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { Cpu, Eye, Zap } from 'lucide-react'
+import { apiFetch } from '@/lib/api'
 
 export interface ModelSystemInfo {
   arch?: string
@@ -86,6 +87,17 @@ export interface LlmCheckStage {
   target?: 'text' | 'vision'
 }
 
+export interface AvailableModel {
+  key: string
+  display_name: string
+  short_name: string
+  size_formatted?: string | null
+  quantization?: string | null
+  vision: boolean
+  tool_use: boolean
+  loaded: boolean
+}
+
 interface LlmStatusWidgetProps {
   status: LlmDetailedStatus | null
   activity: LlmActivity | null
@@ -107,6 +119,7 @@ function formatTaskName(task: string): string {
   if (task === 'ats_failure_diagnosis') return 'Диагностика сбоя на сайте'
   if (task === 'form_semantic_audit') return 'Аудит полей формы'
   if (task === 'form_visual_audit') return 'Визуальный аудит формы'
+  if (task === 'microbatch_vision_check') return 'Проверка микро-пакета (Vision)'
   if (task === 'overlay_vision_audit') return 'Поиск оверлеев (Vision)'
   if (task === 'stuck_agent_vision_advice') return 'Визуальная подсказка'
   if (task === 'ats_playbook_distill') return 'Сохранение опыта сайта'
@@ -123,6 +136,7 @@ function formatTaskName(task: string): string {
   if (task === 'text_proof_audit') return 'Веб-аудит'
   if (task === 'hh_chat_analysis') return 'Анализ диалога'
   if (task === 'hh_chat_option_match') return 'Подбор кнопки ответа'
+  if (task === 'hh_unread_filter_vision_check') return 'Проверка фильтра чатов (Vision)'
   if (task === 'generate_followup_reminder') return 'Follow-up напоминание'
   if (task.startsWith('answer_screening')) return 'Ответ на опрос'
   return task
@@ -187,6 +201,12 @@ interface SingleModelCardProps {
   onRefresh: (deep?: boolean, target?: 'text' | 'vision') => Promise<void>
   isChecking: boolean
   checkStage?: LlmCheckStage | null
+  availableModels: AvailableModel[]
+  currentModelKey: string
+  isSwitching: boolean
+  switchStageLabel: string | null
+  switchError: string | null
+  onSwitchModel: (key: string) => Promise<void>
 }
 
 const SingleModelCard: React.FC<SingleModelCardProps> = ({
@@ -203,7 +223,13 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
   requestCount,
   onRefresh,
   isChecking,
-  checkStage
+  checkStage,
+  availableModels,
+  currentModelKey,
+  isSwitching,
+  switchStageLabel,
+  switchError,
+  onSwitchModel
 }) => {
   const [isOpen, setIsOpen] = useState(false)
   const [isTesting, setIsTesting] = useState(false)
@@ -223,7 +249,7 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
     (isChecking || isTesting) &&
       (checkStage ? isUnified || !checkStage.target || checkStage.target === type : isTesting)
   )
-  const isAnimating = isActive || isCardChecking
+  const isAnimating = isActive || isCardChecking || isSwitching
 
   const isLoaded = Boolean(modelInfo?.loaded)
   const isReady = Boolean(serverOnline && isLoaded)
@@ -248,7 +274,9 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
     .filter(Boolean)
     .join(' · ')
 
-  const statusLabel = isCardChecking
+  const statusLabel = isSwitching
+    ? 'ПЕРЕКЛЮЧЕНИЕ'
+    : isCardChecking
     ? 'ПРОВЕРКА'
     : isActive
       ? 'РАБОТАЕТ'
@@ -285,7 +313,7 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
   }, [isOpen])
 
   const handleVerify = async () => {
-    if (isTesting || isChecking) return
+    if (isTesting || isChecking || isSwitching) return
     setIsTesting(true)
     try {
       await onRefresh(true, type)
@@ -352,7 +380,7 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
 
           {/* Название нейросети */}
           <span className="font-bold tracking-tight truncate">
-            {modelInfo?.short_name || (type === 'text' ? 'Gemma 4' : 'Vision')}
+            {modelInfo?.short_name || (type === 'text' ? 'LLM' : 'Vision')}
           </span>
         </div>
 
@@ -403,6 +431,63 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
             </div>
           ) : null}
         </div>
+
+        {/* Переключатель нейросетей: выгрузка старой модели из памяти и загрузка новой */}
+        {availableModels.length > 0 ? (
+          <div className="py-1.5 border-b border-neutral-100 space-y-1">
+            <div className="text-[9px] text-neutral-400 font-semibold tracking-wide px-0.5">
+              МОДЕЛИ В BIONIC
+            </div>
+            {availableModels.map((m) => {
+              const isCurrent = m.key === currentModelKey
+              const meta = [m.quantization, m.size_formatted].filter(Boolean).join(' · ')
+              return (
+                <button
+                  key={m.key}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    if (!isCurrent && !isSwitching && !isChecking) void onSwitchModel(m.key)
+                  }}
+                  disabled={isSwitching || isChecking}
+                  title={
+                    isCurrent
+                      ? `Активная модель: ${m.display_name}`
+                      : `Переключить на ${m.display_name} (выгрузить текущую из памяти)`
+                  }
+                  className={`w-full flex items-center justify-between gap-1.5 px-1.5 py-1 text-[10px] transition-colors ${
+                    isCurrent
+                      ? 'bg-neutral-900 text-white font-bold'
+                      : 'bg-neutral-100 text-neutral-700 hover:bg-neutral-200 cursor-pointer disabled:opacity-50'
+                  }`}
+                >
+                  <span className="truncate flex items-center gap-1.5 min-w-0">
+                    {isCurrent ? (
+                      <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse shrink-0" />
+                    ) : (
+                      <span className="w-1.5 h-1.5 rounded-full bg-neutral-300 shrink-0" />
+                    )}
+                    <span className="truncate">{m.display_name}</span>
+                  </span>
+                  <span className={`shrink-0 text-[9px] ${isCurrent ? 'text-neutral-300' : 'text-neutral-400'}`}>
+                    {meta}
+                  </span>
+                </button>
+              )
+            })}
+            {isSwitching && switchStageLabel ? (
+              <div className="flex items-center gap-1.5 px-1.5 py-1 bg-neutral-100 text-[10px] text-neutral-950 font-semibold">
+                <span className="w-1.5 h-1.5 rounded-full bg-neutral-950 animate-pulse shrink-0" />
+                <span className="truncate">{switchStageLabel}</span>
+              </div>
+            ) : null}
+            {switchError ? (
+              <div className="text-[9px] text-red-600 px-0.5 leading-tight" title={switchError}>
+                {switchError}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {/* Стадии синхронной проверки / Текущая задача / Лаконичная телеметрия */}
         <div className="py-1.5 space-y-1 text-[10px]">
@@ -501,7 +586,7 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
               e.stopPropagation()
               handleVerify()
             }}
-            disabled={isChecking || isTesting}
+            disabled={isChecking || isTesting || isSwitching}
             title="Синхронная проверка Bionic / LM Studio: сервер, загрузка модели и тест промпта"
             className="w-full h-7 flex items-center justify-center bg-neutral-900 hover:bg-neutral-800 text-white transition-colors text-[10px] font-bold text-center rounded-none disabled:opacity-50 select-none cursor-pointer px-2"
           >
@@ -522,6 +607,74 @@ export const LlmStatusWidget: React.FC<LlmStatusWidgetProps> = ({
   isChecking,
   checkStage
 }) => {
+  const [availableModels, setAvailableModels] = useState<AvailableModel[]>([])
+  const [isSwitching, setIsSwitching] = useState(false)
+  const [switchStageLabel, setSwitchStageLabel] = useState<string | null>(null)
+  const [switchError, setSwitchError] = useState<string | null>(null)
+
+  const currentModelKey = status?.models?.text?.name || ''
+
+  const fetchAvailableModels = () => {
+    apiFetch('/api/available_models')
+      .then((res) => res.json())
+      .then((data) => setAvailableModels(data.models || []))
+      .catch(() => {})
+  }
+
+  useEffect(() => {
+    fetchAvailableModels()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Переключение нейросети: бэкенд выгружает старую модель из памяти и грузит новую,
+  // стадии приходят потоком ndjson
+  const handleSwitchModel = async (key: string) => {
+    if (isSwitching || isChecking) return
+    setIsSwitching(true)
+    setSwitchError(null)
+    setSwitchStageLabel(null)
+    try {
+      const res = await apiFetch('/api/switch_model', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model_key: key })
+      })
+      const reader = res.body?.getReader()
+      if (!reader) throw new Error('Стрим ответа недоступен')
+      const decoder = new TextDecoder()
+      let buf = ''
+      let result: { switched?: boolean; message?: string } | null = null
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf += decoder.decode(value, { stream: true })
+        const lines = buf.split('\n')
+        buf = lines.pop() || ''
+        for (const line of lines) {
+          if (!line.trim()) continue
+          try {
+            const evt = JSON.parse(line)
+            if (evt.type === 'stage') setSwitchStageLabel(evt.label)
+            if (evt.type === 'result') result = evt.data
+          } catch {
+            // неполная строка — ждём следующий чанк
+          }
+        }
+      }
+      if (result?.switched) {
+        await onRefresh(false)
+        fetchAvailableModels()
+      } else {
+        setSwitchError(result?.message || 'Переключение не удалось')
+      }
+    } catch (e) {
+      setSwitchError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setIsSwitching(false)
+      setSwitchStageLabel(null)
+    }
+  }
+
   const textModel = status?.models?.text
   const visionModel = status?.models?.vision
   const serverOnline = Boolean(status?.server_online)
@@ -555,6 +708,12 @@ export const LlmStatusWidget: React.FC<LlmStatusWidgetProps> = ({
         globalActiveModelType={activity?.active_model_type}
         globalActiveTask={activity?.active_task}
         requestCount={textRequests}
+        availableModels={availableModels}
+        currentModelKey={currentModelKey}
+        isSwitching={isSwitching}
+        switchStageLabel={switchStageLabel}
+        switchError={switchError}
+        onSwitchModel={handleSwitchModel}
         onRefresh={onRefresh}
         isChecking={isChecking}
         checkStage={checkStage}
@@ -573,6 +732,12 @@ export const LlmStatusWidget: React.FC<LlmStatusWidgetProps> = ({
         globalActiveModelType={activity?.active_model_type}
         globalActiveTask={activity?.active_task}
         requestCount={visionRequests}
+        availableModels={availableModels}
+        currentModelKey={currentModelKey}
+        isSwitching={isSwitching}
+        switchStageLabel={switchStageLabel}
+        switchError={switchError}
+        onSwitchModel={handleSwitchModel}
         onRefresh={onRefresh}
         isChecking={isChecking}
         checkStage={checkStage}

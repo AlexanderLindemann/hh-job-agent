@@ -323,10 +323,537 @@ def test_closed_modal_never_clicks_header_search_button():
         browser.close()
 
 
+def test_delayed_vacancy_response_popup_and_hidden_dialog():
+    """
+    Регрессионный тест инцидента hh:apply_with_letter_in_modal:hh_apply_button_click_fails_to_open_modal:
+    - В DOM присутствует скрытый [role="dialog"] до реального попапа;
+    - Модалка [data-qa="vacancy-response-popup"] открывается асинхронно (>1.5с после клика);
+    - Форма содержит кнопки response-popup-close, add-cover-letter и vacancy-response-submit-popup.
+    """
+    events = {"reported_errors": [], "submitted": False}
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+
+        def handle_route(route):
+            if "vacancy/140129656" in route.request.url:
+                route.fulfill(
+                    status=200,
+                    content_type="text/html; charset=utf-8",
+                    body="""
+                    <html><body>
+                      <div role="dialog" style="display:none">Скрытый диалог-портал</div>
+                      <main>
+                        <h1>Бэкенд-разработчик</h1>
+                        <button data-qa="vacancy-response-link-top" onclick="
+                          setTimeout(function() {
+                            document.getElementById('resp_popup').style.display = 'block';
+                          }, 1800);
+                        ">Откликнуться</button>
+                        <button type="button">Хочу тут работать</button>
+                      </main>
+                      <div id="resp_popup" data-qa="vacancy-response-popup" style="display:none">
+                        <h2>Отклик на вакансию</h2>
+                        <form id="RESPONSE_MODAL_FORM_ID" onsubmit="
+                          window.__popupSubmitted = true;
+                          document.getElementById('resp_popup').style.display = 'none';
+                          document.getElementById('applied_badge').style.display = 'block';
+                          return false;
+                        ">
+                          <button type="button" data-qa="response-popup-close">Отмена</button>
+                          <button type="button" data-qa="add-cover-letter" onclick="
+                            document.getElementById('letter_box').style.display = 'block';
+                          ">Добавить сопроводительное</button>
+                          <div id="letter_box" style="display:none">
+                            <textarea data-qa="vacancy-response-popup-form-letter-input"></textarea>
+                          </div>
+                          <button type="submit" data-qa="vacancy-response-submit-popup">Откликнуться</button>
+                        </form>
+                      </div>
+                      <div id="applied_badge" data-qa="vacancy-response-already-applied" style="display:none">Вы откликнулись</div>
+                    </body></html>
+                    """,
+                )
+            else:
+                route.continue_()
+
+        page.route("**/*", handle_route)
+        page.goto("https://hh.ru/vacancy/140129656", wait_until="domcontentloaded")
+
+        def fake_audit(**kwargs):
+            submitted = page.evaluate("() => Boolean(window.__popupSubmitted)")
+            events["submitted"] = submitted
+            if submitted:
+                return SimpleNamespace(
+                    is_captcha=False,
+                    captcha_type="",
+                    is_confirmed=True,
+                    proof_quote="Вы откликнулись",
+                    audit_reason="Отклик подтверждён",
+                )
+            return SimpleNamespace(
+                is_captcha=False,
+                captcha_type="",
+                is_confirmed=False,
+                proof_quote="",
+                audit_reason="На скриншоте открыта страница вакансии",
+            )
+
+        def fake_report(**kwargs):
+            events["reported_errors"].append(kwargs)
+            return {"occurrence_count": 1}
+
+        def fake_llm(**kwargs):
+            return _make_llm_response(json.dumps({
+                "button_id": "__modal_act_btn_3",
+                "button_text": "Откликнуться",
+                "action_type": "submit",
+            }))
+
+        with patch("search_and_apply.check_and_solve_captcha", return_value=True), \
+             patch("search_and_apply.update_stream"), \
+             patch("search_and_apply.safe_chat_completion", side_effect=fake_llm), \
+             patch("search_and_apply.audit_submission_visual_proof", side_effect=fake_audit), \
+             patch("search_and_apply.error_reporter.report_failure_incident", side_effect=fake_report):
+            ok, reason = search_and_apply.apply_with_letter_in_modal(
+                page=page,
+                letter="Сопроводительное письмо для проверки отложенного открытия попапа HH",
+                llm_client=object(),
+                model_name="test-model",
+                resume_text="Senior Java Developer",
+                qa_cfg={},
+                lang="ru",
+                vision_model="test-vision",
+            )
+
+        letter_val = page.query_selector('[data-qa="vacancy-response-popup-form-letter-input"]').input_value()
+        browser.close()
+
+    assert ok is True, f"Expected delayed popup apply to succeed, got: {ok}, {reason}"
+    assert events["submitted"] is True
+    assert len(letter_val) >= 20
+    assert events["reported_errors"] == []
+
+
+def test_late_modal_appearing_during_neural_check_recovers():
+    """
+    Если модалка появилась уже во время fallback-проверки check_submission_with_neural_proof,
+    агент не падает с modal_not_opened, а переходит к обработке открытой модалки на следующем шаге.
+    """
+    events = {"reported_errors": [], "audit_calls": 0}
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+
+        def handle_route(route):
+            if "vacancy/140124057" in route.request.url:
+                route.fulfill(
+                    status=200,
+                    content_type="text/html; charset=utf-8",
+                    body="""
+                    <html><body>
+                      <button data-qa="vacancy-response-link-top">Откликнуться</button>
+                      <div id="late_popup" data-qa="vacancy-response-popup" style="display:none">
+                        <textarea data-qa="vacancy-response-popup-form-letter-input"></textarea>
+                        <button type="submit" data-qa="vacancy-response-submit-popup" onclick="
+                          window.__lateSubmitted = true;
+                          document.getElementById('late_popup').style.display = 'none';
+                        ">Откликнуться</button>
+                      </div>
+                    </body></html>
+                    """,
+                )
+            else:
+                route.continue_()
+
+        page.route("**/*", handle_route)
+        page.goto("https://hh.ru/vacancy/140124057", wait_until="domcontentloaded")
+
+        def fake_audit(**kwargs):
+            events["audit_calls"] += 1
+            if events["audit_calls"] == 1:
+                # Имитируем позднее открытие модального окна во время Vision-аудита
+                page.evaluate("() => { document.getElementById('late_popup').style.display = 'block'; }")
+                return SimpleNamespace(
+                    is_captcha=False,
+                    captcha_type="",
+                    is_confirmed=False,
+                    proof_quote="",
+                    audit_reason="Открыта страница вакансии",
+                )
+            return SimpleNamespace(
+                is_captcha=False,
+                captcha_type="",
+                is_confirmed=True,
+                proof_quote="Вы откликнулись",
+                audit_reason="Отклик подтверждён",
+            )
+
+        def fake_report(**kwargs):
+            events["reported_errors"].append(kwargs)
+            return {"occurrence_count": 1}
+
+        with patch("search_and_apply.check_and_solve_captcha", return_value=True), \
+             patch("search_and_apply.update_stream"), \
+             patch("search_and_apply._wait_for_hh_apply_outcome"), \
+             patch("search_and_apply.audit_submission_visual_proof", side_effect=fake_audit), \
+             patch("search_and_apply.error_reporter.report_failure_incident", side_effect=fake_report):
+            ok, reason = search_and_apply.apply_with_letter_in_modal(
+                page=page,
+                letter="Сопроводительное письмо для проверки позднего открытия модалки",
+                llm_client=object(),
+                model_name="test-model",
+                resume_text="Senior Java Developer",
+                qa_cfg={},
+                lang="ru",
+                vision_model="test-vision",
+            )
+
+        submitted = page.evaluate("() => Boolean(window.__lateSubmitted)")
+        browser.close()
+
+    assert ok is True, f"Expected late modal recovery to succeed, got: {ok}, {reason}"
+    assert submitted is True
+    assert events["reported_errors"] == []
+
+
+def test_resolve_modal_action_button_excludes_resume_card():
+    """
+    Регрессионный тест инцидента hh:apply_with_letter_in_modal:hh_modal_llm_confirmation_failure:
+    1) В Magritte-модалке HH с карточкой резюме, 'Сгенерировать' и 'Отмена' остаётся ровно одна целевая кнопка
+       'Откликнуться' — резолвер выбирает её напрямую без лишнего вызова LLM.
+    2) При нескольких кнопках отправки ('Откликнуться' + 'Откликнуться без теста') карточка резюме и
+       'Сгенерировать' не попадают в кандидаты LLM, а при невалидном button_id фолбэк выбирает type=submit.
+    """
+    html_single = """
+    <html><body>
+      <div data-qa="vacancy-response-popup">
+        <h2>Отклик на вакансию</h2>
+        <div role="button" tabindex="0">
+          <div data-qa="resume-title">Senior AI-Native &amp; LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Разработчик</div>
+          <div>200 000 ₽</div>
+        </div>
+        <textarea data-qa="vacancy-response-popup-form-letter-input">Сопроводительное письмо кандидата на вакансию</textarea>
+        <button type="button" data-qa="generate-cover-letter">Сгенерировать · 1 раз бесплатно</button>
+        <button type="button" data-qa="response-popup-close">Отмена</button>
+        <button type="submit" data-qa="vacancy-response-submit-popup">Откликнуться</button>
+      </div>
+    </body></html>
+    """
+    html_multi = html_single.replace(
+        '<button type="submit" data-qa="vacancy-response-submit-popup">Откликнуться</button>',
+        '<button type="submit" data-qa="vacancy-response-submit-popup">Откликнуться</button>\n'
+        '<button type="button" data-qa="vacancy-response-without-test">Откликнуться без теста</button>',
+    )
+    captured_prompts = []
+
+    def fake_chat(**kwargs):
+        captured_prompts.append(kwargs["messages"][-1]["content"])
+        return _make_llm_response(json.dumps({
+            "button_id": "__modal_act_btn_99",
+            "button_text": "Senior AI-Native",
+            "action_type": "submit",
+        }))
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+
+        page.set_content(html_single)
+        modal_single = page.query_selector('[data-qa="vacancy-response-popup"]')
+        with patch("search_and_apply.safe_chat_completion", side_effect=fake_chat):
+            btn1, act1, txt1 = search_and_apply.resolve_modal_action_button_neural(
+                page=page, modal_el=modal_single, client=object(), model_name="test-model",
+            )
+        assert btn1 is not None and txt1 == "Откликнуться" and act1 == "submit"
+        assert len(captured_prompts) == 0, "Expected direct selection when only 1 non-utility submit button remains"
+
+        page.set_content(html_multi)
+        modal_multi = page.query_selector('[data-qa="vacancy-response-popup"]')
+        with patch("search_and_apply.safe_chat_completion", side_effect=fake_chat):
+            btn2, act2, txt2 = search_and_apply.resolve_modal_action_button_neural(
+                page=page, modal_el=modal_multi, client=object(), model_name="test-model",
+            )
+        browser.close()
+
+    assert btn2 is not None
+    assert txt2 == "Откликнуться", f"Expected 'Откликнуться', got {txt2!r}"
+    assert act2 == "submit"
+    assert len(captured_prompts) == 1
+    assert "200 000 ₽" not in captured_prompts[0], "Resume card leaked into modal action button candidates!"
+    assert "Сгенерировать" not in captured_prompts[0], "generate-cover-letter leaked into candidates!"
+    assert "vacancy-response-submit-popup" in captured_prompts[0]
+
+
+def test_apply_with_letter_in_modal_excludes_non_advancing_button_and_submits():
+    """
+    Проверяет сквозную цепочку apply_with_letter_in_modal:
+    если в шаге 1 нажата не-submit кнопка, модалка остаётся открытой — делается 1 Vision-проверка (не 3),
+    кнопка исключается в шаге 2, затем нажимается <button type="submit">Откликнуться</button> и отклик подтверждается.
+    """
+    events = {"audit_calls": 0, "llm_calls": 0, "reported_errors": []}
+    html = """
+    <html><body>
+      <h1>AI-разработчик</h1>
+      <button data-qa="vacancy-response-link-top" onclick="
+        document.getElementById('popup').style.display='block';
+      ">Откликнуться</button>
+      <div id="popup" data-qa="vacancy-response-popup" style="display:none">
+        <div role="button" tabindex="0">
+          <div data-qa="resume-title">Senior AI-Native &amp; LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Разработчик</div>
+          <div>200 000 ₽</div>
+        </div>
+        <textarea data-qa="vacancy-response-popup-form-letter-input">Подробное сопроводительное письмо кандидата</textarea>
+        <button type="button" data-qa="helper-btn" onclick="window.__helperClicks = (window.__helperClicks || 0) + 1;">Вспомогательная кнопка</button>
+        <button type="submit" data-qa="vacancy-response-submit-popup" onclick="
+          window.__submitted = true;
+          document.getElementById('popup').style.display='none';
+          document.getElementById('applied_badge').style.display='block';
+        ">Откликнуться</button>
+      </div>
+      <div id="applied_badge" data-qa="vacancy-response-already-applied" style="display:none">Вы откликнулись</div>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(html)
+
+        def fake_chat(**kwargs):
+            events["llm_calls"] += 1
+            prompt_txt = kwargs["messages"][-1]["content"]
+            if "helper-btn" in prompt_txt:
+                return _make_llm_response(json.dumps({
+                    "button_id": "__modal_act_btn_2",
+                    "button_text": "Вспомогательная кнопка",
+                    "action_type": "next_step",
+                }))
+            return _make_llm_response(json.dumps({
+                "button_id": "__modal_act_btn_2",
+                "button_text": "Откликнуться",
+                "action_type": "submit",
+            }))
+
+        def fake_audit(**kwargs):
+            events["audit_calls"] += 1
+            submitted = page.evaluate("() => Boolean(window.__submitted)")
+            if not submitted:
+                return SimpleNamespace(
+                    is_captcha=False, captcha_type="", is_confirmed=False,
+                    proof_quote="None", audit_reason="Модальное окно открыто",
+                )
+            return SimpleNamespace(
+                is_captcha=False, captcha_type="", is_confirmed=True,
+                proof_quote="Вы откликнулись", audit_reason="Появился бейдж Вы откликнулись",
+            )
+
+        with patch("search_and_apply.check_and_solve_captcha", return_value=True), \
+             patch("search_and_apply.update_stream"), \
+             patch("search_and_apply.safe_chat_completion", side_effect=fake_chat), \
+             patch("search_and_apply.audit_submission_visual_proof", side_effect=fake_audit), \
+             patch("search_and_apply.error_reporter.report_failure_incident", side_effect=lambda **kw: events["reported_errors"].append(kw)):
+            ok, reason = search_and_apply.apply_with_letter_in_modal(
+                page=page,
+                letter="Подробное сопроводительное письмо кандидата",
+                llm_client=object(),
+                model_name="test-model",
+                resume_text="Senior Java Developer",
+                qa_cfg={},
+                lang="ru",
+                vision_model="test-vision",
+            )
+        helper_clicks = page.evaluate("() => window.__helperClicks || 0")
+        submitted = page.evaluate("() => Boolean(window.__submitted)")
+        browser.close()
+
+    assert ok is True, f"Expected submit to succeed on step 2, got: {ok}, {reason}"
+    assert submitted is True
+    assert helper_clicks == 1, f"Non-advancing button should be excluded after step 1, clicks={helper_clicks}"
+    assert events["audit_calls"] == 2, f"Expected 1 audit on open modal + 1 after submit, got {events['audit_calls']}"
+    assert events["reported_errors"] == []
+
+
+def test_magritte_split_footer_excludes_generate_cover_letter_and_submits():
+    """
+    Регрессионный тест: если [data-qa="vacancy-response-popup"] (внутри [role="dialog"]) содержит только
+    карточку резюме, textarea письма и кнопку [data-qa="generate-cover-letter"] ('Сгенерировать'),
+    а кнопки 'Отмена' и 'Откликнуться' (type=submit) вынесены в футер внешнего диалога,
+    _find_visible_hh_modal + resolve_modal_action_button_neural обязаны подняться до внешнего диалога,
+    исключить 'Сгенерировать' и нажать 'Откликнуться'.
+    """
+    events = {"gen_clicks": 0, "submitted": False, "reported_errors": []}
+    html = """
+    <html><body>
+      <h1>AI Agent Engineer</h1>
+      <button data-qa="vacancy-response-link-top" onclick="
+        document.getElementById('outer_dialog').style.display='block';
+      ">Откликнуться</button>
+      <div id="outer_dialog" role="dialog" class="magritte-modal-container" style="display:none">
+        <div data-qa="vacancy-response-popup">
+          <div role="button" tabindex="0">
+            <div data-qa="resume-title">Senior AI-Native &amp; LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Разработчик</div>
+            <div>200 000 ₽</div>
+          </div>
+          <textarea data-qa="vacancy-response-popup-form-letter-input">Подробное сопроводительное письмо кандидата</textarea>
+          <button type="button" data-qa="generate-cover-letter" onclick="window.__genClicks = (window.__genClicks || 0) + 1;">Сгенерировать</button>
+        </div>
+        <div class="magritte-modal-footer">
+          <button type="button" data-qa="response-popup-close">Отмена</button>
+          <button type="submit" data-qa="vacancy-response-submit-popup" onclick="
+            window.__splitSubmitted = true;
+            document.getElementById('outer_dialog').style.display='none';
+            document.getElementById('applied_badge').style.display='block';
+          ">Откликнуться</button>
+        </div>
+      </div>
+      <div id="applied_badge" data-qa="vacancy-response-already-applied" style="display:none">Вы откликнулись</div>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(html)
+
+        def fake_audit(**kwargs):
+            submitted = page.evaluate("() => Boolean(window.__splitSubmitted)")
+            if submitted:
+                return SimpleNamespace(
+                    is_captcha=False, captcha_type="", is_confirmed=True,
+                    proof_quote="Вы откликнулись", audit_reason="Статус Вы откликнулись виден",
+                )
+            return SimpleNamespace(
+                is_captcha=False, captcha_type="", is_confirmed=False,
+                proof_quote="None", audit_reason="Модалка не отправлена",
+            )
+
+        with patch("search_and_apply.check_and_solve_captcha", return_value=True), \
+             patch("search_and_apply.update_stream"), \
+             patch("search_and_apply.audit_submission_visual_proof", side_effect=fake_audit), \
+             patch("search_and_apply.error_reporter.report_failure_incident", side_effect=lambda **kw: events["reported_errors"].append(kw)):
+            ok, reason = search_and_apply.apply_with_letter_in_modal(
+                page=page,
+                letter="Подробное сопроводительное письмо кандидата",
+                llm_client=object(),
+                model_name="test-model",
+                resume_text="Senior Java Developer",
+                qa_cfg={},
+                lang="ru",
+                vision_model="test-vision",
+            )
+        events["gen_clicks"] = page.evaluate("() => window.__genClicks || 0")
+        events["submitted"] = page.evaluate("() => Boolean(window.__splitSubmitted)")
+        browser.close()
+
+    assert ok is True, f"Expected split-footer HH modal apply to succeed, got: {ok}, {reason}"
+    assert events["gen_clicks"] == 0, f"generate-cover-letter must never be clicked, clicks={events['gen_clicks']}"
+    assert events["submitted"] is True
+    assert events["reported_errors"] == []
+
+
+def test_post_submit_promo_modal_dismissed_before_visual_audit():
+    """
+    Регрессионный тест: если после клика 'Откликнуться' HH отправляет заявку и сразу открывает поверх
+    промо-окно hh PRO / опрос площадки, dismiss_hh_promo_or_survey_modal (через LLM) закрывает его
+    по крестику до audit_submission_visual_proof, и Vision видит бейдж 'Вы откликнулись'.
+    """
+    events = {"promo_closed": False, "audit_saw_promo": False, "reported_errors": []}
+    html = """
+    <html><body>
+      <h1>AI Agent Engineer</h1>
+      <button data-qa="vacancy-response-link-top" onclick="
+        document.getElementById('resp_dialog').style.display='block';
+      ">Откликнуться</button>
+      <div id="resp_dialog" role="dialog" style="display:none;z-index:100;">
+        <div data-qa="vacancy-response-popup">
+          <textarea data-qa="vacancy-response-popup-form-letter-input">Сопроводительное письмо кандидата для отклика</textarea>
+          <button type="submit" data-qa="vacancy-response-submit-popup" onclick="
+            document.getElementById('resp_dialog').style.display='none';
+            document.getElementById('applied_badge').style.display='block';
+            document.getElementById('promo_overlay').style.display='block';
+          ">Откликнуться</button>
+        </div>
+      </div>
+      <div id="applied_badge" data-qa="vacancy-response-already-applied" style="display:none">Вы откликнулись</div>
+      <div id="promo_overlay" data-qa="modal-overlay" style="display:none;position:fixed;inset:0;z-index:999;">
+        <div role="dialog" class="magritte-modal-container" style="z-index:1000;width:400px;height:300px;background:#fff;">
+          <button type="button" data-qa="modal-close" onclick="
+            window.__promoClosed = true;
+            document.getElementById('promo_overlay').style.display='none';
+          ">×</button>
+          <h3>Подключите hh PRO</h3>
+          <p>Поднимите резюме в поиске и получите приоритетный отклик</p>
+          <button type="button">Попробовать</button>
+        </div>
+      </div>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(html)
+
+        def fake_chat(**kwargs):
+            txt = kwargs["messages"][-1]["content"]
+            if "Классификация модалки" in str(kwargs.get("task_name", "")) or "should_close_promo_or_survey" in txt:
+                return _make_llm_response(json.dumps({
+                    "should_close_promo_or_survey": True,
+                    "reason": "Рекламный баннер подписки hh PRO",
+                }))
+            return _make_llm_response(json.dumps({
+                "button_id": "__modal_act_btn_1",
+                "button_text": "Откликнуться",
+                "action_type": "submit",
+            }))
+
+        def fake_audit(**kwargs):
+            promo_visible = page.locator("#promo_overlay").is_visible()
+            if promo_visible:
+                events["audit_saw_promo"] = True
+                return SimpleNamespace(
+                    is_captcha=False, captcha_type="", is_confirmed=False,
+                    proof_quote="None", audit_reason="Виден рекламный баннер hh PRO",
+                )
+            return SimpleNamespace(
+                is_captcha=False, captcha_type="", is_confirmed=True,
+                proof_quote="Вы откликнулись", audit_reason="Бейдж Вы откликнулись открыт",
+            )
+
+        with patch("search_and_apply.check_and_solve_captcha", return_value=True), \
+             patch("search_and_apply.update_stream"), \
+             patch("search_and_apply.safe_chat_completion", side_effect=fake_chat), \
+             patch("search_and_apply.audit_submission_visual_proof", side_effect=fake_audit), \
+             patch("search_and_apply.error_reporter.report_failure_incident", side_effect=lambda **kw: events["reported_errors"].append(kw)):
+            ok, reason = search_and_apply.apply_with_letter_in_modal(
+                page=page,
+                letter="Сопроводительное письмо кандидата для отклика",
+                llm_client=object(),
+                model_name="test-model",
+                resume_text="Senior Java Developer",
+                qa_cfg={},
+                lang="ru",
+                vision_model="test-vision",
+            )
+        events["promo_closed"] = page.evaluate("() => Boolean(window.__promoClosed)")
+        browser.close()
+
+    assert ok is True, f"Expected apply to succeed after closing hh PRO promo, got: {ok}, {reason}"
+    assert events["promo_closed"] is True
+    assert events["audit_saw_promo"] is False
+    assert events["reported_errors"] == []
+
+
 if __name__ == "__main__":
     test_extract_modal_choice_groups_ignores_textarea_labels()
     test_resolve_modal_action_button_includes_form_context()
     test_broken_xml_detection_and_recovery()
     test_select_resume_handles_truncated_magritte_titles()
     test_closed_modal_never_clicks_header_search_button()
+    test_delayed_vacancy_response_popup_and_hidden_dialog()
+    test_late_modal_appearing_during_neural_check_recovers()
+    test_resolve_modal_action_button_excludes_resume_card()
+    test_apply_with_letter_in_modal_excludes_non_advancing_button_and_submits()
+    test_magritte_split_footer_excludes_generate_cover_letter_and_submits()
+    test_post_submit_promo_modal_dismissed_before_visual_audit()
     print("✅ All HH modal fix tests passed!")

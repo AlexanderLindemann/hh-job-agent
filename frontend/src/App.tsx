@@ -11,6 +11,15 @@ import { QuestionsAnswersView, type QaItem } from '@/components/QuestionsAnswers
 import { InterviewsView } from '@/components/InterviewsView'
 import { ConnectionStatusWidget } from '@/components/ConnectionStatusWidget'
 import { RecurringErrorsWidget } from '@/components/RecurringErrorsWidget'
+import { LocalBridgeOverlay } from '@/components/LocalBridgeOverlay'
+import {
+  AUTH_REQUIRED_EVENT,
+  type BridgeProbeState,
+  apiFetch,
+  isLocalOrigin,
+  probeBridgeHealth,
+  wsUrl
+} from '@/lib/api'
 
 type RightPanelView = 'logs' | 'qa' | 'interviews'
 
@@ -40,9 +49,36 @@ export default function App() {
   const [deferredRefreshTick, setDeferredRefreshTick] = useState(0)
   const [deferredCount, setDeferredCount] = useState(0)
   const [deferredSubstagesOrder, setDeferredSubstagesOrder] = useState<string[]>(['telegram', 'email', 'ats'])
+  const [bridgeState, setBridgeState] = useState<BridgeProbeState>(() =>
+    isLocalOrigin() ? 'online' : 'checking'
+  )
+  const [bridgeError, setBridgeError] = useState<string | null>(null)
+  const [bridgeGeneration, setBridgeGeneration] = useState(0)
 
   const wsRef = useRef<WebSocket | null>(null)
   const layoutRef = useRef<HorizontalWorkspaceLayoutHandle | null>(null)
+
+  const verifyBridgeConnection = async (customBase?: string, token?: string) => {
+    const res = await probeBridgeHealth(customBase, token)
+    setBridgeState(res.state)
+    setBridgeError(res.error || null)
+    if (res.state === 'online') {
+      setBridgeGeneration((g) => g + 1)
+    }
+  }
+
+  useEffect(() => {
+    const onAuthRequired = () => {
+      setBridgeState('auth_required')
+    }
+    window.addEventListener(AUTH_REQUIRED_EVENT, onAuthRequired)
+    if (!isLocalOrigin()) {
+      verifyBridgeConnection()
+    }
+    return () => {
+      window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired)
+    }
+  }, [])
 
   const applyStagesPayload = (payload: { stages?: Stage[]; deferred?: Stage | null }) => {
     if (!payload || !Array.isArray(payload.stages)) return
@@ -61,16 +97,19 @@ export default function App() {
   }
 
   useEffect(() => {
-    fetch('/api/stages')
-      .then((res) => res.json())
+    if (bridgeState !== 'online') return
+
+    apiFetch('/api/stages')
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        applyStagesPayload(data)
+        if (data) applyStagesPayload(data)
       })
       .catch((err) => console.error('Ошибка загрузки этапов:', err))
 
-    fetch('/api/status')
-      .then((res) => res.json())
+    apiFetch('/api/status')
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
+        if (!data) return
         setIsRunning(data.is_running || false)
         setCurrentStage(data.current_stage || null)
         setStageStatuses(data.stage_statuses || {})
@@ -78,9 +117,10 @@ export default function App() {
       })
       .catch((err) => console.error('Ошибка загрузки статуса:', err))
 
-    fetch('/api/stats')
-      .then((res) => res.json())
+    apiFetch('/api/stats')
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
+        if (!data) return
         setInterviews(data.interviews || [])
         setDailyStats(data.daily_stats || [])
         if (data.deferred && typeof data.deferred.total === 'number') {
@@ -89,8 +129,8 @@ export default function App() {
       })
       .catch((err) => console.error('Ошибка загрузки статистики:', err))
 
-    fetch('/api/qa')
-      .then((res) => res.json())
+    apiFetch('/api/qa')
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (data && Array.isArray(data.answers)) {
           setQaItems(data.answers)
@@ -98,9 +138,10 @@ export default function App() {
       })
       .catch((err) => console.warn('Ошибка загрузки Q&A:', err))
 
-    fetch('/api/llm_status')
-      .then((res) => res.json())
+    apiFetch('/api/llm_status')
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
+        if (!data) return
         setLlmStatus(data)
         if (data.activity) setLlmActivity(data.activity)
       })
@@ -109,23 +150,25 @@ export default function App() {
     checkLlmHealth(false)
 
     const stagesInterval = setInterval(() => {
-      fetch('/api/stages')
-        .then((res) => res.json())
+      apiFetch('/api/stages')
+        .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
-          applyStagesPayload(data)
+          if (data) applyStagesPayload(data)
         })
         .catch(() => {})
     }, 4000)
 
     return () => clearInterval(stagesInterval)
-  }, [])
+  }, [bridgeState, bridgeGeneration])
 
   useEffect(() => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const wsUrl = `${protocol}//${window.location.host}/ws`
+    if (bridgeState !== 'online') return
+    let cancelled = false
+    let reconnectTimer: number | null = null
 
     const connectWs = () => {
-      const ws = new WebSocket(wsUrl)
+      if (cancelled) return
+      const ws = new WebSocket(wsUrl('/ws'))
       wsRef.current = ws
 
       ws.onopen = () => {
@@ -206,7 +249,20 @@ export default function App() {
 
       ws.onclose = () => {
         setIsConnected(false)
-        setTimeout(connectWs, 3000)
+        if (cancelled) return
+        if (!isLocalOrigin()) {
+          probeBridgeHealth().then((res) => {
+            if (cancelled) return
+            if (res.state !== 'online') {
+              setBridgeState(res.state)
+              setBridgeError(res.error || null)
+            } else {
+              reconnectTimer = window.setTimeout(connectWs, 3000)
+            }
+          })
+        } else {
+          reconnectTimer = window.setTimeout(connectWs, 3000)
+        }
       }
 
       ws.onerror = () => {
@@ -217,9 +273,11 @@ export default function App() {
     connectWs()
 
     return () => {
+      cancelled = true
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
       if (wsRef.current) wsRef.current.close()
     }
-  }, [])
+  }, [bridgeState, bridgeGeneration])
 
   const checkLlmHealth = async (deep: boolean = false, target?: 'text' | 'vision') => {
     setIsCheckingLlm(true)
@@ -231,7 +289,7 @@ export default function App() {
         const streamUrl = target
           ? `/api/check_llm_stream?target=${target}`
           : '/api/check_llm_stream'
-        const res = await fetch(streamUrl)
+        const res = await apiFetch(streamUrl)
         if (res.ok && res.body) {
           const reader = res.body.getReader()
           const decoder = new TextDecoder()
@@ -267,7 +325,7 @@ export default function App() {
       const url = target
         ? `/api/check_llm?deep=${deep}&target=${target}`
         : `/api/check_llm?deep=${deep}`
-      const res = await fetch(url)
+      const res = await apiFetch(url)
       const data = await res.json()
       setLlmStatus(data)
       if (data.activity) {
@@ -284,7 +342,7 @@ export default function App() {
   const handleToggleStage = (id: string) => {
     setStages((prev) => {
       const updated = prev.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s))
-      fetch('/api/stages/order', {
+      apiFetch('/api/stages/order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ stages: updated })
@@ -296,7 +354,7 @@ export default function App() {
   const handleToggleAll = (enabled: boolean) => {
     setStages((prev) => {
       const updated = prev.map((s) => ({ ...s, enabled }))
-      fetch('/api/stages/order', {
+      apiFetch('/api/stages/order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ stages: updated })
@@ -307,7 +365,7 @@ export default function App() {
 
   const handleReorderStages = (newStages: Stage[]) => {
     setStages(newStages)
-    fetch('/api/stages/order', {
+    apiFetch('/api/stages/order', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ stages: newStages })
@@ -317,7 +375,7 @@ export default function App() {
   const handleChangePeriod = (stageId: string, period: string) => {
     setStages((prev) => {
       const updated = prev.map((s) => (s.id === stageId ? { ...s, period } : s))
-      fetch('/api/stages/order', {
+      apiFetch('/api/stages/order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ stages: updated })
@@ -337,7 +395,7 @@ export default function App() {
         )
         return { ...s, substages: updatedSubs }
       })
-      fetch('/api/stages/order', {
+      apiFetch('/api/stages/order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ stages: updated })
@@ -352,7 +410,7 @@ export default function App() {
         if (s.id !== parentStageId) return s
         return { ...s, substages: newSubstages }
       })
-      fetch('/api/stages/order', {
+      apiFetch('/api/stages/order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ stages: updated })
@@ -363,7 +421,7 @@ export default function App() {
 
   const handleAddCustomStage = async (url: string) => {
     try {
-      const res = await fetch('/api/stages/custom', {
+      const res = await apiFetch('/api/stages/custom', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url })
@@ -407,7 +465,7 @@ export default function App() {
     }
 
     // 2. Отправка через HTTP POST (сервер выполняет дедупликацию по таймстампу)
-    fetch('/api/terminal/input', {
+    apiFetch('/api/terminal/input', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ input: text })
@@ -422,7 +480,7 @@ export default function App() {
       return next
     })
     try {
-      await fetch(`/api/stages/custom/${stageId}`, {
+      await apiFetch(`/api/stages/custom/${stageId}`, {
         method: 'DELETE'
       })
     } catch (e) {
@@ -432,13 +490,13 @@ export default function App() {
 
   const handleAddTelegramSubstage = async (channel: string) => {
     try {
-      const res = await fetch('/api/stages/telegram/substage', {
+      const res = await apiFetch('/api/stages/telegram/substage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ channel })
       })
       if (res.ok) {
-        const fetchRes = await fetch('/api/stages')
+        const fetchRes = await apiFetch('/api/stages')
         if (fetchRes.ok) {
           const data = await fetchRes.json()
           applyStagesPayload(data)
@@ -455,10 +513,10 @@ export default function App() {
   const handleDeleteSubstage = async (parentStageId: string, substageId: string) => {
     if (parentStageId === 'telegram') {
       try {
-        await fetch(`/api/stages/telegram/substage/${substageId}`, {
+        await apiFetch(`/api/stages/telegram/substage/${substageId}`, {
           method: 'DELETE'
         })
-        const fetchRes = await fetch('/api/stages')
+        const fetchRes = await apiFetch('/api/stages')
         if (fetchRes.ok) {
           const data = await fetchRes.json()
           applyStagesPayload(data)
@@ -478,7 +536,7 @@ export default function App() {
     }
 
     try {
-      const res = await fetch('/api/run', {
+      const res = await apiFetch('/api/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ stages: activeStages })
@@ -488,14 +546,14 @@ export default function App() {
         alert(`Ошибка запуска: ${data.detail || res.statusText || 'Сервер отклонил запрос'}`)
       }
     } catch (err) {
-      alert(`Ошибка запуска: сервер 127.0.0.1:8000 недоступен (${err}). Убедитесь, что сервер запущен.`)
+      alert(`Ошибка запуска: локальный сервер недоступен (${err}). Убедитесь, что сервер запущен.`)
     }
   }
 
   const handleRunSingle = async (stageId: string) => {
     if (isRunning) return
     try {
-      const res = await fetch('/api/run', {
+      const res = await apiFetch('/api/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ single_stage: stageId })
@@ -505,14 +563,14 @@ export default function App() {
         alert(`Ошибка запуска этапа ${stageId}: ${data.detail || res.statusText || 'Сервер отклонил запрос'}`)
       }
     } catch (err) {
-      alert(`Ошибка запуска этапа ${stageId}: сервер 127.0.0.1:8000 недоступен (${err})`)
+      alert(`Ошибка запуска этапа ${stageId}: локальный сервер недоступен (${err})`)
     }
   }
 
   const handleLogin = async (stageId: string) => {
     if (isRunning) return
     try {
-      const res = await fetch('/api/login', {
+      const res = await apiFetch('/api/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ stage_id: stageId })
@@ -522,13 +580,13 @@ export default function App() {
         alert(`Ошибка авторизации: ${data.detail || res.statusText || 'Сервер отклонил запрос'}`)
       }
     } catch (err) {
-      alert(`Ошибка авторизации: сервер 127.0.0.1:8000 недоступен (${err})`)
+      alert(`Ошибка авторизации: локальный сервер недоступен (${err})`)
     }
   }
 
   const handleStop = async () => {
     try {
-      await fetch('/api/stop', { method: 'POST' })
+      await apiFetch('/api/stop', { method: 'POST' })
     } catch (err) {
       console.error('Ошибка остановки:', err)
     }
@@ -541,7 +599,7 @@ export default function App() {
   const handleExecuteShutdown = async () => {
     setIsShuttingDown(true)
     try {
-      await fetch('/api/shutdown', { method: 'POST' })
+      await apiFetch('/api/shutdown', { method: 'POST' })
     } catch {
       // Игнорируем сетевую ошибку, так как сервер завершается немедленно
     }
@@ -551,7 +609,7 @@ export default function App() {
   }
 
   const handleManualApply = async (url: string, platform: string, vacancy: VacancyItem) => {
-    const res = await fetch('/api/vacancies/mark_manual', {
+    const res = await apiFetch('/api/vacancies/mark_manual', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -869,6 +927,15 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Экран подключения к локальному агенту для удалённого фронтенда (Vercel) */}
+      {!isShutdownComplete && bridgeState !== 'online' && (
+        <LocalBridgeOverlay
+          bridgeState={bridgeState}
+          errorMessage={bridgeError}
+          onRetry={verifyBridgeConnection}
+        />
       )}
 
       {/* Экран завершения работы после выгрузки */}

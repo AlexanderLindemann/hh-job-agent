@@ -125,6 +125,104 @@ def is_page_loaded(page, min_text_len: int = 50, check_spinners: bool = True) ->
 
     return True, "ok"
 
+def _maybe_refresh_streamer_if_idle(page, idle_sec: Optional[float] = None):
+    """Обновляет кадр трансляции, если прошло >= idle_sec без новых кадров или UI запросил обновление."""
+    try:
+        from browser_streamer import get_active_streamer
+        streamer = get_active_streamer()
+        if streamer and page and streamer.active_page == page:
+            streamer.maybe_refresh_if_idle(page, idle_sec=idle_sec)
+    except Exception:
+        pass
+
+
+def wait_for_visual_settle(
+    page,
+    min_quiet_ms: int = 300,
+    max_wait_ms: int = 2800,
+    poll_ms: int = 250,
+) -> bool:
+    """
+    Дожидается завершения асинхронных спиннеров, переходов и DOM-мутаций перед снимком для Vision/трансляции.
+    На статичных страницах завершается за ~min_quiet_ms; при активном спиннере или изменении значений ждёт до max_wait_ms.
+    """
+    if not page:
+        return False
+    try:
+        if hasattr(page, "is_closed") and page.is_closed():
+            return False
+    except Exception:
+        return False
+
+    start = time.time()
+    max_sec = max(0.2, max_wait_ms / 1000.0)
+    quiet_sec = max(0.05, min_quiet_ms / 1000.0)
+    prev_fp = None
+    quiet_since: Optional[float] = None
+
+    while True:
+        try:
+            snap = page.evaluate("""() => {
+                const rs = document.readyState || '';
+                const textLen = document.body ? (document.body.innerText || '').length : 0;
+                const dialogs = document.querySelectorAll('dialog[open], [role="dialog"], [aria-modal="true"], [role="listbox"]').length;
+                const errors = document.querySelectorAll('[aria-invalid="true"], .error, .inline-error, [class*="error" i]').length;
+                const busyEls = Array.from(document.querySelectorAll(
+                    '[aria-busy="true"], [role="progressbar"], .spinner, .loading, .animate-spin, [data-loading="true"], [class*="spinner" i], [class*="loader" i]'
+                ));
+                const hasBusy = busyEls.some(el => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    const s = window.getComputedStyle(el);
+                    return s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity || '1') > 0.05;
+                });
+                const controls = Array.from(document.querySelectorAll('input, textarea, select'));
+                let valSig = '';
+                for (let i = 0; i < Math.min(controls.length, 40); i++) {
+                    const c = controls[i];
+                    valSig += (c.value || '') + '|' + (c.checked ? '1' : '0') + ';';
+                }
+                return { rs, textLen, dialogs, errors, hasBusy, valSig };
+            }""")
+        except Exception:
+            return False
+
+        if not isinstance(snap, dict):
+            return True
+
+        now = time.time()
+        is_busy = bool(snap.get("hasBusy")) or (snap.get("rs") == "loading")
+        cur_fp = (
+            snap.get("rs"),
+            snap.get("textLen"),
+            snap.get("dialogs"),
+            snap.get("errors"),
+            snap.get("valSig"),
+        )
+
+        if is_busy:
+            prev_fp = cur_fp
+            quiet_since = None
+        elif prev_fp is not None and cur_fp == prev_fp:
+            if quiet_since is None:
+                quiet_since = now
+            if now - quiet_since >= quiet_sec:
+                _maybe_refresh_streamer_if_idle(page)
+                return True
+        else:
+            prev_fp = cur_fp
+            quiet_since = now
+
+        if now - start >= max_sec:
+            _maybe_refresh_streamer_if_idle(page)
+            return False
+
+        try:
+            page.wait_for_timeout(poll_ms)
+        except Exception:
+            time.sleep(poll_ms / 1000.0)
+
+
 def wait_for_page_stability(page, timeout_ms: int = 4000):
     """
     Безопасно ожидает завершения навигации и готовности DOM.
@@ -138,6 +236,7 @@ def wait_for_page_stability(page, timeout_ms: int = 4000):
         if hasattr(page, "wait_for_load_state"):
             page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
             time.sleep(0.2)
+        _maybe_refresh_streamer_if_idle(page)
     except Exception:
         pass
 
@@ -168,6 +267,7 @@ def wait_for_page_ready(
     while time.time() - start < timeout_sec:
         ok, reason = is_page_loaded(page, min_text_len=min_text_len, check_spinners=True)
         if ok:
+            _maybe_refresh_streamer_if_idle(page)
             return True, "ok"
         last_reason = reason
         # На системной странице ошибки или HTTP 403/404 ждать гидратации бессмысленно
@@ -179,6 +279,7 @@ def wait_for_page_ready(
             time.sleep(poll_interval_ms / 1000.0)
 
     # Финальная мягкая проверка: если спиннер исчез, но текста меньше порога — возвращаем факт состояния
+    _maybe_refresh_streamer_if_idle(page)
     ok_final, final_reason = is_page_loaded(page, min_text_len=0, check_spinners=True)
     return (ok_final, final_reason if not ok_final else "ok") if min_text_len == 0 else (False, last_reason)
 
@@ -302,7 +403,18 @@ def patch_playwright_resilience():
             if hasattr(self, "is_closed") and self.is_closed():
                 time.sleep(timeout_ms / 1000.0)
                 return
-            return _orig_page_wait_for_timeout(self, timeout_ms, *args, **kwargs)
+            remaining = int(timeout_ms or 0)
+            if remaining > 3000:
+                while remaining > 0:
+                    chunk = min(remaining, 3000)
+                    _orig_page_wait_for_timeout(self, chunk, *args, **kwargs)
+                    remaining -= chunk
+                    _maybe_refresh_streamer_if_idle(self)
+                return
+            res = _orig_page_wait_for_timeout(self, timeout_ms, *args, **kwargs)
+            if remaining >= 800:
+                _maybe_refresh_streamer_if_idle(self)
+            return res
         except Exception as e:
             if is_navigation_or_stale_error(e) or "target" in str(e).lower() or "closed" in str(e).lower():
                 time.sleep(timeout_ms / 1000.0)

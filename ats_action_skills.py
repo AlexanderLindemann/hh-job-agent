@@ -1,0 +1,1133 @@
+"""
+ats_action_skills.py: Модульный реестр типизированных действий (Action Skills)
+для заполнения и навигации по сторонним сайтам и ATS.
+
+Принципы:
+1. Каждое действие инкапсулировано в отдельный модуль (TEXT_FILL, AUTOCOMPLETE_PICK,
+   DROPDOWN_PICK, TOGGLE_CHECK, OPTION_CLICK, DATE_PICK, UPLOAD_CV, NAV_CLICK,
+   PAGE_BACK, PAGE_REFRESH).
+2. Каждый модуль владеет набором стратегий (S1, S2, ...), ранжируемых по накопленной
+   телеметрии сайта/ATS (db.get_preferred_strategies_for_domain) и истории неудач
+   текущей сессии (session_failed_strategies), чтобы не повторять сломанный способ.
+3. Контракт результата (ActionResult) явно различает:
+   - DONE: выполнено и подтверждено
+   - SKIPPED: уже в нужном состоянии / необязательный N/A
+   - IN_PROGRESS: действие на полпути (например, открыт autocomplete-список)
+   - FAILED_RETRYABLE: перебраны стратегии, требуется смена подхода / помощь Vision
+   - DOM_CHANGED: действие перестроило форму или открыло новую вкладку/URL
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+import db
+from dropdown_handler import select_dropdown_option
+
+MAX_MICROBATCH_ACTIONS = 5
+MAX_CHECKBOX_MICROBATCH = 10
+
+STRATEGY_DEFAULTS: Dict[str, List[str]] = {
+    "TEXT_FILL": ["S1_playwright_fill", "S2_click_type", "S3_react_setter"],
+    "DATE_PICK": ["S1_playwright_fill", "S2_click_type", "S3_react_setter"],
+    "TOGGLE_CHECK": [
+        "S1_peer_radix",
+        "S2_playwright_check",
+        "S3_js_click",
+        "S4_label_corner",
+        "S5_focus_space",
+        "S6_bbox_click",
+        "S7_wrapper_visual_click",
+    ],
+    "DROPDOWN_PICK": ["S1_click_option", "S2_pointer_dispatch", "S3_keyboard_enter"],
+    "AUTOCOMPLETE_PICK": ["S3_keyboard_enter", "S1_click_option", "S2_pointer_dispatch"],
+    "OPTION_CLICK": ["S1_playwright_click", "S2_force_click", "S3_js_click"],
+    "UPLOAD_CV": ["S1_set_input_files", "S2_ancestor_input", "S3_file_chooser"],
+    "NAV_CLICK": ["S1_playwright_click", "S2_force_click", "S3_js_click"],
+    "PAGE_SCROLL": [
+        "S1_element_scroll",
+        "S2_window_scroll",
+        "S3_inner_container_scroll",
+        "S4_wheel_or_page_key",
+    ],
+}
+
+
+@dataclass
+class ActionResult:
+    """Унифицированный итог выполнения одного Action-модуля."""
+
+    status: str  # DONE | SKIPPED | IN_PROGRESS | FAILED_RETRYABLE | DOM_CHANGED
+    action_name: str
+    element_id: Optional[int]
+    field_label: str
+    intended_value: str = ""
+    strategy_id: str = ""
+    detail: str = ""
+    opened_options: List[str] = field(default_factory=list)
+    selected_value: str = ""
+    dom_changed: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return self.status in ("DONE", "SKIPPED", "DOM_CHANGED")
+
+    @property
+    def modified(self) -> bool:
+        return self.status in ("DONE", "DOM_CHANGED")
+
+    def format_log_line(self) -> str:
+        """Лаконичный формат строки лога: статус-тег (для цветной точки UI), крупное действие и поле."""
+        act = (self.action_name or "ACTION").upper()
+        lbl = (self.field_label or "").strip().replace("\n", " ")[:42] or "(без подписи)"
+        strat_part = f" | {self.strategy_id}" if self.strategy_id else ""
+
+        if self.status == "DONE":
+            suffix = f": {self.detail[:45]}" if self.detail else ""
+            return f"  [OK] {act} '{lbl}'{strat_part}{suffix}"
+        if self.status == "DOM_CHANGED":
+            suffix = f": {self.detail[:45]}" if self.detail else ""
+            return f"  [OK] {act} '{lbl}'{strat_part} [DOM]{suffix}"
+        if self.status == "SKIPPED":
+            suffix = f": {self.detail[:35]}" if self.detail else ""
+            return f"  [SKIP] {act} '{lbl}'{strat_part}{suffix}"
+        if self.status == "IN_PROGRESS":
+            opts_preview = ", ".join(self.opened_options[:4]) if self.opened_options else ""
+            extra = f": [{opts_preview}]" if opts_preview else ""
+            return f"  [WAIT] {act} '{lbl}'{strat_part} -> В ПРОЦЕССЕ{extra}"
+        return f"  [FAIL] {act} '{lbl}'{strat_part}: {self.detail[:65]}"
+
+
+def build_element_signature(el: Optional[dict]) -> str:
+    """Стабильная сигнатура поля формы в рамках прогона для отслеживания неудачных стратегий."""
+    if not isinstance(el, dict):
+        return "unknown"
+    tag = (el.get("tag") or "").lower()
+    ftype = (el.get("type") or "").lower()
+    role = (el.get("role") or "").lower()
+    label = (el.get("label") or el.get("text") or el.get("placeholder") or "").strip().lower()[:60]
+    return f"{tag}:{ftype}:{role}:{label}"
+
+
+def classify_action_module(raw_action: str, target_el: Optional[dict]) -> str:
+    """Определяет имя специализированного Action-модуля по типу действия и DOM-элемента."""
+    act = (raw_action or "").strip().lower()
+    el = target_el if isinstance(target_el, dict) else {}
+    f_tag = (el.get("tag") or "").lower()
+    f_type = (el.get("type") or "").lower()
+    f_role = (el.get("role") or "").lower()
+    f_expects = (el.get("expects") or "").upper()
+
+    if act == "back":
+        return "PAGE_BACK"
+    if act == "refresh":
+        return "PAGE_REFRESH"
+    if act == "confirm_submitted":
+        return "CONFIRM_SUBMITTED"
+    if act == "upload" or f_type == "file" or f_expects == "RESUME_FILE":
+        return "UPLOAD_CV"
+    if el.get("isCombobox") or f_tag in ("select", "combobox") or f_role == "combobox":
+        if f_tag == "input" and f_type not in ("button", "submit"):
+            return "AUTOCOMPLETE_PICK"
+        return "DROPDOWN_PICK"
+    if act == "check" or f_type in ("checkbox", "radio") or f_role in ("checkbox", "radio", "switch"):
+        return "TOGGLE_CHECK"
+    if act == "select":
+        return "DROPDOWN_PICK"
+    if el.get("isOptionButton"):
+        return "OPTION_CLICK"
+    if act == "click" or (f_tag == "button" and f_type != "submit" and not el.get("isCombobox")) or f_tag == "a":
+        return "NAV_CLICK"
+    if f_type in ("date", "datetime-local", "month"):
+        return "DATE_PICK"
+    return "TEXT_FILL"
+
+
+def is_barrier_action(action_name: str, target_el: Optional[dict] = None) -> bool:
+    """
+    Действия-барьеры могут перестроить DOM (автопарсинг резюме, каскадные поля страны/навигация),
+    поэтому после них микро-пакет немедленно завершается для обновления карты элементов.
+    """
+    if action_name in ("UPLOAD_CV", "NAV_CLICK", "PAGE_BACK", "PAGE_REFRESH"):
+        return True
+    if action_name == "AUTOCOMPLETE_PICK":
+        return True
+    return False
+
+
+def resolve_strategy_order(
+    url: str,
+    action_name: str,
+    element_sig: str,
+    session_failed_strategies: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+) -> List[str]:
+    """
+    Составляет порядок стратегий:
+    1) Запрашивает рейтинг по домену/ATS из SQLite;
+    2) Переносит в конец стратегии, уже провалившиеся на этом поле в текущей сессии.
+    """
+    defaults = STRATEGY_DEFAULTS.get(action_name, ["S1_default"])
+    ranked = db.get_preferred_strategies_for_domain(url, action_name, defaults) or list(defaults)
+    failed_set = (session_failed_strategies or {}).get((element_sig, action_name), set())
+    if not failed_set:
+        return ranked
+    fresh = [s for s in ranked if s not in failed_set]
+    tried = [s for s in ranked if s in failed_set]
+    return fresh + tried
+
+
+def _record_strategy_outcome(
+    url: str,
+    action_name: str,
+    strategy_id: str,
+    element_sig: str,
+    success: bool,
+    error_text: str = "",
+    session_failed_strategies: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+) -> None:
+    if not success and session_failed_strategies is not None and strategy_id:
+        session_failed_strategies.setdefault((element_sig, action_name), set()).add(strategy_id)
+    try:
+        db.record_action_strategy_outcome(url, action_name, strategy_id, success=success, error_text=error_text)
+    except Exception:
+        pass
+
+
+def _is_toggle_checked_in_dom(target_frame, eid: int, find_el_js: str) -> Optional[bool]:
+    try:
+        return target_frame.evaluate(
+            """(id) => {
+"""
+            + find_el_js
+            + """
+            const el = _findAgentEl(id);
+            if (!el) return null;
+            if (typeof el.checked === 'boolean' && (el.tagName || '').toLowerCase() === 'input') {
+                return el.checked;
+            }
+            return el.getAttribute('aria-checked') === 'true';
+        }""",
+            eid,
+        )
+    except Exception:
+        return None
+
+
+def _read_text_value_in_dom(target_frame, eid: int, find_el_js: str) -> Optional[str]:
+    try:
+        val = target_frame.evaluate(
+            """(id) => {
+"""
+            + find_el_js
+            + """
+            const el = _findAgentEl(id);
+            if (!el) return null;
+            if (el.isContentEditable) return (el.innerText || el.textContent || '').trim();
+            return String(el.value ?? '').trim();
+        }""",
+            eid,
+        )
+        return val
+    except Exception:
+        return None
+
+
+def _safe_blur_element(target_frame, eid: int, find_el_js: str) -> None:
+    """Безопасно снимает фокус с поля (change + blur) без кликов по другим частям страницы."""
+    try:
+        target_frame.evaluate(
+            """(id) => {
+"""
+            + find_el_js
+            + """
+            const el = _findAgentEl(id);
+            if (!el) return;
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+            if (typeof el.blur === 'function') el.blur();
+            el.dispatchEvent(new FocusEvent('blur', {bubbles: true}));
+        }""",
+            eid,
+        )
+    except Exception:
+        pass
+
+
+def _values_match(target_el: dict, action_name: str, actual: Optional[str], expected: str) -> bool:
+    if actual is None:
+        return True
+    exp_s = expected.strip()
+    act_s = actual.strip()
+    if action_name == "DATE_PICK" and exp_s:
+        return bool(act_s)
+    is_phone = (target_el.get("type") or "").lower() == "tel" or (target_el.get("expects") or "").upper() == "PHONE"
+    if is_phone and exp_s:
+        d_act = re.sub(r"\D+", "", act_s)
+        d_exp = re.sub(r"\D+", "", exp_s)
+        if d_act and d_exp and (d_act == d_exp or d_act.endswith(d_exp) or d_exp.endswith(d_act)):
+            return True
+    if not exp_s:
+        return act_s == ""
+    return act_s == exp_s
+
+
+def execute_text_fill(
+    active_page,
+    target_frame,
+    loc,
+    eid: int,
+    target_el: dict,
+    value: str,
+    *,
+    find_el_js: str,
+    url: str = "",
+    action_name: str = "TEXT_FILL",
+    force_retry: bool = False,
+    session_failed_strategies: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+) -> ActionResult:
+    """Заполняет текстовое/датовое поле с перебором стратегий и проверкой сохранения значения."""
+    label = (target_el.get("label") or target_el.get("placeholder") or "").strip()
+    sig = build_element_signature(target_el)
+    f_tag = (target_el.get("tag") or "").lower()
+    new_val = str(value or "")
+    new_stripped = new_val.strip()
+
+    if f_tag not in ("input", "textarea") and not target_el.get("contenteditable"):
+        return ActionResult(
+            status="FAILED_RETRYABLE",
+            action_name=action_name,
+            element_id=eid,
+            field_label=label,
+            intended_value=new_val,
+            strategy_id="guard",
+            detail=f"Cannot fill <{f_tag}> (use click/select/check)",
+        )
+
+    cur_dom_val = _read_text_value_in_dom(target_frame, eid, find_el_js)
+    if not force_retry and cur_dom_val is not None and cur_dom_val and new_stripped and _values_match(target_el, action_name, cur_dom_val, new_stripped):
+        _safe_blur_element(target_frame, eid, find_el_js)
+        return ActionResult(
+            status="SKIPPED",
+            action_name=action_name,
+            element_id=eid,
+            field_label=label,
+            intended_value=new_val,
+            strategy_id="S0_already_filled",
+            detail="already has value",
+        )
+
+    strategies = resolve_strategy_order(url, action_name, sig, session_failed_strategies)
+    last_err = ""
+    last_strat = strategies[0] if strategies else "S1_playwright_fill"
+
+    for sid in strategies:
+        last_strat = sid
+        try:
+            if sid == "S1_playwright_fill":
+                loc.fill(new_val, timeout=3000)
+            elif sid == "S2_click_type":
+                loc.click(timeout=2000)
+                try:
+                    loc.press("ControlOrMeta+a")
+                    loc.press("Backspace")
+                except Exception:
+                    pass
+                loc.type(new_val, delay=15, timeout=5000)
+                try:
+                    target_frame.evaluate(
+                        "(id) => {\n" + find_el_js + "\n_findAgentEl(id)?.dispatchEvent(new Event('change', {bubbles: true}));\n}",
+                        eid,
+                    )
+                except Exception:
+                    pass
+            elif sid == "S3_react_setter":
+                target_frame.evaluate(
+                    """([id, v]) => {
+"""
+                    + find_el_js
+                    + """
+                    const el = _findAgentEl(id);
+                    if (!el) return;
+                    if (el.isContentEditable) {
+                        el.focus();
+                        el.innerText = v;
+                    } else {
+                        const proto = (el.tagName || '').toLowerCase() === 'textarea'
+                            ? window.HTMLTextAreaElement?.prototype
+                            : window.HTMLInputElement?.prototype;
+                        const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                        if (setter) setter.call(el, v);
+                        else el.value = v;
+                    }
+                    el.dispatchEvent(new Event('input', {bubbles: true}));
+                    el.dispatchEvent(new Event('change', {bubbles: true}));
+                }""",
+                    [eid, new_val],
+                )
+        except Exception as e_fill:
+            last_err = str(e_fill)[:80]
+            _record_strategy_outcome(
+                url, action_name, sid, sig, False, last_err, session_failed_strategies
+            )
+            continue
+
+        # Безопасно снимаем фокус, чтобы форма сбросила красную подсветку обязательности / onBlur-валидацию
+        _safe_blur_element(target_frame, eid, find_el_js)
+        try:
+            active_page.wait_for_timeout(100)
+        except Exception:
+            pass
+        after_val = _read_text_value_in_dom(target_frame, eid, find_el_js)
+        ok_match = _values_match(target_el, action_name, after_val, new_stripped)
+        if ok_match:
+            _record_strategy_outcome(url, action_name, sid, sig, True, "", session_failed_strategies)
+            return ActionResult(
+                status="DONE",
+                action_name=action_name,
+                element_id=eid,
+                field_label=label,
+                intended_value=new_val,
+                strategy_id=sid,
+                detail=new_stripped[:35],
+            )
+        last_err = f"value after fill was '{(after_val or '')[:30]}'"
+        _record_strategy_outcome(url, action_name, sid, sig, False, last_err, session_failed_strategies)
+
+    return ActionResult(
+        status="FAILED_RETRYABLE",
+        action_name=action_name,
+        element_id=eid,
+        field_label=label,
+        intended_value=new_val,
+        strategy_id=last_strat,
+        detail=last_err or "fill did not stick",
+    )
+
+
+def execute_toggle_check(
+    active_page,
+    target_frame,
+    loc,
+    eid: int,
+    target_el: dict,
+    want_checked: bool = True,
+    *,
+    find_el_js: str,
+    url: str = "",
+    force_retry: bool = False,
+    session_failed_strategies: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+) -> ActionResult:
+    """Переключает checkbox / radio / switch с перебором стратегий, поддержкой force_retry и DOM-верификацией."""
+    label = (target_el.get("label") or target_el.get("text") or "").strip()
+    sig = build_element_signature(target_el)
+    action_name = "TOGGLE_CHECK"
+
+    cur_state = _is_toggle_checked_in_dom(target_frame, eid, find_el_js)
+    if not force_retry and cur_state is not None and cur_state == want_checked:
+        return ActionResult(
+            status="SKIPPED",
+            action_name=action_name,
+            element_id=eid,
+            field_label=label,
+            intended_value=str(want_checked),
+            strategy_id="S0_already_checked",
+            detail="already checked" if want_checked else "already unchecked",
+        )
+
+    strategies = resolve_strategy_order(url, action_name, sig, session_failed_strategies)
+    last_strat = strategies[0] if strategies else "S1_peer_radix"
+    recheck_via_toggle = bool(force_retry and cur_state is not None and cur_state == want_checked)
+
+    def _run_toggle_attempt(sid: str) -> bool:
+        if sid == "S1_peer_radix":
+            return bool(
+                target_frame.evaluate(
+                    """(id) => {
+"""
+                    + find_el_js
+                    + """
+                    const el = _findAgentEl(id);
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    const isHiddenPeer = el.getAttribute('aria-hidden') === 'true' || st.pointerEvents === 'none' || parseFloat(st.opacity || '1') <= 0.05;
+                    if (isHiddenPeer && el.parentElement) {
+                        const peer = el.parentElement.querySelector('[role="checkbox"], [role="radio"], [role="switch"]');
+                        if (peer) {
+                            peer.scrollIntoView({block: 'center'});
+                            peer.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }""",
+                    eid,
+                )
+            )
+        if sid == "S2_playwright_check":
+            if _is_toggle_checked_in_dom(target_frame, eid, find_el_js) is True and want_checked:
+                # Если force_retry на уже отмеченном checkbox, сначала сбрасываем и снова отмечаем через Playwright
+                loc.uncheck(timeout=1500, force=True)
+                if active_page:
+                    active_page.wait_for_timeout(50)
+            if want_checked:
+                loc.check(timeout=1500, force=True)
+            else:
+                loc.uncheck(timeout=1500, force=True)
+            return True
+        if sid == "S3_js_click":
+            target_frame.evaluate(
+                """(id) => {
+"""
+                + find_el_js
+                + """
+                const el = _findAgentEl(id);
+                if (el) {
+                    el.scrollIntoView({block: 'center'});
+                    el.click();
+                }
+            }""",
+                eid,
+            )
+            return True
+        if sid == "S4_label_corner":
+            el_id = target_frame.evaluate(
+                "(id) => {\n" + find_el_js + "\nreturn _findAgentEl(id)?.id || '';\n}",
+                eid,
+            )
+            label_candidates = []
+            if el_id:
+                label_candidates.append(target_frame.locator(f'label[for="{el_id}"]').first)
+            label_candidates.append(loc.locator("xpath=ancestor::label[1]").first)
+            label_candidates.append(loc.locator("xpath=following-sibling::label[1]").first)
+            label_candidates.append(loc.locator("xpath=preceding-sibling::label[1]").first)
+            before_st = _is_toggle_checked_in_dom(target_frame, eid, find_el_js)
+            for lbl_loc in label_candidates:
+                try:
+                    if lbl_loc and lbl_loc.count() > 0:
+                        lbl_loc.scroll_into_view_if_needed(timeout=1000)
+                        lbl_loc.click(position={"x": 6, "y": 6}, timeout=1500, force=True)
+                        if active_page:
+                            active_page.wait_for_timeout(80)
+                        if _is_toggle_checked_in_dom(target_frame, eid, find_el_js) != before_st:
+                            return True
+                except Exception:
+                    pass
+            return False
+        if sid == "S5_focus_space":
+            target_frame.evaluate(
+                "(id) => {\n" + find_el_js + "\nconst el = _findAgentEl(id); if (el) { el.scrollIntoView({block:'center'}); el.focus(); }\n}",
+                eid,
+            )
+            active_page.keyboard.press("Space")
+            return True
+        if sid == "S6_bbox_click":
+            try:
+                loc.scroll_into_view_if_needed(timeout=1000)
+            except Exception:
+                pass
+            box = loc.bounding_box(timeout=1000)
+            if box and box.get("width", 0) > 0 and box.get("height", 0) > 0:
+                active_page.mouse.click(box["x"] + box["width"] / 2.0, box["y"] + box["height"] / 2.0)
+                return True
+            return False
+        if sid == "S7_wrapper_visual_click":
+            return bool(
+                target_frame.evaluate(
+                    """(id) => {
+"""
+                    + find_el_js
+                    + """
+                    const el = _findAgentEl(id);
+                    if (!el) return false;
+                    const roots = [el.parentElement, el.closest('[class*="checkbox" i], [class*="consent" i], [class*="field" i], label')].filter(Boolean);
+                    for (const r of roots) {
+                        const candidates = Array.from(r.querySelectorAll('svg, [class*="box" i], [class*="check" i], [class*="indicator" i], span'))
+                            .filter(n => n !== el && !n.closest('a'));
+                        for (const c of candidates) {
+                            const cr = c.getBoundingClientRect();
+                            if (cr.width >= 10 && cr.width <= 40 && cr.height >= 10 && cr.height <= 40) {
+                                c.scrollIntoView({block: 'center'});
+                                c.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }""",
+                    eid,
+                )
+            )
+        return False
+
+    for sid in strategies:
+        last_strat = sid
+        try:
+            ran = _run_toggle_attempt(sid)
+        except Exception:
+            ran = False
+
+        if not ran:
+            continue
+
+        if active_page:
+            try:
+                active_page.wait_for_timeout(80)
+            except Exception:
+                pass
+        now_state = _is_toggle_checked_in_dom(target_frame, eid, find_el_js)
+        # Если мы перепробовали альтернативную стратегию на уже-отмеченном чекбоксе (force_retry):
+        # 1) стратегия, которая ничего не переключила (no-op на S2 без изменений), не считается подтверждённым переключением
+        # 2) если стратегия реально переключила в противоположное состояние — вызываем ту же стратегию повторно, чтобы вернуть want_checked.
+        if recheck_via_toggle:
+            if sid != "S2_playwright_check" and now_state == cur_state:
+                continue
+            if now_state is not None and now_state != want_checked:
+                try:
+                    _run_toggle_attempt(sid)
+                    if active_page:
+                        active_page.wait_for_timeout(80)
+                    now_state = _is_toggle_checked_in_dom(target_frame, eid, find_el_js)
+                except Exception:
+                    pass
+
+        if now_state == want_checked:
+            _safe_blur_element(target_frame, eid, find_el_js)
+            _record_strategy_outcome(url, action_name, sid, sig, True, "", session_failed_strategies)
+            return ActionResult(
+                status="DONE",
+                action_name=action_name,
+                element_id=eid,
+                field_label=label,
+                intended_value=str(want_checked),
+                strategy_id=sid,
+                detail="checked" if want_checked else "unchecked",
+            )
+        _record_strategy_outcome(
+            url, action_name, sid, sig, False, f"remained not {want_checked}", session_failed_strategies
+        )
+
+    # Защита от случайного снятия ранее отмеченного чекбокса при эксперименте
+    if recheck_via_toggle and _is_toggle_checked_in_dom(target_frame, eid, find_el_js) != want_checked:
+        try:
+            if want_checked:
+                loc.check(timeout=1500, force=True)
+            else:
+                loc.uncheck(timeout=1500, force=True)
+        except Exception:
+            pass
+
+    final_state = _is_toggle_checked_in_dom(target_frame, eid, find_el_js)
+    diag = ""
+    try:
+        d = target_frame.evaluate(
+            """(id) => {
+"""
+            + find_el_js
+            + """
+            const el = _findAgentEl(id);
+            if (!el) return '';
+            const r = el.getBoundingClientRect();
+            return `${el.tagName.toLowerCase()}[${el.type||''}] dis=${!!el.disabled} ro=${!!el.readOnly} rect=${Math.round(r.width)}x${Math.round(r.height)}`;
+        }""",
+            eid,
+        )
+        if d:
+            diag = f" [{d}]"
+    except Exception:
+        pass
+    return ActionResult(
+        status="FAILED_RETRYABLE",
+        action_name=action_name,
+        element_id=eid,
+        field_label=label,
+        intended_value=str(want_checked),
+        strategy_id=last_strat,
+        detail=f"Checkbox state remained {final_state} (wanted {want_checked}){diag}",
+    )
+
+
+def execute_dropdown_or_autocomplete(
+    active_page,
+    target_frame,
+    loc,
+    eid: int,
+    target_el: dict,
+    value: str,
+    *,
+    find_el_js: str,
+    llm_client=None,
+    model_name: str = "qwen/qwen3.5-9b",
+    candidate_context: str = "",
+    qa_context: str = "",
+    url: str = "",
+    action_name: str = "DROPDOWN_PICK",
+    keep_open_on_in_progress: bool = True,
+    session_failed_strategies: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+) -> ActionResult:
+    """Выбор из выпадающего списка или автокомплита с поддержкой стратегий и IN_PROGRESS."""
+    label = (target_el.get("label") or target_el.get("placeholder") or "").strip()
+    sig = build_element_signature(target_el)
+    preferred = resolve_strategy_order(url, action_name, sig, session_failed_strategies)
+
+    meta_out: Dict[str, Any] = {}
+    ok, msg = select_dropdown_option(
+        active_page=active_page,
+        target_frame=target_frame,
+        loc=loc,
+        eid=eid,
+        target_el=target_el,
+        val_str=str(value or ""),
+        find_el_js=find_el_js,
+        llm_client=llm_client,
+        model_name=model_name,
+        candidate_context=candidate_context,
+        qa_context=qa_context,
+        preferred_strategies=preferred,
+        keep_open_on_in_progress=keep_open_on_in_progress,
+        meta_out=meta_out,
+    )
+
+    strat = str(meta_out.get("strategy_id") or (preferred[0] if preferred else "S1_click_option"))
+    opened_opts = list(meta_out.get("opened_options") or [])
+
+    if ok:
+        picked_m = re.match(r"^(?:Already selected|Selected)\s+'([^']+)'", msg or "")
+        picked_val = picked_m.group(1) if picked_m else ""
+        if msg.startswith("Already selected"):
+            return ActionResult(
+                status="SKIPPED",
+                action_name=action_name,
+                element_id=eid,
+                field_label=label,
+                intended_value=str(value),
+                strategy_id=strat,
+                detail=msg,
+                opened_options=opened_opts,
+                selected_value=picked_val,
+            )
+        _record_strategy_outcome(url, action_name, strat, sig, True, "", session_failed_strategies)
+        return ActionResult(
+            status="DONE",
+            action_name=action_name,
+            element_id=eid,
+            field_label=label,
+            intended_value=str(value),
+            strategy_id=strat,
+            detail=msg,
+            opened_options=opened_opts,
+            selected_value=picked_val,
+            dom_changed=(action_name == "AUTOCOMPLETE_PICK"),
+        )
+
+    _record_strategy_outcome(url, action_name, strat, sig, False, msg, session_failed_strategies)
+    if meta_out.get("in_progress"):
+        return ActionResult(
+            status="IN_PROGRESS",
+            action_name=action_name,
+            element_id=eid,
+            field_label=label,
+            intended_value=str(value),
+            strategy_id=strat,
+            detail=msg,
+            opened_options=opened_opts,
+        )
+
+    return ActionResult(
+        status="FAILED_RETRYABLE",
+        action_name=action_name,
+        element_id=eid,
+        field_label=label,
+        intended_value=str(value),
+        strategy_id=strat,
+        detail=msg,
+        opened_options=opened_opts,
+    )
+
+
+def execute_option_or_nav_click(
+    active_page,
+    target_frame,
+    loc,
+    eid: int,
+    target_el: dict,
+    value: str = "",
+    *,
+    find_el_js: str,
+    url: str = "",
+    action_name: str = "NAV_CLICK",
+    session_failed_strategies: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+) -> ActionResult:
+    """Кликает по option-кнопке (Yes/No) или навигационной кнопке/ссылке с перебором стратегий."""
+    label = (target_el.get("label") or target_el.get("text") or "").strip()
+    sig = build_element_signature(target_el)
+
+    if target_el.get("isOptionButton") and target_el.get("checked"):
+        return ActionResult(
+            status="SKIPPED",
+            action_name=action_name,
+            element_id=eid,
+            field_label=label,
+            intended_value=value,
+            strategy_id="S0_already_selected",
+            detail="already selected",
+        )
+
+    strategies = resolve_strategy_order(url, action_name, sig, session_failed_strategies)
+    last_err = ""
+    last_strat = strategies[0] if strategies else "S1_playwright_click"
+
+    for sid in strategies:
+        last_strat = sid
+        try:
+            if sid == "S1_playwright_click":
+                loc.click(timeout=3000)
+            elif sid == "S2_force_click":
+                loc.click(timeout=2000, force=True)
+            elif sid == "S3_js_click":
+                target_frame.evaluate(
+                    """(id) => {
+"""
+                    + find_el_js
+                    + """
+                    const el = _findAgentEl(id);
+                    if (el) {
+                        el.scrollIntoView({block: 'center', inline: 'center'});
+                        el.click();
+                    }
+                }""",
+                    eid,
+                )
+            _record_strategy_outcome(url, action_name, sid, sig, True, "", session_failed_strategies)
+            opt_txt = (target_el.get("text") or value or label)[:30]
+            return ActionResult(
+                status="DONE",
+                action_name=action_name,
+                element_id=eid,
+                field_label=label,
+                intended_value=value,
+                strategy_id=sid,
+                detail=opt_txt,
+                dom_changed=(action_name == "NAV_CLICK"),
+            )
+        except Exception as e_clk:
+            last_err = str(e_clk)[:80]
+            _record_strategy_outcome(url, action_name, sid, sig, False, last_err, session_failed_strategies)
+
+    return ActionResult(
+        status="FAILED_RETRYABLE",
+        action_name=action_name,
+        element_id=eid,
+        field_label=label,
+        intended_value=value,
+        strategy_id=last_strat,
+        detail=last_err or "click failed",
+    )
+
+
+def execute_upload_cv(
+    active_page,
+    target_frame,
+    loc,
+    eid: int,
+    target_el: dict,
+    upload_path: str,
+) -> ActionResult:
+    """Безопасная загрузка файла резюме (отмечает dom_changed=True, т.к. ATS часто автозаполняет форму)."""
+    label = (target_el.get("label") or target_el.get("text") or "Resume").strip()
+    if not upload_path or not os.path.exists(upload_path):
+        return ActionResult(
+            status="FAILED_RETRYABLE",
+            action_name="UPLOAD_CV",
+            element_id=eid,
+            field_label=label,
+            intended_value=str(upload_path),
+            strategy_id="guard",
+            detail=f"Resume file not found: {upload_path}",
+        )
+
+    f_tag = (target_el.get("tag") or "").lower()
+    f_type = (target_el.get("type") or "").lower()
+    f_href = (target_el.get("href") or "").strip()
+
+    if f_tag == "input" and f_type == "file":
+        try:
+            if target_el.get("label"):
+                target_frame.locator(f'label:has-text("{target_el["label"][:30]}")').first.scroll_into_view_if_needed(timeout=1000)
+        except Exception:
+            pass
+        loc.set_input_files(upload_path, timeout=5000)
+        try:
+            active_page.wait_for_timeout(1200)
+        except Exception:
+            pass
+        return ActionResult(
+            status="DOM_CHANGED",
+            action_name="UPLOAD_CV",
+            element_id=eid,
+            field_label=label,
+            intended_value=upload_path,
+            strategy_id="S1_set_input_files",
+            detail="CV attached",
+            dom_changed=True,
+        )
+
+    if f_tag in ("input", "textarea", "select", "combobox"):
+        return ActionResult(
+            status="FAILED_RETRYABLE",
+            action_name="UPLOAD_CV",
+            element_id=eid,
+            field_label=label,
+            intended_value=upload_path,
+            strategy_id="guard",
+            detail=f"Element is <{f_tag} type='{f_type}'>, not a file input",
+        )
+    if f_tag == "a" and f_href and not f_href.startswith("#"):
+        return ActionResult(
+            status="FAILED_RETRYABLE",
+            action_name="UPLOAD_CV",
+            element_id=eid,
+            field_label=label,
+            intended_value=upload_path,
+            strategy_id="guard",
+            detail=f"Element is a navigation link (href='{f_href}'), not a file upload trigger",
+        )
+    if f_type == "submit":
+        return ActionResult(
+            status="FAILED_RETRYABLE",
+            action_name="UPLOAD_CV",
+            element_id=eid,
+            field_label=label,
+            intended_value=upload_path,
+            strategy_id="guard",
+            detail="Element is a submit button, not a file upload trigger",
+        )
+
+    file_input = target_frame.locator('input[type="file"]')
+    if file_input.count() == 1:
+        file_input.first.set_input_files(upload_path, timeout=5000)
+        try:
+            active_page.wait_for_timeout(1200)
+        except Exception:
+            pass
+        return ActionResult(
+            status="DOM_CHANGED",
+            action_name="UPLOAD_CV",
+            element_id=eid,
+            field_label=label,
+            intended_value=upload_path,
+            strategy_id="S1_set_input_files",
+            detail="CV attached",
+            dom_changed=True,
+        )
+
+    if file_input.count() > 1:
+        for ancestor_depth in (1, 2, 3):
+            try:
+                scoped = loc.locator(f'xpath={"../" * ancestor_depth}input[@type="file"]').first
+                if scoped.count() > 0:
+                    scoped.set_input_files(upload_path, timeout=5000)
+                    try:
+                        active_page.wait_for_timeout(1200)
+                    except Exception:
+                        pass
+                    return ActionResult(
+                        status="DOM_CHANGED",
+                        action_name="UPLOAD_CV",
+                        element_id=eid,
+                        field_label=label,
+                        intended_value=upload_path,
+                        strategy_id="S2_ancestor_input",
+                        detail="CV attached",
+                        dom_changed=True,
+                    )
+            except Exception:
+                pass
+
+    with active_page.expect_file_chooser(timeout=3000) as fc_info:
+        loc.click(force=True)
+    fc_info.value.set_files(upload_path)
+    try:
+        active_page.wait_for_timeout(1200)
+    except Exception:
+        pass
+    return ActionResult(
+        status="DOM_CHANGED",
+        action_name="UPLOAD_CV",
+        element_id=eid,
+        field_label=label,
+        intended_value=upload_path,
+        strategy_id="S3_file_chooser",
+        detail="CV attached",
+        dom_changed=True,
+    )
+
+
+def execute_page_scroll(
+    active_page,
+    *,
+    target_frame=None,
+    loc=None,
+    eid: Optional[int] = None,
+    target_el: Optional[dict] = None,
+    direction: str = "down",
+    cur_y: int = 0,
+    find_el_js: str = "",
+    url: str = "",
+    session_failed_strategies: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+) -> ActionResult:
+    """
+    Универсальный Action-модуль скролла с перебором стратегий и проверкой реального сдвига:
+    - S1_element_scroll: прокрутка к конкретному element_id (если задан);
+    - S2_window_scroll: прокрутка window.scrollTo / window.scrollBy;
+    - S3_inner_container_scroll: прокрутка крупнейшего overflow-y контейнера;
+    - S4_wheel_or_page_key: колёсико мыши / PageDown / PageUp.
+    """
+    action_name = "PAGE_SCROLL"
+    scroll_dir = str(direction or "down").lower().strip()
+    label = (target_el.get("label") or target_el.get("text") or scroll_dir).strip() if isinstance(target_el, dict) else scroll_dir
+    sig = f"scroll:{scroll_dir}:{'el' if eid else 'page'}"
+
+    strategies = resolve_strategy_order(url, action_name, sig, session_failed_strategies)
+    if eid is None or loc is None:
+        strategies = [s for s in strategies if s != "S1_element_scroll"]
+    elif "S1_element_scroll" in strategies:
+        strategies = ["S1_element_scroll"] + [s for s in strategies if s != "S1_element_scroll"]
+
+    def _read_scroll_pos() -> Tuple[int, int]:
+        try:
+            res = active_page.evaluate(
+                """() => {
+                const winY = Math.round(window.scrollY || window.pageYOffset || 0);
+                const maxY = Math.round(Math.max(document.body?.scrollHeight || 0, document.documentElement?.scrollHeight || 0));
+                return [winY, maxY];
+            }"""
+            )
+            return int(res[0]), int(res[1])
+        except Exception:
+            return cur_y, 0
+
+    start_y, max_y = _read_scroll_pos()
+    last_strat = strategies[0] if strategies else "S2_window_scroll"
+
+    for sid in strategies:
+        last_strat = sid
+        try:
+            if sid == "S1_element_scroll" and eid is not None and loc is not None:
+                loc.scroll_into_view_if_needed(timeout=2000)
+                if target_frame and find_el_js:
+                    try:
+                        target_frame.evaluate(
+                            "(id) => {\n" + find_el_js + "\n_findAgentEl(id)?.scrollIntoView({block: 'center'});\n}",
+                            eid,
+                        )
+                    except Exception:
+                        pass
+                active_page.wait_for_timeout(300)
+                in_view = False
+                try:
+                    box = loc.bounding_box(timeout=800)
+                    vh = active_page.evaluate("() => window.innerHeight || 800") or 800
+                    in_view = bool(box and box["y"] >= -40 and box["y"] <= vh + 40)
+                except Exception:
+                    in_view = True
+                if in_view:
+                    _record_strategy_outcome(url, action_name, sid, sig, True, "", session_failed_strategies)
+                    return ActionResult(
+                        status="DONE",
+                        action_name=action_name,
+                        element_id=eid,
+                        field_label=label,
+                        intended_value=scroll_dir,
+                        strategy_id=sid,
+                        detail=f"element id={eid} in view",
+                    )
+            elif sid == "S2_window_scroll":
+                if scroll_dir in ("bottom", "end"):
+                    active_page.evaluate("() => window.scrollTo({top: document.body.scrollHeight, behavior: 'auto'})")
+                elif scroll_dir in ("top", "start"):
+                    active_page.evaluate("() => window.scrollTo({top: 0, behavior: 'auto'})")
+                elif scroll_dir == "up":
+                    active_page.evaluate("() => window.scrollBy({top: -Math.round(window.innerHeight * 0.75), behavior: 'auto'})")
+                else:
+                    active_page.evaluate("() => window.scrollBy({top: Math.round(window.innerHeight * 0.75), behavior: 'auto'})")
+                active_page.wait_for_timeout(450)
+                new_y, new_max = _read_scroll_pos()
+                if abs(new_y - start_y) >= 10:
+                    _record_strategy_outcome(url, action_name, sid, sig, True, "", session_failed_strategies)
+                    return ActionResult(
+                        status="DONE",
+                        action_name=action_name,
+                        element_id=eid,
+                        field_label=label,
+                        intended_value=scroll_dir,
+                        strategy_id=sid,
+                        detail=f"{new_y}/{new_max or max_y}px",
+                    )
+            elif sid == "S3_inner_container_scroll":
+                container_scrolled = active_page.evaluate(
+                    """(dir) => {
+                    const scrollers = Array.from(document.querySelectorAll('*')).filter(el => {
+                        if (el === document.body || el === document.documentElement) return false;
+                        if (el.scrollHeight <= el.clientHeight + 50) return false;
+                        const ov = window.getComputedStyle(el).overflowY;
+                        return ov === 'auto' || ov === 'scroll' || ov === 'overlay';
+                    }).sort((a, b) => (b.clientHeight * b.clientWidth) - (a.clientHeight * a.clientWidth));
+                    const box = scrollers[0];
+                    if (!box) return null;
+                    const prevTop = box.scrollTop;
+                    if (dir === 'bottom' || dir === 'end') box.scrollTop = box.scrollHeight;
+                    else if (dir === 'top' || dir === 'start') box.scrollTop = 0;
+                    else if (dir === 'up') box.scrollTop -= Math.round(box.clientHeight * 0.75);
+                    else box.scrollTop += Math.round(box.clientHeight * 0.75);
+                    return Math.abs(box.scrollTop - prevTop) >= 10 ? {top: Math.round(box.scrollTop), max: Math.round(box.scrollHeight)} : null;
+                }""",
+                    scroll_dir,
+                )
+                if container_scrolled:
+                    active_page.wait_for_timeout(300)
+                    _record_strategy_outcome(url, action_name, sid, sig, True, "", session_failed_strategies)
+                    return ActionResult(
+                        status="DONE",
+                        action_name=action_name,
+                        element_id=eid,
+                        field_label=label,
+                        intended_value=scroll_dir,
+                        strategy_id=sid,
+                        detail=f"container {container_scrolled['top']}/{container_scrolled['max']}px",
+                    )
+            elif sid == "S4_wheel_or_page_key":
+                dy = -550 if scroll_dir in ("up", "top", "start") else 550
+                active_page.mouse.wheel(0, dy)
+                active_page.wait_for_timeout(350)
+                new_y, new_max = _read_scroll_pos()
+                if abs(new_y - start_y) < 10:
+                    key_name = "PageUp" if scroll_dir in ("up", "top", "start") else "PageDown"
+                    active_page.keyboard.press(key_name)
+                    active_page.wait_for_timeout(350)
+                    new_y, new_max = _read_scroll_pos()
+                if abs(new_y - start_y) >= 10:
+                    _record_strategy_outcome(url, action_name, sid, sig, True, "", session_failed_strategies)
+                    return ActionResult(
+                        status="DONE",
+                        action_name=action_name,
+                        element_id=eid,
+                        field_label=label,
+                        intended_value=scroll_dir,
+                        strategy_id=sid,
+                        detail=f"{new_y}/{new_max or max_y}px",
+                    )
+        except Exception:
+            pass
+        _record_strategy_outcome(url, action_name, sid, sig, False, "no scroll delta", session_failed_strategies)
+
+    return ActionResult(
+        status="FAILED_RETRYABLE",
+        action_name=action_name,
+        element_id=eid,
+        field_label=label,
+        intended_value=scroll_dir,
+        strategy_id=last_strat,
+        detail=f"scroll {scroll_dir} did not change position ({start_y}/{max_y}px)",
+    )

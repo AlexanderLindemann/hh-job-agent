@@ -493,6 +493,12 @@ def audit_step_visually(
         dom_check = {"dom_errors": [], "next_enabled": True, "has_checked_resume": False}
 
     try:
+        from browser_resilience import wait_for_visual_settle
+        wait_for_visual_settle(page, min_quiet_ms=250, max_wait_ms=2000)
+    except Exception:
+        pass
+
+    try:
         from browser_streamer import capture_page_screenshot
         use_full_page = False
         if container is None:
@@ -1333,3 +1339,521 @@ Respond ONLY in JSON format:
             return handles[idx], "external_apply", "Внешняя подача заявки"
 
     return None, "none", "Кнопка отклика не определена"
+
+
+def compute_focus_clip_for_eids(
+    page,
+    eids: List[int],
+    *,
+    pad_x: int = 70,
+    pad_top: int = 44,
+    pad_bottom: int = 140,
+) -> Tuple[Optional[int], Optional[Dict[str, float]]]:
+    """
+    Прокручивает страницу к группе элементов `eids` (учитывая Shadow DOM и fixed-модалки)
+    и вычисляет viewport clip вокруг них строго в границах экрана.
+    Возвращает `(scroll_top, clip_dict)`.
+    """
+    valid_ids = [int(x) for x in (eids or []) if x is not None]
+    if not page or not valid_ids:
+        return None, None
+    try:
+        doc_bounds = page.evaluate(
+            """(ids) => {
+                const vw = window.innerWidth || 1280;
+                const vh = window.innerHeight || 800;
+                const sy = window.scrollY || window.pageYOffset || 0;
+                const findDeep = (root, id) => {
+                    if (!root || !root.querySelector) return null;
+                    const direct = root.querySelector(`[data-agent-id="${id}"]`);
+                    if (direct) return direct;
+                    const nodes = root.querySelectorAll('*');
+                    for (const n of nodes) {
+                        if (n.shadowRoot) {
+                            const f = findDeep(n.shadowRoot, id);
+                            if (f) return f;
+                        }
+                    }
+                    return null;
+                };
+                const isInsideFixed = (el) => {
+                    let cur = el;
+                    while (cur && cur.nodeType === 1) {
+                        const pos = window.getComputedStyle(cur).position;
+                        if (pos === 'fixed') return true;
+                        cur = cur.parentElement;
+                    }
+                    return false;
+                };
+                let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+                let found = 0;
+                let allFixed = true;
+                for (const id of ids) {
+                    const el = findDeep(document, id);
+                    if (!el) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 && r.height <= 0) continue;
+                    found++;
+                    const elFixed = isInsideFixed(el);
+                    if (!elFixed) allFixed = false;
+                    let right = r.right;
+                    // Захватываем подпись справа от чекбокса/инпута
+                    const wrap = el.closest('label, .checkbox__wrapper, .field, tr, [class*="option" i], [class*="row" i]');
+                    if (wrap) {
+                        const wr = wrap.getBoundingClientRect();
+                        if (wr.width > 0 && wr.width <= vw) {
+                            right = Math.max(right, Math.min(r.left + 520, wr.right));
+                        }
+                    } else {
+                        right = Math.min(vw, r.left + 440);
+                    }
+                    minX = Math.min(minX, r.left);
+                    minY = Math.min(minY, elFixed ? r.top : (r.top + sy));
+                    maxX = Math.max(maxX, right);
+                    maxY = Math.max(maxY, elFixed ? r.bottom : (r.bottom + sy));
+                }
+                if (!found) return null;
+                return {minX, minY, maxX, maxY, vw, vh, sy, allFixed};
+            }""",
+            valid_ids,
+        )
+        if not doc_bounds:
+            return None, None
+        vh = int(doc_bounds["vh"] or 800)
+        vw = int(doc_bounds["vw"] or 1280)
+        all_fixed = bool(doc_bounds.get("allFixed"))
+        if all_fixed:
+            actual_sy = int(doc_bounds.get("sy") or 0)
+            rel_min_y = float(doc_bounds["minY"])
+            rel_max_y = float(doc_bounds["maxY"])
+        else:
+            mid_y = int((doc_bounds["minY"] + doc_bounds["maxY"]) // 2)
+            target_scroll = max(0, mid_y - round(vh * 0.36))
+            page.evaluate("(top) => window.scrollTo({top, behavior: 'auto'})", target_scroll)
+            page.wait_for_timeout(120)
+            actual_sy = int(page.evaluate("() => window.scrollY || window.pageYOffset || 0") or 0)
+            rel_min_y = float(doc_bounds["minY"] - actual_sy)
+            rel_max_y = float(doc_bounds["maxY"] - actual_sy)
+
+        max_w = float(max(240, vw))
+        max_h = float(max(140, vh))
+        vx1 = max(0.0, min(float(doc_bounds["minX"]) - pad_x, max_w - 240.0))
+        vx2 = min(max_w, max(vx1 + 420.0, float(doc_bounds["maxX"]) + 40.0))
+        vy1 = max(0.0, min(rel_min_y - pad_top, max_h - 140.0))
+        vy2 = min(max_h, max(vy1 + 170.0, rel_max_y + pad_bottom))
+        # Ограничиваем высоту клипа до ~520px, чтобы 2.5x зум не размывался
+        if vy2 - vy1 > 520.0:
+            vy2 = min(max_h, vy1 + 520.0)
+        clip_w = round(max(40.0, min(max_w - vx1, vx2 - vx1)), 1)
+        clip_h = round(max(40.0, min(max_h - vy1, vy2 - vy1)), 1)
+        if clip_w <= 0 or clip_h <= 0 or (vx1 + clip_w) > max_w or (vy1 + clip_h) > max_h:
+            return actual_sy, None
+        clip = {
+            "x": round(vx1, 1),
+            "y": round(vy1, 1),
+            "width": clip_w,
+            "height": clip_h,
+        }
+        return actual_sy, clip
+    except Exception:
+        return None, None
+
+
+def capture_unchecked_checkbox_sample(page, exclude_eids: Tuple[int, ...] = ()) -> Optional[bytes]:
+    """
+    Снимает эталонный PNG-фрагмент гарантированно НЕвыбранного чекбокса на текущей странице
+    (если он виден во viewport без прыжков или рядом с текущим блоком), чтобы Vision мог визуально отличать
+    слабую галочку от пустого квадрата.
+    """
+    if not page:
+        return None
+    try:
+        from browser_streamer import capture_page_screenshot
+
+        excl = [int(x) for x in exclude_eids if x is not None]
+        ref_rect = page.evaluate(
+            """(exclIds) => {
+                const excl = new Set(exclIds);
+                const vw = window.innerWidth || 1280;
+                const vh = window.innerHeight || 800;
+                const cbs = Array.from(document.querySelectorAll('input[type="checkbox"], [role="checkbox"]'));
+                const pick = (requireInVp) => {
+                    for (const el of cbs) {
+                        const aid = el.getAttribute('data-agent-id');
+                        if (aid && excl.has(parseInt(aid, 10))) continue;
+                        const isChecked = (el.tagName === 'INPUT')
+                            ? Boolean(el.checked)
+                            : (el.getAttribute('aria-checked') === 'true');
+                        if (isChecked) continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) continue;
+                        if (requireInVp && (r.bottom < 0 || r.top > vh)) continue;
+                        const rx = Math.max(0, Math.min(r.left - 18, vw - 140));
+                        const ry = Math.max(0, Math.min(r.top - 10, vh - 32));
+                        return {
+                            inVp: !(r.bottom < 0 || r.top > vh),
+                            x: rx,
+                            y: ry,
+                            w: Math.max(40, Math.min(vw - rx, 340)),
+                            h: Math.max(32, Math.min(vh - ry, 42)),
+                            aid: aid || null
+                        };
+                    }
+                    return null;
+                };
+                return pick(true);
+            }""",
+            excl,
+        )
+        if not ref_rect:
+            return None
+        return capture_page_screenshot(
+            page,
+            type="png",
+            clip={
+                "x": float(ref_rect["x"]),
+                "y": float(ref_rect["y"]),
+                "width": float(ref_rect["w"]),
+                "height": float(ref_rect["h"]),
+            },
+        )
+    except Exception:
+        return None
+
+
+def _build_zoomed_comparison_png_b64(
+    after_crop_bytes: Optional[bytes],
+    before_crop_bytes: Optional[bytes] = None,
+    unchecked_ref_bytes: Optional[bytes] = None,
+    scale: float = 2.5,
+) -> Optional[str]:
+    """
+    Собирает чёткий PNG с 2.5x увеличением целевой области формы:
+    - Если есть distinct BEFORE и AFTER -> левая половина BEFORE, правая AFTER;
+    - Если BEFORE совпал с AFTER (повторная попытка) или BEFORE отсутствует -> сверху/слева UNCHECKED REFERENCE (если есть) и AFTER.
+    """
+    if not after_crop_bytes:
+        return None
+    try:
+        import base64
+        from PIL import Image, ImageDraw
+
+        img_a = Image.open(io.BytesIO(after_crop_bytes)).convert("RGB")
+        # Не раздуваем итоговый PNG сверх ~1150px на панель
+        eff_scale = min(scale, 1150.0 / max(1, img_a.width))
+        eff_scale = max(1.0, eff_scale)
+        aw, ah = int(img_a.width * eff_scale), int(img_a.height * eff_scale)
+        img_a_z = img_a.resize((aw, ah), Image.Resampling.LANCZOS)
+
+        left_img = None
+        left_title = ""
+        if before_crop_bytes and before_crop_bytes != after_crop_bytes:
+            img_b = Image.open(io.BytesIO(before_crop_bytes)).convert("RGB")
+            bw, bh = int(img_b.width * eff_scale), int(img_b.height * eff_scale)
+            left_img = img_b.resize((bw, bh), Image.Resampling.LANCZOS)
+            left_title = "BEFORE ACTION"
+        elif unchecked_ref_bytes:
+            img_u = Image.open(io.BytesIO(unchecked_ref_bytes)).convert("RGB")
+            u_scale = max(eff_scale, min(3.0, 520.0 / max(1, img_u.width)))
+            uw, uh = int(img_u.width * u_scale), int(img_u.height * u_scale)
+            left_img = img_u.resize((uw, uh), Image.Resampling.LANCZOS)
+            left_title = "UNCHECKED REFERENCE (BLANK BOX)"
+
+        top_pad = 30
+        gap = 20
+        if left_img is not None:
+            total_w = left_img.width + gap + img_a_z.width
+            total_h = top_pad + max(left_img.height, img_a_z.height) + 8
+            canvas = Image.new("RGB", (total_w, total_h), (28, 30, 34))
+            canvas.paste(left_img, (0, top_pad))
+            canvas.paste(img_a_z, (left_img.width + gap, top_pad))
+            draw = ImageDraw.Draw(canvas)
+            draw.text((8, 7), left_title, fill=(235, 235, 240))
+            draw.text((left_img.width + gap + 8, 7), "AFTER / TARGET (CHECKED vs UNCHECKED)", fill=(160, 230, 180))
+        else:
+            total_w = img_a_z.width
+            total_h = top_pad + img_a_z.height + 8
+            canvas = Image.new("RGB", (total_w, total_h), (28, 30, 34))
+            canvas.paste(img_a_z, (0, top_pad))
+            draw = ImageDraw.Draw(canvas)
+            draw.text((8, 7), "ZOOMED TARGET REGION (AFTER)", fill=(160, 230, 180))
+
+        # Если доступен ещё и отдельный unchecked_ref при наличии BEFORE != AFTER, добавим полоску сверху не нужно —
+        # но если want extra baseline при ретрае, left_img уже является UNCHECKED REFERENCE!
+        buf = io.BytesIO()
+        canvas.save(buf, format="PNG", optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("utf-8")
+    except Exception:
+        return None
+
+
+def verify_microbatch_visually(
+    page,
+    executed_actions: List[Dict[str, Any]],
+    llm_client,
+    vision_model: str = "qwen2.5-vl-7b-instruct",
+    before_crop_bytes: Optional[bytes] = None,
+    focus_clip: Optional[Dict[str, float]] = None,
+    focus_scroll_top: Optional[int] = None,
+    unchecked_ref_bytes: Optional[bytes] = None,
+    checkbox_group_contexts: Optional[List[Dict[str, Any]]] = None,
+    candidate_summary: str = "",
+) -> Optional[Dict[str, Any]]:
+    """
+    Визуальный checkpoint после микро-пакета действий (3–5 шагов):
+    - Центрирует кадр на проверяемых полях;
+    - Передаёт обзорный скриншот viewport + 2.5x увеличенный PNG-сравнительный кадр (BEFORE/UNCHECKED vs AFTER);
+    - Сверяет по скриншоту, какие поля реально заполнены/отмечены, какие не сработали,
+      какие находятся в процессе (открыт список) и какие вне кадра (`not_visible_in_frame`);
+    - Определяет состояние страницы (`form` | `submitted_confirmation` | `auth_wall` | `other`).
+    """
+    if not llm_client or not vision_model or not executed_actions:
+        return None
+    if not hasattr(llm_client, "chat") and getattr(safe_chat_completion, "__module__", "") == "llm":
+        return None
+
+    target_eids = [int(a["element_id"]) for a in executed_actions if a.get("element_id") is not None]
+    has_nav_click = any((a.get("action_name") or "").upper() == "NAV_CLICK" for a in executed_actions)
+    if has_nav_click:
+        focus_clip = None
+        focus_scroll_top = None
+    if focus_scroll_top is not None:
+        try:
+            page.evaluate("(top) => window.scrollTo({top, behavior: 'auto'})", int(focus_scroll_top))
+            page.wait_for_timeout(120)
+        except Exception:
+            pass
+    elif target_eids and focus_clip is None and not has_nav_click:
+        live_sy, live_clip = compute_focus_clip_for_eids(page, target_eids)
+        if live_clip:
+            focus_clip = live_clip
+            focus_scroll_top = live_sy
+    elif not has_nav_click:
+        y_vals = [int(a["y"]) for a in executed_actions if isinstance(a.get("y"), (int, float))]
+        if y_vals:
+            try:
+                mid_y = (min(y_vals) + max(y_vals)) // 2
+                page.evaluate(
+                    """(midY) => {
+                    const vh = window.innerHeight || 800;
+                    window.scrollTo({top: Math.max(0, midY - Math.round(vh * 0.45)), behavior: 'auto'});
+                }""",
+                    mid_y,
+                )
+                page.wait_for_timeout(150)
+            except Exception:
+                pass
+        elif target_eids:
+            try:
+                page.locator(f'[data-agent-id="{target_eids[0]}"]').first.scroll_into_view_if_needed(timeout=1200)
+            except Exception:
+                pass
+
+    try:
+        from browser_resilience import wait_for_visual_settle
+        wait_for_visual_settle(page, min_quiet_ms=350, max_wait_ms=2800)
+    except Exception:
+        pass
+
+    screenshot_sha256 = ""
+    zoomed_strip_b64: Optional[str] = None
+    try:
+        from browser_streamer import capture_page_screenshot
+
+        use_full_page = False
+        if focus_clip is None:
+            try:
+                doc_h = int(
+                    page.evaluate(
+                        "() => Math.max(document.body?.scrollHeight || 0, document.documentElement?.scrollHeight || 0)"
+                    )
+                    or 0
+                )
+                use_full_page = 0 < doc_h <= 1800
+            except Exception:
+                use_full_page = False
+
+        screenshot_bytes = (
+            capture_page_screenshot(page, type="png", full_page=True)
+            if use_full_page
+            else capture_page_screenshot(page, type="png")
+        )
+        if not screenshot_bytes:
+            return None
+        import hashlib
+        screenshot_sha256 = hashlib.sha256(screenshot_bytes).hexdigest()
+        b64_img = prepare_high_quality_screenshot_b64(screenshot_bytes)
+
+        if focus_clip:
+            try:
+                after_crop_bytes = capture_page_screenshot(page, type="png", clip=focus_clip)
+            except Exception:
+                after_crop_bytes = None
+            if after_crop_bytes:
+                # Если среди действий есть TOGGLE_CHECK и нет эталона пустого чекбокса — попробуем снять нетронутый соседний чекбокс
+                has_toggle = any((a.get("action_name") or "").upper() == "TOGGLE_CHECK" for a in executed_actions)
+                eff_unchecked_ref = unchecked_ref_bytes
+                if has_toggle and not eff_unchecked_ref:
+                    eff_unchecked_ref = capture_unchecked_checkbox_sample(page, exclude_eids=tuple(target_eids))
+                zoomed_strip_b64 = _build_zoomed_comparison_png_b64(
+                    after_crop_bytes,
+                    before_crop_bytes=before_crop_bytes,
+                    unchecked_ref_bytes=eff_unchecked_ref,
+                )
+    except Exception:
+        return None
+
+    compact_actions = []
+    for a in executed_actions[:10]:
+        c_act: Dict[str, Any] = {
+            "element_id": a.get("element_id"),
+            "action": a.get("action_name"),
+            "field": (a.get("field_label") or "")[:95],
+            "intended_value": str(a.get("intended_value") or "")[:95],
+            "dom_status": a.get("dom_status"),
+        }
+        if a.get("selected_value"):
+            c_act["selected_value"] = str(a["selected_value"])[:95]
+        if a.get("available_options"):
+            c_act["available_options"] = [str(o)[:60] for o in list(a["available_options"])[:18]]
+        compact_actions.append(c_act)
+
+    zoom_instruction = (
+        "\nIMPORTANT: Image 1 is the full viewport overview. "
+        "Image 2 is a 2.5x MAGNIFIED PNG comparison crop around the target fields "
+        "(left: BEFORE ACTION or UNCHECKED REFERENCE blank box; right: AFTER ACTION, including adjacent untouched/unchecked checkboxes below for visual baseline comparison). "
+        "ALWAYS inspect Image 2 carefully for small checkboxes, subtle/pale checkmarks (such as thin #FFC000 yellow ticks on white boxes), chips, and error borders! "
+        "If a checkbox in Image 2 visibly changed vs BEFORE or shows a checkmark/color/shape difference compared to an UNCHECKED blank box, classify it as 'confirmed' even if the tick is faint or light-colored."
+        if zoomed_strip_b64
+        else ""
+    )
+
+    group_section = ""
+    group_schema = ""
+    if checkbox_group_contexts:
+        cand_excerpt = (candidate_summary or "").strip()[:1800]
+        group_section = (
+            "\nMULTI-CHECKBOX GROUP COMPLETION CHECK (against Candidate Profile/Q&A):\n"
+            f"Candidate summary:\n{cand_excerpt or '(use standard backend/Java/architecture profile)'}\n"
+            f"Checkbox groups currently touched:\n{json.dumps(checkbox_group_contexts[:3], ensure_ascii=False)}\n"
+            "For EACH checkbox group above, decide purely by comparing checked/unchecked option labels against the candidate's real experience/Q&A:\n"
+            "- \"in_progress\" if checked options do NOT yet cover all clearly matching skills/options from unchecked_labels (list remaining matching ones in \"missing_matching_options\");\n"
+            "- \"complete\" if all genuinely matching options for this candidate are already checked (do NOT add unrelated options).\n"
+        )
+        group_schema = (
+            ',\n  "checkbox_groups": [\n'
+            '    {"group_key": "<group_key>", "question": "<question>", "status": "complete" | "in_progress", "missing_matching_options": ["..."], "note": "<short Russian note>"}\n'
+            '  ]'
+        )
+
+    v_prompt = f"""You are a concise visual verification auditor for a web form automation agent.
+Look at the screenshot(s) and verify the results of the last micro-batch of actions:
+{json.dumps(compact_actions, ensure_ascii=False)}
+{zoom_instruction}{group_section}
+
+Check visually:
+1. "page_state":
+   - "submitted_confirmation" if the page already shows a confirmation / Thank You / application received screen, OR a post-submit confirmation toast/notification/badge (e.g. 'Отклик отправлен', 'Вы откликнулись', 'Открыть отклик', 'Посмотреть отклик', 'Появилось уведомление об отклике', 'Application sent', 'Application received') after submitting.
+   - "auth_wall" if a mandatory login/registration wall blocks the application.
+   - "form" if the application form is visible.
+   - "other" otherwise.
+2. For each action in the batch, classify its visual state:
+   - "confirmed": clearly visible in screenshot and filled, selected, uploaded, or checked (or for `PAGE_SCROLL`, the target section/element is now clearly visible in frame). NOTE: Country / Phone code dropdowns often render ONLY a country flag icon and/or dial code (e.g. "[Vietnam flag] +84" or "+84") without the full country word — if the flag and/or dial code match, mark it "confirmed"! For `DROPDOWN_PICK` / `AUTOCOMPLETE_PICK`: if `selected_value` is present (picked from a finite `available_options` list where `intended_value` did not appear verbatim) and the screenshot displays that `selected_value` in the field (including truncated ellipsis of a long option or valid fallback like `'Other'`), mark it `"confirmed"`. For checkboxes ("TOGGLE_CHECK"), ANY visible checkmark/tick (including thin yellow #FFC000, gray, or subtle SVG stroke) or visual difference vs BEFORE / UNCHECKED blank box is "confirmed".
+   - "in_progress": dropdown/autocomplete list is currently open on screen awaiting option selection (list visible options in "visible_options").
+   - "unconfirmed": CLEARLY VISIBLE in screenshot and visually identical to an empty/unchecked baseline, wrong value, or showing an active validation error.
+   - "not_visible_in_frame": the field is off-screen / scrolled outside this viewport screenshot OR visually covered by an open dropdown menu from another field (do NOT guess "unconfirmed" for off-screen or covered fields!).
+3. Keep "note" very short in Russian (3-8 words max).
+
+Respond strictly in valid JSON:
+{{
+  "page_state": "form" | "submitted_confirmation" | "auth_wall" | "other",
+  "items": [
+    {{
+      "element_id": <int or null>,
+      "action": "<ACTION_NAME>",
+      "field": "<short field name>",
+      "status": "confirmed" | "unconfirmed" | "in_progress" | "not_visible_in_frame",
+      "note": "<short Russian note>",
+      "visible_options": ["..."]
+    }}
+  ]{group_schema},
+  "field_hints": ["<optional short visual mapping note if a label/field mismatch is seen>"]
+}}"""
+
+    user_content: List[Dict[str, Any]] = [
+        {"type": "text", "text": v_prompt},
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
+    ]
+    if zoomed_strip_b64:
+        user_content.append(
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{zoomed_strip_b64}"}}
+        )
+
+    try:
+        resp = safe_chat_completion(
+            client=llm_client,
+            model=vision_model,
+            messages=[
+                {"role": "system", "content": "You are a visual form checkpoint verifier. Output strictly valid JSON."},
+                {"role": "user", "content": user_content},
+            ],
+            temperature=0.1,
+            max_tokens=950,
+            task_name="microbatch_vision_check",
+        )
+        content = resp.choices[0].message.content if hasattr(resp, "choices") else str(resp)
+        data = parse_general_json(content)
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            print(f"⚠️ [VISION CHECK] Не удалось разобрать JSON ответа Vision ({len(content or '')} символов)")
+            return None
+        if screenshot_sha256:
+            data["_screenshot_sha256"] = screenshot_sha256
+        return data
+    except Exception as e_vis:
+        print(f"⚠️ [VISION CHECK] Ошибка вызова Vision: {str(e_vis)[:80]}")
+        return None
+
+
+def format_microbatch_vision_report(report: Optional[Dict[str, Any]]) -> str:
+    """Форматирует лаконичный отчёт Vision Checkpoint с тегами [OK]/[FAIL]/[WAIT]/[SKIP] для цветных точек UI."""
+    if not isinstance(report, dict):
+        return ""
+    items = report.get("items") or []
+    page_state = str(report.get("page_state") or "form").strip()
+    lines = [f"[VISION CHECK] {page_state.upper()} ({len(items)})"]
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        act = str(it.get("action") or "ACTION").upper()
+        fld = str(it.get("field") or "").strip()[:36] or "(без названия)"
+        st = str(it.get("status") or "unconfirmed").lower().strip()
+        note = str(it.get("note") or "").strip()[:45]
+        opts = it.get("visible_options") or []
+        if st == "confirmed":
+            suffix = f" ({note})" if note else ""
+            lines.append(f"  [OK] {act} '{fld}': ПОДТВЕРЖДЕНО{suffix}")
+        elif st == "in_progress":
+            opt_txt = f" [{', '.join(str(o) for o in opts[:3])}]" if opts else ""
+            lines.append(f"  [WAIT] {act} '{fld}': В ПРОЦЕССЕ{opt_txt}")
+        elif st == "not_visible_in_frame":
+            lines.append(f"  [SKIP] {act} '{fld}': ВНЕ КАДРА")
+        else:
+            suffix = f" ({note})" if note else ""
+            lines.append(f"  [FAIL] {act} '{fld}': НЕ ПОДТВЕРЖДЕНО{suffix}")
+    for cg in (report.get("checkbox_groups") or []):
+        if not isinstance(cg, dict):
+            continue
+        q_lbl = str(cg.get("question") or cg.get("group_key") or "Checkbox Group").strip()[:36]
+        g_st = str(cg.get("status") or "").lower().strip()
+        missing = [str(m).strip() for m in (cg.get("missing_matching_options") or []) if str(m).strip()]
+        g_note = str(cg.get("note") or "").strip()[:45]
+        if g_st == "complete":
+            suffix = f" ({g_note})" if g_note else ""
+            lines.append(f"  [OK] CHECKBOX_GROUP '{q_lbl}': ЗАВЕРШЕНО{suffix}")
+        elif g_st == "in_progress":
+            miss_txt = f" — добрать: {', '.join(missing[:5])}" if missing else ""
+            lines.append(f"  [WAIT] CHECKBOX_GROUP '{q_lbl}': В ПРОЦЕССЕ{miss_txt}")
+    hints = [str(h).strip() for h in (report.get("field_hints") or []) if str(h).strip()]
+    for h in hints[:2]:
+        lines.append(f"  [WAIT] Подсказка: {h[:85]}")
+    return "\n".join(lines)
