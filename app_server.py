@@ -364,9 +364,25 @@ DEFAULT_STAGE_ORDER = [
     "retry_failed", "hh_chats", "hh", "habr", "getmatch", "hirify", "telegram", "gmail", "linkedin"
 ]
 
-CUSTOM_STAGES_PATH = PROJECT_DIR / "custom_stages.json"
-STAGES_ORDER_PATH = PROJECT_DIR / "stages_order.json"
-STAGES_SETTINGS_PATH = PROJECT_DIR / "stages_settings.json"
+def _data_dir() -> Path:
+    return Path(db.DATA_DIR)
+
+
+def _data_path(filename: str) -> Path:
+    return db.get_data_path(filename)
+
+
+def _sync_profile_paths() -> None:
+    """Обновляет пути конфига и кастомных этапов после переключения активного профиля."""
+    global CUSTOM_STAGES_PATH, STAGES_ORDER_PATH, STAGES_SETTINGS_PATH
+    CUSTOM_STAGES_PATH = _data_path("custom_stages.json")
+    STAGES_ORDER_PATH = _data_path("stages_order.json")
+    STAGES_SETTINGS_PATH = _data_path("stages_settings.json")
+
+
+CUSTOM_STAGES_PATH = _data_path("custom_stages.json")
+STAGES_ORDER_PATH = _data_path("stages_order.json")
+STAGES_SETTINGS_PATH = _data_path("stages_settings.json")
 
 def cleanup_browser_processes():
     """Безопасно очищает ТОЛЬКО устаревшие файлы блокировок браузеров от завершившихся процессов."""
@@ -986,7 +1002,8 @@ class PipelineManager:
                 PYTHONUNBUFFERED="1",
                 AGENT_HEADLESS="0" if is_login else os.environ.get("AGENT_HEADLESS", "1"),
                 BROWSER_STREAM="1",
-                LLM_PREFLIGHT_VERIFIED="0" if is_login else "1"
+                LLM_PREFLIGHT_VERIFIED="0" if is_login else "1",
+                JOB_AGENT_DATA_DIR=str(_data_dir()),
             )
             cmd_to_run = list(command)
             if is_login:
@@ -1357,6 +1374,11 @@ async def idle_shutdown_monitor():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    try:
+        import onboarding
+        onboarding.ensure_local_workspace_initialized(_data_dir(), template_dir=PROJECT_DIR)
+    except Exception as e:
+        print(f"⚠️ Ошибка инициализации рабочего пространства: {e}")
     task = asyncio.create_task(idle_shutdown_monitor())
     yield
     task.cancel()
@@ -1470,7 +1492,29 @@ class QaUpdateRequest(BaseModel):
     keywords: List[str]
     answer: str
     auto_learned: Optional[bool] = False
+    needs_review: Optional[bool] = False
     source_questions: Optional[List[str]] = None
+
+class OnboardingSetupLlmRequest(BaseModel):
+    mode: str = "connect"
+    base_url: str = ""
+    model_name: str = ""
+
+class OnboardingResumeUploadRequest(BaseModel):
+    lang: str = "ru"
+    filename: str = ""
+    content_base64: Optional[str] = None
+    raw_text: str = ""
+
+class OnboardingSearchSettingsRequest(BaseModel):
+    search_queries: List[str]
+    target_query: str = ""
+    city: str = ""
+    only_remote: bool = False
+    min_salary: Optional[int] = None
+
+class ProfileSwitchRequest(BaseModel):
+    profile_id: str
 
 class QaDeleteRequest(BaseModel):
     index: int
@@ -1501,13 +1545,13 @@ class DismissRecurringErrorRequest(BaseModel):
 
 @app.get("/api/qa")
 def get_qa_answers():
-    qa_path = PROJECT_DIR / "qa_answers.json"
+    qa_path = _data_path("qa_answers.json")
     data = load_json_file(qa_path, {"answers": [], "default_fallback": "Имею более 5 лет опыта Senior Java разработки."})
     return data
 
 @app.post("/api/qa/update")
 def update_qa_answer(req: QaUpdateRequest):
-    qa_path = PROJECT_DIR / "qa_answers.json"
+    qa_path = _data_path("qa_answers.json")
     data = load_json_file(qa_path, {"answers": [], "default_fallback": "Имею более 5 лет опыта Senior Java разработки."})
     answers = data.setdefault("answers", [])
     
@@ -1523,6 +1567,7 @@ def update_qa_answer(req: QaUpdateRequest):
             "keywords": clean_kw,
             "answer": clean_ans,
             "auto_learned": bool(req.auto_learned),
+            "needs_review": bool(req.needs_review),
             "source_questions": src_qs,
         }
     else:
@@ -1530,6 +1575,7 @@ def update_qa_answer(req: QaUpdateRequest):
             "keywords": clean_kw,
             "answer": clean_ans,
             "auto_learned": bool(req.auto_learned),
+            "needs_review": bool(req.needs_review),
             "source_questions": req.source_questions or [],
         })
         
@@ -1538,8 +1584,7 @@ def update_qa_answer(req: QaUpdateRequest):
         
     try:
         import llm
-        llm._QA_ANSWERS_CACHE = None
-        llm._QA_ANSWERS_MTIME = 0
+        llm.invalidate_runtime_caches()
     except Exception:
         pass
         
@@ -1547,7 +1592,7 @@ def update_qa_answer(req: QaUpdateRequest):
 
 @app.post("/api/qa/delete")
 def delete_qa_answer(req: QaDeleteRequest):
-    qa_path = PROJECT_DIR / "qa_answers.json"
+    qa_path = _data_path("qa_answers.json")
     data = load_json_file(qa_path, {"answers": [], "default_fallback": "Имею более 5 лет опыта Senior Java разработки."})
     answers = data.setdefault("answers", [])
     
@@ -1557,8 +1602,7 @@ def delete_qa_answer(req: QaDeleteRequest):
             json.dump(data, f, ensure_ascii=False, indent=2)
         try:
             import llm
-            llm._QA_ANSWERS_CACHE = None
-            llm._QA_ANSWERS_MTIME = 0
+            llm.invalidate_runtime_caches()
         except Exception:
             pass
         return {"status": "ok", "answers": answers}
@@ -1922,7 +1966,7 @@ def save_stage_order(req: SaveOrderRequest):
 def get_status():
     total_applications = db.get_vacancies_count()
     bot_interviews = db.get_bot_interviews()
-    config = load_json_file(PROJECT_DIR / "config.json", {})
+    config = load_json_file(_data_path("config.json"), {})
 
     return {
         "is_running": pipeline_mgr.is_running,
@@ -2608,6 +2652,147 @@ async def run_pipeline(req: RunRequest):
         pipeline_mgr.start_pipeline(stages_to_run)
         return {"status": "started", "mode": "pipeline", "stages": stages_to_run}
 
+def _ndjson_stream_from_generator(gen_fn):
+    """Оборачивает синхронный генератор событий онбординга в NDJSON StreamingResponse."""
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    def _worker():
+        try:
+            for evt in gen_fn():
+                loop.call_soon_threadsafe(
+                    queue.put_nowait,
+                    json.dumps(evt, ensure_ascii=False) + "\n",
+                )
+        except Exception as e:
+            loop.call_soon_threadsafe(
+                queue.put_nowait,
+                json.dumps({"type": "error", "message": str(e)}, ensure_ascii=False) + "\n",
+            )
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    async def event_generator():
+        task = asyncio.create_task(asyncio.to_thread(_worker))
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield item
+        finally:
+            if not task.done():
+                task.cancel()
+
+    return StreamingResponse(event_generator(), media_type="application/x-ndjson", headers=NO_CACHE_HEADERS)
+
+
+@app.get("/api/onboarding/status")
+def onboarding_status():
+    import onboarding
+    return onboarding.get_onboarding_status(_data_dir())
+
+
+@app.get("/api/onboarding/scan_llm")
+def onboarding_scan_llm():
+    import onboarding
+    return onboarding.scan_local_llm_providers(_data_dir())
+
+
+@app.post("/api/onboarding/setup_llm")
+async def onboarding_setup_llm(req: OnboardingSetupLlmRequest):
+    import onboarding
+    return _ndjson_stream_from_generator(
+        lambda: onboarding.setup_llm_provider_stream(
+            _data_dir(),
+            mode=req.mode,
+            base_url=req.base_url,
+            model_name=req.model_name,
+        )
+    )
+
+
+@app.post("/api/onboarding/upload_resume")
+async def onboarding_upload_resume(req: OnboardingResumeUploadRequest):
+    import base64
+    import onboarding
+
+    file_bytes: Optional[bytes] = None
+    if req.content_base64:
+        try:
+            file_bytes = base64.b64decode(req.content_base64)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Некорректный base64 файла: {e}")
+
+    return _ndjson_stream_from_generator(
+        lambda: onboarding.process_uploaded_resume_stream(
+            _data_dir(),
+            lang=req.lang,
+            filename=req.filename,
+            file_bytes=file_bytes,
+            raw_text=req.raw_text,
+        )
+    )
+
+
+@app.post("/api/onboarding/search_settings")
+def onboarding_save_search_settings(req: OnboardingSearchSettingsRequest):
+    import onboarding
+    return onboarding.save_onboarding_search_settings(
+        _data_dir(),
+        search_queries=req.search_queries,
+        target_query=req.target_query,
+        city=req.city,
+        only_remote=req.only_remote,
+        min_salary=req.min_salary,
+    )
+
+
+@app.get("/api/resume_summary")
+def get_resume_summary_endpoint():
+    import onboarding
+    return onboarding.get_resume_summary(_data_dir())
+
+
+@app.get("/api/profiles")
+def get_profiles_endpoint():
+    import onboarding
+    return onboarding.get_profiles_state(PROJECT_DIR)
+
+
+@app.post("/api/profiles/switch")
+async def switch_profile_endpoint(req: ProfileSwitchRequest):
+    if pipeline_mgr.is_running:
+        raise HTTPException(status_code=409, detail="Остановите запущенный пайплайн перед переключением профиля")
+    import onboarding
+    try:
+        res = onboarding.switch_active_profile(PROJECT_DIR, req.profile_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    _sync_profile_paths()
+    apply_saved_stages_settings()
+    for _cs in load_custom_stages():
+        register_custom_stage(_cs)
+    await pipeline_mgr.broadcast_status()
+    await pipeline_mgr.broadcast_stages()
+    await pipeline_mgr.broadcast_stats()
+    return res
+
+
+@app.post("/api/profiles/reset_sandbox")
+async def reset_sandbox_profile_endpoint():
+    if pipeline_mgr.is_running:
+        raise HTTPException(status_code=409, detail="Остановите запущенный пайплайн перед сбросом Профиля 2")
+    import onboarding
+    res = onboarding.reset_sandbox_profile(PROJECT_DIR)
+    _sync_profile_paths()
+    apply_saved_stages_settings()
+    await pipeline_mgr.broadcast_status()
+    await pipeline_mgr.broadcast_stages()
+    await pipeline_mgr.broadcast_stats()
+    return res
+
+
 @app.post("/api/stop")
 async def stop_pipeline():
     await pipeline_mgr.stop()
@@ -2713,7 +2898,7 @@ async def websocket_endpoint(websocket: WebSocket):
         # Отправляем последние сохраненные логи, текущий статус и актуальную статистику
         total_applications = db.get_vacancies_count()
         bot_interviews = db.get_bot_interviews()
-        qa_data = load_json_file(PROJECT_DIR / "qa_answers.json", {"answers": []})
+        qa_data = load_json_file(_data_path("qa_answers.json"), {"answers": []})
 
         llm_stat = {}
         try:

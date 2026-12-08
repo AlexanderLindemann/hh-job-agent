@@ -239,3 +239,42 @@ export async function probeBridgeHealth(
     window.clearTimeout(timer)
   }
 }
+
+export async function readNdjsonStream<T = Record<string, unknown>>(
+  res: Response,
+  onEvent: (evt: T) => void
+): Promise<void> {
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}))
+    throw new Error(errData.detail || `HTTP ${res.status}`)
+  }
+  const reader = res.body?.getReader()
+  if (!reader) {
+    throw new Error('Поток ответа недоступен')
+  }
+  const decoder = new TextDecoder()
+  let buffer = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split('\n')
+    buffer = lines.pop() ?? ''
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim()
+      if (!trimmed) continue
+      try {
+        onEvent(JSON.parse(trimmed) as T)
+      } catch {
+        // ignore incomplete chunk
+      }
+    }
+  }
+  if (buffer.trim()) {
+    try {
+      onEvent(JSON.parse(buffer.trim()) as T)
+    } catch {
+      // ignore trailing noise
+    }
+  }
+}

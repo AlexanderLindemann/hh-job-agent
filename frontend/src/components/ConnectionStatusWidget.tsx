@@ -17,11 +17,13 @@ export interface DiagnosticsData {
 interface ConnectionStatusWidgetProps {
   isConnected: boolean
   onShutdown?: () => void
+  onOpenWizard?: () => void
 }
 
 export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
   isConnected,
-  onShutdown
+  onShutdown,
+  onOpenWizard
 }) => {
   const [isOpen, setIsOpen] = useState(false)
   const [data, setData] = useState<DiagnosticsData | null>(null)
@@ -295,6 +297,21 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
           >
             Выйти
           </button>
+
+          {onOpenWizard && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                setIsOpen(false)
+                onOpenWizard()
+              }}
+              className="col-span-2 h-7 flex items-center justify-center bg-neutral-100 hover:bg-neutral-200 text-neutral-900 transition-colors text-[11px] font-semibold text-center rounded-none select-none cursor-pointer"
+              title="Открыть мастер настройки (нейросеть, резюме, Q&A)"
+            >
+              Мастер настройки
+            </button>
+          )}
         </div>
       </div>
     </div>

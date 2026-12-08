@@ -16,7 +16,58 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, Set, Tuple
 
 PROJECT_DIR = Path(__file__).resolve().parent
-DB_PATH = PROJECT_DIR / "job_agent.db"
+
+
+def _resolve_initial_data_dir() -> Path:
+    env_dir = os.environ.get("JOB_AGENT_DATA_DIR", "").strip()
+    if env_dir:
+        p = Path(env_dir)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    active_file = PROJECT_DIR / ".active_profile"
+    if active_file.exists():
+        try:
+            pid = active_file.read_text(encoding="utf-8").strip()
+            if pid == "profile_2":
+                p = PROJECT_DIR / "profiles" / "profile_2"
+                p.mkdir(parents=True, exist_ok=True)
+                return p
+        except Exception:
+            pass
+    return PROJECT_DIR
+
+
+DATA_DIR = _resolve_initial_data_dir()
+DB_PATH = DATA_DIR / "job_agent.db"
+
+
+def get_active_profile_id() -> str:
+    active_file = PROJECT_DIR / ".active_profile"
+    if active_file.exists():
+        try:
+            if active_file.read_text(encoding="utf-8").strip() == "profile_2":
+                return "profile_2"
+        except Exception:
+            pass
+    if Path(DATA_DIR).resolve() == (PROJECT_DIR / "profiles" / "profile_2").resolve():
+        return "profile_2"
+    return "profile_1"
+
+
+def get_data_path(filename: str) -> Path:
+    return Path(DATA_DIR) / filename
+
+
+def set_active_data_dir(new_dir: Path) -> None:
+    """Безопасно переключает активный каталог данных и SQLite-базу без потери данных других профилей."""
+    global DATA_DIR, DB_PATH
+    close_thread_connection()
+    target = Path(new_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    DATA_DIR = target
+    DB_PATH = target / "job_agent.db"
+    os.environ["JOB_AGENT_DATA_DIR"] = str(target)
+    init_db()
 
 # Thread-local хранилище для переиспользования открытого соединения в рамках потока/процесса.
 _local = threading.local()
@@ -34,13 +85,16 @@ def get_connection(timeout: float = 30.0) -> sqlite3.Connection:
     4. Автоматически пересоздает соединение при fork процесса (os.getpid() check).
     """
     current_pid = os.getpid()
-    if getattr(_local, "pid", None) != current_pid:
+    target_db = str(DB_PATH)
+    if getattr(_local, "pid", None) != current_pid or getattr(_local, "db_path", None) != target_db:
+        close_thread_connection()
         _local.connection = None
         _local.pid = current_pid
+        _local.db_path = target_db
 
     conn = getattr(_local, "connection", None)
     if conn is None:
-        conn = sqlite3.connect(str(DB_PATH), timeout=timeout)
+        conn = sqlite3.connect(target_db, timeout=timeout)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
@@ -48,6 +102,7 @@ def get_connection(timeout: float = 30.0) -> sqlite3.Connection:
         conn.execute("PRAGMA foreign_keys = ON;")
         _local.connection = conn
         _local.pid = current_pid
+        _local.db_path = target_db
     return conn
 
 def close_thread_connection():

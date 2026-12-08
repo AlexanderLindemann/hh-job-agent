@@ -93,15 +93,223 @@ def _query_visible_elements(page, selector: str) -> list:
     """Возвращает только реально видимые элементы (защита от скрытых представлений Gmail SPA)."""
     try:
         res = []
-        for el in page.query_selector_all(selector):
+        elements = page.query_selector_all(selector) if hasattr(page, "query_selector_all") else []
+        if not elements and hasattr(page, "query_selector"):
+            single = page.query_selector(selector)
+            if single:
+                elements = [single]
+        for el in elements:
             try:
-                if el.is_visible():
+                if not hasattr(el, "is_visible") or el.is_visible():
                     res.append(el)
             except Exception:
                 continue
         return res
     except Exception:
         return []
+
+
+def _query_first_visible(root, selectors: tuple[str, ...]):
+    """Возвращает первый видимый элемент по кортежу CSS-селекторов."""
+    if not root:
+        return None
+    for sel in selectors:
+        vis = _query_visible_elements(root, sel)
+        if vis:
+            return vis[0]
+    return None
+
+
+def _find_open_compose_dialogs(page) -> list:
+    """Находит все видимые открытые окна составления письма Gmail (.aoI / data-compose-id)."""
+    selectors = (
+        'div.aoI[role="region"]',
+        'div[role="dialog"] div.aoI',
+        'div[data-compose-id]',
+        'div[role="dialog"][aria-label*="Новое сообщение" i]',
+        'div[role="dialog"][aria-label*="New Message" i]',
+    )
+    found = []
+    seen_ids = set()
+    for sel in selectors:
+        for el in _query_visible_elements(page, sel):
+            oid = id(el)
+            if oid not in seen_ids:
+                seen_ids.add(oid)
+                found.append(el)
+    return found
+
+
+def _dismiss_open_compose_dialogs(page, max_attempts: int = 3) -> bool:
+    """Закрывает или удаляет открытые/зависшие окна составления письма Gmail, перекрывающие интерфейс."""
+    if not page or (hasattr(page, "is_closed") and page.is_closed()):
+        return True
+
+    discard_selectors = (
+        '[aria-label*="Удалить черновик" i]',
+        '[data-tooltip*="Удалить черновик" i]',
+        '[aria-label*="Discard draft" i]',
+        '[data-tooltip*="Discard draft" i]',
+    )
+    close_selectors = (
+        '[aria-label*="Сохранить и закрыть" i]',
+        '[data-tooltip*="Сохранить и закрыть" i]',
+        '[aria-label*="Save & close" i]',
+        '[data-tooltip*="Save & close" i]',
+        'img[alt*="Закрыть" i]',
+    )
+
+    for _ in range(max_attempts):
+        dialogs = _find_open_compose_dialogs(page)
+        if not dialogs:
+            return True
+
+        dlg = dialogs[-1]
+        acted = False
+        for sel_group in (discard_selectors, close_selectors):
+            btn = _query_first_visible(dlg, sel_group) or _query_first_visible(page, sel_group)
+            if btn:
+                try:
+                    btn.click(timeout=3000)
+                    acted = True
+                    page.wait_for_timeout(400)
+                    break
+                except Exception:
+                    pass
+
+        if not acted:
+            try:
+                dlg.click(timeout=2000)
+            except Exception:
+                pass
+            try:
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(300)
+            except Exception:
+                pass
+
+    return not _find_open_compose_dialogs(page)
+
+
+def _find_compose_fields(page, compose_root=None):
+    """Ищет поля Кому, Тема и Тело письма внутри активного окна Compose (с фолбэком на page)."""
+    to_selectors = (
+        'input[aria-label*="Кому" i]',
+        'input[aria-label*="To" i]',
+        'input[peoplekit-id]',
+        'textarea[name="to"]',
+        'input[name="to"]',
+    )
+    subj_selectors = (
+        'input[name="subjectbox"]',
+        'input[aria-label*="Тема" i]',
+        'input[aria-label*="Subject" i]',
+        'input[placeholder*="Тема" i]',
+        'input[placeholder*="Subject" i]',
+    )
+    body_selectors = (
+        'div[role="textbox"][aria-label*="Текст письма" i]',
+        'div[role="textbox"][aria-label*="Текст сообщения" i]',
+        'div[role="textbox"][aria-label*="Message Body" i]',
+        'div[role="textbox"][contenteditable="true"]',
+        'div[aria-label*="Текст" i][contenteditable="true"]',
+        'div[contenteditable="true"][aria-multiline="true"]',
+    )
+
+    roots = [r for r in (compose_root, page) if r is not None]
+    to_field = None
+    subj_field = None
+    body_field = None
+    for root in roots:
+        if to_field is None:
+            to_field = _query_first_visible(root, to_selectors)
+        if subj_field is None:
+            subj_field = _query_first_visible(root, subj_selectors)
+        if body_field is None:
+            body_field = _query_first_visible(root, body_selectors)
+    return to_field, subj_field, body_field
+
+
+def _open_gmail_compose_and_wait(page, max_wait_ms: int = 10000):
+    """
+    Очищает перекрывающие черновики, открывает форму Compose и дожидается полной отрисовки полей.
+    Возвращает (compose_root, to_field, subj_field, body_field).
+    """
+    compose_btn_selectors = (
+        'div[role="button"][gh="cm"]',
+        'div[role="button"]:has-text("Написать")',
+        'div[role="button"]:has-text("Compose")',
+        '[data-tooltip*="Написать" i]',
+        '[data-tooltip*="Compose" i]',
+    )
+
+    if _find_open_compose_dialogs(page):
+        print("🧹 [Gmail] Закрываем предыдущее открытое окно составления письма перед новым откликом...")
+        _dismiss_open_compose_dialogs(page)
+
+    compose_btn = None
+    for _ in range(6):
+        compose_btn = _query_first_visible(page, compose_btn_selectors)
+        if compose_btn:
+            break
+        page.wait_for_timeout(400)
+
+    def _trigger_compose(btn):
+        if not btn:
+            page.keyboard.press("c")
+            return
+        try:
+            btn.click(timeout=5000)
+        except Exception as e_click:
+            if "intercepts pointer events" in str(e_click).lower() or "timeout" in str(e_click).lower():
+                print("⚠️ [Gmail] Клик по 'Написать' перекрыт окном. Закрываем перекрытие и повторяем...")
+                _dismiss_open_compose_dialogs(page)
+                retry_btn = _query_first_visible(page, compose_btn_selectors)
+                if retry_btn:
+                    try:
+                        retry_btn.click(timeout=5000)
+                        return
+                    except Exception:
+                        pass
+                try:
+                    page.evaluate("() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }")
+                except Exception:
+                    pass
+                page.keyboard.press("c")
+            else:
+                raise
+
+    _trigger_compose(compose_btn)
+
+    poll_ms = 400
+    max_polls = max(1, int(max_wait_ms // poll_ms))
+    compose_root = None
+    to_field = None
+    subj_field = None
+    body_field = None
+    retried_open = False
+
+    for poll_idx in range(max_polls):
+        page.wait_for_timeout(poll_ms)
+        if hasattr(page, "is_closed") and page.is_closed():
+            break
+
+        dialogs = _find_open_compose_dialogs(page)
+        compose_root = dialogs[-1] if dialogs else None
+        to_field, subj_field, body_field = _find_compose_fields(page, compose_root)
+
+        if body_field is not None and (to_field is not None or subj_field is not None):
+            break
+        if body_field is not None and poll_idx >= 4:
+            break
+
+        if not retried_open and poll_idx == 9 and compose_root is None and body_field is None:
+            retried_open = True
+            print("⏳ [Gmail] Окно Compose ещё не появилось, повторяем открытие...")
+            retry_btn = _query_first_visible(page, compose_btn_selectors)
+            _trigger_compose(retry_btn)
+
+    return compose_root, to_field, subj_field, body_field
 
 
 def _extract_opened_gmail_thread(page) -> dict:
@@ -219,6 +427,7 @@ def check_gmail_history_for_contact(page, to_email: str, company: str, llm_clien
         no_res_selectors = (
             'div[role="main"] :has-text("Ничего не найдено"), '
             'div[role="main"] :has-text("Не найдено ни одного"), '
+            'div[role="main"] :has-text("Писем не найдено"), '
             'div[role="main"] :has-text("No messages matched"), '
             'div[role="main"] .TC'
         )
@@ -587,68 +796,44 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
         if not page or page.is_closed():
             return False, "Страница Gmail закрыта"
 
-        # 2. Нажимаем кнопку "Написать" (Compose)
+        # 2. Нажимаем кнопку "Написать" (Compose) с очисткой перекрывающих черновиков и ожиданием полей
         print("✍️ [Gmail] Нажимаем кнопку 'Написать'...")
         try:
-            compose_btn = (
-                page.query_selector('div[role="button"][gh="cm"]') or
-                page.query_selector('div[role="button"]:has-text("Написать")') or
-                page.query_selector('div[role="button"]:has-text("Compose")') or
-                page.query_selector('[data-tooltip*="Написать" i]') or
-                page.query_selector('[data-tooltip*="Compose" i]')
-            )
-            if not compose_btn:
-                page.keyboard.press("c")
-                page.wait_for_timeout(2000)
-            else:
-                compose_btn.click()
-                page.wait_for_timeout(2000)
+            compose_root, to_field, subj_field, body_field = _open_gmail_compose_and_wait(page)
         except Exception as e_comp:
+            _dismiss_open_compose_dialogs(page)
             return False, f"Не удалось открыть форму составления письма: {e_comp}"
 
         if not page or page.is_closed():
             return False, "Страница Gmail закрыта"
 
+        if not body_field:
+            _dismiss_open_compose_dialogs(page)
+            return False, "Поле ввода текста письма Gmail не найдено"
+
         # 3. Заполняем поле "Кому"
         print(f"👤 [Gmail] Указываем получателя: {to_email}")
-        to_field = (
-            page.query_selector('input[aria-label*="Кому" i]') or
-            page.query_selector('input[aria-label*="To" i]') or
-            page.query_selector('input[peoplekit-id]') or
-            page.query_selector('textarea[name="to"]') or
-            page.query_selector('input[name="to"]')
-        )
-        if to_field:
-            to_field.click()
-            to_field.fill(to_email)
-            to_field.press("Enter")
-            page.wait_for_timeout(800)
-        else:
-            page.keyboard.type(to_email)
-            page.keyboard.press("Enter")
+        if not to_field:
+            to_field, _, _ = _find_compose_fields(page, compose_root)
+        if not to_field:
+            _dismiss_open_compose_dialogs(page)
+            return False, "Поле получателя (Кому) Gmail не найдено"
+
+        to_field.click()
+        to_field.fill(to_email)
+        to_field.press("Enter")
+        page.wait_for_timeout(800)
 
         # 4. Заполняем поле "Тема"
         print(f"📝 [Gmail] Тема: {subject}")
-        subj_field = (
-            page.query_selector('input[name="subjectbox"]') or
-            page.query_selector('input[placeholder*="Тема" i]') or
-            page.query_selector('input[placeholder*="Subject" i]')
-        )
+        if not subj_field:
+            _, subj_field, _ = _find_compose_fields(page, compose_root)
         if subj_field:
             subj_field.click()
             subj_field.fill(subject)
             page.wait_for_timeout(600)
 
         # 5. Заполняем тело письма с предпросмотром резюме и фото
-        body_field = (
-            page.query_selector('div[role="textbox"][aria-label*="Текст сообщения" i]') or
-            page.query_selector('div[role="textbox"][aria-label*="Message Body" i]') or
-            page.query_selector('div[role="textbox"][contenteditable="true"]') or
-            page.query_selector('div[aria-label*="Текст" i][contenteditable="true"]')
-        )
-        if not body_field:
-            return False, "Поле ввода текста письма Gmail не найдено"
-
         print("📄 [Gmail] Вставляем текст сопроводительного письма...")
         body_field.click()
         is_en = any(w in vacancy_title.lower() for w in ["software", "developer", "engineer", "architect", "lead"]) and not any(w in vacancy_title.lower() for w in ["разработчик", "архитектор"])
@@ -668,7 +853,11 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
 
         # 6. Прикрепляем файл резюме PDF
         if pdf_to_attach and os.path.exists(pdf_to_attach):
-            file_input = page.query_selector('input[type="file"][name="Filedata"], input[type="file"]')
+            file_input = (
+                compose_root.query_selector('input[type="file"][name="Filedata"], input[type="file"]')
+                if compose_root and hasattr(compose_root, "query_selector")
+                else None
+            ) or page.query_selector('input[type="file"][name="Filedata"], input[type="file"]')
             if file_input:
                 try:
                     print(f"📎 [Gmail] Прикрепляем файл резюме: {os.path.basename(pdf_to_attach)}...")
@@ -686,14 +875,16 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
 
         # 7. Нажимаем кнопку "Отправить"
         print("🚀 [Gmail] Отправляем письмо...")
-        send_btn = (
-            page.query_selector('div[role="button"][data-tooltip*="Отправить" i]') or
-            page.query_selector('div[role="button"][data-tooltip*="Send" i]') or
-            page.query_selector('div[role="button"]:has-text("Отправить")') or
-            page.query_selector('div[role="button"]:has-text("Send")') or
-            page.query_selector('[gh="sda"]')
+        send_selectors = (
+            'div[role="button"][data-tooltip*="Отправить" i]',
+            'div[role="button"][aria-label*="Отправить" i]',
+            'div[role="button"][data-tooltip*="Send" i]',
+            'div[role="button"][aria-label*="Send" i]',
+            'div[role="button"]:has-text("Отправить")',
+            'div[role="button"]:has-text("Send")',
         )
-        if send_btn and send_btn.is_visible():
+        send_btn = _query_first_visible(compose_root, send_selectors) or _query_first_visible(page, send_selectors)
+        if send_btn:
             send_btn.click()
         else:
             page.keyboard.press("Meta+Enter")
@@ -701,14 +892,16 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
         page.wait_for_timeout(3500)
 
         toast = page.query_selector('span:has-text("Письмо отправлено"), span:has-text("Message sent"), div[role="alert"]:has-text("отправлено")')
-        is_sent = bool(toast) or not (body_field and body_field.is_visible())
+        is_sent = bool(toast) or not (body_field and (not hasattr(body_field, "is_visible") or body_field.is_visible()))
 
         if is_sent:
             print(f"🎉 Письмо успешно отправлено на {to_email} через вкладку Gmail Web!")
             return True, f"Email успешно отправлен на {to_email} через вкладку Gmail Web (с предпросмотром ссылки и резюме {os.path.basename(pdf_to_attach)})"
         else:
+            _dismiss_open_compose_dialogs(page)
             return False, f"Письмо подготовлено для {to_email}, но подтверждение отправки не получено"
     except Exception as e_exec:
+        _dismiss_open_compose_dialogs(page)
         print(f"⚠️ [Gmail Web] Ошибка выполнения отправки: {e_exec}")
         return False, f"Ошибка отправки письма: {e_exec}"
 

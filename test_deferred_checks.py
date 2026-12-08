@@ -560,5 +560,203 @@ class TestTelegramHistoryCheck(unittest.TestCase):
         self.assertIn("restricted", reason)
 
 
+class TestGmailComposeLifecycle(unittest.TestCase):
+    def _make_compose_page(
+        self,
+        *,
+        initial_overlay=False,
+        fields_delay_ticks=0,
+        missing_body=False,
+        intercept_first_click=False,
+    ):
+        state = {
+            "compose_open": initial_overlay,
+            "ticks_since_open": 10 if initial_overlay else 0,
+            "sent": False,
+            "to_value": "",
+            "subj_value": "",
+            "body_html": "",
+            "discard_clicks": 0,
+            "compose_clicks": 0,
+            "send_clicks": 0,
+            "adv_search_clicks": 0,
+        }
+
+        class FakeEl:
+            def __init__(self, kind):
+                self.kind = kind
+
+            def is_visible(self):
+                if self.kind in ("compose_dlg", "discard_btn", "send_btn", "to_field", "subj_field", "body_field"):
+                    if not state["compose_open"]:
+                        return False
+                    if self.kind in ("to_field", "subj_field", "body_field", "send_btn"):
+                        if self.kind == "body_field" and missing_body:
+                            return False
+                        return state["ticks_since_open"] >= fields_delay_ticks
+                    return True
+                return True
+
+            def click(self, **_kw):
+                if self.kind == "compose_btn":
+                    state["compose_clicks"] += 1
+                    if (intercept_first_click and state["compose_clicks"] == 1) or state["compose_open"]:
+                        state["compose_open"] = True
+                        raise Exception(
+                            'ElementHandle.click: Timeout 30000ms exceeded.\n'
+                            '- <div id=":py" class="aoI" role="region" aria-label="Новое сообщение">…</div> '
+                            'from <div class="aSs">…</div> subtree intercepts pointer events'
+                        )
+                    state["compose_open"] = True
+                    state["ticks_since_open"] = 0
+                elif self.kind == "discard_btn":
+                    state["discard_clicks"] += 1
+                    state["compose_open"] = False
+                    state["ticks_since_open"] = 0
+                elif self.kind == "send_btn":
+                    state["send_clicks"] += 1
+                    state["sent"] = True
+                    state["compose_open"] = False
+                elif self.kind == "adv_search":
+                    state["adv_search_clicks"] += 1
+
+            def fill(self, val):
+                if self.kind == "to_field":
+                    state["to_value"] = val
+                elif self.kind == "subj_field":
+                    state["subj_value"] = val
+
+            def press(self, _key):
+                pass
+
+            def query_selector_all(self, sel):
+                return self_page.query_selector_all(sel)
+
+            def query_selector(self, sel):
+                return self_page.query_selector(sel)
+
+        class FakeComposePage:
+            def __init__(self):
+                self.url = "https://mail.google.com/mail/u/0/#inbox"
+                self.keyboard = MagicMock()
+
+            def is_closed(self):
+                return False
+
+            def wait_for_timeout(self, _ms):
+                if state["compose_open"]:
+                    state["ticks_since_open"] += 1
+
+            def evaluate(self, js, arg=None):
+                if isinstance(arg, list) and len(arg) == 2:
+                    state["body_html"] = arg[1]
+                return None
+
+            def query_selector_all(self, sel):
+                if 'div.aoI[role="region"]' in sel or 'div[data-compose-id]' in sel:
+                    return [FakeEl("compose_dlg")] if state["compose_open"] else []
+                if 'Удалить черновик' in sel or 'Discard draft' in sel:
+                    return [FakeEl("discard_btn")] if state["compose_open"] else []
+                if 'div[role="button"]:has-text("Написать")' in sel:
+                    return [FakeEl("compose_btn")]
+                if 'Кому' in sel or 'peoplekit-id' in sel:
+                    return [FakeEl("to_field")] if state["compose_open"] and state["ticks_since_open"] >= fields_delay_ticks else []
+                if 'subjectbox' in sel:
+                    return [FakeEl("subj_field")] if state["compose_open"] and state["ticks_since_open"] >= fields_delay_ticks else []
+                if 'Текст письма' in sel or 'contenteditable="true"' in sel:
+                    if missing_body:
+                        return []
+                    return [FakeEl("body_field")] if state["compose_open"] and state["ticks_since_open"] >= fields_delay_ticks else []
+                if 'Отправить' in sel:
+                    return [FakeEl("send_btn")] if state["compose_open"] and state["ticks_since_open"] >= fields_delay_ticks else []
+                return []
+
+            def query_selector(self, sel):
+                if '[gh="sda"]' in sel:
+                    return FakeEl("adv_search")
+                if 'Письмо отправлено' in sel:
+                    return FakeEl("toast") if state["sent"] else None
+                els = self.query_selector_all(sel)
+                return els[0] if els else None
+
+        self_page = FakeComposePage()
+        return self_page, state
+
+    def test_dismisses_stale_compose_overlay_before_clicking_compose(self):
+        page, state = self._make_compose_page(initial_overlay=True, fields_delay_ticks=2)
+        with patch("email_sender.load_config", return_value={"lm_studio_url": "http://localhost:1234/v1", "model_name": "test"}), \
+             patch("email_sender.get_llm_client", return_value=MagicMock()), \
+             patch("email_sender.check_gmail_history_for_contact", return_value=(False, "Предыдущих писем не найдено")):
+            ok, reason = email_sender._execute_gmail_flow_on_page(
+                page=page,
+                to_email="rabota@otpbank.ru",
+                vacancy_title="Senior Java developer",
+                company="ОТП Банк",
+                cover_letter="Добрый день!",
+                cv_pdf_path="/nonexistent/cv.pdf",
+            )
+        self.assertTrue(ok, reason)
+        self.assertEqual(state["discard_clicks"], 1)
+        self.assertEqual(state["to_value"], "rabota@otpbank.ru")
+        self.assertIn("ОТП Банк", state["subj_value"])
+        self.assertIn("Добрый день!", state["body_html"])
+        self.assertEqual(state["send_clicks"], 1)
+        self.assertEqual(state["adv_search_clicks"], 0)
+
+    def test_waits_for_delayed_compose_fields_beyond_2s(self):
+        # 8 тиков * 400мс = 3.2с (дольше прежнего жёсткого ожидания 2000мс)
+        page, state = self._make_compose_page(initial_overlay=False, fields_delay_ticks=8)
+        with patch("email_sender.load_config", return_value={"lm_studio_url": "http://localhost:1234/v1", "model_name": "test"}), \
+             patch("email_sender.get_llm_client", return_value=MagicMock()), \
+             patch("email_sender.check_gmail_history_for_contact", return_value=(False, "Предыдущих писем не найдено")):
+            ok, reason = email_sender._execute_gmail_flow_on_page(
+                page=page,
+                to_email="yulia.hodenko@yandex.ru",
+                vacancy_title="Senior Developer / Architect (Java / Go)",
+                company="Х5",
+                cover_letter="Здравствуйте!",
+                cv_pdf_path="/nonexistent/cv.pdf",
+            )
+        self.assertTrue(ok, reason)
+        self.assertEqual(state["to_value"], "yulia.hodenko@yandex.ru")
+        self.assertEqual(state["send_clicks"], 1)
+
+    def test_failed_compose_cleans_up_overlay_for_next_email_in_batch(self):
+        page_bad, state_bad = self._make_compose_page(initial_overlay=False, fields_delay_ticks=0, missing_body=True)
+        with patch("email_sender.load_config", return_value={"lm_studio_url": "http://localhost:1234/v1", "model_name": "test"}), \
+             patch("email_sender.get_llm_client", return_value=MagicMock()), \
+             patch("email_sender.check_gmail_history_for_contact", return_value=(False, "Предыдущих писем не найдено")):
+            ok1, reason1 = email_sender._execute_gmail_flow_on_page(
+                page=page_bad,
+                to_email="yulia.hodenko@yandex.ru",
+                vacancy_title="Java",
+                company="Х5",
+                cover_letter="Привет",
+                cv_pdf_path="/nonexistent/cv.pdf",
+            )
+        self.assertFalse(ok1)
+        self.assertIn("Поле ввода текста письма Gmail не найдено", reason1)
+        self.assertFalse(state_bad["compose_open"])
+        self.assertGreaterEqual(state_bad["discard_clicks"], 1)
+
+    def test_recovers_if_unexpected_overlay_intercepts_compose_click(self):
+        page, state = self._make_compose_page(initial_overlay=False, fields_delay_ticks=1, intercept_first_click=True)
+        with patch("email_sender.load_config", return_value={"lm_studio_url": "http://localhost:1234/v1", "model_name": "test"}), \
+             patch("email_sender.get_llm_client", return_value=MagicMock()), \
+             patch("email_sender.check_gmail_history_for_contact", return_value=(False, "Предыдущих писем не найдено")):
+            ok, reason = email_sender._execute_gmail_flow_on_page(
+                page=page,
+                to_email="hr@company.ru",
+                vacancy_title="Java",
+                company="Company",
+                cover_letter="Добрый день!",
+                cv_pdf_path="/nonexistent/cv.pdf",
+            )
+        self.assertTrue(ok, reason)
+        self.assertEqual(state["compose_clicks"], 2)
+        self.assertGreaterEqual(state["discard_clicks"], 1)
+        self.assertEqual(state["send_clicks"], 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

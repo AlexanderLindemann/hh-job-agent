@@ -23,13 +23,21 @@ LAST_VISION_TS_FILE = os.path.join(tempfile.gettempdir(), "hh_job_agent_last_vis
 VISION_COOLDOWN_SEC = 7.0
 _INFERENCE_THREAD_LOCK = threading.Lock()
 
+def _get_data_file(filename: str) -> str:
+    try:
+        import db
+        return str(db.get_data_path(filename))
+    except Exception:
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+
+
 def _load_configured_models() -> tuple[str, str]:
     """Читает настроенные имена текстовой и vision-модели из config.json / окружения."""
     text_m = os.environ.get("LLM_MODEL", "").strip().lower()
     vision_m = os.environ.get("VISION_MODEL", "").strip().lower()
     try:
         from pathlib import Path
-        cfg_path = Path(__file__).resolve().parent / "config.json"
+        cfg_path = Path(_get_data_file("config.json"))
         if not cfg_path.exists():
             cfg_path = Path("./config.json").resolve()
         if cfg_path.exists():
@@ -1161,8 +1169,23 @@ def auto_learn_and_save_qa_answer(
 QA_DATABASE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qa_answers.json")
 _QA_ANSWERS_CACHE = None
 _QA_ANSWERS_MTIME = 0
+_QA_ANSWERS_PATH_CACHED = None
 _CONFIG_CACHE = None
 _CONFIG_MTIME = 0
+_CONFIG_PATH_CACHED = None
+
+
+def invalidate_runtime_caches() -> None:
+    """Сбрасывает кэши Q&A и config.json при переключении профиля."""
+    global _QA_ANSWERS_CACHE, _QA_ANSWERS_MTIME, _QA_ANSWERS_PATH_CACHED
+    global _CONFIG_CACHE, _CONFIG_MTIME, _CONFIG_PATH_CACHED, _CANDIDATE_CONFIG
+    _QA_ANSWERS_CACHE = None
+    _QA_ANSWERS_MTIME = 0
+    _QA_ANSWERS_PATH_CACHED = None
+    _CONFIG_CACHE = None
+    _CONFIG_MTIME = 0
+    _CONFIG_PATH_CACHED = None
+    _CANDIDATE_CONFIG = None
 
 
 def load_qa_answers(file_path=None) -> dict:
@@ -1170,26 +1193,32 @@ def load_qa_answers(file_path=None) -> dict:
     Загружает базу проверенных ответов соискателя из qa_answers.json.
     Кэширует результат в памяти, автоматически обновяя при изменении файла на диске.
     """
-    global _QA_ANSWERS_CACHE, _QA_ANSWERS_MTIME
-    target_path = file_path or QA_DATABASE_PATH
+    global _QA_ANSWERS_CACHE, _QA_ANSWERS_MTIME, _QA_ANSWERS_PATH_CACHED
+    target_path = file_path or _get_data_file("qa_answers.json")
     if not os.path.isabs(target_path):
         target_path = os.path.abspath(target_path)
 
     if os.path.exists(target_path):
         try:
             mtime = os.path.getmtime(target_path)
-            if _QA_ANSWERS_CACHE is not None and mtime == _QA_ANSWERS_MTIME and file_path is None:
+            if (
+                _QA_ANSWERS_CACHE is not None
+                and mtime == _QA_ANSWERS_MTIME
+                and _QA_ANSWERS_PATH_CACHED == target_path
+                and file_path is None
+            ):
                 return _QA_ANSWERS_CACHE
             with open(target_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if file_path is None:
                     _QA_ANSWERS_CACHE = data
                     _QA_ANSWERS_MTIME = mtime
+                    _QA_ANSWERS_PATH_CACHED = target_path
                 return data
         except Exception as e:
             print(f"⚠️ Ошибка загрузки базы проверенных ответов {target_path}: {e}")
 
-    if _QA_ANSWERS_CACHE is not None and file_path is None:
+    if _QA_ANSWERS_CACHE is not None and _QA_ANSWERS_PATH_CACHED == target_path and file_path is None:
         return _QA_ANSWERS_CACHE
     return {"answers": [], "default_fallback": "Более 5 лет коммерческой разработки на Java и Spring Boot в финтехе."}
 
@@ -1203,20 +1232,21 @@ def get_qa_answers_hash(file_path=None) -> str:
 
 
 def _load_config_cached() -> dict:
-    global _CONFIG_CACHE, _CONFIG_MTIME
-    cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+    global _CONFIG_CACHE, _CONFIG_MTIME, _CONFIG_PATH_CACHED
+    cfg_path = _get_data_file("config.json")
     if os.path.exists(cfg_path):
         try:
             mtime = os.path.getmtime(cfg_path)
-            if _CONFIG_CACHE is not None and mtime == _CONFIG_MTIME:
+            if _CONFIG_CACHE is not None and mtime == _CONFIG_MTIME and _CONFIG_PATH_CACHED == cfg_path:
                 return _CONFIG_CACHE
             with open(cfg_path, "r", encoding="utf-8") as f:
                 _CONFIG_CACHE = json.load(f)
                 _CONFIG_MTIME = mtime
+                _CONFIG_PATH_CACHED = cfg_path
                 return _CONFIG_CACHE
         except Exception:
             pass
-    return _CONFIG_CACHE or {}
+    return _CONFIG_CACHE if _CONFIG_PATH_CACHED == cfg_path else {}
 
 
 def get_structured_resume_context(lang: str = "ru", resume_text: str = "") -> str:
@@ -1314,7 +1344,7 @@ def ask_user_or_refine_answer(client, model_name, question_text, draft_answer, o
     # В автономном режиме (auto_apply=True и нет явного флага интерактивного подтверждения)
     # возвращаем готовый ответ нейросети сразу без пауз
     try:
-        cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+        cfg_path = _get_data_file("config.json")
         if os.path.exists(cfg_path):
             with open(cfg_path, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
@@ -1410,7 +1440,7 @@ def get_candidate_profile():
     global _CANDIDATE_CONFIG
     if _CANDIDATE_CONFIG is not None:
         return _CANDIDATE_CONFIG
-    cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+    cfg_path = _get_data_file("config.json")
     if os.path.exists(cfg_path):
         try:
             with open(cfg_path, "r", encoding="utf-8") as f:

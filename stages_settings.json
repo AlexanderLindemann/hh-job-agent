@@ -48,27 +48,27 @@
     "period": "1"
   },
   "hh_chats": {
-    "enabled": true,
+    "enabled": false,
     "period": "3"
   },
   "hh": {
-    "enabled": true,
+    "enabled": false,
     "period": "1"
   },
   "habr": {
-    "enabled": true,
+    "enabled": false,
     "period": "1"
   },
   "getmatch": {
-    "enabled": true,
+    "enabled": false,
     "period": "1"
   },
   "hirify": {
-    "enabled": true,
+    "enabled": false,
     "period": "3"
   },
   "telegram": {
-    "enabled": true,
+    "enabled": false,
     "period": "1",
     "substages": [
       {
@@ -245,7 +245,7 @@
     ]
   },
   "gmail": {
-    "enabled": true,
+    "enabled": false,
     "period": "all"
   },
   "linkedin": {
@@ -274,6 +274,34 @@
   },
   "custom_url_1796367468029": {
     "enabled": false,
+    "period": "all"
+  },
+  "custom_url_1796708533338": {
+    "enabled": false,
+    "period": "all"
+  },
+  "custom_url_1796734821646": {
+    "enabled": true,
+    "period": "all"
+  },
+  "custom_url_1796734833281": {
+    "enabled": true,
+    "period": "all"
+  },
+  "custom_url_1796734843622": {
+    "enabled": true,
+    "period": "all"
+  },
+  "custom_url_1796734850563": {
+    "enabled": true,
+    "period": "all"
+  },
+  "custom_url_1796734857355": {
+    "enabled": true,
+    "period": "all"
+  },
+  "custom_url_1796734869014": {
+    "enabled": true,
     "period": "all"
   }
 }

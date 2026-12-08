@@ -5,6 +5,7 @@ export interface QaItem {
   keywords: string[]
   answer: string
   auto_learned?: boolean
+  needs_review?: boolean
   source_questions?: string[]
 }
 
@@ -21,7 +22,7 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
   const [editedAnswers, setEditedAnswers] = useState<Record<number, string>>({})
   const [saveStatuses, setSaveStatuses] = useState<Record<number, 'saving' | 'saved' | 'error'>>({})
   const [searchQuery, setSearchQuery] = useState('')
-  const [filterMode, setFilterMode] = useState<'all' | 'auto'>('all')
+  const [filterMode, setFilterMode] = useState<'all' | 'auto' | 'review'>('all')
   const [isLoading, setIsLoading] = useState(!initialItems || initialItems.length === 0)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
@@ -87,6 +88,7 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
           keywords: item.keywords,
           answer: currentText,
           auto_learned: false,
+          needs_review: false,
           source_questions: item.source_questions || []
         })
       })
@@ -187,18 +189,25 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
     [items]
   )
 
+  const needsReviewCount = useMemo(
+    () => items.filter((it) => Boolean(it.needs_review)).length,
+    [items]
+  )
+
   const filteredItems = useMemo(() => {
     const q = searchQuery.toLowerCase().trim()
     return items
       .map((item, originalIndex) => ({ item, originalIndex }))
       .filter(({ item }) => {
         if (filterMode === 'auto' && !item.auto_learned) return false
+        if (filterMode === 'review' && !item.needs_review) return false
         if (!q) return true
         const kwMatch = item.keywords.some((k) => k.toLowerCase().includes(q))
         const ansMatch = item.answer.toLowerCase().includes(q)
         const srcMatch = (item.source_questions || []).some((sq) => sq.toLowerCase().includes(q))
         return kwMatch || ansMatch || srcMatch
       })
+      .sort((a, b) => Number(Boolean(b.item.needs_review)) - Number(Boolean(a.item.needs_review)))
   }, [items, searchQuery, filterMode])
 
   return (
@@ -232,6 +241,20 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
             >
               Авто ИИ ({autoLearnedCount})
             </button>
+            {needsReviewCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setFilterMode('review')}
+                className={`px-2 py-0.5 text-[11px] font-mono cursor-pointer transition-colors ${
+                  filterMode === 'review'
+                    ? 'bg-red-500 text-white font-bold'
+                    : 'bg-red-950/50 text-red-300 hover:bg-red-900/60'
+                }`}
+                title="Показать вопросы, в которых нужно указать ваш точный ответ"
+              >
+                Требуют ответа ({needsReviewCount})
+              </button>
+            )}
           </div>
         </div>
 
@@ -374,7 +397,15 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
                     <span className="text-xs font-bold text-neutral-200">
                       {mainTitle}
                     </span>
-                    {item.auto_learned && (
+                    {item.needs_review && (
+                      <span
+                        className="text-[10px] font-mono uppercase px-1.5 py-0.5 bg-red-500/20 text-red-300 border border-red-500/40"
+                        title="В резюме не было точного значения — укажите ваш ответ и сохраните"
+                      >
+                        Требует ответа
+                      </span>
+                    )}
+                    {item.auto_learned && !item.needs_review && (
                       <span
                         className="text-[10px] font-mono uppercase px-1.5 py-0.5 bg-amber-500/20 text-amber-300 border border-amber-500/40"
                         title="Ответ сгенерирован нейросетью — сохраните при правке, чтобы подтвердить"
@@ -438,11 +469,18 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
                   <textarea
                     value={currentVal}
                     onChange={(e) => handleTextChange(originalIndex, e.target.value)}
+                    placeholder={
+                      item.needs_review
+                        ? 'Введите точный ответ (зарплата, виза, срок выхода и т.д.) и нажмите Сохранить...'
+                        : undefined
+                    }
                     rows={2}
                     className={`w-full px-3 py-2 text-xs font-sans bg-neutral-900 border rounded-none outline-none transition-colors resize-y leading-relaxed ${
                       isEdited
                         ? 'border-white text-white bg-neutral-850'
-                        : 'border-neutral-800 text-neutral-300 focus:border-neutral-500 focus:text-white'
+                        : item.needs_review
+                          ? 'border-red-800/70 text-neutral-200 focus:border-red-400 focus:text-white'
+                          : 'border-neutral-800 text-neutral-300 focus:border-neutral-500 focus:text-white'
                     }`}
                   />
                 </div>
