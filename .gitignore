@@ -33,6 +33,9 @@ scratch/
 # Browser auth/session states (private cookies & tokens)
 *_auth_state.json
 .bridge_token
+.active_profile
+profiles/
+cv/
 
 # Runtime state & generated reports
 llm_runtime_state.json

@@ -1,16 +1,111 @@
 [
   {
-    "id": "custom_url_1796708533338",
-    "name": "https://forms.yandex.ru/u/6a7ad2d490fa7b17d3956b9a",
-    "url": "https://forms.yandex.ru/u/6a7ad2d490fa7b17d3956b9a",
+    "id": "custom_url_1796734821646",
+    "name": "https://forms.yandex.ru/u/6a7ad2d490fa7b17d3956b9a/",
+    "url": "https://forms.yandex.ru/u/6a7ad2d490fa7b17d3956b9a/",
     "platform": "Прямой URL",
-    "description": "Прямой отклик по ссылке https://forms.yandex.ru/u/6a7ad2d490fa7b17d3956b9a",
+    "description": "Прямой отклик по ссылке https://forms.yandex.ru/u/6a7ad2d490fa7b17d3956b9a/",
     "command": [
-      "/Users/aleksandrlindemann/Desktop/hh-job-agent/.venv/bin/python",
+      "/Users/aleksandrlindemann/Desktop/hh-job-agent/.venv/bin/python3",
       "-u",
       "custom_url_agent.py",
       "--url",
-      "https://forms.yandex.ru/u/6a7ad2d490fa7b17d3956b9a"
+      "https://forms.yandex.ru/u/6a7ad2d490fa7b17d3956b9a/"
+    ],
+    "login_command": null,
+    "enabled": true,
+    "is_custom": true,
+    "icon": "Globe",
+    "color": "#06b6d4"
+  },
+  {
+    "id": "custom_url_1796734833281",
+    "name": "https://forms.gle/dDHCuhiqdr5YaRUy9",
+    "url": "https://forms.gle/dDHCuhiqdr5YaRUy9",
+    "platform": "Прямой URL",
+    "description": "Прямой отклик по ссылке https://forms.gle/dDHCuhiqdr5YaRUy9",
+    "command": [
+      "/Users/aleksandrlindemann/Desktop/hh-job-agent/.venv/bin/python3",
+      "-u",
+      "custom_url_agent.py",
+      "--url",
+      "https://forms.gle/dDHCuhiqdr5YaRUy9"
+    ],
+    "login_command": null,
+    "enabled": true,
+    "is_custom": true,
+    "icon": "Globe",
+    "color": "#06b6d4"
+  },
+  {
+    "id": "custom_url_1796734843622",
+    "name": "https://docs.google.com/forms/d/e/1FAIpQLSf-Lr-YPX4cPLgwnOOwlonxnexhDQrjqVOLr95twawZ9ehBJg/viewform",
+    "url": "https://docs.google.com/forms/d/e/1FAIpQLSf-Lr-YPX4cPLgwnOOwlonxnexhDQrjqVOLr95twawZ9ehBJg/viewform",
+    "platform": "Прямой URL",
+    "description": "Прямой отклик по ссылке https://docs.google.com/forms/d/e/1FAIpQLSf-Lr-YPX4cPLgwnOOwlonxnexhDQrjqVOLr95twawZ9ehBJg/viewform",
+    "command": [
+      "/Users/aleksandrlindemann/Desktop/hh-job-agent/.venv/bin/python3",
+      "-u",
+      "custom_url_agent.py",
+      "--url",
+      "https://docs.google.com/forms/d/e/1FAIpQLSf-Lr-YPX4cPLgwnOOwlonxnexhDQrjqVOLr95twawZ9ehBJg/viewform"
+    ],
+    "login_command": null,
+    "enabled": true,
+    "is_custom": true,
+    "icon": "Globe",
+    "color": "#06b6d4"
+  },
+  {
+    "id": "custom_url_1796734850563",
+    "name": "https://forms.gle/qyzzkCdxbdVghNwD6",
+    "url": "https://forms.gle/qyzzkCdxbdVghNwD6",
+    "platform": "Прямой URL",
+    "description": "Прямой отклик по ссылке https://forms.gle/qyzzkCdxbdVghNwD6",
+    "command": [
+      "/Users/aleksandrlindemann/Desktop/hh-job-agent/.venv/bin/python3",
+      "-u",
+      "custom_url_agent.py",
+      "--url",
+      "https://forms.gle/qyzzkCdxbdVghNwD6"
+    ],
+    "login_command": null,
+    "enabled": true,
+    "is_custom": true,
+    "icon": "Globe",
+    "color": "#06b6d4"
+  },
+  {
+    "id": "custom_url_1796734857355",
+    "name": "https://forms.gle/bWtN98AaFmYvu9Ez5",
+    "url": "https://forms.gle/bWtN98AaFmYvu9Ez5",
+    "platform": "Прямой URL",
+    "description": "Прямой отклик по ссылке https://forms.gle/bWtN98AaFmYvu9Ez5",
+    "command": [
+      "/Users/aleksandrlindemann/Desktop/hh-job-agent/.venv/bin/python3",
+      "-u",
+      "custom_url_agent.py",
+      "--url",
+      "https://forms.gle/bWtN98AaFmYvu9Ez5"
+    ],
+    "login_command": null,
+    "enabled": true,
+    "is_custom": true,
+    "icon": "Globe",
+    "color": "#06b6d4"
+  },
+  {
+    "id": "custom_url_1796734869014",
+    "name": "https://docs.google.com/forms/d/e/1FAIpQLScSYOrNVk5_tL5HToUJ_0EqE_s39P4qMbtKsdiwodW16boUnQ/viewform?usp=header",
+    "url": "https://docs.google.com/forms/d/e/1FAIpQLScSYOrNVk5_tL5HToUJ_0EqE_s39P4qMbtKsdiwodW16boUnQ/viewform?usp=header",
+    "platform": "Прямой URL",
+    "description": "Прямой отклик по ссылке https://docs.google.com/forms/d/e/1FAIpQLScSYOrNVk5_tL5HToUJ_0EqE_s39P4qMbtKsdiwodW16boUnQ/viewform?usp=header",
+    "command": [
+      "/Users/aleksandrlindemann/Desktop/hh-job-agent/.venv/bin/python3",
+      "-u",
+      "custom_url_agent.py",
+      "--url",
+      "https://docs.google.com/forms/d/e/1FAIpQLScSYOrNVk5_tL5HToUJ_0EqE_s39P4qMbtKsdiwodW16boUnQ/viewform?usp=header"
     ],
     "login_command": null,
     "enabled": true,

@@ -1,0 +1,305 @@
+import base64
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import docx
+from fastapi.testclient import TestClient
+
+import app_server
+import db
+import onboarding
+
+
+def _make_fake_llm_response(payload: dict):
+    return SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content=json.dumps(payload, ensure_ascii=False))
+            )
+        ]
+    )
+
+
+class TestOnboardingFlow(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.project_dir = Path(self.tmpdir.name)
+        self.orig_project_dir = db.PROJECT_DIR
+        self.orig_data_dir = db.DATA_DIR
+        self.orig_db_path = db.DB_PATH
+        self.orig_app_project_dir = app_server.PROJECT_DIR
+        self.orig_env_data_dir = os.environ.get("JOB_AGENT_DATA_DIR")
+        db.close_thread_connection()
+        db.PROJECT_DIR = self.project_dir
+        db.DATA_DIR = self.project_dir
+        db.DB_PATH = self.project_dir / "job_agent.db"
+        app_server.PROJECT_DIR = self.project_dir
+        app_server._sync_profile_paths()
+
+    def tearDown(self):
+        db.close_thread_connection()
+        db.PROJECT_DIR = self.orig_project_dir
+        db.DATA_DIR = self.orig_data_dir
+        db.DB_PATH = self.orig_db_path
+        app_server.PROJECT_DIR = self.orig_app_project_dir
+        app_server._sync_profile_paths()
+        if self.orig_env_data_dir is None:
+            os.environ.pop("JOB_AGENT_DATA_DIR", None)
+        else:
+            os.environ["JOB_AGENT_DATA_DIR"] = self.orig_env_data_dir
+        self.tmpdir.cleanup()
+
+    def test_workspace_init_and_status_on_fresh_directory(self):
+        with patch(
+            "onboarding.check_llm_status.get_llm_detailed_status",
+            return_value={"server_online": False, "bionic_online": False, "models": {"text": {"loaded": False}}},
+        ):
+            status = onboarding.get_onboarding_status(self.project_dir)
+        self.assertTrue(status["needs_onboarding"])
+        self.assertTrue(status["workspace"]["db_ready"])
+        self.assertTrue(status["workspace"]["config_ready"])
+        self.assertTrue(status["workspace"]["qa_ready"])
+        self.assertFalse(status["step2_llm_ready"])
+        self.assertFalse(status["step3_resumes"]["has_ru"])
+        self.assertFalse(status["step3_resumes"]["has_en"])
+
+    def test_scan_llm_prioritizes_multimodal_models(self):
+        def fake_http_get(url: str, timeout: float = 1.5):
+            if url == "http://127.0.0.1:11434/api/tags":
+                return {
+                    "models": [
+                        {"name": "llama3.2:latest"},
+                        {"name": "qwen2.5vl:7b"},
+                    ]
+                }
+            return None
+
+        with patch("onboarding._http_get_json", side_effect=fake_http_get), \
+             patch("onboarding._find_ollama_binary", return_value="/usr/local/bin/ollama"), \
+             patch("onboarding.check_llm_status.list_available_models", return_value=[]):
+            res = onboarding.scan_local_llm_providers(self.project_dir)
+
+        self.assertGreaterEqual(len(res["models"]), 2)
+        self.assertEqual(res["recommended_model"]["model_id"], "qwen2.5vl:7b")
+        self.assertTrue(res["recommended_model"]["is_multimodal"])
+
+    def test_docx_upload_ru_then_en_enriches_without_duplicates_and_clears_needs_review(self):
+        onboarding.ensure_local_workspace_initialized(self.project_dir)
+        cfg_path = self.project_dir / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["lm_studio_url"] = "http://127.0.0.1:11434/v1"
+        cfg["model_name"] = "qwen2.5vl:7b"
+        cfg["vision_model"] = "qwen2.5vl:7b"
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+        # Генерируем реальный DOCX-файл резюме
+        doc_ru = docx.Document()
+        doc_ru.add_paragraph("Иван Петров — Senior Java / Kotlin Backend Developer, 6 лет опыта, Москва.")
+        doc_ru.add_paragraph("Стек: Java 21, Spring Boot, Kafka, PostgreSQL, Docker. Email: ivan@example.com")
+        buf_ru = io.BytesIO()
+        doc_ru.save(buf_ru)
+        ru_b64 = base64.b64encode(buf_ru.getvalue()).decode("ascii")
+
+        doc_en = docx.Document()
+        doc_en.add_paragraph("Ivan Petrov — Senior Java/Kotlin Engineer, 6+ years experience, Remote B2B.")
+        doc_en.add_paragraph("Stack: Java, Kotlin, Spring Boot, Kafka, AWS, LLM Agents.")
+        buf_en = io.BytesIO()
+        doc_en.save(buf_en)
+        en_b64 = base64.b64encode(buf_en.getvalue()).decode("ascii")
+
+        ru_responses = [
+            _make_fake_llm_response({
+                "resume_title": "Senior Java / Kotlin Backend Developer",
+                "resume_structured": "Java 21, Kotlin, Spring Boot, Kafka, PostgreSQL — 6 лет опыта.",
+                "resume_short": "Senior Java/Kotlin разработчик с 6 годами опыта в highload.",
+                "cover_letter_template": "Здравствуйте! Направляю резюме на позицию Java/Kotlin.",
+                "cover_letter_tone": "Уверенный инженерный стиль",
+                "candidate": {"name": "Иван Петров", "email": "ivan@example.com", "city_ru": "Москва"},
+            }),
+            _make_fake_llm_response({
+                "items": [
+                    {
+                        "keywords": ["зарплата", "доход", "salary"],
+                        "answer": "",
+                        "needs_review": True,
+                        "source_questions": ["Какие ваши зарплатные ожидания?"],
+                    },
+                    {
+                        "keywords": ["опыт java", "java experience", "spring boot"],
+                        "answer": "6 лет коммерческой разработки на Java и Spring Boot.",
+                        "needs_review": False,
+                        "source_questions": ["Сколько лет опыта с Java и Spring Boot?"],
+                    },
+                ]
+            }),
+            _make_fake_llm_response({
+                "target_query": "Java",
+                "search_queries": ["Java", "Kotlin", "Spring Boot"],
+                "linkedin_queries": ["Java Developer"],
+                "city": "Москва",
+                "only_remote": False,
+            }),
+        ]
+
+        en_responses = [
+            _make_fake_llm_response({
+                "resume_title": "Senior Java/Kotlin Engineer",
+                "resume_structured": "6+ years in Java, Kotlin, Spring Boot, Kafka, AWS, LLM Agents.",
+                "resume_short": "Senior Java/Kotlin Engineer.",
+                "cover_letter_template": "Hello! Please find my CV attached.",
+                "cover_letter_tone": "Concise senior backend style",
+                "candidate": {"name_en": "Ivan Petrov"},
+            }),
+            _make_fake_llm_response({
+                "items": [
+                    # Дубль по 'java experience' не должен задублироваться
+                    {
+                        "keywords": ["java experience", "java"],
+                        "answer": "6+ years of Java",
+                        "needs_review": False,
+                        "source_questions": ["Years of Java experience?"],
+                    },
+                    # Новый международный вопрос должен добавиться
+                    {
+                        "keywords": ["visa sponsorship", "виза", "work authorization"],
+                        "answer": "",
+                        "needs_review": True,
+                        "source_questions": ["Do you require visa sponsorship?"],
+                    },
+                ]
+            }),
+            _make_fake_llm_response({
+                "target_query": "Java",
+                "search_queries": ["Java", "Kotlin"],
+                "linkedin_queries": ["Senior Java Engineer", "Kotlin Backend"],
+                "city": "Remote",
+                "only_remote": True,
+            }),
+        ]
+
+        all_responses = iter(ru_responses + en_responses)
+
+        with patch.object(app_server, "PROJECT_DIR", self.project_dir), \
+             patch("llm.safe_chat_completion", side_effect=lambda *a, **kw: next(all_responses)), \
+             patch("llm.hardware_inference_lock") as mock_lock:
+            mock_lock.return_value.__enter__.return_value = None
+            mock_lock.return_value.__exit__.return_value = False
+
+            client = TestClient(app_server.app)
+
+            # 1. Загрузка RU DOCX
+            res_ru = client.post(
+                "/api/onboarding/upload_resume",
+                json={"lang": "ru", "filename": "cv_ru.docx", "content_base64": ru_b64},
+            )
+            self.assertEqual(res_ru.status_code, 200)
+            events_ru = [json.loads(line) for line in res_ru.text.strip().splitlines() if line.strip()]
+            self.assertEqual(events_ru[-1]["type"], "result")
+            self.assertTrue((self.project_dir / "cv" / "CV_ru.docx").exists())
+
+            # 2. Загрузка EN DOCX — обогащение без дублирования
+            res_en = client.post(
+                "/api/onboarding/upload_resume",
+                json={"lang": "en", "filename": "cv_en.docx", "content_base64": en_b64},
+            )
+            self.assertEqual(res_en.status_code, 200)
+            events_en = [json.loads(line) for line in res_en.text.strip().splitlines() if line.strip()]
+            self.assertEqual(events_en[-1]["type"], "result")
+            self.assertTrue((self.project_dir / "cv" / "CV_en.docx").exists())
+
+            qa_saved = json.loads((self.project_dir / "qa_answers.json").read_text(encoding="utf-8"))
+            # Должно быть ровно 3 записи (зарплата, java, виза), без дубля java
+            self.assertEqual(len(qa_saved["answers"]), 3)
+            self.assertTrue(qa_saved["answers"][0]["needs_review"])
+
+            # 3. Пользователь заполняет ответ с needs_review через /api/qa/update
+            upd = client.post(
+                "/api/qa/update",
+                json={
+                    "index": 0,
+                    "keywords": qa_saved["answers"][0]["keywords"],
+                    "answer": "От 400 000 руб на руки",
+                    "auto_learned": False,
+                    "needs_review": False,
+                    "source_questions": qa_saved["answers"][0]["source_questions"],
+                },
+            )
+            self.assertEqual(upd.status_code, 200)
+            qa_after = json.loads((self.project_dir / "qa_answers.json").read_text(encoding="utf-8"))
+            self.assertFalse(qa_after["answers"][0]["needs_review"])
+            self.assertEqual(qa_after["answers"][0]["answer"], "От 400 000 руб на руки")
+
+            # 4. Подтверждение поисковых запросов
+            q_save = client.post(
+                "/api/onboarding/search_settings",
+                json={"search_queries": ["Java", "Kotlin", "AI Backend"], "city": "Москва", "only_remote": True},
+            )
+            self.assertEqual(q_save.status_code, 200)
+            cfg_after = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(cfg_after["search_queries"], ["Java", "Kotlin", "AI Backend"])
+            self.assertTrue(cfg_after["only_remote"])
+
+    def test_profile_switching_preserves_profile1_and_isolates_profile2_cold_start(self):
+        # Настраиваем Профиль 1 в корне временного каталога с уникальными данными
+        p1_cfg = {
+            "target_query": "Rust",
+            "search_queries": ["Rust", "Systems"],
+            "model_name": "gemma-4",
+            "vision_model": "gemma-4",
+            "resume_structured_ru": "Опыт Rust 5 лет",
+            "candidate": {"name": "Тест Основной", "email": "p1@example.com"},
+        }
+        (self.project_dir / "config.json").write_text(json.dumps(p1_cfg, ensure_ascii=False), encoding="utf-8")
+        (self.project_dir / "qa_answers.json").write_text(
+            json.dumps({"answers": [{"keywords": ["rust"], "answer": "5 лет"}]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        db.set_active_data_dir(self.project_dir)
+        db.upsert_vacancy({"url": "https://hh.ru/vacancy/999001", "title": "Rust Dev", "company": "P1Co", "status": "Успешно"})
+
+        with patch.object(app_server, "PROJECT_DIR", self.project_dir), \
+             patch("onboarding.check_llm_status.get_llm_detailed_status", return_value={"server_online": False, "bionic_online": False, "models": {"text": {"loaded": False}}}), \
+             patch.object(db, "PROJECT_DIR", self.project_dir):
+            app_server._sync_profile_paths()
+            client = TestClient(app_server.app)
+
+            # Проверяем сводку резюме на Профиле 1
+            sum1 = client.get("/api/resume_summary")
+            self.assertEqual(sum1.status_code, 200)
+            self.assertTrue(sum1.json()["has_ru"])
+            self.assertEqual(sum1.json()["search_queries"], ["Rust", "Systems"])
+
+            # Переключаемся на Профиль 2 (холодный старт)
+            sw2 = client.post("/api/profiles/switch", json={"profile_id": "profile_2"})
+            self.assertEqual(sw2.status_code, 200)
+            d2 = sw2.json()
+            self.assertEqual(d2["active_profile"], "profile_2")
+            self.assertTrue(d2["onboarding"]["needs_onboarding"])
+            self.assertEqual(db.get_vacancies_count(), 0)
+
+            sum2 = client.get("/api/resume_summary").json()
+            self.assertFalse(sum2["has_ru"])
+            self.assertEqual(sum2["qa_total"], 0)
+
+            # Сброс Профиля 2 не трогает Профиль 1
+            rst = client.post("/api/profiles/reset_sandbox")
+            self.assertEqual(rst.status_code, 200)
+
+            # Возвращаемся на Профиль 1 — все данные без потерь
+            sw1 = client.post("/api/profiles/switch", json={"profile_id": "profile_1"})
+            self.assertEqual(sw1.status_code, 200)
+            self.assertEqual(sw1.json()["active_profile"], "profile_1")
+            self.assertEqual(db.get_vacancies_count(), 1)
+            p1_qa = client.get("/api/qa").json()
+            self.assertEqual(len(p1_qa["answers"]), 1)
+            self.assertEqual(p1_qa["answers"][0]["answer"], "5 лет")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -17,10 +17,19 @@ if PROJECT_DIR not in sys.path:
 CONFIG_PATH = os.path.join(PROJECT_DIR, "config.json")
 LMS_BIN = os.path.expanduser("~/.lmstudio/bin/lms")
 
+def _get_config_path() -> str:
+    try:
+        import db
+        return str(db.get_data_path("config.json"))
+    except Exception:
+        return CONFIG_PATH
+
+
 def load_config():
-    if os.path.exists(CONFIG_PATH):
+    cfg_path = _get_config_path()
+    if os.path.exists(cfg_path):
         try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            with open(cfg_path, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             pass
@@ -351,10 +360,11 @@ def switch_active_model(target_key: str, progress_cb: Optional[Callable[[str, st
     # 3. Обновляем config.json, чтобы агенты использовали новую модель
     emit("config", "Обновляем config.json...")
     try:
+        cfg_path = _get_config_path()
         cfg = load_config()
         cfg["model_name"] = target_key
         cfg["vision_model"] = target_key
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        with open(cfg_path, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
             f.write("\n")
     except Exception as e:

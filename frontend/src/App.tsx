@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { Fragment, useState, useEffect, useRef } from 'react'
 import { PipelineOrchestrator, type Stage, type SubStage } from '@/components/PipelineOrchestrator'
 import { DeferredDetailsPanel } from '@/components/DeferredDetailsPanel'
 import { LiveTerminal, type LogEntry } from '@/components/LiveTerminal'
@@ -11,9 +11,12 @@ import { QuestionsAnswersView, type QaItem } from '@/components/QuestionsAnswers
 import { InterviewsView } from '@/components/InterviewsView'
 import { ConnectionStatusWidget } from '@/components/ConnectionStatusWidget'
 import { RecurringErrorsWidget } from '@/components/RecurringErrorsWidget'
-import { LocalBridgeOverlay } from '@/components/LocalBridgeOverlay'
+import { ResumeSummaryWidget } from '@/components/ResumeSummaryWidget'
+import { ProfileSwitcherWidget } from '@/components/ProfileSwitcherWidget'
+import { OnboardingWizard, type OnboardingStatusPayload } from '@/components/OnboardingWizard'
 import {
   AUTH_REQUIRED_EVENT,
+  type BridgeHealthResult,
   type BridgeProbeState,
   apiFetch,
   isLocalOrigin,
@@ -54,17 +57,38 @@ export default function App() {
   )
   const [bridgeError, setBridgeError] = useState<string | null>(null)
   const [bridgeGeneration, setBridgeGeneration] = useState(0)
+  const [onboardingStatus, setOnboardingStatus] = useState<OnboardingStatusPayload | null>(null)
+  const [isWizardManuallyOpen, setIsWizardManuallyOpen] = useState(false)
+  const [wizardInitialStep, setWizardInitialStep] = useState<1 | 2 | 3 | undefined>(undefined)
+  const [wizardDismissed, setWizardDismissed] = useState(false)
+  const [resumeRefreshTick, setResumeRefreshTick] = useState(0)
 
   const wsRef = useRef<WebSocket | null>(null)
   const layoutRef = useRef<HorizontalWorkspaceLayoutHandle | null>(null)
 
-  const verifyBridgeConnection = async (customBase?: string, token?: string) => {
+  const fetchOnboardingStatus = async (): Promise<OnboardingStatusPayload | null> => {
+    try {
+      const res = await apiFetch('/api/onboarding/status')
+      if (!res.ok) return null
+      const data: OnboardingStatusPayload = await res.json()
+      setOnboardingStatus(data)
+      return data
+    } catch {
+      return null
+    }
+  }
+
+  const verifyBridgeConnection = async (
+    customBase?: string,
+    token?: string
+  ): Promise<BridgeHealthResult> => {
     const res = await probeBridgeHealth(customBase, token)
     setBridgeState(res.state)
     setBridgeError(res.error || null)
     if (res.state === 'online') {
       setBridgeGeneration((g) => g + 1)
     }
+    return res
   }
 
   useEffect(() => {
@@ -147,6 +171,7 @@ export default function App() {
       })
       .catch((err) => console.error('Ошибка загрузки статуса LLM:', err))
 
+    fetchOnboardingStatus()
     checkLlmHealth(false)
 
     const stagesInterval = setInterval(() => {
@@ -664,6 +689,8 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen bg-neutral-950 text-neutral-100 font-sans p-4 lg:p-6 flex flex-col overflow-hidden">
+      {bridgeState === 'online' && (
+        <Fragment key={bridgeGeneration}>
       {/* Header Bar (Sharp, Grayscale, No Borders, No Icons) */}
       <header className="relative z-40 flex items-center justify-between gap-3 pb-4 border-b border-neutral-900 shrink-0 min-w-0 flex-nowrap">
         <div className="flex items-center gap-3 min-w-0 overflow-x-clip flex-nowrap">
@@ -672,7 +699,16 @@ export default function App() {
           </h1>
 
           {/* Connection Status Dropdown Widget */}
-          <ConnectionStatusWidget isConnected={isConnected} onShutdown={handleOpenShutdownDialog} />
+          <ConnectionStatusWidget
+            isConnected={isConnected}
+            onShutdown={handleOpenShutdownDialog}
+            onOpenWizard={() => {
+              fetchOnboardingStatus()
+              setWizardInitialStep(undefined)
+              setWizardDismissed(false)
+              setIsWizardManuallyOpen(true)
+            }}
+          />
 
           {/* LLM Dual-Network Status & Real-Time Activity Widget */}
           <LlmStatusWidget
@@ -684,9 +720,30 @@ export default function App() {
           />
         </div>
 
-        {/* Кнопка повторяющихся ошибок (слева) и кнопка "Завершить" справа сверху */}
+        {/* Правая группа: Резюме -> Инциденты -> Профиль -> Завершить */}
         <div className="flex items-center gap-2 shrink-0 ml-2">
+          <ResumeSummaryWidget
+            refreshTrigger={bridgeGeneration + resumeRefreshTick}
+            onOpenResumeSetup={() => {
+              fetchOnboardingStatus()
+              setWizardInitialStep(3)
+              setWizardDismissed(false)
+              setIsWizardManuallyOpen(true)
+            }}
+          />
           <RecurringErrorsWidget isRunning={isRunning} />
+          <ProfileSwitcherWidget
+            isRunning={isRunning}
+            refreshTrigger={bridgeGeneration + resumeRefreshTick}
+            onProfileSwitched={async (_profileId, needsOnboarding) => {
+              await fetchOnboardingStatus()
+              setWizardInitialStep(undefined)
+              setIsWizardManuallyOpen(false)
+              setWizardDismissed(!needsOnboarding)
+              setResumeRefreshTick((t) => t + 1)
+              setBridgeGeneration((g) => g + 1)
+            }}
+          />
           <button
             type="button"
             onClick={handleOpenShutdownDialog}
@@ -893,6 +950,8 @@ export default function App() {
           }
         />
       </main>
+        </Fragment>
+      )}
 
       {/* Bot Interviews Modal */}
       <InterviewsModal
@@ -929,14 +988,50 @@ export default function App() {
         </div>
       )}
 
-      {/* Экран подключения к локальному агенту для удалённого фронтенда (Vercel) */}
-      {!isShutdownComplete && bridgeState !== 'online' && (
-        <LocalBridgeOverlay
-          bridgeState={bridgeState}
-          errorMessage={bridgeError}
-          onRetry={verifyBridgeConnection}
-        />
-      )}
+      {/* 3-шаговый Мастер первичной настройки / подключения к локальному агенту */}
+      {!isShutdownComplete &&
+        (bridgeState !== 'online' ||
+          isWizardManuallyOpen ||
+          (!wizardDismissed && Boolean(onboardingStatus?.needs_onboarding))) && (
+          <OnboardingWizard
+            bridgeState={bridgeState}
+            bridgeError={bridgeError}
+            onboardingStatus={onboardingStatus}
+            isManualOpen={isWizardManuallyOpen}
+            initialStep={wizardInitialStep}
+            onRetryBridge={verifyBridgeConnection}
+            onRefreshOnboarding={async () => {
+              setResumeRefreshTick((t) => t + 1)
+              return fetchOnboardingStatus()
+            }}
+            onOpenQaView={async () => {
+              try {
+                const res = await apiFetch('/api/qa')
+                if (res.ok) {
+                  const data = await res.json()
+                  if (data && Array.isArray(data.answers)) {
+                    setQaItems(data.answers)
+                  }
+                }
+              } catch {
+                // ignore
+              }
+              setIsWizardManuallyOpen(false)
+              setWizardInitialStep(undefined)
+              setWizardDismissed(true)
+              setRightView('qa')
+              setResumeRefreshTick((t) => t + 1)
+              setBridgeGeneration((g) => g + 1)
+            }}
+            onClose={() => {
+              setIsWizardManuallyOpen(false)
+              setWizardInitialStep(undefined)
+              setWizardDismissed(true)
+              setResumeRefreshTick((t) => t + 1)
+              setBridgeGeneration((g) => g + 1)
+            }}
+          />
+        )}
 
       {/* Экран завершения работы после выгрузки */}
       {isShutdownComplete && (
