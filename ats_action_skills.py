@@ -108,8 +108,9 @@ def build_element_signature(el: Optional[dict]) -> str:
     tag = (el.get("tag") or "").lower()
     ftype = (el.get("type") or "").lower()
     role = (el.get("role") or "").lower()
-    label = (el.get("label") or el.get("text") or el.get("placeholder") or "").strip().lower()[:60]
-    return f"{tag}:{ftype}:{role}:{label}"
+    gkey = (el.get("groupKey") or "").strip().lower()[:60]
+    label = (el.get("label") or el.get("text") or el.get("placeholder") or "").strip().lower()[:120]
+    return f"{tag}:{ftype}:{role}:{gkey}:{label}" if gkey else f"{tag}:{ftype}:{role}:{label}"
 
 
 def classify_action_module(raw_action: str, target_el: Optional[dict]) -> str:
@@ -208,7 +209,12 @@ def _is_toggle_checked_in_dom(target_frame, eid: int, find_el_js: str) -> Option
             if (typeof el.checked === 'boolean' && (el.tagName || '').toLowerCase() === 'input') {
                 return el.checked;
             }
-            return el.getAttribute('aria-checked') === 'true';
+            if (el.getAttribute('aria-checked') === 'true') return true;
+            if (el.getAttribute('aria-checked') === 'false') return false;
+            const ds = (el.getAttribute('data-state') || '').toLowerCase();
+            if (ds === 'checked' || ds === 'on') return true;
+            if (el.getAttribute('data-checked') === 'true') return true;
+            return false;
         }""",
             eid,
         )

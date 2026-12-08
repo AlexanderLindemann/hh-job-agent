@@ -836,6 +836,47 @@ def extract_resume_text(filename: str = "", file_bytes: Optional[bytes] = None, 
                 pass
         raise ValueError("Не удалось извлечь текст из PDF. Проверьте, что PDF содержит текстовый слой, или вставьте текст вручную.")
 
+    if ext == ".doc":
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".doc", delete=False) as tf:
+            tf.write(file_bytes)
+            tmp_doc = Path(tf.name)
+        try:
+            if sys.platform == "darwin" and shutil.which("textutil"):
+                res = subprocess.run(
+                    ["textutil", "-convert", "txt", "-stdout", str(tmp_doc)],
+                    capture_output=True,
+                    timeout=15,
+                )
+                if res.returncode == 0:
+                    text = res.stdout.decode("utf-8", errors="replace").strip()
+                    if text:
+                        return text
+            if shutil.which("antiword"):
+                res = subprocess.run(["antiword", str(tmp_doc)], capture_output=True, timeout=15)
+                if res.returncode == 0:
+                    text = res.stdout.decode("utf-8", errors="replace").strip()
+                    if text:
+                        return text
+            if shutil.which("soffice"):
+                with tempfile.TemporaryDirectory() as out_dir:
+                    subprocess.run(
+                        ["soffice", "--headless", "--convert-to", "txt", "--outdir", out_dir, str(tmp_doc)],
+                        capture_output=True,
+                        timeout=25,
+                    )
+                    txt_file = Path(out_dir) / (tmp_doc.stem + ".txt")
+                    if txt_file.exists():
+                        text = txt_file.read_text(encoding="utf-8", errors="replace").strip()
+                        if text:
+                            return text
+        finally:
+            try:
+                tmp_doc.unlink()
+            except Exception:
+                pass
+        raise ValueError("Не удалось прочитать старый бинарный .doc — пересохраните файл в .docx или .pdf.")
+
     if ext == ".docx":
         try:
             import docx
@@ -883,18 +924,19 @@ def _call_onboarding_llm_json(cfg: Dict[str, Any], system_prompt: str, user_prom
     lm_url = cfg.get("lm_studio_url", "http://127.0.0.1:1235/v1")
     model_name = cfg.get("model_name", "")
     client = llm.get_llm_client(base_url=lm_url)
-    with llm.hardware_inference_lock(model_name, is_vision_call=False):
-        resp = llm.safe_chat_completion(
-            client,
-            model=model_name,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            temperature=0.2,
-            max_tokens=max_tokens,
-            task_name="onboarding_setup",
-        )
+    print(f"🧠 [Onboarding LLM] Запрос к {model_name} ({lm_url})...")
+    # safe_chat_completion сам захватывает hardware_inference_lock (повторный захват вызвал бы deadlock)
+    resp = llm.safe_chat_completion(
+        client,
+        model=model_name,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.2,
+        max_tokens=max_tokens,
+        task_name="onboarding_setup",
+    )
     raw = resp.choices[0].message.content or ""
     parsed = llm.parse_general_json(raw)
     if not isinstance(parsed, dict):
@@ -997,7 +1039,7 @@ def process_uploaded_resume_stream(
     saved_cv_path = ""
     if file_bytes:
         ext = Path(filename or "resume.pdf").suffix.lower() or ".pdf"
-        if ext not in (".pdf", ".docx", ".txt", ".md"):
+        if ext not in (".pdf", ".doc", ".docx", ".txt", ".md"):
             ext = ".pdf"
         cv_target = project_dir / "cv" / f"CV_{lang_norm}{ext}"
         cv_target.write_bytes(file_bytes)
@@ -1006,22 +1048,26 @@ def process_uploaded_resume_stream(
         if isinstance(cv_files, dict):
             cv_files[lang_norm] = saved_cv_path
         _save_json(cfg_path, cfg)
+        yield {"type": "log", "text": f"[Файл] Сохранено {lang_norm.upper()}-резюме: {Path(saved_cv_path).name} ({len(file_bytes)} байт)"}
 
     yield {"type": "stage", "stage": "extract", "label": f"Чтение {lang_norm.upper()}-резюме..."}
     try:
         resume_text = extract_resume_text(filename=filename, file_bytes=file_bytes, raw_text=raw_text)
     except Exception as e:
+        yield {"type": "log", "text": f"[Ошибка чтения файла] {e}"}
         yield {"type": "error", "message": str(e)}
         return
 
     if len(resume_text.strip()) < 40:
-        yield {"type": "error", "message": "Текст резюме слишком короткий. Загрузите файл или вставьте полное резюме."}
+        yield {"type": "error", "message": "Текст резюме слишком короткий. Загрузите файл с текстовым слоем."}
         return
 
+    yield {"type": "log", "text": f"[Текст] Извлечено символов: {len(resume_text)} (модель: {cfg.get('model_name')})"}
     resume_excerpt = resume_text[:12000]
 
     # 1. Профиль кандидата и структурированное резюме
     yield {"type": "stage", "stage": "profile", "label": "Формирование профиля кандидата и шаблона писем..."}
+    yield {"type": "log", "text": "[LLM 1/3] Отправляем запрос на извлечение профиля, контактов и шаблона писем..."}
     profile_sys = (
         "Ты — карьерный ассистент. Извлеки структурированный профиль кандидата из текста резюме. "
         "Отвечай СТРОГО валидным JSON без пояснений и markdown."
@@ -1075,9 +1121,11 @@ def process_uploaded_resume_stream(
     if isinstance(profile_json.get("candidate"), dict):
         _merge_candidate_fields(cfg, profile_json["candidate"], lang_norm)
     _save_json(cfg_path, cfg)
+    yield {"type": "log", "text": f"[LLM 1/3] Профиль сохранён: {profile_json.get('resume_title') or 'OK'}"}
 
     # 2. База вопросов и ответов (HR чеклист + вопросы по стеку без дублей)
     yield {"type": "stage", "stage": "qa", "label": "Генерация вопросов и ответов (без дублирования)..."}
+    yield {"type": "log", "text": "[LLM 2/3] Генерация базы Q&A и HR-чеклиста..."}
     qa_data = _load_json(qa_path, {"answers": []})
     existing_answers = qa_data.get("answers", []) if isinstance(qa_data, dict) else []
     existing_topics = [
@@ -1134,13 +1182,14 @@ def process_uploaded_resume_stream(
     qa_data["answers"] = merged_answers
     _save_json(qa_path, qa_data)
     try:
-        llm._QA_ANSWERS_CACHE = None
-        llm._QA_ANSWERS_MTIME = 0
+        llm.invalidate_runtime_caches()
     except Exception:
         pass
+    yield {"type": "log", "text": f"[LLM 2/3] База Q&A обновлена: добавлено {added_count}, всего {len(merged_answers)}, требуют ответа {needs_review_count}"}
 
     # 3. Батч генерации поисковых запросов
     yield {"type": "stage", "stage": "queries", "label": "Подбор ключевых поисковых запросов по вакансиям..."}
+    yield {"type": "log", "text": "[LLM 3/3] Подбор ключевых запросов для поиска вакансий..."}
     queries_sys = (
         "Ты формируешь поисковые запросы для агрегаторов вакансий (HeadHunter, Хабр Карьера, GetMatch, LinkedIn). "
         "Отвечай СТРОГО валидным JSON."
@@ -1182,6 +1231,7 @@ def process_uploaded_resume_stream(
         cfg["only_remote"] = q_json["only_remote"]
 
     _save_json(cfg_path, cfg)
+    yield {"type": "log", "text": f"[LLM 3/3] Готово! Поисковые запросы: {', '.join(cfg.get('search_queries', [])[:6])}"}
 
     yield {
         "type": "result",

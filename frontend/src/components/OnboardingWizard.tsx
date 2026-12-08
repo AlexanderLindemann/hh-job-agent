@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useRef } from 'react'
 import {
   Server,
   Cpu,
@@ -14,7 +14,6 @@ import {
   EyeOff,
   Download,
   Upload,
-  Sparkles,
   ArrowRight,
   X
 } from 'lucide-react'
@@ -140,20 +139,22 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [llmSetupLabel, setLlmSetupLabel] = useState<string | null>(null)
   const [llmSetupError, setLlmSetupError] = useState<string | null>(null)
 
-  // Step 3: Resume Upload + Batch Generation + Search Queries
-  const [ruText, setRuText] = useState('')
-  const [enText, setEnText] = useState('')
+  // Step 3: Resume Upload + Live Logs + Search Queries
   const [isProcessingRu, setIsProcessingRu] = useState(false)
   const [isProcessingEn, setIsProcessingEn] = useState(false)
   const [resumeStageLabel, setResumeStageLabel] = useState<string | null>(null)
   const [resumeError, setResumeError] = useState<string | null>(null)
+  const [resumeLogs, setResumeLogs] = useState<string[]>([])
+  const resumeLogsEndRef = useRef<HTMLDivElement>(null)
   const [ruDoneInfo, setRuDoneInfo] = useState<{
+    filename?: string
     title?: string
     qaAdded?: number
     qaTotal?: number
     needsReview?: number
   } | null>(null)
   const [enDoneInfo, setEnDoneInfo] = useState<{
+    filename?: string
     title?: string
     qaAdded?: number
     qaTotal?: number
@@ -166,10 +167,30 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [isSavingSearch, setIsSavingSearch] = useState(false)
 
   const osName = detectBrowserOs()
-  const bridgeCommand =
+  const installOrigin =
+    typeof window !== 'undefined' && window.location.origin.startsWith('http')
+      ? window.location.origin
+      : 'https://hh-job-agent.vercel.app'
+  const installCommand =
     osName === 'Windows'
-      ? '.venv\\Scripts\\python.exe app_server.py --bridge'
-      : '.venv/bin/python app_server.py --bridge'
+      ? `irm ${installOrigin}/install/install.ps1 | iex`
+      : `curl -fsSL ${installOrigin}/install/install.sh | bash`
+  const installFileHref =
+    osName === 'Windows'
+      ? '/install/install.ps1'
+      : osName === 'macOS'
+        ? '/install/install-mac.command'
+        : '/install/install.sh'
+  const installFileName =
+    osName === 'Windows'
+      ? 'install-hh-agent.ps1'
+      : osName === 'macOS'
+        ? 'install-hh-agent.command'
+        : 'install-hh-agent.sh'
+
+  useEffect(() => {
+    resumeLogsEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [resumeLogs])
 
   useEffect(() => {
     if (bridgeState !== 'online') {
@@ -260,7 +281,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
   const handleCopyCommand = async () => {
     try {
-      await navigator.clipboard.writeText(bridgeCommand)
+      await navigator.clipboard.writeText(installCommand)
       setCopiedCmd(true)
       setTimeout(() => setCopiedCmd(false), 1800)
     } catch {
@@ -312,39 +333,37 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     }
   }
 
-  const submitResumeUpload = async (
-    lang: 'ru' | 'en',
-    file?: File | null,
-    rawTextOverride?: string
-  ) => {
+  const appendResumeLog = (line: string) => {
+    const ts = new Date().toLocaleTimeString('ru-RU', { hour12: false })
+    setResumeLogs((prev) => [...prev, `[${ts}] ${line}`])
+  }
+
+  const submitResumeUpload = async (lang: 'ru' | 'en', file: File) => {
     const setBusy = lang === 'ru' ? setIsProcessingRu : setIsProcessingEn
     setBusy(true)
     setResumeError(null)
-    setResumeStageLabel(`Загрузка ${lang.toUpperCase()}-резюме...`)
+    setResumeStageLabel(`Загрузка ${lang.toUpperCase()}-резюме (${file.name})...`)
+    appendResumeLog(`Загрузка ${lang.toUpperCase()}-файла: ${file.name} (${Math.round(file.size / 1024)} KB)...`)
 
     try {
-      let contentBase64: string | null = null
-      let filename = ''
-      if (file) {
-        const buf = await file.arrayBuffer()
-        contentBase64 = arrayBufferToBase64(buf)
-        filename = file.name
-      }
+      const buf = await file.arrayBuffer()
+      const contentBase64 = arrayBufferToBase64(buf)
 
       const res = await apiFetch('/api/onboarding/upload_resume', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           lang,
-          filename,
+          filename: file.name,
           content_base64: contentBase64,
-          raw_text: rawTextOverride || ''
+          raw_text: ''
         })
       })
 
       await readNdjsonStream<{
         type: string
         label?: string
+        text?: string
         message?: string
         data?: {
           resume_title?: string
@@ -358,10 +377,15 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       }>(res, (evt) => {
         if (evt.type === 'stage' && evt.label) {
           setResumeStageLabel(evt.label)
+        } else if (evt.type === 'log' && evt.text) {
+          appendResumeLog(evt.text)
         } else if (evt.type === 'error') {
-          setResumeError(evt.message || 'Ошибка обработки резюме')
+          const errText = evt.message || 'Ошибка обработки резюме'
+          setResumeError(errText)
+          appendResumeLog(`ОШИБКА: ${errText}`)
         } else if (evt.type === 'result' && evt.data) {
           const info = {
+            filename: file.name,
             title: evt.data.resume_title,
             qaAdded: evt.data.qa_added,
             qaTotal: evt.data.qa_total,
@@ -380,7 +404,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
       await onRefreshOnboarding()
     } catch (err) {
-      setResumeError(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setResumeError(msg)
+      appendResumeLog(`ОШИБКА: ${msg}`)
     } finally {
       setBusy(false)
       setResumeStageLabel(null)
@@ -519,11 +545,20 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 <>
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <a
-                      href="hhagent://start"
+                      href={installFileHref}
+                      download={installFileName}
                       className="h-9 px-4 bg-white hover:bg-neutral-200 text-neutral-950 text-xs font-bold uppercase tracking-wider flex items-center gap-2 transition-colors"
                     >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Установить агент ({osName})</span>
+                    </a>
+                    <a
+                      href="hhagent://start"
+                      className="h-9 px-3.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-100 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                      title="Если агент уже установлен на этом компьютере"
+                    >
                       <ExternalLink className="w-3.5 h-3.5" />
-                      <span>Запустить локальный агент</span>
+                      <span>Запустить установленный</span>
                     </a>
                     <button
                       type="button"
@@ -532,25 +567,27 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                       className="h-9 px-3.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-100 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${isConnectingBridge ? 'animate-spin' : ''}`} />
-                      <span>Проверить подключение</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowManualTokenBox((v) => !v)}
-                      className="h-9 px-3 text-xs text-neutral-400 hover:text-white underline cursor-pointer"
-                    >
-                      {showManualTokenBox ? 'Скрыть ручной ввод' : 'Ввести адрес / токен вручную'}
+                      <span>Проверить</span>
                     </button>
                   </div>
 
                   <div className="pt-2 space-y-1.5">
-                    <div className="flex items-center gap-1.5 text-[11px] font-mono text-neutral-400">
-                      <Terminal className="w-3.5 h-3.5" />
-                      <span>Быстрый запуск из папки проекта ({osName}):</span>
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-neutral-400">
+                      <span className="flex items-center gap-1.5">
+                        <Terminal className="w-3.5 h-3.5" />
+                        <span>Либо одной командой (сам установит и откроет сайт с токеном):</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowManualTokenBox((v) => !v)}
+                        className="text-neutral-400 hover:text-white underline cursor-pointer shrink-0"
+                      >
+                        {showManualTokenBox ? 'Скрыть токен' : 'Ввести токен вручную'}
+                      </button>
                     </div>
                     <div className="flex items-center justify-between gap-2 bg-neutral-900 border border-neutral-800 px-3 py-2">
                       <code className="text-xs font-mono text-emerald-400 truncate select-all">
-                        {bridgeCommand}
+                        {installCommand}
                       </code>
                       <button
                         type="button"
@@ -786,114 +823,86 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
           </div>
         )}
 
-        {/* STEP 3: RESUME UPLOAD -> PROFILE + Q&A + SEARCH QUERIES */}
+        {/* STEP 3: CLEAN 2-BUTTON RESUME UPLOAD + LIVE LOGS + SEARCH QUERIES */}
         {activeStep === 3 && (
-          <div className="space-y-4 max-h-[68vh] overflow-y-auto pr-1">
-            {/* 3.1 RU Resume */}
-            <div className="bg-neutral-950 border border-neutral-800 p-4 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-2">
-                  <span>1. Русское резюме (PDF, DOCX или текст)</span>
-                  {(ruDoneInfo || onboardingStatus?.step3_resumes?.has_ru) && (
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                      Загружено
-                    </span>
-                  )}
+          <div className="space-y-3.5 max-h-[72vh] overflow-y-auto pr-1">
+            {/* Две чистые кнопки загрузки: RU и EN (PDF / DOC / DOCX) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label
+                className={`p-4 bg-neutral-950 border transition-colors flex items-center justify-between gap-3 ${
+                  isProcessingRu || isProcessingEn
+                    ? 'opacity-60 cursor-wait border-neutral-800'
+                    : ruDoneInfo || onboardingStatus?.step3_resumes?.has_ru
+                      ? 'border-emerald-700/80 hover:border-emerald-500 cursor-pointer'
+                      : 'border-neutral-700 hover:border-white cursor-pointer'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-bold uppercase tracking-wider text-white">
+                    Русское резюме
+                  </div>
+                  <div className="text-[11px] font-mono text-neutral-400 truncate mt-0.5">
+                    {isProcessingRu
+                      ? 'Обработка...'
+                      : ruDoneInfo?.filename ||
+                        (onboardingStatus?.step3_resumes?.has_ru ? 'Загружено (нажмите для замены)' : 'PDF или DOC / DOCX')}
+                  </div>
                 </div>
-                <label className="h-7 px-3 bg-white hover:bg-neutral-200 text-neutral-950 text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5 cursor-pointer">
-                  <Upload className="w-3 h-3" />
-                  <span>Выбрать файл</span>
-                  <input
-                    type="file"
-                    accept=".pdf,.docx,.txt,.md"
-                    disabled={isProcessingRu || isProcessingEn}
-                    onChange={(e) => {
-                      const f = e.target.files?.[0]
-                      if (f) submitResumeUpload('ru', f)
-                      e.target.value = ''
-                    }}
-                    className="hidden"
-                  />
-                </label>
-              </div>
-              <textarea
-                value={ruText}
-                onChange={(e) => setRuText(e.target.value)}
-                rows={3}
-                placeholder="Или вставьте текст русского резюме сюда..."
-                className="w-full p-2.5 bg-neutral-900 border border-neutral-800 focus:border-neutral-500 outline-none text-xs text-neutral-200 resize-y"
-              />
-              {ruText.trim().length > 0 && (
-                <button
-                  type="button"
+                <span className="h-8 px-3 bg-white text-neutral-950 text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5 shrink-0">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Файл</span>
+                </span>
+                <input
+                  type="file"
+                  accept=".pdf,.doc,.docx"
                   disabled={isProcessingRu || isProcessingEn}
-                  onClick={() => submitResumeUpload('ru', null, ruText)}
-                  className="h-8 px-3 bg-neutral-800 hover:bg-neutral-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>Проанализировать текст RU-резюме</span>
-                </button>
-              )}
-              {ruDoneInfo && (
-                <div className="text-[11px] font-mono text-emerald-300">
-                  ✓ {ruDoneInfo.title || 'Профиль создан'} · Добавлено Q&A: {ruDoneInfo.qaAdded ?? 0} (требуют ответа: {ruDoneInfo.needsReview ?? 0})
-                </div>
-              )}
-            </div>
+                  onChange={(e) => {
+                    const f = e.target.files?.[0]
+                    if (f) submitResumeUpload('ru', f)
+                    e.target.value = ''
+                  }}
+                  className="hidden"
+                />
+              </label>
 
-            {/* 3.2 EN Resume (Optional) */}
-            <div className="bg-neutral-950 border border-neutral-800 p-4 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-2">
-                  <span>2. Английское резюме (опционально)</span>
-                  {(enDoneInfo || onboardingStatus?.step3_resumes?.has_en) && (
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                      Загружено
-                    </span>
-                  )}
+              <label
+                className={`p-4 bg-neutral-950 border transition-colors flex items-center justify-between gap-3 ${
+                  isProcessingRu || isProcessingEn
+                    ? 'opacity-60 cursor-wait border-neutral-800'
+                    : enDoneInfo || onboardingStatus?.step3_resumes?.has_en
+                      ? 'border-sky-700/80 hover:border-sky-500 cursor-pointer'
+                      : 'border-neutral-800 hover:border-neutral-500 cursor-pointer'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-bold uppercase tracking-wider text-white">
+                    Английское резюме
+                  </div>
+                  <div className="text-[11px] font-mono text-neutral-400 truncate mt-0.5">
+                    {isProcessingEn
+                      ? 'Обработка...'
+                      : enDoneInfo?.filename ||
+                        (onboardingStatus?.step3_resumes?.has_en
+                          ? 'Загружено (нажмите для замены)'
+                          : 'Опционально · PDF или DOC')}
+                  </div>
                 </div>
-                <label className="h-7 px-3 bg-neutral-800 hover:bg-neutral-700 text-white text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5 cursor-pointer">
-                  <Upload className="w-3 h-3" />
-                  <span>Выбрать EN файл</span>
-                  <input
-                    type="file"
-                    accept=".pdf,.docx,.txt,.md"
-                    disabled={isProcessingRu || isProcessingEn}
-                    onChange={(e) => {
-                      const f = e.target.files?.[0]
-                      if (f) submitResumeUpload('en', f)
-                      e.target.value = ''
-                    }}
-                    className="hidden"
-                  />
-                </label>
-              </div>
-              <p className="text-[11px] text-neutral-400">
-                Дополнит профиль для LinkedIn и зарубежных сайтов и обогатит базу Q&A международными вопросами без дублей. Можно пропустить.
-              </p>
-              <textarea
-                value={enText}
-                onChange={(e) => setEnText(e.target.value)}
-                rows={2}
-                placeholder="Или вставьте текст English CV сюда..."
-                className="w-full p-2.5 bg-neutral-900 border border-neutral-800 focus:border-neutral-500 outline-none text-xs text-neutral-200 resize-y"
-              />
-              {enText.trim().length > 0 && (
-                <button
-                  type="button"
+                <span className="h-8 px-3 bg-neutral-800 text-white text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5 shrink-0">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Файл</span>
+                </span>
+                <input
+                  type="file"
+                  accept=".pdf,.doc,.docx"
                   disabled={isProcessingRu || isProcessingEn}
-                  onClick={() => submitResumeUpload('en', null, enText)}
-                  className="h-8 px-3 bg-neutral-800 hover:bg-neutral-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>Обогатить профиль из EN-резюме</span>
-                </button>
-              )}
-              {enDoneInfo && (
-                <div className="text-[11px] font-mono text-emerald-300">
-                  ✓ {enDoneInfo.title || 'EN-профиль добавлен'} · Новых Q&A без дублей: {enDoneInfo.qaAdded ?? 0}
-                </div>
-              )}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0]
+                    if (f) submitResumeUpload('en', f)
+                    e.target.value = ''
+                  }}
+                  className="hidden"
+                />
+              </label>
             </div>
 
             {resumeStageLabel && (
@@ -908,6 +917,37 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 {resumeError}
               </div>
             )}
+
+            {/* Увеличенное окно логов обработки резюме */}
+            <div className="bg-neutral-950 border border-neutral-800">
+              <div className="px-3 py-1.5 border-b border-neutral-900 flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-neutral-400">
+                <span>Логи обработки резюме и генерации Q&A</span>
+                <span>{resumeLogs.length} строк</span>
+              </div>
+              <div className="h-52 overflow-y-auto p-3 font-mono text-[11px] leading-relaxed text-neutral-300 space-y-1 scroll-dark">
+                {resumeLogs.length === 0 ? (
+                  <div className="text-neutral-600">
+                    Выберите файл резюме выше — здесь в реальном времени отобразятся извлечение текста, запросы к нейросети, генерация Q&A и поисковых ключей.
+                  </div>
+                ) : (
+                  resumeLogs.map((line, idx) => (
+                    <div
+                      key={idx}
+                      className={
+                        line.includes('ОШИБКА')
+                          ? 'text-red-400'
+                          : line.includes('Готово!') || line.includes('сохранён') || line.includes('обновлена')
+                            ? 'text-emerald-300'
+                            : 'text-neutral-300'
+                      }
+                    >
+                      {line}
+                    </div>
+                  ))
+                )}
+                <div ref={resumeLogsEndRef} />
+              </div>
+            </div>
 
             {/* 3.3 Generated Search Queries & Finish */}
             {step3HasResume && (

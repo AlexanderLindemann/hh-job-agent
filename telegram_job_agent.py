@@ -40,11 +40,18 @@ from llm import (
     llm_triage_telegram_posts,
     llm_extract_recruiter_contacts,
     organize_extracted_contacts,
+    analyze_and_reply_telegram_chat,
+    load_qa_answers,
+    get_qa_answers_hash,
 )
 from telegram_sender import (
     cleanup_stale_singleton_lock,
     extract_tg_username,
     load_telegram_contacts_cache,
+    detect_telegram_chat_peer_type,
+    find_writable_chat_input,
+    extract_telegram_chat_messages,
+    send_text_reply_on_active_telegram_chat,
 )
 
 browser_resilience.patch_playwright_resilience()
@@ -396,6 +403,19 @@ def _dismiss_telegram_prompts(page):
     except Exception:
         pass
 
+    try:
+        if not find_writable_chat_input(page):
+            send_msg_btn = (
+                page.query_selector('button:has-text("Send Message")')
+                or page.query_selector('button:has-text("Написать")')
+                or page.query_selector('.profile-action-button')
+            )
+            if send_msg_btn and send_msg_btn.is_visible():
+                send_msg_btn.click()
+                page.wait_for_timeout(1200)
+    except Exception:
+        pass
+
 
 def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool, str]:
     """
@@ -610,6 +630,7 @@ def extract_channel_posts(page, clean_target: str, max_posts: int = 80) -> list[
                 }
                 continue;
             }
+            if (b.classList.contains('is-out')) continue;
 
             const textEl = b.querySelector('.bubble-content') || b.querySelector('.message, .text-content');
             if (!textEl) continue;
@@ -853,6 +874,336 @@ def get_telegram_substages_config() -> tuple[list, list]:
     return [s["substage_id"] for s in default_channels], default_channels
 
 
+def _notify_telegram_event(title: str, message: str):
+    """Отправляет нативное уведомление ОС о важном событии в Telegram-чате."""
+    try:
+        from captcha_solver import notify_macos
+        notify_macos(title, message, min_interval_sec=0.0)
+    except Exception:
+        pass
+
+
+def _compute_chat_block_hash(text: str) -> str:
+    """Вычисляет детерминированный SHA-256 хэш текста блока сообщений."""
+    clean = " ".join((text or "").replace("\xa0", " ").strip().split())
+    return hashlib.sha256(clean.encode("utf-8")).hexdigest() if clean else ""
+
+
+def _resolve_telegram_peer_type_with_hydration(page) -> tuple[str, str]:
+    """Определяет тип чата, при гидратации поля ввода даёт Telegram Web K до 2 сек."""
+    peer_type, peer_reason = detect_telegram_chat_peer_type(page)
+    if peer_type == "restricted" and peer_reason.startswith("Поле ввода недоступно"):
+        try:
+            has_hydrating_input = page.evaluate("""() => {
+                const chat = document.querySelector('.chat.active') || document.querySelector('.chat');
+                if (!chat) return false;
+                const inp = chat.querySelector('.input-message-input, div.editable-message-text');
+                if (!inp) return false;
+                const plates = chat.querySelectorAll('.bottom-fixed-plate, .chat-input-control');
+                for (const p of plates) {
+                    const st = window.getComputedStyle(p);
+                    if (p.offsetParent !== null && st.display !== 'none' && st.visibility !== 'hidden') return false;
+                }
+                return true;
+            }""")
+        except Exception:
+            has_hydrating_input = False
+
+        if has_hydrating_input:
+            for _ in range(4):
+                page.wait_for_timeout(500)
+                peer_type, peer_reason = detect_telegram_chat_peer_type(page)
+                if peer_type != "restricted" or not peer_reason.startswith("Поле ввода недоступно"):
+                    break
+                if find_writable_chat_input(page):
+                    break
+    return peer_type, peer_reason
+
+
+def _format_telegram_messages_for_llm(msgs: list[dict], chat_title: str, include_mid: bool = False) -> str:
+    """Форматирует сообщения Telegram для промпта анализатора диалога с отметками [Вы] и цитатами."""
+    lines = []
+    for m in msgs:
+        date_label = m.get("date_label") or ""
+        mid = str(m.get("mid") or "").strip()
+        if m.get("is_out"):
+            header = f"[Вы | {date_label}]" if date_label else "[Вы]"
+        else:
+            sender = (m.get("sender") or chat_title or "Собеседник").strip()
+            parts = [sender]
+            if date_label:
+                parts.append(date_label)
+            if include_mid and mid:
+                parts.append(f"mid={mid}")
+            header = "[" + " | ".join(parts) + "]"
+
+        reply_prefix = ""
+        if m.get("reply_to_text") or m.get("reply_to_author"):
+            r_who = "ваше сообщение" if m.get("reply_to_me") else (m.get("reply_to_author") or "сообщение")
+            r_snip = (m.get("reply_to_text") or "").replace("\n", " ")[:120]
+            reply_prefix = f"[в ответ на {r_who}: «{r_snip}»] "
+
+        lines.append(f"{header}: {reply_prefix}{(m.get('text') or '').strip()}")
+    return "\n".join(lines)
+
+
+def _filter_unhandled_incoming_messages(
+    messages: list[dict],
+    tg_period: str,
+    curr_state: dict,
+    curr_qa_hash: str,
+) -> tuple[list[dict], int]:
+    """
+    Возвращает (new_incoming_messages, last_out_idx).
+    Берёт только входящие сообщения после последнего исходящего [Вы] (и новее уже обработанного mid).
+    """
+    last_out_idx = -1
+    for i, m in enumerate(messages):
+        if m.get("is_out"):
+            last_out_idx = i
+
+    if last_out_idx == len(messages) - 1:
+        return [], last_out_idx
+
+    tail = messages[last_out_idx + 1 :]
+    tail_incoming = [
+        m for m in tail
+        if not m.get("is_out") and is_telegram_post_within_period(m, tg_period)
+    ]
+    if not tail_incoming:
+        return [], last_out_idx
+
+    stored_mid = str((curr_state or {}).get("last_incoming_mid") or "").strip()
+    stored_hash = str((curr_state or {}).get("last_incoming_hash") or "").strip()
+    is_llm_err = bool((curr_state or {}).get("llm_error"))
+    qa_changed_pending = (
+        bool(curr_qa_hash)
+        and curr_qa_hash != (curr_state or {}).get("qa_hash")
+        and (curr_state or {}).get("status") in ("unknown_question", "interview")
+    )
+
+    if stored_mid and not is_llm_err and not qa_changed_pending:
+        mids_in_tail = [str(m.get("mid") or "").strip() for m in tail_incoming]
+        if stored_mid in mids_in_tail:
+            pos = len(mids_in_tail) - 1 - mids_in_tail[::-1].index(stored_mid)
+            tail_incoming = tail_incoming[pos + 1 :]
+        elif stored_mid.lstrip("-").isdigit():
+            stored_mid_int = int(stored_mid)
+            filtered = []
+            for m in tail_incoming:
+                m_mid = str(m.get("mid") or "").strip()
+                if m_mid.lstrip("-").isdigit():
+                    if int(m_mid) > stored_mid_int:
+                        filtered.append(m)
+                else:
+                    filtered.append(m)
+            tail_incoming = filtered
+
+    if not tail_incoming:
+        return [], last_out_idx
+
+    if stored_hash and not is_llm_err and not qa_changed_pending:
+        block_hash = _compute_chat_block_hash("\n".join(m.get("text") or "" for m in tail_incoming))
+        if block_hash and block_hash == stored_hash:
+            return [], last_out_idx
+
+    return tail_incoming, last_out_idx
+
+
+def _process_telegram_chat_dialogue(
+    page,
+    clean_target: str,
+    open_info: str,
+    peer_type: str,
+    tg_period: str,
+    streamer,
+    llm_client,
+    model_name: str,
+    resume_text: str,
+    candidate_cfg: dict,
+    chat_states: dict,
+) -> dict:
+    """
+    Анализирует личный чат или группу Telegram на предмет личного рабочего обращения с вопросом.
+    При необходимости формирует ответ по резюме и qa_answers.json (без повтора прошлых фраз) и отправляет его.
+    """
+    if not find_writable_chat_input(page):
+        return {"handled": False, "replied": False, "status": "read_only"}
+
+    messages = extract_telegram_chat_messages(page, max_messages=50)
+    if not messages:
+        return {"handled": False, "replied": False, "status": "empty"}
+
+    # Помечаем цитаты сообщений самого кандидата по имени/нику из профиля
+    cand_aliases = {
+        str(candidate_cfg.get(k) or "").strip().lower().lstrip("@")
+        for k in ("name", "name_en", "telegram")
+        if candidate_cfg.get(k)
+    } - {""}
+    for m in messages:
+        r_auth = (m.get("reply_to_author") or "").strip().lower().lstrip("@")
+        if r_auth and any(alias in r_auth or r_auth in alias for alias in cand_aliases if len(alias) >= 3):
+            m["reply_to_me"] = True
+
+    state_key = f"tg_chat:@{clean_target.lower()}"
+    curr_state = chat_states.get(state_key) or {}
+    qa_cfg = load_qa_answers()
+    curr_qa_hash = get_qa_answers_hash()
+
+    new_incoming, last_out_idx = _filter_unhandled_incoming_messages(
+        messages=messages,
+        tg_period=tg_period,
+        curr_state=curr_state,
+        curr_qa_hash=curr_qa_hash,
+    )
+    if not new_incoming:
+        print(f"💬 [@{clean_target}] Новых неотвеченных сообщений для диалога нет.")
+        return {"handled": True, "replied": False, "status": "unchanged"}
+
+    new_incoming = new_incoming[-12:]
+    first_new_idx = messages.index(new_incoming[0])
+    prior_messages = messages[max(0, first_new_idx - 25) : first_new_idx]
+
+    prior_chat_text = _format_telegram_messages_for_llm(prior_messages, chat_title=open_info, include_mid=False)
+    incoming_text = _format_telegram_messages_for_llm(new_incoming, chat_title=open_info, include_mid=True)
+    last_in_msg = new_incoming[-1]
+    last_in_mid = str(last_in_msg.get("mid") or "").strip()
+    incoming_hash = _compute_chat_block_hash("\n".join(m.get("text") or "" for m in new_incoming))
+    last_snippet = (last_in_msg.get("text") or "").replace("\n", " ")[:180]
+    now_iso = datetime.now().isoformat()
+
+    print(f"💬 [@{clean_target}] Анализ диалога ({peer_type}, новых сообщений: {len(new_incoming)})...")
+    if streamer:
+        streamer.update(action=f"🧠 Анализ чата @{clean_target}", url=page.url, title=f"Telegram: {open_info}")
+
+    analysis = analyze_and_reply_telegram_chat(
+        client=llm_client,
+        model_name=model_name,
+        chat_title=open_info,
+        chat_handle=clean_target,
+        peer_type=peer_type,
+        incoming_messages_text=incoming_text,
+        full_chat_text=prior_chat_text,
+        resume_text=resume_text,
+        qa_cfg=qa_cfg,
+        candidate_cfg=candidate_cfg,
+    )
+
+    if analysis.get("llm_error"):
+        print(f"🛑 [Сбой LLM] Диалог @{clean_target} оставлен для повторной проверки: {analysis.get('reason')}")
+        return {"handled": False, "replied": False, "status": "llm_error"}
+
+    base_state = {
+        "url": state_key,
+        "chat_id": clean_target,
+        "platform": "Telegram",
+        "company": open_info or f"@{clean_target}",
+        "title": f"Telegram ({peer_type}): @{clean_target}",
+        "last_checked_at": now_iso,
+        "last_incoming_hash": incoming_hash,
+        "last_incoming_text": last_snippet,
+        "last_msg_snippet": last_snippet,
+        "last_msg_time": last_in_msg.get("date_label") or "",
+        "last_incoming_mid": last_in_mid,
+        "qa_hash": curr_qa_hash,
+        "llm_error": False,
+        "chat_type": peer_type,
+    }
+
+    if not analysis.get("is_work_related"):
+        reason = analysis.get("reason") or "сообщения не относятся к рабочим вопросам"
+        print(f"⏭️ [@{clean_target}] Не относится к работе ({reason}) — пропускаем.")
+        base_state.update({"status": "ignored_non_work", "notes": reason})
+        db.save_chat_state(state_key, base_state)
+        chat_states[state_key] = base_state
+        return {"handled": True, "replied": False, "status": "ignored_non_work"}
+
+    if not analysis.get("is_addressed_to_me"):
+        reason = analysis.get("reason") or "нет личного обращения к кандидату"
+        print(f"⏭️ [@{clean_target}] Личного обращения к кандидату нет ({reason}).")
+        base_state.update({"status": "ignored_not_addressed", "notes": reason})
+        db.save_chat_state(state_key, base_state)
+        chat_states[state_key] = base_state
+        return {"handled": True, "replied": False, "status": "ignored_not_addressed"}
+
+    if analysis.get("is_rejection"):
+        reason = analysis.get("reason") or "отказ в переписке"
+        print(f"🚫 [@{clean_target}] Определён отказ: {reason}")
+        base_state.update({"status": "rejected", "notes": reason})
+        db.save_chat_state(state_key, base_state)
+        chat_states[state_key] = base_state
+        return {"handled": True, "replied": False, "status": "rejected"}
+
+    if (analysis.get("is_interview_or_meeting") or analysis.get("is_unknown_question")) and not analysis.get("needs_reply"):
+        q_sum = analysis.get("question_summary") or analysis.get("reason") or "Требуется внимание кандидата"
+        st_name = "interview" if analysis.get("is_interview_or_meeting") else "unknown_question"
+        tg_url = f"https://t.me/{clean_target}"
+        db.add_bot_interview({
+            "company": open_info or f"@{clean_target}",
+            "vacancy": f"Telegram ({peer_type}): @{clean_target}",
+            "url": tg_url,
+            "chat_url": f"https://web.telegram.org/k/#@{clean_target}",
+            "chat_id": clean_target,
+            "message": last_in_msg.get("text") or "",
+            "reason": q_sum,
+            "timestamp": now_iso,
+        })
+        print(f"📅 [@{clean_target}] Сохранено во вкладку «Интервью»: {q_sum}")
+        _notify_telegram_event("Telegram 📅 Требуется внимание", f"{open_info}: {q_sum[:70]}")
+        base_state.update({"status": st_name, "notes": q_sum})
+        db.save_chat_state(state_key, base_state)
+        chat_states[state_key] = base_state
+        return {"handled": True, "replied": False, "status": st_name}
+
+    if analysis.get("is_canned_ack") and not analysis.get("has_question"):
+        reason = analysis.get("reason") or "сообщение без вопроса"
+        print(f"ℹ️ [@{clean_target}] Вопросов нет ({reason}) — ответ не требуется.")
+        base_state.update({"status": "waiting", "notes": reason})
+        db.save_chat_state(state_key, base_state)
+        chat_states[state_key] = base_state
+        return {"handled": True, "replied": False, "status": "waiting"}
+
+    if analysis.get("needs_reply") and (analysis.get("reply_text") or "").strip():
+        reply_text = analysis["reply_text"].strip()
+        q_summary = (analysis.get("question_summary") or "Вопрос HR в Telegram").strip()
+        prev_out_text = (messages[last_out_idx].get("text") or "").strip() if last_out_idx >= 0 else ""
+        stored_out_text = (curr_state.get("last_outgoing_text") or "").strip()
+        if reply_text == prev_out_text or reply_text == stored_out_text:
+            print(f"⏭️ [@{clean_target}] Сформированный ответ совпал с уже отправленным — пропуск повтора.")
+            base_state.update({"status": "replied", "notes": q_summary, "last_outgoing_text": reply_text})
+            db.save_chat_state(state_key, base_state)
+            chat_states[state_key] = base_state
+            return {"handled": True, "replied": False, "status": "duplicate_reply_skipped"}
+
+        print(f"❓ [@{clean_target}] Вопрос: {q_summary}")
+        print(f"✍️ [@{clean_target}] Отправляем ответ: \"{reply_text}\"")
+        if streamer:
+            streamer.update(action=f"✍️ Ответ в @{clean_target}", url=page.url, title=f"Telegram: {open_info}")
+
+        ok_send, send_msg = send_text_reply_on_active_telegram_chat(page, reply_text, target_label=f"@{clean_target}")
+        if not ok_send:
+            print(f"⚠️ [@{clean_target}] Не удалось отправить ответ: {send_msg}")
+            return {"handled": False, "replied": False, "status": "send_failed"}
+
+        print(f"✅ [@{clean_target}] Ответ отправлен и подтверждён в чате!")
+        db.log_employer_question(q_summary, reply_text, source="telegram_chat")
+        _notify_telegram_event("Telegram 💬 Ответ отправлен", f"{open_info}: {q_summary[:70]}")
+        base_state.update({
+            "status": "replied",
+            "notes": q_summary,
+            "last_outgoing_text": reply_text,
+        })
+        db.save_chat_state(state_key, base_state)
+        chat_states[state_key] = base_state
+        return {"handled": True, "replied": True, "status": "replied"}
+
+    reason = analysis.get("reason") or "ответ не требуется"
+    base_state.update({"status": "waiting", "notes": reason})
+    db.save_chat_state(state_key, base_state)
+    chat_states[state_key] = base_state
+    return {"handled": True, "replied": False, "status": "waiting"}
+
+
 def process_telegram_channel(
     page,
     context,
@@ -875,8 +1226,10 @@ def process_telegram_channel(
     min_score: int,
     default_pdf_ru: str,
     default_pdf_en: str,
+    chat_states: dict | None = None,
+    reply_stats: dict | None = None,
 ) -> tuple[int, int, int]:
-    """Сканирует один канал/группу Telegram и сохраняет подходящие вакансии в очередь."""
+    """Обрабатывает канал/группу/личный чат Telegram: отвечает на личные рабочие вопросы и собирает вакансии."""
     print("\n" + "=" * 65)
     print(f"📢 Обработка канала/группы Telegram: {ch_label} ({ch_target})")
     print("=" * 65)
@@ -907,6 +1260,28 @@ def process_telegram_channel(
         streamer.update(action=f"📢 Просмотр: {ch_label}", url=page.url, title=f"Telegram: {open_info}")
 
     _scroll_to_bottom_and_load_period(page, tg_period)
+
+    peer_type, _ = _resolve_telegram_peer_type_with_hydration(page)
+    if peer_type in ("user", "group") and find_writable_chat_input(page):
+        states_map = chat_states if chat_states is not None else db.get_chat_states()
+        dialogue_res = _process_telegram_chat_dialogue(
+            page=page,
+            clean_target=clean_target,
+            open_info=open_info,
+            peer_type=peer_type,
+            tg_period=tg_period,
+            streamer=streamer,
+            llm_client=llm_client,
+            model_name=model_name,
+            resume_text=resume_text,
+            candidate_cfg=candidate_cfg,
+            chat_states=states_map,
+        )
+        if reply_stats is not None and dialogue_res.get("replied"):
+            reply_stats["replied"] = reply_stats.get("replied", 0) + 1
+        if peer_type == "user":
+            return queued_cnt, skp_cnt, prc_cnt
+
     posts = extract_channel_posts(page, clean_target)
     print(f"📋 Извлечено {len(posts)} сообщений из @{clean_target}.")
 
@@ -1266,6 +1641,8 @@ def run_telegram_job_agent():
     processed_count = 0
     queued_count = 0
     skipped_count = 0
+    chat_states = db.get_chat_states()
+    reply_stats = {"replied": 0}
 
     cleanup_stale_singleton_lock(TG_USER_DATA_DIR)
     if args.headful:
@@ -1384,6 +1761,8 @@ def run_telegram_job_agent():
                 min_score=min_score,
                 default_pdf_ru=default_pdf_ru,
                 default_pdf_en=default_pdf_en,
+                chat_states=chat_states,
+                reply_stats=reply_stats,
             )
             queued_count += q
             skipped_count += s
@@ -1420,6 +1799,8 @@ def run_telegram_job_agent():
                     min_score=min_score,
                     default_pdf_ru=default_pdf_ru,
                     default_pdf_en=default_pdf_en,
+                    chat_states=chat_states,
+                    reply_stats=reply_stats,
                 )
                 queued_count += q
                 skipped_count += s
@@ -1438,9 +1819,13 @@ def run_telegram_job_agent():
             pass
 
     counts_tg = db.get_queue_counts("telegram")
+    replied_count = reply_stats.get("replied", 0)
     print("\n" + "=" * 70)
-    print("🏁 ЗАВЕРШЕН СБОР ВАКАНСИЙ И КОНТАКТОВ В TELEGRAM")
-    print(f"📊 Проверено вакансий: {processed_count} | Добавлено в отложенные: {queued_count} | Пропущено: {skipped_count}")
+    print("🏁 ЗАВЕРШЕН СБОР ВАКАНСИЙ И ОБРАБОТКА ЧАТОВ В TELEGRAM")
+    print(
+        f"📊 Проверено вакансий: {processed_count} | Добавлено в отложенные: {queued_count} "
+        f"| Ответов в чатах: {replied_count} | Пропущено: {skipped_count}"
+    )
     print(
         f"📦 [Отложенные сообщения] Всего ожидает по источнику Telegram: "
         f"Telegram={counts_tg.get('telegram', 0)}, Email={counts_tg.get('email', 0)}, ATS={counts_tg.get('ats', 0)}."

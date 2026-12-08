@@ -76,6 +76,21 @@ def _get_active_chat_js() -> str:
     """Возвращает JS-выражение для получения активного контейнера чата в Telegram Web K."""
     return "(document.querySelector('.chat.active') || document.querySelector('.chat'))"
 
+TG_MID_OFFSET = 4294967296
+
+
+def _compute_real_tg_msg_id(mid: str) -> int:
+    """Конвертирует Telegram Web K data-mid в реальный server message_id."""
+    if not mid or not str(mid).lstrip("-").isdigit():
+        return 0
+    val = int(mid)
+    if val <= 0:
+        return 0
+    if val > TG_MID_OFFSET:
+        return val - TG_MID_OFFSET
+    return val
+
+
 def _format_tg_bubble_date(post: dict) -> str:
     """Формирует читаемую строку даты и времени для сообщения Telegram Web K."""
     ts = post.get("timestamp")
@@ -91,30 +106,68 @@ def _format_tg_bubble_date(post: dict) -> str:
     return " | ".join(dict.fromkeys(parts)) if parts else ""
 
 
-def extract_chat_history(page) -> str:
-    """Извлекает существующую историю сообщений с датами и вложениями из активного диалога Telegram Web."""
+def extract_telegram_chat_messages(page, max_messages: int = 50) -> list[dict]:
+    """
+    Извлекает структурированный список сообщений из активного чата/группы Telegram Web K
+    с автором, флагом исходящего сообщения (is_out), цитатами/ответами (reply_to_*), датой и data-mid.
+    """
     try:
-        raw_msgs = page.evaluate('''() => {
+        limit_val = max(1, int(max_messages or 50))
+        js_code = """() => {
             const chat = document.querySelector('.chat.active') || document.querySelector('.chat.can-click-date') || document.querySelector('.chat');
             if (!chat) return [];
             const bubbles = chat.querySelectorAll('.bubble');
             let currentDateHeader = '';
+            let lastInSender = '';
+            const outMids = new Set();
+            const outTexts = new Set();
             const res = [];
+
             for (let b of bubbles) {
                 if (b.classList.contains('service')) {
                     if (b.classList.contains('is-date') || b.querySelector('.service-msg')) {
                         const dTxt = (b.innerText || '').trim();
                         if (dTxt) currentDateHeader = dTxt;
                     }
+                    lastInSender = '';
                     continue;
                 }
 
+                const mid = (b.getAttribute('data-mid') || '').trim();
+                if (mid && /^-?\\d+$/.test(mid) && parseInt(mid, 10) <= 0) continue;
+
                 const isOut = b.classList.contains('is-out');
+
+                let sender = '';
+                if (!isOut) {
+                    const senderEl = b.querySelector('.name .peer-title, .bubble-title .peer-title, .peer-title');
+                    if (senderEl) {
+                        sender = (senderEl.innerText || '').trim();
+                        if (sender) lastInSender = sender;
+                    } else if (!b.classList.contains('is-group-first') && lastInSender) {
+                        sender = lastInSender;
+                    }
+                } else {
+                    lastInSender = '';
+                }
+
+                let replyToAuthor = '';
+                let replyToText = '';
+                let replyToMid = '';
+                const replyEl = b.querySelector('.reply');
+                if (replyEl) {
+                    const rTitle = replyEl.querySelector('.reply-title, .peer-title');
+                    const rSub = replyEl.querySelector('.reply-subtitle');
+                    replyToAuthor = rTitle ? (rTitle.innerText || '').trim() : '';
+                    replyToText = rSub ? (rSub.innerText || '').trim() : '';
+                    replyToMid = (replyEl.getAttribute('data-mid') || replyEl.getAttribute('data-reply-to-mid') || '').trim();
+                }
+
                 const textEl = b.querySelector('.message, .text-content, .bubble-content');
                 let text = '';
                 if (textEl) {
                     const clone = textEl.cloneNode(true);
-                    clone.querySelectorAll('.time, .message-time, .bubble-time, .reactions, .replies').forEach(n => n.remove());
+                    clone.querySelectorAll('.time, .message-time, .bubble-time, .reactions, .replies, .reply-markup, .reply, .name, .bubble-title').forEach(n => n.remove());
                     text = (clone.innerText || '').trim();
                 }
 
@@ -126,7 +179,7 @@ def extract_chat_history(page) -> str:
                     text = '[Медиа-вложение]';
                 }
 
-                if (!text) continue;
+                if (!text && !replyToText) continue;
 
                 const timeEl = b.querySelector('.time, .message-time, .bubble-time');
                 let timeText = '';
@@ -140,28 +193,65 @@ def extract_chat_history(page) -> str:
                 }
 
                 const ts = b.getAttribute('data-timestamp') || b.getAttribute('data-time') || '';
+
+                if (isOut) {
+                    if (mid) outMids.add(mid);
+                    if (text) outTexts.add(text.toLowerCase());
+                }
+
+                const replyToMe = Boolean(
+                    !isOut && replyEl && (
+                        (replyToMid && outMids.has(replyToMid)) ||
+                        (replyToText && outTexts.has(replyToText.toLowerCase()))
+                    )
+                );
+
                 res.push({
-                    isOut: isOut,
+                    mid: mid,
+                    is_out: isOut,
+                    sender: sender,
                     text: text,
+                    reply_to_author: replyToAuthor,
+                    reply_to_text: replyToText,
+                    reply_to_mid: replyToMid,
+                    reply_to_me: replyToMe,
                     time_text: timeText,
                     time_title: timeTitle,
                     group_date: currentDateHeader,
                     timestamp: ts
                 });
             }
-            return res.slice(-25);
-        }''')
-        if not raw_msgs:
-            return ""
-        lines = []
-        for m in raw_msgs:
-            sender = "Александр (Соискатель)" if m.get("isOut") else "Рекрутер"
-            date_label = _format_tg_bubble_date(m)
-            lines.append(f"[{sender} | {date_label}]: {m.get('text', '')}")
-        return "\n".join(lines)
+            return res.slice(-__MAX_MESSAGES__);
+        }""".replace("__MAX_MESSAGES__", str(limit_val))
+        raw_msgs = page.evaluate(js_code)
+
+        for msg in (raw_msgs or []):
+            is_out_val = bool(msg.get("is_out") if "is_out" in msg else msg.get("isOut"))
+            msg["is_out"] = is_out_val
+            msg["isOut"] = is_out_val
+            msg["real_msg_id"] = _compute_real_tg_msg_id(msg.get("mid", ""))
+            msg["date_label"] = _format_tg_bubble_date(msg)
+        return raw_msgs or []
     except Exception as e:
-        print(f"ℹ️ Не удалось извлечь историю диалога: {e}")
+        print(f"ℹ️ Не удалось извлечь сообщения чата Telegram: {e}")
+        return []
+
+
+def extract_chat_history(page) -> str:
+    """Извлекает существующую историю сообщений с датами и вложениями из активного диалога Telegram Web."""
+    raw_msgs = extract_telegram_chat_messages(page, max_messages=25)
+    if not raw_msgs:
         return ""
+    lines = []
+    for m in raw_msgs:
+        sender = "Александр (Соискатель)" if m.get("is_out") else (m.get("sender") or "Рекрутер")
+        date_label = m.get("date_label") or _format_tg_bubble_date(m)
+        reply_prefix = ""
+        if m.get("reply_to_text"):
+            r_who = "ваше сообщение" if m.get("reply_to_me") else (m.get("reply_to_author") or "сообщение")
+            reply_prefix = f"[в ответ на {r_who}: «{m['reply_to_text'][:120]}»] "
+        lines.append(f"[{sender} | {date_label}]: {reply_prefix}{m.get('text', '')}")
+    return "\n".join(lines)
 
 def load_telegram_contacts_cache() -> dict:
     """Загружает кеш контактов Telegram напрямую из SQLite."""
@@ -410,6 +500,97 @@ def _get_active_chat_header_meta(page) -> dict:
         return {"exists": False, "peerId": "", "title": "", "bubbles": 0}
 
 
+def _fill_active_chat_input(page, input_field, message_text: str, target_label: str = "") -> tuple[bool, int, str]:
+    """Вводит текст в активное поле сообщения Telegram Web K и возвращает (ok, outCount, error)."""
+    try:
+        input_field.click(timeout=3000)
+    except Exception:
+        try:
+            input_field.click(force=True, timeout=3000)
+        except Exception:
+            try:
+                input_field.focus()
+            except Exception:
+                pass
+
+    try:
+        input_field.fill(message_text)
+    except Exception:
+        try:
+            input_field.evaluate(
+                "(el, val) => { if (!el.isContentEditable) throw new Error('Not editable'); el.focus(); el.textContent = val; el.dispatchEvent(new Event('input', {bubbles: true})); }",
+                message_text
+            )
+        except Exception:
+            page.keyboard.insert_text(message_text)
+    page.wait_for_timeout(1000)
+
+    state_before_send = _get_active_chat_send_state(page)
+    if not state_before_send.get("inputText"):
+        label = target_label or "чата"
+        return False, state_before_send.get("outCount", 0), f"Не удалось ввести текст сообщения в поле ввода для {label} (поле осталось пустым)"
+    return True, state_before_send.get("outCount", 0), ""
+
+
+def _dispatch_and_verify_active_chat_send(page, input_field, out_count_initial: int, file_sent: bool = False) -> bool:
+    """Нажимает кнопку отправки (или Enter) и ждёт появления нового исходящего сообщения."""
+    send_btn = (
+        page.query_selector('.chat.active .btn-send') or
+        page.query_selector('.chat.active button[title="Send Message"]') or
+        page.query_selector('.btn-send') or
+        page.query_selector('button[title="Send Message"]')
+    )
+    can_click_send = False
+    if send_btn and send_btn.is_visible():
+        try:
+            is_record_mode = send_btn.evaluate("el => el.classList.contains('record')")
+            can_click_send = not bool(is_record_mode)
+        except Exception:
+            can_click_send = False
+
+    if can_click_send:
+        try:
+            send_btn.click(timeout=3000)
+        except Exception:
+            try:
+                send_btn.click(force=True, timeout=3000)
+            except Exception:
+                input_field.press("Enter")
+    else:
+        input_field.press("Enter")
+
+    for _ in range(10):
+        page.wait_for_timeout(500)
+        state_after = _get_active_chat_send_state(page)
+        if state_after.get("outCount", 0) > out_count_initial:
+            return True
+        if file_sent and not state_after.get("inputText"):
+            return True
+    return False
+
+
+def send_text_reply_on_active_telegram_chat(page, message_text: str, target_label: str = "") -> tuple[bool, str]:
+    """Отправляет текстовый ответ в уже открытый активный чат/группу Telegram Web K и верифицирует доставку."""
+    clean_text = (message_text or "").strip()
+    if not clean_text:
+        return False, "Пустой текст ответа"
+
+    input_field = find_writable_chat_input(page)
+    if not input_field:
+        return False, f"Поле ввода сообщения Telegram Web недоступно для {target_label or 'текущего чата'}"
+
+    ok_fill, out_count_initial, fill_err = _fill_active_chat_input(
+        page, input_field, clean_text, target_label=target_label or "чата"
+    )
+    if not ok_fill:
+        return False, fill_err
+
+    if not _dispatch_and_verify_active_chat_send(page, input_field, out_count_initial, file_sent=False):
+        return False, f"Отправка ответа в {target_label or 'чат'} не подтверждена (исходящее сообщение не появилось)"
+
+    return True, f"Ответ успешно отправлен в {target_label or 'Telegram-чат'}"
+
+
 def _execute_telegram_flow_on_page(
     page,
     username: str,
@@ -637,37 +818,14 @@ def _execute_telegram_flow_on_page(
     # 6. Заполняем сопроводительное письмо
     print(f"✍️ [Telegram Web] Вставляем сопроводительное письмо для @{username}...")
     update_stream(action=f"✍️ Ввод письма для @{clean_u}...", page=page)
-    try:
-        input_field.click(timeout=3000)
-    except Exception:
-        try:
-            input_field.click(force=True, timeout=3000)
-        except Exception:
-            try:
-                input_field.focus()
-            except Exception:
-                pass
-
-    try:
-        input_field.fill(message_text)
-    except Exception:
-        try:
-            input_field.evaluate(
-                "(el, val) => { if (!el.isContentEditable) throw new Error('Not editable'); el.focus(); el.textContent = val; el.dispatchEvent(new Event('input', {bubbles: true})); }",
-                message_text
-            )
-        except Exception:
-            page.keyboard.insert_text(message_text)
-    page.wait_for_timeout(1000)
-
-    state_before_send = _get_active_chat_send_state(page)
-    if not state_before_send.get("inputText"):
-        err_msg = f"Не удалось ввести текст сообщения в поле ввода для @{username} (поле осталось пустым)"
-        print(f"⚠️ {err_msg}")
-        return False, err_msg
+    ok_fill, out_count_initial, fill_err = _fill_active_chat_input(
+        page, input_field, message_text, target_label=f"@{username}"
+    )
+    if not ok_fill:
+        print(f"⚠️ {fill_err}")
+        return False, fill_err
     update_stream(action=f"✍️ Письмо введено для @{clean_u}", page=page)
 
-    out_count_initial = state_before_send.get("outCount", 0)
     file_sent = False
 
     # 7. Прикрепляем файл резюме при наличии
@@ -697,45 +855,10 @@ def _execute_telegram_flow_on_page(
             except Exception as e_f:
                 print(f"ℹ️ Не удалось прикрепить PDF: {e_f}")
 
-    # 8. Отправляем текстовое сообщение
+    # 8. Отправляем текстовое сообщение и верифицируем доставку
     print(f"🚀 [Telegram Web] Отправляем сообщение для @{username}...")
     update_stream(action=f"🚀 Отправка сообщения для @{clean_u}...", page=page)
-    send_btn = (
-        page.query_selector('.chat.active .btn-send') or
-        page.query_selector('.chat.active button[title="Send Message"]') or
-        page.query_selector('.btn-send') or
-        page.query_selector('button[title="Send Message"]')
-    )
-    can_click_send = False
-    if send_btn and send_btn.is_visible():
-        try:
-            is_record_mode = send_btn.evaluate("el => el.classList.contains('record')")
-            can_click_send = not bool(is_record_mode)
-        except Exception:
-            can_click_send = False
-
-    if can_click_send:
-        try:
-            send_btn.click(timeout=3000)
-        except Exception:
-            try:
-                send_btn.click(force=True, timeout=3000)
-            except Exception:
-                input_field.press("Enter")
-    else:
-        input_field.press("Enter")
-
-    # 9. Верификация реальной отправки (новое исходящее сообщение в активном чате)
-    confirmed_sent = False
-    for _ in range(10):
-        page.wait_for_timeout(500)
-        state_after = _get_active_chat_send_state(page)
-        if state_after.get("outCount", 0) > out_count_initial:
-            confirmed_sent = True
-            break
-        if file_sent and not state_after.get("inputText"):
-            confirmed_sent = True
-            break
+    confirmed_sent = _dispatch_and_verify_active_chat_send(page, input_field, out_count_initial, file_sent=file_sent)
 
     if not confirmed_sent:
         err_msg = f"Отправка сообщения для @{username} не подтверждена (исходящее сообщение не появилось в чате)"

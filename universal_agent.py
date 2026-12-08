@@ -44,6 +44,7 @@ from ats_action_skills import (
     execute_option_or_nav_click,
     execute_upload_cv,
     execute_page_scroll,
+    _is_toggle_checked_in_dom as _skill_is_toggle_checked_in_dom,
 )
 
 _FIND_AGENT_EL_JS = """
@@ -432,6 +433,29 @@ EXTRACT_DOM_JS = """(startId) => {
             const ownText = (el.innerText || el.textContent || el.value || '').trim().replace(/\\s+/g, ' ');
             if (ownText) return ownText;
         }
+        if (isToggleEl) {
+            const qBox = el.closest('[role="listitem"], [role="radiogroup"], [role="group"], [role="list"], fieldset');
+            if (qBox) {
+                const qRoot = el.getRootNode ? el.getRootNode() : document;
+                const qAriaBy = qBox.getAttribute('aria-labelledby');
+                if (qAriaBy) {
+                    const qParts = qAriaBy.trim().split(/\\s+/).map(id => {
+                        const ref = _getByIdDeep(id, qRoot);
+                        return ref ? (ref.innerText || ref.textContent || '').trim().replace(/\\s+/g, ' ') : '';
+                    }).filter(Boolean);
+                    if (qParts.length) return qParts.join(' ');
+                }
+                const qAriaLbl = (qBox.getAttribute('aria-label') || '').trim();
+                if (qAriaLbl) return qAriaLbl;
+                const qHead = qBox.querySelector('legend, [role="heading"], h1, h2, h3, h4, h5, h6, [class*="question" i], [class*="title" i], [class*="header" i]');
+                if (qHead && !qHead.contains(el) && !qHead.querySelector('input[type="radio"], input[type="checkbox"], [role="radio"], [role="checkbox"]')) {
+                    const qt = (qHead.innerText || qHead.textContent || '').trim().replace(/\\s+/g, ' ');
+                    if (qt && qt.length <= 240) return qt;
+                }
+            }
+            const dv = (el.getAttribute('data-value') || '').trim();
+            if (dv && dv !== '__other_option__') return dv;
+        }
         return aria || '';
     }
 
@@ -455,11 +479,9 @@ EXTRACT_DOM_JS = """(startId) => {
         }
 
         // 3. Проверяем сообщения об ошибках в DOM рядом с элементом (ТОЛЬКО РЕАЛЬНО ВИДИМЫЕ, не переходим в общий контейнер формы)
-        let cur = el;
-        for (let depth = 0; depth < 3 && cur && cur !== document.body; depth++) {
-            const p = cur.parentElement;
-            if (!p || countFormControls(p) > 1) break;
-            const errEls = p.querySelectorAll('[class*="error" i], [class*="invalid" i], [role="alert"], [class*="invalid-feedback" i], [class*="danger" i]');
+        const _extractVisibleErrorFrom = (container) => {
+            if (!container) return '';
+            const errEls = container.querySelectorAll('[class*="error" i], [class*="invalid" i], [role="alert"], [class*="invalid-feedback" i], [class*="danger" i]');
             for (const ee of errEls) {
                 if (ee !== el && !ee.contains(el) && isNodeVisible(ee)) {
                     const tag = ee.tagName.toUpperCase();
@@ -477,7 +499,25 @@ EXTRACT_DOM_JS = """(startId) => {
                     }
                 }
             }
+            return '';
+        };
+        let cur = el;
+        for (let depth = 0; depth < 3 && cur && cur !== document.body; depth++) {
+            const p = cur.parentElement;
+            if (!p || countFormControls(p) > 1) break;
+            const foundErr = _extractVisibleErrorFrom(p);
+            if (foundErr) return foundErr;
             cur = p;
+        }
+        const grpErrWrap = el.closest('[role="radiogroup"], [role="group"], [role="list"]');
+        if (grpErrWrap && grpErrWrap.tagName.toLowerCase() !== 'form' && countFormControls(grpErrWrap) <= 1) {
+            const grpErr = _extractVisibleErrorFrom(grpErrWrap);
+            if (grpErr) return grpErr;
+        }
+        const qErrCard = el.closest('[role="listitem"], fieldset, [class*="question" i], [class*="field" i]');
+        if (qErrCard && qErrCard.tagName.toLowerCase() !== 'form' && qErrCard.querySelectorAll('[role="radiogroup"], fieldset').length <= 1 && countFormControls(qErrCard) <= 1) {
+            const cardErr = _extractVisibleErrorFrom(qErrCard);
+            if (cardErr) return cardErr;
         }
         return '';
     }
@@ -713,7 +753,7 @@ EXTRACT_DOM_JS = """(startId) => {
             const pLblReq = el.closest('label');
             if (isLabelElementRequired(pLblReq)) labelReq = true;
         }
-        const isReq = isFormControl && (
+        let isReq = isFormControl && (
             el.hasAttribute('required') ||
             el.getAttribute('aria-required') === 'true' ||
             el.getAttribute('required') !== null ||
@@ -721,7 +761,12 @@ EXTRACT_DOM_JS = """(startId) => {
             el.getAttribute('data-required') === 'true' ||
             labelReq
         );
-        const isChecked = el.checked || el.getAttribute('aria-checked') === 'true';
+        const isChecked = Boolean(
+            el.checked ||
+            el.getAttribute('aria-checked') === 'true' ||
+            ['checked', 'on'].includes((el.getAttribute('data-state') || '').toLowerCase()) ||
+            el.getAttribute('data-checked') === 'true'
+        );
         const isDisabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled'));
 
         let isOptionButton = false;
@@ -745,40 +790,186 @@ EXTRACT_DOM_JS = """(startId) => {
                 groupHasSelection = hasAnyButtonGroupDifference(optGrp.groupBtns);
             }
         }
-        if (isToggle && origTag === 'input' && typeLower === 'radio') {
-            const fs = el.closest('fieldset, [role="radiogroup"]');
-            if (fs) {
-                const qLbl = fs.querySelector('legend, label');
-                if (qLbl && !qLbl.contains(el)) {
-                    const qTxt = (qLbl.innerText || qLbl.textContent || '').trim().replace(/\\s+/g, ' ');
-                    if (qTxt && qTxt !== label && qTxt.length >= 4 && qTxt.length <= 240) {
-                        label = `${qTxt}: ${label}`;
-                        groupKey = qTxt.slice(0, 80);
-                        groupLabel = qTxt.slice(0, 120);
-                        groupRequired = isLabelElementRequired(qLbl) || fs.getAttribute('aria-required') === 'true' || isReq;
-                        const peerRadios = Array.from(fs.querySelectorAll('input[type="radio"]'));
-                        groupHasSelection = peerRadios.some(r => r.checked || r.getAttribute('aria-checked') === 'true');
+        const isRadioToggle = isToggle && ((origTag === 'input' && typeLower === 'radio') || roleLower === 'radio');
+        const isCheckboxToggle = isToggle && ((origTag === 'input' && typeLower === 'checkbox') || roleLower === 'checkbox');
+        if (isRadioToggle || isCheckboxToggle) {
+            const elRootGrp = el.getRootNode ? el.getRootNode() : document;
+            const qSelector = 'legend, [role="heading"], h1, h2, h3, h4, h5, h6, [id$="-label"], [class*="question" i], [class*="title" i], [class*="header" i], [class*="prompt" i], .label, label';
+            const toggleCtrlSel = 'input[type="radio"], input[type="checkbox"], [role="radio"], [role="checkbox"]';
+
+            const readQuestionTextFromContainer = (container) => {
+                if (!container) return { text: '', node: null };
+                const aBy = container.getAttribute('aria-labelledby');
+                if (aBy) {
+                    const parts = [];
+                    let firstNode = null;
+                    for (const refId of aBy.trim().split(/\\s+/)) {
+                        const ref = _getByIdDeep(refId, elRootGrp);
+                        if (ref && !ref.contains(el)) {
+                            const rt = (ref.innerText || ref.textContent || '').trim().replace(/\\s+/g, ' ');
+                            if (rt) {
+                                parts.push(rt);
+                                if (!firstNode) firstNode = ref;
+                            }
+                        }
+                    }
+                    const joined = parts.join(' ').trim();
+                    if (joined && joined.length >= 2 && joined.length <= 240) {
+                        return { text: joined, node: firstNode };
+                    }
+                }
+                const aLbl = (container.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' ');
+                if (aLbl && aLbl.length >= 2 && aLbl.length <= 240) {
+                    return { text: aLbl, node: container };
+                }
+                const heads = container.querySelectorAll(qSelector);
+                for (const h of heads) {
+                    if (h === el || h.contains(el) || el.contains(h)) continue;
+                    if (h.querySelector(toggleCtrlSel)) continue;
+                    if (isErrorLikeNode(h)) continue;
+                    if (h.tagName.toLowerCase() === 'label') {
+                        const hFor = (h.getAttribute('for') || '').trim();
+                        if (hFor && _getByIdDeep(hFor, elRootGrp)) continue;
+                    }
+                    const ht = (h.innerText || h.textContent || '').trim().replace(/\\s+/g, ' ');
+                    if (ht && ht.length >= 2 && ht.length <= 240) {
+                        return { text: ht, node: h };
+                    }
+                }
+                return { text: '', node: null };
+            };
+
+            const isSingleQuestionBoundary = (node) => {
+                if (!node) return false;
+                const t = node.tagName.toLowerCase();
+                if (t === 'form' || t === 'body') return false;
+                const r = (node.getAttribute('role') || '').toLowerCase();
+                if (t === 'fieldset' || ['radiogroup', 'group', 'list', 'listitem'].includes(r)) return true;
+                const nonToggleCtrls = Array.from(node.querySelectorAll(
+                    'input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"]):not([type="submit"]):not([type="button"]):not([type="reset"]), textarea, select, [role="combobox"]'
+                )).filter(n => !isHiddenAriaCompanion(n));
+                if (nonToggleCtrls.length > 1) return false;
+                if (node.querySelectorAll('h1, h2, h3, h4, h5, h6, legend, [role="heading"]').length > 1) return false;
+                return true;
+            };
+
+            const rawGrpContainer = isRadioToggle
+                ? (el.closest('fieldset, [role="radiogroup"]') || el.closest('[role="listitem"], [class*="question" i], [class*="field" i]'))
+                : (el.closest('fieldset, [role="group"], [role="list"]') || el.closest('[role="listitem"], [class*="checkbox-group" i], [class*="question" i], [class*="field" i]'));
+            const grpContainer = isSingleQuestionBoundary(rawGrpContainer) ? rawGrpContainer : null;
+            const rawQCard = el.closest('[role="listitem"], fieldset, [class*="question" i], [class*="field" i]');
+            const qCard = isSingleQuestionBoundary(rawQCard) ? rawQCard : null;
+
+            let qTxt = '';
+            let qHeadNode = null;
+            if (grpContainer && grpContainer.tagName.toLowerCase() !== 'form') {
+                const resGrp = readQuestionTextFromContainer(grpContainer);
+                qTxt = resGrp.text;
+                qHeadNode = resGrp.node;
+            }
+            const multiGroupsInCard = qCard
+                ? qCard.querySelectorAll('[role="radiogroup"], [role="group"], [role="list"]').length > 1
+                : false;
+            if (qCard && qCard.tagName.toLowerCase() !== 'form' && qCard !== grpContainer) {
+                const resCard = readQuestionTextFromContainer(qCard);
+                if (resCard.text) {
+                    if (!qTxt) {
+                        if (!multiGroupsInCard) {
+                            qTxt = resCard.text;
+                            qHeadNode = resCard.node;
+                        }
+                    } else if (multiGroupsInCard && qTxt !== resCard.text && !qTxt.toLowerCase().includes(resCard.text.toLowerCase().slice(0, 20))) {
+                        qTxt = `${resCard.text.slice(0, 60)} — ${qTxt}`;
                     }
                 }
             }
-        } else if (isToggle && origTag === 'input' && typeLower === 'checkbox' && name) {
-            const cbRoot = el.getRootNode ? el.getRootNode() : document;
-            const peers = Array.from((cbRoot.querySelectorAll ? cbRoot : document).querySelectorAll(`input[type="checkbox"][name="${CSS.escape(name)}"]`));
-            if (peers.length >= 2) {
-                groupKey = name.slice(0, 80);
-                groupRequired = isReq;
-                groupHasSelection = peers.some(c => c.checked || c.getAttribute('aria-checked') === 'true');
-                if (groupHasSelection && error && el.validity && el.validity.valueMissing && error === el.validationMessage) {
-                    error = '';
+
+            let peers = [];
+            if (isRadioToggle) {
+                if (origTag === 'input' && name) {
+                    peers = Array.from((elRootGrp.querySelectorAll ? elRootGrp : document).querySelectorAll(`input[type="radio"][name="${CSS.escape(name)}"]`));
+                } else if (grpContainer && grpContainer.tagName.toLowerCase() !== 'form') {
+                    peers = Array.from(grpContainer.querySelectorAll('input[type="radio"], [role="radio"]'));
                 }
-                const fsCb = el.closest('fieldset, [role="group"], [class*="checkbox-group" i], [class*="field" i]');
-                if (fsCb) {
-                    const qHead = fsCb.querySelector('legend, [id$="-label"], .label, [class*="question" i], [class*="title" i]');
-                    const qTxt = qHead && !qHead.contains(el)
-                        ? (qHead.innerText || qHead.textContent || '').trim().replace(/\\s+/g, ' ')
-                        : '';
+            } else {
+                if (origTag === 'input' && name) {
+                    peers = Array.from((elRootGrp.querySelectorAll ? elRootGrp : document).querySelectorAll(`input[type="checkbox"][name="${CSS.escape(name)}"]`));
+                } else if (grpContainer && grpContainer.tagName.toLowerCase() !== 'form') {
+                    peers = Array.from(grpContainer.querySelectorAll('input[type="checkbox"], [role="checkbox"]'));
+                }
+            }
+
+            const grpReq = Boolean(
+                isReq ||
+                (grpContainer && (grpContainer.getAttribute('aria-required') === 'true' || grpContainer.hasAttribute('required'))) ||
+                (qCard && !multiGroupsInCard && (qCard.getAttribute('aria-required') === 'true' || qCard.hasAttribute('required'))) ||
+                isLabelElementRequired(qHeadNode) ||
+                Boolean(qHeadNode && qHeadNode.querySelector('[aria-label*="required" i], [aria-label*="обязательн" i]'))
+            );
+
+            if (isRadioToggle) {
+                const peerHasSel = peers.length > 0
+                    ? peers.some(r => r.checked || r.getAttribute('aria-checked') === 'true')
+                    : isChecked;
+                let scaleHint = '';
+                if (grpContainer && peers.length >= 3) {
+                    const allNumeric = peers.every(r => {
+                        const al = (r.getAttribute('aria-label') || r.getAttribute('data-value') || r.value || '').trim();
+                        return /^\\d{1,2}$/.test(al);
+                    });
+                    if (allNumeric) {
+                        const epTexts = [];
+                        const seenEp = new Set();
+                        for (const sp of grpContainer.querySelectorAll('span, div')) {
+                            if (sp.children.length > 0) continue;
+                            if (sp.closest('label, [role="radio"], input, [role="alert"]')) continue;
+                            const st = (sp.innerText || sp.textContent || '').trim().replace(/\\s+/g, ' ');
+                            if (st && !/^\\d{1,2}$/.test(st) && st.length >= 2 && st.length <= 40 && !seenEp.has(st)) {
+                                seenEp.add(st);
+                                epTexts.push(st);
+                                if (epTexts.length >= 2) break;
+                            }
+                        }
+                        if (epTexts.length === 2) {
+                            scaleHint = `(scale: ${epTexts[0]} .. ${epTexts[1]})`;
+                        }
+                    }
+                }
+                if (qTxt && qTxt !== label) {
+                    groupKey = qTxt.slice(0, 80);
+                    groupLabel = (scaleHint ? `${qTxt} ${scaleHint}` : qTxt).slice(0, 160);
+                    groupRequired = grpReq;
+                    groupHasSelection = peerHasSel;
+                    if (!label) {
+                        label = qTxt;
+                    } else if (!label.toLowerCase().includes(qTxt.toLowerCase().slice(0, 24))) {
+                        label = `${qTxt}: ${label}`;
+                    }
+                } else if (peers.length >= 2) {
+                    groupRequired = grpReq;
+                    groupHasSelection = peerHasSel;
+                    if (grpReq && !peerHasSel) isReq = true;
+                }
+            } else {
+                if (peers.length >= 2) {
+                    groupKey = (name || qTxt || `cb_grp_${idx}`).slice(0, 80);
+                    groupRequired = grpReq;
+                    groupHasSelection = peers.some(c => c.checked || c.getAttribute('aria-checked') === 'true');
+                    if (groupHasSelection && error && el.validity && el.validity.valueMissing && error === el.validationMessage) {
+                        error = '';
+                    }
                     if (qTxt && qTxt !== label && qTxt.length <= 160) {
                         groupLabel = qTxt;
+                    }
+                    if (!label && qTxt) {
+                        label = qTxt;
+                    }
+                } else {
+                    if (grpReq) isReq = true;
+                    if (!label && qTxt) {
+                        label = qTxt;
+                    } else if (label && qTxt && label.length <= 20 && !label.toLowerCase().includes(qTxt.toLowerCase().slice(0, 20))) {
+                        label = `${qTxt}: ${label}`;
                     }
                 }
             }
@@ -958,7 +1149,12 @@ def format_elements_for_llm(
             role = (e.get("role") or "").lower()
             
             # Поля ввода данных
-            if tag in ("input", "textarea", "select", "combobox") or e.get("isCombobox") or typ in ("checkbox", "radio", "file"):
+            if (
+                tag in ("input", "textarea", "select", "combobox")
+                or e.get("isCombobox")
+                or typ in ("checkbox", "radio", "file")
+                or role in ("checkbox", "radio", "switch", "radiogroup")
+            ):
                 critical_ids.add(e["id"])
             # Кнопки и триггеры действий (Submit, Next, Apply, Save и т.д. на любом языке)
             elif tag == "button" or typ in ("submit", "button") or role == "button":
@@ -1016,15 +1212,20 @@ def format_elements_for_llm(
             f"or type into the search input if present)."
         )
     seen_cb_groups: Set[str] = set()
+    seen_radio_groups: Set[str] = set()
     for e in chosen:
         gkey = e.get("groupKey") or ""
-        if (
-            gkey
-            and gkey not in seen_cb_groups
-            and (e.get("type") or "").lower() == "checkbox"
-        ):
+        e_typ = (e.get("type") or "").lower()
+        e_role = (e.get("role") or "").lower()
+        is_cb_item = (e_typ == "checkbox" or e_role == "checkbox")
+        is_radio_item = (e_typ == "radio" or e_role == "radio")
+        if gkey and gkey not in seen_cb_groups and is_cb_item:
             seen_cb_groups.add(gkey)
-            peers = [p for p in elements if p.get("groupKey") == gkey and (p.get("type") or "").lower() == "checkbox"]
+            peers = [
+                p for p in elements
+                if p.get("groupKey") == gkey
+                and ((p.get("type") or "").lower() == "checkbox" or (p.get("role") or "").lower() == "checkbox")
+            ]
             if len(peers) >= 2:
                 chk_labels = [(p.get("label") or "").strip() for p in peers if p.get("checked")]
                 unchk_count = len(peers) - len(chk_labels)
@@ -1044,6 +1245,23 @@ def format_elements_for_llm(
                 chk_preview = ", ".join(chk_labels[:6]) + (f" (+{len(chk_labels)-6})" if len(chk_labels) > 6 else "")
                 lines.append(
                     f"[CHECKBOX GROUP '{g_title}' | checked={len(chk_labels)} ({chk_preview or 'none'}), unchecked={unchk_count}{st_tag}]"
+                )
+        elif gkey and gkey not in seen_radio_groups and is_radio_item:
+            seen_radio_groups.add(gkey)
+            peers = [
+                p for p in elements
+                if p.get("groupKey") == gkey
+                and ((p.get("type") or "").lower() == "radio" or (p.get("role") or "").lower() == "radio")
+            ]
+            if len(peers) >= 2:
+                sel_labels = [(p.get("text") or p.get("label") or "").strip() for p in peers if p.get("checked")]
+                g_title = (e.get("groupLabel") or gkey).strip()[:120]
+                req_tag = " | *REQUIRED_CHOICE_UNSELECTED*" if (e.get("groupRequired") and not sel_labels) else ""
+                err_p = next((p.get("error") for p in peers if p.get("error")), "")
+                err_tag = f" | 🚨 [ERROR: '{err_p[:50]}']" if err_p else ""
+                sel_str = f"'{sel_labels[0][:50]}'" if sel_labels else "none"
+                lines.append(
+                    f"[RADIO GROUP '{g_title}' | selected={sel_str}{req_tag}{err_tag}]"
                 )
         eid = e["id"]
         parts = [f"[{eid}] <{e['tag']}>"]
@@ -1539,18 +1757,7 @@ def _perform_file_upload(active_page, target_frame, loc, target_el: dict, upload
 
 
 def _is_toggle_checked_in_dom(target_frame, eid: int) -> Optional[bool]:
-    try:
-        return target_frame.evaluate("""(id) => {
-""" + _FIND_AGENT_EL_JS + """
-            const el = _findAgentEl(id);
-            if (!el) return null;
-            if (typeof el.checked === 'boolean' && (el.tagName || '').toLowerCase() === 'input') {
-                return el.checked;
-            }
-            return el.getAttribute('aria-checked') === 'true';
-        }""", eid)
-    except Exception:
-        return None
+    return _skill_is_toggle_checked_in_dom(target_frame, eid, _FIND_AGENT_EL_JS)
 
 
 def _is_element_disabled(target_frame, eid: int, target_el: Optional[dict] = None) -> bool:
@@ -1827,6 +2034,7 @@ def run_universal_react_agent(
 
     last_action = ""
     last_url = active_page.url
+    last_submit_rejected = False
     prev_has_form_inputs: Optional[bool] = None
     session_failed_strategies: Dict[Tuple[str, str], Set[str]] = {}
     vision_confirmed_fields: Dict[str, str] = {}
@@ -1857,7 +2065,11 @@ def run_universal_react_agent(
                 touched_gkeys.append(el_m["groupKey"])
         contexts = []
         for gkey in touched_gkeys:
-            peers = [p for p in cur_elements if p.get("groupKey") == gkey and (p.get("type") or "").lower() == "checkbox"]
+            peers = [
+                p for p in cur_elements
+                if p.get("groupKey") == gkey
+                and ((p.get("type") or "").lower() == "checkbox" or (p.get("role") or "").lower() == "checkbox")
+            ]
             if len(peers) < 2:
                 continue
             chk_labels = []
@@ -2127,6 +2339,7 @@ def run_universal_react_agent(
             (e.get("tag") or "").lower() in ("input", "textarea", "select", "combobox")
             or e.get("isCombobox")
             or (e.get("type") or "").lower() in ("file", "checkbox", "radio", "email", "tel", "text", "url")
+            or (e.get("role") or "").lower() in ("checkbox", "radio", "switch", "radiogroup")
             for e in elements
         )
         cur_errors_count = sum(1 for e in elements if e.get("error"))
@@ -2241,8 +2454,9 @@ def run_universal_react_agent(
         topmost_req_str = (
             ", ".join(
                 f"[{e['id']}] '{(e.get('groupLabel') or e.get('label') or '')[:42]}' (y={e.get('y')}px)"
-                for e in unfilled_req_sorted[:4]
+                for e in unfilled_req_sorted[:8]
             )
+            + (f" (+{len(unfilled_req_sorted) - 8} more)" if len(unfilled_req_sorted) > 8 else "")
             if unfilled_req_sorted
             else "None"
         )
@@ -2271,7 +2485,7 @@ def run_universal_react_agent(
                             e for e in elements
                             if e.get("error")
                             or (e.get("required") and not e.get("value") and not e.get("checked"))
-                            or (e.get("isOptionButton") and e.get("groupRequired") and not e.get("groupHasSelection"))
+                            or (e.get("groupRequired") and not e.get("groupHasSelection"))
                         ),
                         None,
                     )
@@ -2302,9 +2516,9 @@ def run_universal_react_agent(
             )
             if vis_advice:
                 latest_vision_observation = (
-                    f"{latest_vision_observation} | Visual Advisor: {vis_advice}"
-                    if latest_vision_observation
-                    else vis_advice
+                    f"Visual Advisor: {vis_advice} | {latest_vision_observation}"
+                    if latest_vision_observation and not latest_vision_observation.startswith("Visual Advisor:")
+                    else f"Visual Advisor: {vis_advice}"
                 )
 
         # Выделяем критические ошибки валидации и предупреждение о зацикливании
@@ -2313,6 +2527,13 @@ def run_universal_react_agent(
         if error_items:
             err_descs = [f"- Element [{e['id']}] '{e.get('label')}': {e.get('error')}" for e in error_items[:5]]
             error_notice = "🚨 CRITICAL FORM VALIDATION ERRORS THAT MUST BE RESOLVED:\n" + "\n".join(err_descs) + "\n"
+        if last_submit_rejected and active_page.url == last_url and has_form_inputs:
+            error_notice += (
+                "🚨 PREVIOUS SUBMIT WAS REJECTED BY THE SITE — DO NOT click Submit again until you fill or fix the missing/invalid fields! "
+                "Check Topmost Unfilled Required Fields, [RADIO GROUP] / [CHECKBOX GROUP] tags, and Vision Feedback below.\n"
+            )
+        if latest_vision_observation and (stagnation_streak >= 1 or last_submit_rejected or last_action == "submit"):
+            error_notice += f"👁️ VISION FEEDBACK (ACT ON THIS NOW):\n{latest_vision_observation}\n"
         if last_action == "noop_scroll":
             error_notice += "🚨 CRITICAL: Previous SCROLL did nothing because the page cannot scroll further in that direction. DO NOT return action 'scroll'! Click the Submit button or interact with visible fields.\n"
         if stagnation_streak >= 2:
@@ -2320,7 +2541,7 @@ def run_universal_react_agent(
             error_notice += (
                 f"🚨 STAGNATION ALERT ({stagnation_streak} consecutive steps with NO progress):\n"
                 + "\n".join(f"  * {line}" for line in last_failed_acts)
-                + "\nDO NOT repeat the exact same failing action! Change strategy: use direct action 'check' / 'click' / 'select' with exact 'element_id', press Escape if an unwanted dropdown is open, or consult Latest Vision Observation above.\n"
+                + "\nDO NOT repeat the exact same failing action! Change strategy: use direct action 'check' / 'click' / 'select' with exact 'element_id', press Escape if an unwanted dropdown is open, or act directly on Vision Feedback above.\n"
             )
 
         # Формируем читаемую историю траектории выполнения
@@ -3009,6 +3230,8 @@ Respond strictly in valid JSON:
                 has_form_before=has_form_inputs, errors_before=cur_errors_count,
                 element_meta=batch_meta, step_success=(filled_count > 0), filled_count=filled_count,
             )
+            if filled_count > 0 or active_page.url != step_url_before:
+                last_submit_rejected = False
             last_action = "batch_fill"
             last_url = active_page.url
             latest_vision_observation = vision_checkpoint_summary
@@ -3071,6 +3294,33 @@ Respond strictly in valid JSON:
 
         is_advancing_button = is_final_submit or is_advancing_decision
         is_nav_link = (target_tag == "a" and bool(target_el.get("href")) and not is_final_submit)
+
+        if (
+            is_final_submit
+            and action == "click"
+            and not is_nav_link
+            and last_submit_rejected
+            and active_page.url == last_url
+            and has_form_inputs
+            and (unfilled_req_sorted or error_items or last_action == "submit")
+        ):
+            missing_hint = topmost_req_str if unfilled_req_sorted else (
+                ", ".join(f"[{e['id']}] '{e.get('label')}'" for e in error_items[:4]) if error_items else "see Vision Feedback"
+            )
+            err_red = (
+                f"BLOCKED_REDUNDANT_SUBMIT: Site already rejected Submit on this form and no fields were fixed since then! "
+                f"Fill or fix missing/invalid fields first ({missing_hint}) before clicking Submit [{eid}] again."
+            )
+            print(f"⛔ [Universal Agent Pre-Verification] {err_red}")
+            record_step(
+                step, thought, f"SUBMIT id={eid}", err_red, latest_vision_observation,
+                action_type="submit",
+                url_before=step_url_before, has_form_before=has_form_inputs,
+                errors_before=cur_errors_count, step_success=False,
+            )
+            last_action = "submit"
+            last_url = active_page.url
+            continue
 
         if action == "click" and not is_nav_link and _is_element_disabled(target_frame, eid, target_el):
             btn_name = target_el.get("label") or target_el.get("text") or str(eid)
@@ -3357,10 +3607,13 @@ Respond strictly in valid JSON:
                 elif is_nav_link:
                     # Обычный переход по <a href="..."> — это навигация между страницами, а не отправка отклика
                     last_action = action
+                    last_submit_rejected = False
                 else:
                     last_action = "advancing_click"
+                    last_submit_rejected = False
             else:
                 last_action = action
+                last_submit_rejected = False
 
             if on_known_platform_redirect is not None:
                 try:
@@ -3466,6 +3719,8 @@ Respond strictly in valid JSON:
                     if not getattr(audit_res, "is_pending", False) and not getattr(audit_res, "is_captcha", False):
                         if vision_confirmed_fields:
                             vision_confirmed_fields.clear()
+                        if active_page.url == step_url_before and has_form_inputs:
+                            last_submit_rejected = True
                         if getattr(audit_res, "has_validation_errors", False):
                             print(f"⚠️ [Universal Agent] Сайт отклонил отправку (ошибки валидации) — передаём обратную связь агенту для исправления.")
                     if audit_reason:

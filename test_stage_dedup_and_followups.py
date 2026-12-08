@@ -5,7 +5,7 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from playwright.sync_api import sync_playwright
 
@@ -1869,6 +1869,329 @@ class TestHabrResilienceAndAdBlocking(unittest.TestCase):
         self.assertEqual(st.attach_calls, 1)
         habr_agent._attach_streamer_if_needed(st, p2, "ctx")
         self.assertEqual(st.attach_calls, 2)
+
+
+class TestTelegramDialogueRealChain(unittest.TestCase, _TempDbMixin):
+    def setUp(self):
+        self._setup_temp_db()
+
+    def tearDown(self):
+        self._teardown_temp_db()
+
+    @staticmethod
+    def _build_telegram_chat_html(peer_id: str, title: str, subtitle: str, bubbles_html: str) -> str:
+        return f"""
+        <html><body>
+          <div class="chat active">
+            <div class="chat-info">
+              <span class="peer-title" data-peer-id="{peer_id}">{title}</span>
+              <div class="bottom"><span class="info">{subtitle}</span></div>
+            </div>
+            <div class="bubbles">
+              <div class="scrollable">
+                {bubbles_html}
+              </div>
+            </div>
+            <div class="chat-input">
+              <div class="input-message-input" contenteditable="true"></div>
+              <button class="btn-send" title="Send Message">Send</button>
+            </div>
+          </div>
+          <script>
+            const btn = document.querySelector('.btn-send');
+            const inp = document.querySelector('.input-message-input');
+            const scroller = document.querySelector('.bubbles .scrollable');
+            let nextMid = 900000;
+            btn.addEventListener('click', () => {{
+              const txt = (inp.innerText || inp.textContent || '').trim();
+              if (!txt) return;
+              nextMid += 1;
+              const div = document.createElement('div');
+              div.className = 'bubble is-out';
+              div.setAttribute('data-mid', String(nextMid));
+              div.setAttribute('data-timestamp', String(Math.floor(Date.now() / 1000)));
+              div.innerHTML = '<div class="message">' + txt + '</div><div class="time"><div class="time-inner">12:30</div></div>';
+              scroller.appendChild(div);
+              inp.textContent = '';
+            }});
+          </script>
+        </body></html>
+        """
+
+    def test_telegram_personal_chat_replies_with_history_and_dedups_second_run(self):
+        """Личный чат HR (@ilgiz_recrut): учитывает историю [Вы], отвечает по резюме/Q&A и не дублирует на 2-м прогоне."""
+        now_ts = int(datetime.now().timestamp())
+        bubbles = f"""
+        <div class="bubble service is-date"><div class="service-msg">Today</div></div>
+        <div class="bubble is-out" data-mid="489617" data-timestamp="{now_ts - 600}">
+          <div class="message">Здравствуйте! Меня зовут Александр, опыт на Java/Kotlin в Сбербанке и Дом.РФ более 7 лет.</div>
+          <div class="time" title="Today at 12:00"><div class="time-inner">12:00</div></div>
+        </div>
+        <div class="bubble" data-mid="490483" data-timestamp="{now_ts - 120}">
+          <div class="name"><span class="peer-title">Ilgiz</span></div>
+          <div class="message">Привет! Подскажите пожалуйста зарплатные ожидания и формат работы?</div>
+          <div class="time" title="Today at 12:08"><div class="time-inner">12:08</div></div>
+        </div>
+        """
+        html = self._build_telegram_chat_html("777123", "Ilgiz", "last seen recently", bubbles)
+
+        captured_prompts = []
+
+        def fake_safe_chat_completion(client, model, messages, **kwargs):
+            user_prompt = messages[-1]["content"]
+            captured_prompts.append(user_prompt)
+            payload = {
+                "is_work_related": True,
+                "is_addressed_to_me": True,
+                "is_rejection": False,
+                "is_canned_ack": False,
+                "is_interview_or_meeting": False,
+                "is_unknown_question": False,
+                "has_question": True,
+                "addressed_msg_id": "490483",
+                "question_summary": "Зарплатные ожидания и формат работы",
+                "reason": "HR задал прямой вопрос по условиям",
+                "needs_reply": True,
+                "reply_text": "Рассматриваю полную удалёнку, по доходу ориентируюсь от 200 000 руб. на руки.",
+            }
+            fake_msg = MagicMock()
+            fake_msg.content = json.dumps(payload, ensure_ascii=False)
+            fake_msg.reasoning_content = ""
+            fake_choice = MagicMock()
+            fake_choice.message = fake_msg
+            fake_resp = MagicMock()
+            fake_resp.choices = [fake_choice]
+            return fake_resp
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+
+            with patch.object(telegram_job_agent, "open_telegram_channel", return_value=(True, "Ilgiz")), \
+                 patch.object(telegram_job_agent, "_scroll_to_bottom_and_load_period"), \
+                 patch.object(telegram_job_agent, "llm_triage_telegram_posts") as mock_triage, \
+                 patch("llm.safe_chat_completion", side_effect=fake_safe_chat_completion), \
+                 patch("llm.auto_learn_and_save_qa_answer"):
+                states1 = db.get_chat_states()
+                stats1 = {"replied": 0}
+                q1, s1, p1 = telegram_job_agent.process_telegram_channel(
+                    page=page,
+                    context=page.context,
+                    ch_target="ilgiz_recrut",
+                    ch_label="@ilgiz_recrut",
+                    tg_period="all",
+                    streamer=None,
+                    cfg={},
+                    applied_hashes=set(),
+                    queued_vac_urls=set(),
+                    contacted_tgs=set(),
+                    contacted_emails=set(),
+                    contacted_ext_urls=set(),
+                    processed_vacancies=set(),
+                    contacts_cache={},
+                    llm_client=object(),
+                    model_name="test-model",
+                    resume_text="Senior Java Developer",
+                    candidate_cfg={"name": "Александр Линдеманн", "telegram": "@A_lindemann"},
+                    min_score=7,
+                    default_pdf_ru="/tmp/ru.pdf",
+                    default_pdf_en="/tmp/en.pdf",
+                    chat_states=states1,
+                    reply_stats=stats1,
+                )
+
+                self.assertEqual((q1, s1, p1), (0, 0, 0))
+                self.assertEqual(stats1["replied"], 1)
+                mock_triage.assert_not_called()
+                self.assertEqual(len(captured_prompts), 1)
+                self.assertIn("Сбербанке и Дом.РФ", captured_prompts[0])
+                self.assertIn("зарплатные ожидания и формат работы", captured_prompts[0])
+
+                # В DOM реально появилось 2-е исходящее сообщение с нашим ответом
+                out_texts = page.eval_on_selector_all(".bubble.is-out .message", "els => els.map(e => e.innerText.trim())")
+                self.assertEqual(len(out_texts), 2)
+                self.assertIn("полную удалёнку", out_texts[-1])
+
+                # Состояние диалога и лог вопроса сохранены в реальной SQLite БД
+                persisted = db.get_chat_states().get("tg_chat:@ilgiz_recrut")
+                self.assertIsNotNone(persisted)
+                self.assertEqual(persisted["status"], "replied")
+                self.assertEqual(persisted["last_incoming_mid"], "490483")
+                self.assertGreaterEqual(db.get_employer_questions_count(), 1)
+
+                # Второй запуск: последнее сообщение [Вы], повторный вызов LLM и повторная отправка не происходят
+                states2 = db.get_chat_states()
+                stats2 = {"replied": 0}
+                telegram_job_agent.process_telegram_channel(
+                    page=page,
+                    context=page.context,
+                    ch_target="ilgiz_recrut",
+                    ch_label="@ilgiz_recrut",
+                    tg_period="all",
+                    streamer=None,
+                    cfg={},
+                    applied_hashes=set(),
+                    queued_vac_urls=set(),
+                    contacted_tgs=set(),
+                    contacted_emails=set(),
+                    contacted_ext_urls=set(),
+                    processed_vacancies=set(),
+                    contacts_cache={},
+                    llm_client=object(),
+                    model_name="test-model",
+                    resume_text="Senior Java Developer",
+                    candidate_cfg={"name": "Александр Линдеманн", "telegram": "@A_lindemann"},
+                    min_score=7,
+                    default_pdf_ru="/tmp/ru.pdf",
+                    default_pdf_en="/tmp/en.pdf",
+                    chat_states=states2,
+                    reply_stats=stats2,
+                )
+                self.assertEqual(len(captured_prompts), 1)
+                self.assertEqual(stats2["replied"], 0)
+            browser.close()
+
+    def test_telegram_group_chat_replies_only_when_personally_addressed(self):
+        """Группа Telegram: игнорирует общие сообщения, отвечает при личном reply/упоминании по работе."""
+        now_ts = int(datetime.now().timestamp())
+        bubbles_general = f"""
+        <div class="bubble service is-date"><div class="service-msg">Today</div></div>
+        <div class="bubble is-out" data-mid="5001" data-timestamp="{now_ts - 900}">
+          <div class="message">Всем привет, работаю с Spring Boot и Kafka</div>
+          <div class="time" title="Today at 11:00"><div class="time-inner">11:00</div></div>
+        </div>
+        <div class="bubble" data-mid="5002" data-timestamp="{now_ts - 300}">
+          <div class="name"><span class="peer-title">Petr</span></div>
+          <div class="message">Коллеги, подскажите кто сегодня идёт на митап?</div>
+          <div class="time" title="Today at 11:50"><div class="time-inner">11:50</div></div>
+        </div>
+        """
+        html1 = self._build_telegram_chat_html("-100999888", "Java Hiring Group", "12 members", bubbles_general)
+
+        llm_calls = []
+
+        def fake_group_analyze(**kwargs):
+            llm_calls.append(kwargs["incoming_messages_text"])
+            if "митап" in kwargs["incoming_messages_text"]:
+                return {
+                    "is_work_related": False,
+                    "is_addressed_to_me": False,
+                    "is_rejection": False,
+                    "is_canned_ack": False,
+                    "is_interview_or_meeting": False,
+                    "is_unknown_question": False,
+                    "has_question": True,
+                    "question_summary": "Вопрос про митап всей группе",
+                    "reason": "Не личное рабочее обращение",
+                    "needs_reply": False,
+                    "reply_text": "",
+                }
+            return {
+                "is_work_related": True,
+                "is_addressed_to_me": True,
+                "is_rejection": False,
+                "is_canned_ack": False,
+                "is_interview_or_meeting": False,
+                "is_unknown_question": False,
+                "has_question": True,
+                "addressed_msg_id": "5003",
+                "question_summary": "Опыт с микросервисами и Kafka",
+                "reason": "Прямой ответ на сообщение кандидата с рабочим вопросом",
+                "needs_reply": True,
+                "reply_text": "Да, настраивал продюсеры/консьюмеры Kafka с идемпотентностью и DLQ.",
+            }
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html1)
+
+            with patch.object(telegram_job_agent, "open_telegram_channel", return_value=(True, "Java Hiring Group")), \
+                 patch.object(telegram_job_agent, "_scroll_to_bottom_and_load_period"), \
+                 patch.object(telegram_job_agent, "analyze_and_reply_telegram_chat", side_effect=fake_group_analyze), \
+                 patch.object(telegram_job_agent, "llm_triage_telegram_posts", return_value={"items": []}):
+                stats1 = {"replied": 0}
+                telegram_job_agent.process_telegram_channel(
+                    page=page,
+                    context=page.context,
+                    ch_target="java_hiring_group",
+                    ch_label="Java Hiring Group",
+                    tg_period="all",
+                    streamer=None,
+                    cfg={},
+                    applied_hashes=set(),
+                    queued_vac_urls=set(),
+                    contacted_tgs=set(),
+                    contacted_emails=set(),
+                    contacted_ext_urls=set(),
+                    processed_vacancies=set(),
+                    contacts_cache={},
+                    llm_client=object(),
+                    model_name="test-model",
+                    resume_text="Java",
+                    candidate_cfg={"name": "Александр Линдеманн", "telegram": "@A_lindemann"},
+                    min_score=7,
+                    default_pdf_ru="/tmp/ru.pdf",
+                    default_pdf_en="/tmp/en.pdf",
+                    chat_states=db.get_chat_states(),
+                    reply_stats=stats1,
+                )
+                self.assertEqual(stats1["replied"], 0)
+                self.assertEqual(db.get_chat_states()["tg_chat:@java_hiring_group"]["status"], "ignored_non_work")
+                self.assertEqual(len(page.query_selector_all(".bubble.is-out")), 1)
+
+                # Теперь HR в этой же группе делает reply на сообщение кандидата с вопросом
+                page.evaluate(f"""() => {{
+                    const scroller = document.querySelector('.bubbles .scrollable');
+                    const div = document.createElement('div');
+                    div.className = 'bubble';
+                    div.setAttribute('data-mid', '5003');
+                    div.setAttribute('data-timestamp', '{now_ts - 60}');
+                    div.innerHTML = `
+                      <div class="name"><span class="peer-title">HR Elena</span></div>
+                      <div class="reply" data-mid="5001">
+                        <div class="reply-title">Александр Линдеманн</div>
+                        <div class="reply-subtitle">Всем привет, работаю с Spring Boot и Kafka</div>
+                      </div>
+                      <div class="message">Александр, а настраивали отказоустойчивость в Kafka?</div>
+                      <div class="time" title="Today at 12:15"><div class="time-inner">12:15</div></div>
+                    `;
+                    scroller.appendChild(div);
+                }}""")
+
+                stats2 = {"replied": 0}
+                telegram_job_agent.process_telegram_channel(
+                    page=page,
+                    context=page.context,
+                    ch_target="java_hiring_group",
+                    ch_label="Java Hiring Group",
+                    tg_period="all",
+                    streamer=None,
+                    cfg={},
+                    applied_hashes=set(),
+                    queued_vac_urls=set(),
+                    contacted_tgs=set(),
+                    contacted_emails=set(),
+                    contacted_ext_urls=set(),
+                    processed_vacancies=set(),
+                    contacts_cache={},
+                    llm_client=object(),
+                    model_name="test-model",
+                    resume_text="Java",
+                    candidate_cfg={"name": "Александр Линдеманн", "telegram": "@A_lindemann"},
+                    min_score=7,
+                    default_pdf_ru="/tmp/ru.pdf",
+                    default_pdf_en="/tmp/en.pdf",
+                    chat_states=db.get_chat_states(),
+                    reply_stats=stats2,
+                )
+                self.assertEqual(stats2["replied"], 1)
+                self.assertIn("в ответ на ваше сообщение", llm_calls[-1])
+                out_texts = page.eval_on_selector_all(".bubble.is-out .message", "els => els.map(e => e.innerText.trim())")
+                self.assertEqual(len(out_texts), 2)
+                self.assertIn("DLQ", out_texts[-1])
+            browser.close()
 
 
 if __name__ == "__main__":

@@ -2453,6 +2453,44 @@ def analyze_recruiter_chat_history(client, model_name, chat_history_text, vacanc
     }
 
 
+def _build_chat_language_and_location_context(
+    incoming_text: str,
+    meta_text: str = "",
+    cand: Optional[dict] = None,
+    resume_text: str = "",
+    qa_cfg: Any = None,
+) -> tuple[str, str, str, str]:
+    """Определяет язык диалога и собирает единый контекст резюме, Q&A и правил локации."""
+    cand = cand or get_candidate_profile()
+    has_ru_in_msg = len(re.findall(r'[а-яА-ЯёЁ]', incoming_text or "")) > 0
+    has_en_in_msg = len(re.findall(r'[a-zA-Z]', incoming_text or "")) > 0
+    has_ru_in_meta = len(re.findall(r'[а-яА-ЯёЁ]', meta_text or "")) > 0
+
+    is_non_ru = (not has_ru_in_msg) and (not has_ru_in_meta) and has_en_in_msg
+    lang = "en" if is_non_ru else "ru"
+    dossier = build_candidate_knowledge_context(cand, lang=lang, resume_text=resume_text)
+
+    if not qa_cfg or not isinstance(qa_cfg, dict) or not qa_cfg.get("answers"):
+        qa_cfg = load_qa_answers()
+    qa_context = build_qa_knowledge_context(qa_cfg, lang=lang, target_query=incoming_text, max_items=None)
+
+    if is_non_ru:
+        loc_instructions = (
+            "КОНТЕКСТ: Международная / англоязычная компания.\n"
+            "- ЛОКАЦИЯ: Находится в г. Дананг (Вьетнам), гражданство РФ, открыт к международному B2B или релокации.\n"
+            "- ЕСЛИ ПРЯМОГО ВОПРОСА О ЛОКАЦИИ НЕ БЫЛО: НЕ упоминай город и страну вообще!"
+        )
+    else:
+        loc_instructions = (
+            "КОНТЕКСТ: Русскоязычная компания (Россия / СНГ).\n"
+            "- ЛОКАЦИЯ: Находится в РОССИИ (г. Ленинск-Кузнецкий, Кемеровская область), гражданство РФ, полная удалёнка по МСК.\n"
+            "- ЕСЛИ задан вопрос о проживании в РФ/РБ (в т.ч. ['Да', 'Нет']) -> выбирай 'Да' / Ленинск-Кузнецкий.\n"
+            "- КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать Вьетнам, Дананг или нахождение за границей в русскоязычных чатах (даже если это написано в других пунктах базы для EN-вакансий)!\n"
+            "- ЕСЛИ ПРЯМОГО ВОПРОСА О ЛОКАЦИИ НЕ БЫЛО: НЕ упоминай город и страну вообще!"
+        )
+    return lang, dossier, qa_context, loc_instructions
+
+
 def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incoming_messages_text, full_chat_text="", resume_text="", qa_cfg=None, candidate_cfg=None, available_options=None):
     """
     Интеллектуальный анализ переписки в чате hh.ru:
@@ -2482,39 +2520,16 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
         }
 
     cand = candidate_cfg or get_candidate_profile()
-
-    # Определяем языковой и страновой контекст:
-    # 1. Если во входящем сообщении есть русские буквы — диалог однозначно на русском языке.
-    # 2. Если в сообщении нет русских букв, но вакансия или компания на русском и нет явного англоязычного контекста.
-    # Контекст считается не русскоязычным ТОЛЬКО если это явно не славянская страна и точно не русскоговорящая компания
-    # (сообщение строго без русского языка, и вакансия/компания строго без русского языка).
-    has_ru_in_msg = len(re.findall(r'[а-яА-ЯёЁ]', incoming_messages_text or "")) > 0
-    has_en_in_msg = len(re.findall(r'[a-zA-Z]', incoming_messages_text or "")) > 0
-    combined_meta = f"{vacancy_title or ''} {company or ''}"
-    has_ru_in_meta = len(re.findall(r'[а-яА-ЯёЁ]', combined_meta)) > 0
-
-    is_non_ru = (not has_ru_in_msg) and (not has_ru_in_meta) and has_en_in_msg
-    lang = "en" if is_non_ru else "ru"
-    dossier = build_candidate_knowledge_context(cand, lang=lang, resume_text=resume_text)
-
     if not qa_cfg or not isinstance(qa_cfg, dict) or not qa_cfg.get("answers"):
         qa_cfg = load_qa_answers()
-    qa_context = build_qa_knowledge_context(qa_cfg, lang=lang, target_query=incoming_messages_text, max_items=None)
-
-    if is_non_ru:
-        loc_instructions = (
-            "КОНТЕКСТ: Международная / англоязычная компания.\n"
-            "- ЛОКАЦИЯ: Находится в г. Дананг (Вьетнам), гражданство РФ, открыт к международному B2B или релокации.\n"
-            "- ЕСЛИ ПРЯМОГО ВОПРОСА О ЛОКАЦИИ НЕ БЫЛО: НЕ упоминай город и страну вообще!"
-        )
-    else:
-        loc_instructions = (
-            "КОНТЕКСТ: Русскоязычная компания (Россия / СНГ).\n"
-            "- ЛОКАЦИЯ: Находится в РОССИИ (г. Ленинск-Кузнецкий, Кемеровская область), гражданство РФ, полная удалёнка по МСК.\n"
-            "- ЕСЛИ задан вопрос о проживании в РФ/РБ (в т.ч. ['Да', 'Нет']) -> выбирай 'Да' / Ленинск-Кузнецкий.\n"
-            "- КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать Вьетнам, Дананг или нахождение за границей в русскоязычных чатах (даже если это написано в других пунктах базы для EN-вакансий)!\n"
-            "- ЕСЛИ ПРЯМОГО ВОПРОСА О ЛОКАЦИИ НЕ БЫЛО: НЕ упоминай город и страну вообще!"
-        )
+    combined_meta = f"{vacancy_title or ''} {company or ''}"
+    lang, dossier, qa_context, loc_instructions = _build_chat_language_and_location_context(
+        incoming_text=incoming_messages_text,
+        meta_text=combined_meta,
+        cand=cand,
+        resume_text=resume_text,
+        qa_cfg=qa_cfg,
+    )
 
     # Формируем блок истории предыдущей переписки в этом чате (сопроводительное письмо, прежние ответы)
     history_clean = (full_chat_text or "").strip()
@@ -2755,6 +2770,214 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
         "is_unknown_question": False,
         "has_question": False,
         "question_summary": "Сбой анализа LLM (нейтральный статус)",
+        "needs_reply": False,
+        "reply_text": "",
+        "llm_error": True,
+    }
+
+
+def analyze_and_reply_telegram_chat(
+    client,
+    model_name: str,
+    chat_title: str,
+    chat_handle: str,
+    peer_type: str,
+    incoming_messages_text: str,
+    full_chat_text: str = "",
+    resume_text: str = "",
+    qa_cfg: Any = None,
+    candidate_cfg: Optional[dict] = None,
+) -> dict:
+    """
+    Семантический анализ личного чата или группы Telegram:
+    1. Определяет, относится ли чат/обращение к рабочим моментам (вакансии, найм, собеседования, стек, условия).
+    2. Проверяет, адресовано ли новое сообщение лично соискателю с вопросом/просьбой
+       (в личном чате — любой входящий вопрос собеседника; в группе — reply на сообщение кандидата, @упоминание,
+        обращение по имени или прямое продолжение личного диалога с кандидатом).
+    3. Формирует естественный ответ строго по резюме и базе qa_answers.json, учитывая предыдущую переписку,
+       чтобы не повторять уже отправленные фразы, компании, приветствия и факты.
+    """
+    if not incoming_messages_text or not incoming_messages_text.strip():
+        return {
+            "is_work_related": False,
+            "is_addressed_to_me": False,
+            "is_rejection": False,
+            "is_canned_ack": True,
+            "is_interview_or_meeting": False,
+            "is_unknown_question": False,
+            "has_question": False,
+            "addressed_msg_id": None,
+            "question_summary": "",
+            "reason": "Нет новых входящих сообщений",
+            "needs_reply": False,
+            "reply_text": "",
+        }
+
+    cand = candidate_cfg or get_candidate_profile()
+    if not qa_cfg or not isinstance(qa_cfg, dict) or not qa_cfg.get("answers"):
+        qa_cfg = load_qa_answers()
+
+    meta_text = f"{chat_title or ''} {chat_handle or ''}"
+    lang, dossier, qa_context, loc_instructions = _build_chat_language_and_location_context(
+        incoming_text=incoming_messages_text,
+        meta_text=meta_text,
+        cand=cand,
+        resume_text=resume_text,
+        qa_cfg=qa_cfg,
+    )
+
+    cand_name_ru = (cand.get("name") or "Александр Линдеманн").strip()
+    cand_name_en = (cand.get("name_en") or "Aleksandr Lindemann").strip()
+    cand_tg = (cand.get("telegram") or "@A_lindemann").strip()
+
+    history_clean = (full_chat_text or "").strip()
+    if len(history_clean) > 4500:
+        history_clean = "..." + history_clean[-4497:]
+
+    if history_clean:
+        history_section = (
+            "ИСТОРИЯ ПРЕДЫДУЩЕЙ ПЕРЕПИСКИ В ЭТОМ ЧАТЕ (что [Вы] и собеседники уже писали ранее):\n"
+            '"""\n'
+            f"{history_clean}\n"
+            '"""\n\n'
+            "КРИТИЧЕСКИ ВАЖНЫЕ ПРАВИЛА ЖИВОГО ДИАЛОГА (АНТИ-ПОВТОР И АНТИ-ШАБЛОН):\n"
+            "1. ОБЯЗАТЕЛЬНО прочитай всё, что [Вы] уже отправили выше (приветствия, опыт, компании, стек, зарплату, ссылки).\n"
+            "2. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО повторять уже написанные ранее фразы, приветствия («Здравствуйте!» / «Добрый день!» если уже здоровались), названия компаний (Сбербанк, Дом.РФ, SmartDeal и т.п.), списки технологий или цифры, если в новом вопросе не попросили уточнить именно это.\n"
+            "3. Если собеседник продолжает уже начатый разговор — отвечай сразу и строго по сути нового вопроса (1–3 коротких предложения, как живой разработчик в Telegram), без повторной самопрезентации.\n"
+        )
+    else:
+        history_section = (
+            "ИСТОРИЯ ПРЕДЫДУЩЕЙ ПЕРЕПИСКИ: предыдущих сообщений в истории нет (начало диалога).\n"
+            "Отвечай естественно, вежливо и кратко (1–3 предложения), без шаблонных канцеляризмов.\n"
+        )
+
+    is_group = (peer_type == "group")
+    if is_group:
+        address_rules = f"""ТИП ЧАТА: ГРУППА Telegram («{chat_title}», @{chat_handle}).
+ИДЕНТИФИКАТОРЫ СОИСКАТЕЛЯ («Я»): {cand_name_ru}, {cand_name_en}, {cand_tg}, @alexanderlindemann; сообщения самого соискателя помечены [Вы].
+ПРАВИЛА ДЛЯ ГРУППЫ (ОЧЕНЬ СТРОГО!):
+- "is_addressed_to_me": true ТОЛЬКО если в новых сообщениях есть ПРЯМОЕ ЛИЧНОЕ обращение именно к соискателю:
+  * прямой ответ/цитата на сообщение [Вы] (пометка [в ответ на ваше сообщение ...]), ИЛИ
+  * прямое упоминание ника ({cand_tg}, @alexanderlindemann) или обращение по имени (Александр / Саша / Aleksandr) с вопросом/просьбой, ИЛИ
+  * рекрутер/тимлид в небольшом рабочем чате найма прямо задаёт следующий вопрос по диалогу с [Вы].
+- "is_addressed_to_me": false, если сообщение адресовано всей группе («коллеги», «ищем разработчика», «подскажите кто-нибудь»), другому участнику группы, или это общая публикация вакансии/обсуждение в чате."""
+    else:
+        address_rules = f"""ТИП ЧАТА: ЛИЧНЫЙ ДИАЛОГ 1-НА-1 Telegram с «{chat_title}» (@{chat_handle}).
+ИДЕНТИФИКАТОРЫ СОИСКАТЕЛЯ («Я»): {cand_name_ru}, {cand_name_en}, {cand_tg}; сообщения соискателя помечены [Вы].
+ПРАВИЛА ДЛЯ ЛИЧНОГО ЧАТА:
+- Поскольку это переписка 1-на-1, входящее сообщение от собеседника направлено соискателю ("is_addressed_to_me": true), если только это не явная массовая рассылка/реклама/пересланный пост канала без обращения."""
+
+    prompt = f"""Ты — интеллектуальный ассистент соискателя работы ({cand_name_ru}, {cand.get("title") or "Senior Java/Kotlin Backend & AI/LLM Engineer"}).
+Ниже данные переписки в Telegram.
+
+{address_rules}
+
+{history_section}
+НОВЫЕ ВХОДЯЩИЕ СООБЩЕНИЯ (пришли после последнего ответа [Вы] или ожидают оценки):
+\"\"\"
+{incoming_messages_text.strip()}
+\"\"\"
+
+{dossier}
+
+СТРОЖАЙШИЕ ПРАВИЛА ПО ЛОКАЦИИ И КОНТАКТАМ:
+{loc_instructions}
+
+{qa_context}
+
+ЗАДАЧА — ПРОАНАЛИЗИРУЙ И ВЕРНИ СТРОГО JSON:
+1. "is_work_related" (bool): Относится ли чат и новое сообщение к рабочим вопросам (вакансии, найм, собеседование, условия труда, стек, опыт, проекты, зарплата, сотрудничество)? Если это бытовой/личный разговор, спам, реклама или посторонняя тема — `false`.
+2. "is_addressed_to_me" (bool): Есть ли прямое личное обращение к соискателю (с учётом типа чата выше)?
+3. "is_rejection" (bool): Это явный отказ работодателя/рекрутера (позиция закрыта, не готовы продолжить)?
+4. "is_canned_ack" (bool): Это просто подтверждение/реакция без вопроса и без ожидания ответа (например: «Спасибо, получил», «Хорошо, передам коллегам»)?
+5. "is_interview_or_meeting" (bool): Предлагается ли согласовать конкретный слот/ссылку календаря для живого созвона (Calendly, выбор точного времени встречи), на который соискатель должен сам выбрать время в расписании? (Если просто спрашивают удобный способ связи или формат/условия — это обычный вопрос, ставь `false` и отвечай по Q&A!).
+6. "is_unknown_question" (bool): Задан ли личный вопрос, ответа на который ВООБЩЕ нет ни в резюме, ни в базе Q&A, ни в переписке (например, личные документы, семейные обстоятельства)? Для технических вопросов, опыта, стека, зарплаты, локации, ИП/B2B, тестовых заданий, ИИ-рекрутеров ответ ЕСТЬ -> `false`.
+7. "has_question" (bool): Содержит ли обращение вопрос, запрос информации или предложение, ожидающее ответа кандидата?
+8. "addressed_msg_id" (str или null): ID (`mid`) последнего сообщения, адресованного лично соискателю (если есть в заголовке сообщения `mid=...`), иначе `null`.
+9. "question_summary" (str): Краткая суть обращения/вопроса (1 предложение).
+10. "reason" (str): Краткое обоснование решения (1 предложение).
+11. "needs_reply" (bool): Нужно ли отправить ответ прямо сейчас?
+   - `true` ТОЛЬКО если `is_work_related == true` И `is_addressed_to_me == true` И `has_question == true` И `is_rejection == false` И `is_canned_ack == false` И (`is_interview_or_meeting == false` И `is_unknown_question == false`).
+   - Иначе `false`.
+12. "reply_text" (str): Если `needs_reply == true`, напиши естественный, точный и лаконичный ответ от 1-го лица строго по фактам из резюме и базы Q&A, **обязательно учитывая уже отправленные сообщения [Вы]**, чтобы не повторять одни и те же фразы и факты. Иначе `""`.
+
+Формат ответа:
+{{
+  "is_work_related": true/false,
+  "is_addressed_to_me": true/false,
+  "is_rejection": true/false,
+  "is_canned_ack": true/false,
+  "is_interview_or_meeting": true/false,
+  "is_unknown_question": true/false,
+  "has_question": true/false,
+  "addressed_msg_id": "id или null",
+  "question_summary": "краткая суть",
+  "reason": "краткое обоснование",
+  "needs_reply": true/false,
+  "reply_text": "текст ответа или пустая строка"
+}}
+"""
+    try:
+        resp = safe_chat_completion(
+            client,
+            model=model_name,
+            task_name="analyze_tg_chat",
+            messages=[
+                {
+                    "role": "system",
+                    "content": "Ты строгий семантический анализатор рабочих переписок в Telegram. Всегда отвечай только валидным JSON.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.15,
+            max_tokens=700,
+        )
+        choice = resp.choices[0]
+        content = choice.message.content or ""
+        reasoning = getattr(choice.message, "reasoning_content", "") or ""
+        data = parse_general_json(content) or parse_general_json(reasoning)
+        if isinstance(data, dict) and "needs_reply" in data:
+            is_work = bool(data.get("is_work_related"))
+            is_to_me = bool(data.get("is_addressed_to_me"))
+            is_rej = bool(data.get("is_rejection"))
+            is_ack_only = bool(data.get("is_canned_ack")) and not bool(data.get("has_question"))
+            is_manual_gate = bool(data.get("is_interview_or_meeting")) or bool(data.get("is_unknown_question"))
+
+            if not is_work or not is_to_me or is_rej or is_ack_only or (is_manual_gate and not data.get("needs_reply")):
+                data["needs_reply"] = False
+                data["reply_text"] = ""
+            elif data.get("needs_reply") and not (data.get("reply_text") or "").strip():
+                data["needs_reply"] = False
+
+            if data.get("needs_reply") and data.get("reply_text"):
+                try:
+                    q_for_learn = (data.get("question_summary") or incoming_messages_text[:300]).strip()
+                    auto_learn_and_save_qa_answer(
+                        client,
+                        model_name,
+                        q_for_learn,
+                        data["reply_text"],
+                        candidate_cfg=cand,
+                        qa_cfg=qa_cfg,
+                    )
+                except Exception:
+                    pass
+            return data
+        print(f"⚠️ Не удалось распарсить JSON анализа Telegram-чата (raw={content[:150]!r})")
+    except Exception as e:
+        print(f"⚠️ Ошибка LLM при анализе Telegram-чата: {e}")
+
+    return {
+        "is_work_related": False,
+        "is_addressed_to_me": False,
+        "is_rejection": False,
+        "is_canned_ack": False,
+        "is_interview_or_meeting": False,
+        "is_unknown_question": False,
+        "has_question": False,
+        "addressed_msg_id": None,
+        "question_summary": "Сбой анализа LLM (нейтральный статус)",
+        "reason": "Сбой анализа LLM — оставлено для повторной проверки",
         "needs_reply": False,
         "reply_text": "",
         "llm_error": True,

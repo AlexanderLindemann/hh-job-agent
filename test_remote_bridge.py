@@ -111,9 +111,12 @@ class TestRemoteBridgeAndCrossPlatform(unittest.TestCase):
             self.assertIn("stages", msg)
 
     def test_cross_platform_hardware_inference_lock_and_python_resolver(self):
-        with llm.hardware_inference_lock("google/gemma-4-26b-a4b-qat"):
-            lock_path = os.path.join(tempfile.gettempdir(), "hh_job_agent_gpu.lock")
-            self.assertTrue(os.path.exists(lock_path))
+        with tempfile.TemporaryDirectory() as lock_tmp:
+            with patch("llm.tempfile.gettempdir", return_value=lock_tmp), \
+                 patch("llm.LAST_VISION_TS_FILE", os.path.join(lock_tmp, "last_vision.time")):
+                with llm.hardware_inference_lock("google/gemma-4-26b-a4b-qat"):
+                    lock_path = os.path.join(lock_tmp, "hh_job_agent_gpu.lock")
+                    self.assertTrue(os.path.exists(lock_path))
 
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
