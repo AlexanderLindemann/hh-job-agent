@@ -1981,6 +1981,316 @@ def test_submit_bypasses_preflight_vision_and_resets_cache_on_site_validation_er
     print("✓ test_submit_bypasses_preflight_vision_and_resets_cache_on_site_validation_error")
 
 
+def test_google_forms_aria_radiogroup_scale_checkbox_and_alerts():
+    """
+    Проверяет Google Forms-подобную разметку:
+    1) [role="radio"] внутри [role="radiogroup"] с aria-labelledby и aria-required="true"
+       получают groupKey/groupLabel/groupRequired и заголовок вопроса в label;
+    2) Linear Scale (1..5) с одинаковыми подписями ('1'..'5') в разных вопросах различаются
+       по вопросу (Nest.js vs Kafka), имеют уникальные build_element_signature и подсказку шкалы;
+    3) [role="alert"] ('Это обязательный вопрос') в [role="listitem"] привязывается к полю;
+    4) одиночный [role="checkbox"] без aria-label берёт текст из заголовка вопроса вместо '';
+    5) format_elements_for_llm() выводит [RADIO GROUP ...] и не выкидывает role="radio" при >140 элементов.
+    """
+    from vision_inspector import SubmissionAuditResult
+
+    nav_links = "\n".join(f'<a href="#nav{i}">Menu {i}</a>' for i in range(150))
+    html_gforms = f"""
+    <html><body>
+      <nav>{nav_links}</nav>
+      <form id="gf">
+        <div role="listitem" class="Qr7Oae">
+          <div id="q-study" role="heading" aria-level="3"><span>Учишься ли ты сейчас</span><span> *</span></div>
+          <div role="radiogroup" aria-labelledby="q-study" aria-required="true">
+            <label><div role="radio" id="r-study-1" aria-label="Учусь" aria-checked="false" tabindex="0"></div><span>Учусь</span></label>
+            <label><div role="radio" id="r-study-2" aria-label="Уже закончил(а)" aria-checked="false" tabindex="0"></div><span>Уже закончил(а)</span></label>
+          </div>
+        </div>
+
+        <div role="listitem" class="Qr7Oae">
+          <div id="q-nest" role="heading" aria-level="3"><span>Опыт работы с Nest.js</span><span> *</span></div>
+          <div role="radiogroup" aria-labelledby="q-nest" aria-required="true">
+            <span>Нет опыта</span>
+            <label><div class="T5pZmf">1</div><div role="radio" id="r-nest-1" aria-label="1" data-value="1" aria-checked="false" tabindex="0"></div></label>
+            <label><div class="T5pZmf">2</div><div role="radio" id="r-nest-2" aria-label="2" data-value="2" aria-checked="false" tabindex="0"></div></label>
+            <label><div class="T5pZmf">3</div><div role="radio" id="r-nest-3" aria-label="3" data-value="3" aria-checked="false" tabindex="0"></div></label>
+            <span>Эксперт</span>
+          </div>
+          <div role="alert" style="color:red;">Это обязательный вопрос</div>
+        </div>
+
+        <div role="listitem" class="Qr7Oae">
+          <div id="q-kafka" role="heading" aria-level="3"><span>Опыт работы с Kafka</span><span> *</span></div>
+          <div role="radiogroup" aria-labelledby="q-kafka" aria-required="true">
+            <label><div role="radio" id="r-kafka-1" aria-label="1" data-value="1" aria-checked="false" tabindex="0"></div><span>1</span></label>
+            <label><div role="radio" id="r-kafka-2" aria-label="2" data-value="2" aria-checked="false" tabindex="0"></div><span>2</span></label>
+            <label><div role="radio" id="r-kafka-3" aria-label="3" data-value="3" aria-checked="false" tabindex="0"></div><span>3</span></label>
+          </div>
+        </div>
+
+        <div role="listitem" class="Qr7Oae">
+          <div id="q-consent" role="heading" aria-level="3"><span>Согласие на обработку данных</span><span> *</span></div>
+          <div role="list" aria-labelledby="q-consent" aria-required="true">
+            <div><div role="checkbox" id="cb-consent" aria-checked="false" tabindex="0" style="width:20px;height:20px;border:1px solid #333;"></div></div>
+          </div>
+        </div>
+
+        <div role="button" id="gf-submit" tabindex="0" onclick="
+          const ok = ['r-study-2', 'r-nest-3', 'r-kafka-2', 'cb-consent'].every(id => document.getElementById(id).getAttribute('aria-checked') === 'true');
+          if (ok) {{ document.getElementById('gf').style.display='none'; document.getElementById('gf-done').style.display='block'; }}
+        ">Отправить</div>
+      </form>
+      <div id="gf-done" style="display:none;">Ответ записан</div>
+      <script>
+        document.querySelectorAll('[role="radio"]').forEach(el => {{
+          el.addEventListener('click', () => {{
+            const rg = el.closest('[role="radiogroup"]');
+            rg.querySelectorAll('[role="radio"]').forEach(r => r.setAttribute('aria-checked', 'false'));
+            el.setAttribute('aria-checked', 'true');
+          }});
+        }});
+        document.getElementById('cb-consent').addEventListener('click', (e) => {{
+          const cur = e.currentTarget.getAttribute('aria-checked') === 'true';
+          e.currentTarget.setAttribute('aria-checked', cur ? 'false' : 'true');
+        }});
+      </script>
+    </body></html>
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 900})
+                page.set_content(html_gforms)
+                elems, _, _, _ = universal_agent.extract_semantic_state(page)
+                assert len(elems) > 140, len(elems)
+
+                radios = [e for e in elems if e.get("role") == "radio"]
+                assert len(radios) == 8, len(radios)
+                nest_opts = [e for e in radios if "nest.js" in (e.get("label") or "").lower()]
+                kafka_opts = [e for e in radios if "kafka" in (e.get("label") or "").lower()]
+                assert len(nest_opts) == 3, radios
+                assert len(kafka_opts) == 3, radios
+                assert all(e.get("groupRequired") is True and e.get("groupHasSelection") is False for e in nest_opts), nest_opts
+                assert any("Это обязательный вопрос" in (e.get("error") or "") for e in nest_opts), nest_opts
+                assert any("Нет опыта .. Эксперт" in (e.get("groupLabel") or "") for e in nest_opts), nest_opts
+
+                sig_nest_1 = universal_agent.build_element_signature(nest_opts[0])
+                sig_kafka_1 = universal_agent.build_element_signature(kafka_opts[0])
+                assert sig_nest_1 != sig_kafka_1, (sig_nest_1, sig_kafka_1)
+
+                cbs = [e for e in elems if e.get("role") == "checkbox"]
+                assert len(cbs) == 1, cbs
+                assert "согласие на обработку данных" in (cbs[0].get("label") or "").lower(), cbs[0]
+                assert cbs[0].get("required") is True, cbs[0]
+
+                formatted = universal_agent.format_elements_for_llm(elems, max_elements=140)
+                assert "[RADIO GROUP 'Опыт работы с Nest.js" in formatted, formatted
+                assert "[RADIO GROUP 'Опыт работы с Kafka" in formatted, formatted
+                assert "*REQUIRED_CHOICE_UNSELECTED*" in formatted, formatted
+
+                step_n = {"n": 0}
+                def fake_llm(client, model, messages, **kwargs):
+                    step_n["n"] += 1
+                    cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
+                    if step_n["n"] == 1:
+                        r_study = next(e for e in cur_els if "уже закончил" in (e.get("label") or "").lower())
+                        r_nest = next(e for e in cur_els if "nest.js" in (e.get("label") or "").lower() and e.get("label", "").endswith(": 3"))
+                        r_kafka = next(e for e in cur_els if "kafka" in (e.get("label") or "").lower() and e.get("label", "").endswith(": 2"))
+                        cb = next(e for e in cur_els if e.get("role") == "checkbox")
+                        return _make_llm_response({
+                            "thought": "Fill all radio questions and consent checkbox",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": r_study["id"], "action": "check", "value": "true"},
+                                {"element_id": r_nest["id"], "action": "check", "value": "true"},
+                                {"element_id": r_kafka["id"], "action": "check", "value": "true"},
+                                {"element_id": cb["id"], "action": "check", "value": "true"},
+                            ],
+                        })
+                    sub = next(e for e in cur_els if "отправить" in (e.get("text") or "").lower())
+                    return _make_llm_response({
+                        "thought": "Submit form",
+                        "action": "click",
+                        "element_id": sub["id"],
+                        "value": "",
+                        "is_advancing": True,
+                        "is_final_submit": True,
+                    })
+
+                def fake_proof(client, model_name, pg, vision_model="mock"):
+                    done = pg.evaluate("() => document.getElementById('gf-done').style.display === 'block'")
+                    if done:
+                        return SubmissionAuditResult(True, "Ответ записан", "Submitted")
+                    return SubmissionAuditResult(False, "None", "Not submitted")
+
+                with patch("universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("universal_agent.get_llm_client", return_value=object()), \
+                     patch("universal_agent.safe_chat_completion", side_effect=fake_llm), \
+                     patch("universal_agent.wait_for_page_hydration"), \
+                     patch("universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("universal_agent.verify_microbatch_visually", return_value=None), \
+                     patch("universal_agent.verify_submission_with_neural_proof", side_effect=fake_proof), \
+                     patch("universal_agent.distill_ats_playbook", return_value=None), \
+                     patch("db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "a@b.c", "name": "Александр Линдеманн"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="Backend Developer",
+                        company="TestCo",
+                        max_steps=5,
+                        dry_run=False,
+                        lang="ru",
+                    )
+                assert ok is True, reason
+                assert "Ответ записан" in reason, reason
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_google_forms_aria_radiogroup_scale_checkbox_and_alerts")
+
+
+def test_rejected_submit_blocks_redundant_resubmit_and_surfaces_vision_feedback():
+    """
+    Проверяет, что после отклонения Submit:
+    1) повторный холостой клик Submit без исправления полей блокируется локально (BLOCKED_REDUNDANT_SUBMIT)
+       без лишнего post-submit аудита;
+    2) при достижении stagnation >= 2 Vision Advisor скроллит к незаполненной required radio-группе,
+       и его подсказка выводится в блоке VISION FEEDBACK (ACT ON THIS NOW) перед INTERACTIVE ELEMENTS;
+    3) после выбора ответа в radio-группе блокировка снимается и повторный Submit успешно отправляет форму.
+    """
+    from vision_inspector import SubmissionAuditResult
+
+    html_form = """
+    <html><body style="height:2400px;">
+      <form id="app">
+        <div role="listitem" style="margin-top:40px;">
+          <div id="q-nest" role="heading">Опыт работы с Nest.js *</div>
+          <div role="radiogroup" aria-labelledby="q-nest" aria-required="true">
+            <label><div role="radio" id="nest-no" aria-label="Нет опыта" aria-checked="false" tabindex="0"></div><span>Нет опыта</span></label>
+            <label><div role="radio" id="nest-yes" aria-label="3+ лет" aria-checked="false" tabindex="0"></div><span>3+ лет</span></label>
+          </div>
+        </div>
+        <button id="sub-btn" type="submit" style="margin-top:1600px;">Отправить</button>
+      </form>
+      <div id="ok-banner" style="display:none;">Заявка принята</div>
+      <script>
+        document.querySelectorAll('[role="radio"]').forEach(el => {
+          el.addEventListener('click', () => {
+            el.closest('[role="radiogroup"]').querySelectorAll('[role="radio"]').forEach(r => r.setAttribute('aria-checked', 'false'));
+            el.setAttribute('aria-checked', 'true');
+          });
+        });
+        document.getElementById('app').addEventListener('submit', (e) => {
+          e.preventDefault();
+          if (document.getElementById('nest-yes').getAttribute('aria-checked') === 'true') {
+            document.getElementById('app').style.display = 'none';
+            document.getElementById('ok-banner').style.display = 'block';
+          }
+        });
+      </script>
+    </body></html>
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+                page.set_content(html_form)
+                step_n = {"n": 0}
+                prompts_seen = []
+
+                def fake_llm(client, model, messages, **kwargs):
+                    prompts_seen.append(messages[0]["content"])
+                    step_n["n"] += 1
+                    cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
+                    sub = next(e for e in cur_els if e.get("tag") == "button")
+                    if step_n["n"] in (1, 2):
+                        return _make_llm_response({
+                            "thought": "Try submit",
+                            "action": "click",
+                            "element_id": sub["id"],
+                            "value": "",
+                            "is_advancing": True,
+                            "is_final_submit": True,
+                        })
+                    if step_n["n"] == 3:
+                        opt = next(e for e in cur_els if "3+ лет" in (e.get("label") or ""))
+                        return _make_llm_response({
+                            "thought": "Pick Nest.js experience per Vision Feedback",
+                            "action": "check",
+                            "element_id": opt["id"],
+                            "value": "true",
+                        })
+                    return _make_llm_response({
+                        "thought": "Submit after fixing required radio",
+                        "action": "click",
+                        "element_id": sub["id"],
+                        "value": "",
+                        "is_advancing": True,
+                        "is_final_submit": True,
+                    })
+
+                def fake_proof(client, model_name, pg, vision_model="mock"):
+                    done = pg.evaluate("() => document.getElementById('ok-banner').style.display === 'block'")
+                    if done:
+                        return SubmissionAuditResult(True, "Заявка принята", "Submitted")
+                    return SubmissionAuditResult(
+                        False, "None", "Ошибки валидации: Опыт работы с Nest.js не выбран",
+                        has_validation_errors=True, error_details="Опыт работы с Nest.js не выбран",
+                    )
+
+                with patch("universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("universal_agent.get_llm_client", return_value=object()), \
+                     patch("universal_agent.safe_chat_completion", side_effect=fake_llm), \
+                     patch("universal_agent.wait_for_page_hydration"), \
+                     patch("universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("universal_agent.verify_microbatch_visually", return_value=None), \
+                     patch("universal_agent.verify_submission_with_neural_proof", side_effect=fake_proof) as mock_proof, \
+                     patch("universal_agent.advise_stuck_agent_visually", return_value="Required field 'Опыт работы с Nest.js' is empty") as mock_advise, \
+                     patch("universal_agent.distill_ats_playbook", return_value=None), \
+                     patch("db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "a@b.c", "name": "Александр Линдеманн"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="Backend Developer",
+                        company="TestCo",
+                        max_steps=6,
+                        dry_run=False,
+                        lang="ru",
+                    )
+                assert ok is True, reason
+                assert "Заявка принята" in reason, reason
+                # Step 2 redundant submit was blocked locally -> proof only called on step 1 (reject) and step 4 (success)
+                assert mock_proof.call_count == 2, mock_proof.call_count
+                assert mock_advise.call_count == 1, mock_advise.call_count
+                assert "PREVIOUS SUBMIT WAS REJECTED" in prompts_seen[2]
+                assert "VISION FEEDBACK (ACT ON THIS NOW):" in prompts_seen[2]
+                assert "Visual Advisor: Required field 'Опыт работы с Nest.js' is empty" in prompts_seen[2]
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_rejected_submit_blocks_redundant_resubmit_and_surfaces_vision_feedback")
+
+
 if __name__ == "__main__":
     test_dom_extraction_floating_placeholders_and_overlay_cards()
     test_perform_file_upload_guards_and_success()
@@ -2001,4 +2311,6 @@ if __name__ == "__main__":
     test_shadow_dom_disabled_submit_guard_and_async_autocomplete_dropdown()
     test_ashby_yes_no_button_groups_cover_letter_and_na_skip()
     test_submit_bypasses_preflight_vision_and_resets_cache_on_site_validation_error()
+    test_google_forms_aria_radiogroup_scale_checkbox_and_alerts()
+    test_rejected_submit_blocks_redundant_resubmit_and_surfaces_vision_feedback()
     print("\n🎉 ALL UNIVERSAL AGENT TESTS PASSED!")

@@ -300,6 +300,37 @@ class TestOnboardingFlow(unittest.TestCase):
             self.assertEqual(len(p1_qa["answers"]), 1)
             self.assertEqual(p1_qa["answers"][0]["answer"], "5 лет")
 
+    def test_onboarding_llm_call_uses_real_safe_chat_completion_without_deadlock(self):
+        # Проверяем реальную цепочку _call_onboarding_llm_json -> llm.safe_chat_completion -> hardware_inference_lock
+        # без подмены safe_chat_completion, мокаем только сам сетевой вызов OpenAI client.
+        # Изолируем lock-файл и cooldown-файл в self.project_dir, чтобы не зависеть от внешнего процесса в $TMPDIR.
+        fake_client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **kw: _make_fake_llm_response({"ok": True, "title": "Java Dev"})
+                )
+            )
+        )
+        cfg = {"lm_studio_url": "http://127.0.0.1:1235/v1", "model_name": "google/gemma-4-26b-a4b-qat"}
+        with patch("llm.tempfile.gettempdir", return_value=str(self.project_dir)), \
+             patch("llm.LAST_VISION_TS_FILE", str(self.project_dir / "last_vision.time")), \
+             patch("llm.get_llm_client", return_value=fake_client):
+            parsed = onboarding._call_onboarding_llm_json(cfg, "sys", "usr", max_tokens=200)
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["title"], "Java Dev")
+
+    def test_bridge_launcher_builds_token_url_without_terminal(self):
+        import bridge_launcher
+
+        (self.project_dir / ".bridge_token").write_text("tok_abc_123", encoding="utf-8")
+        opened = []
+        with patch.object(bridge_launcher, "PROJECT_DIR", self.project_dir), \
+             patch.object(bridge_launcher, "ensure_bridge_running", return_value=True), \
+             patch.object(bridge_launcher.webbrowser, "open", side_effect=lambda u: opened.append(u)):
+            url = bridge_launcher.open_web_ui(web_url="https://hh-job-agent.vercel.app")
+        self.assertEqual(url, "https://hh-job-agent.vercel.app/#token=tok_abc_123")
+        self.assertEqual(opened, ["https://hh-job-agent.vercel.app/#token=tok_abc_123"])
+
 
 if __name__ == "__main__":
     unittest.main()
