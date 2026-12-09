@@ -35,16 +35,13 @@ export const HorizontalWorkspaceLayout = forwardRef<
   browserPanel,
   activeView,
   onViewChange,
-  isRunning = false,
   isBrowserActive = false,
   className = ''
 }, ref) => {
   const containerRef = useRef<HTMLDivElement>(null)
+  const mobileTrackRef = useRef<HTMLDivElement>(null)
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(max-width: 1023px)').matches : false
-  )
-  const [mobileTab, setMobileTab] = useState<'stats' | 'logs' | 'browser'>(() =>
-    activeView === 'browser' ? 'browser' : 'stats'
   )
 
   useEffect(() => {
@@ -57,10 +54,14 @@ export const HorizontalWorkspaceLayout = forwardRef<
   }, [])
 
   useEffect(() => {
+    if (!isMobile || !mobileTrackRef.current) return
     if (activeView === 'browser') {
-      setMobileTab('browser')
+      const w = mobileTrackRef.current.clientWidth
+      if (w > 0 && mobileTrackRef.current.scrollLeft < w * 1.5) {
+        mobileTrackRef.current.scrollTo({ left: w * 2, behavior: 'smooth' })
+      }
     }
-  }, [activeView])
+  }, [activeView, isMobile])
 
   // Split ratio for Left/Right outer block width (percentage, 25% - 75%)
   const [splitRatio, setSplitRatio] = useState<number>(() => {
@@ -321,7 +322,7 @@ export const HorizontalWorkspaceLayout = forwardRef<
 
   const scrollToStats = () => {
     if (isMobile) {
-      setMobileTab('stats')
+      mobileTrackRef.current?.scrollTo({ left: 0, behavior: 'smooth' })
       onViewChange('stats')
       return
     }
@@ -338,7 +339,8 @@ export const HorizontalWorkspaceLayout = forwardRef<
 
   const scrollToLogs = () => {
     if (isMobile) {
-      setMobileTab('logs')
+      const w = mobileTrackRef.current?.clientWidth || 0
+      mobileTrackRef.current?.scrollTo({ left: w, behavior: 'smooth' })
       onViewChange('stats')
       return
     }
@@ -347,7 +349,8 @@ export const HorizontalWorkspaceLayout = forwardRef<
 
   const scrollToBrowser = () => {
     if (isMobile) {
-      setMobileTab('browser')
+      const w = mobileTrackRef.current?.clientWidth || 0
+      mobileTrackRef.current?.scrollTo({ left: w * 2, behavior: 'smooth' })
       onViewChange('browser')
       return
     }
@@ -389,73 +392,36 @@ export const HorizontalWorkspaceLayout = forwardRef<
   const logsWidthPct = 100 - splitRatio
   const browserWidthPct = splitRatio
 
+  const handleMobileScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    const left = e.currentTarget.scrollLeft
+    const width = e.currentTarget.clientWidth
+    if (width <= 0) return
+    if (left >= width * 1.5 && activeView !== 'browser') {
+      onViewChange('browser')
+    } else if (left < width * 1.5 && activeView !== 'stats') {
+      onViewChange('stats')
+    }
+  }
+
   if (isMobile) {
     return (
-      <div className={`w-full h-full min-h-0 flex flex-col overflow-hidden ${className}`}>
-        <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
-          {mobileTab === 'stats'
-            ? statsPanel
-            : mobileTab === 'logs'
-              ? logsPanel
-              : browserPanel}
-        </div>
-        <nav
-          aria-label="Навигация разделов"
-          className="shrink-0 mt-2 grid grid-cols-3 bg-neutral-900 p-0.5 gap-0.5 border border-neutral-800/80"
+      <div className={`w-full h-full min-h-0 overflow-hidden ${className}`}>
+        <div
+          ref={mobileTrackRef}
+          onScroll={handleMobileScroll}
+          className="w-full h-full flex flex-row overflow-x-auto overflow-y-hidden snap-x snap-mandatory scroll-smooth scrollbar-none"
+          style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
         >
-          <button
-            type="button"
-            onClick={() => {
-              setMobileTab('stats')
-              onViewChange('stats')
-            }}
-            className={`h-9 flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer ${
-              mobileTab === 'stats'
-                ? 'bg-white text-neutral-950 font-bold'
-                : 'text-neutral-400 hover:text-white'
-            }`}
-          >
-            {isRunning && (
-              <span
-                className={`w-1.5 h-1.5 rounded-full animate-pulse ${
-                  mobileTab === 'stats' ? 'bg-neutral-950' : 'bg-white'
-                }`}
-              />
-            )}
-            <span>Этапы</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMobileTab('logs')
-              onViewChange('stats')
-            }}
-            className={`h-9 flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer ${
-              mobileTab === 'logs'
-                ? 'bg-white text-neutral-950 font-bold'
-                : 'text-neutral-400 hover:text-white'
-            }`}
-          >
-            <span>Логи</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMobileTab('browser')
-              onViewChange('browser')
-            }}
-            className={`h-9 flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer ${
-              mobileTab === 'browser'
-                ? 'bg-white text-neutral-950 font-bold'
-                : 'text-neutral-400 hover:text-white'
-            }`}
-          >
-            {isBrowserActive && (
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-            )}
-            <span>Браузер</span>
-          </button>
-        </nav>
+          <div className="w-full h-full shrink-0 snap-start snap-always flex flex-col min-h-0 overflow-hidden">
+            {statsPanel}
+          </div>
+          <div className="w-full h-full shrink-0 snap-start snap-always flex flex-col min-h-0 overflow-hidden">
+            {logsPanel}
+          </div>
+          <div className="w-full h-full shrink-0 snap-start snap-always flex flex-col min-h-0 overflow-hidden">
+            {browserPanel}
+          </div>
+        </div>
       </div>
     )
   }

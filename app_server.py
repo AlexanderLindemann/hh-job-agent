@@ -3191,6 +3191,8 @@ if dist_path.exists():
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API endpoint not found")
         file = dist_path / full_path
         if file.exists() and file.is_file():
             if file.suffix in [".html", ".htm"]:

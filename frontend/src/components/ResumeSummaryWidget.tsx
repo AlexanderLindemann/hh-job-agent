@@ -214,7 +214,7 @@ export const ResumeSummaryWidget: React.FC<ResumeSummaryWidgetProps> = ({
       <button
         type="button"
         onClick={() => setIsOpen(true)}
-        className="h-[30px] px-2.5 flex items-center gap-1.5 text-xs font-mono font-bold rounded-none border bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border-neutral-800 hover:border-neutral-700 transition-colors cursor-pointer select-none whitespace-nowrap shrink-0"
+        className="h-[30px] px-2 sm:px-2.5 flex items-center gap-1 sm:gap-1.5 text-[11px] sm:text-xs font-mono font-bold rounded-none border bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border-neutral-800 hover:border-neutral-700 transition-colors cursor-pointer select-none whitespace-nowrap shrink-0"
       >
         <span>Резюме</span>
         <span className="flex items-center gap-1 pl-0.5">

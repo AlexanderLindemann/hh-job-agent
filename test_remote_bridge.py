@@ -161,6 +161,10 @@ class TestRemoteBridgeAndCrossPlatform(unittest.TestCase):
             msg = ws.receive_json()
             self.assertEqual(msg.get("type"), "init")
 
+        unknown_api = client.get("/api/nonexistent_endpoint")
+        self.assertEqual(unknown_api.status_code, 404)
+        self.assertIn("application/json", unknown_api.headers.get("content-type", ""))
+
 
 if __name__ == "__main__":
     unittest.main()
