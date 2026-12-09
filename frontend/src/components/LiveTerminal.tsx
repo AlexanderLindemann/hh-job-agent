@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback } from 'react'
-import { Copy, Trash2, Check, CornerDownLeft, ArrowDown, ArrowDownToLine } from 'lucide-react'
+import { Copy, Trash2, Check, CornerDownLeft, ArrowDown, ArrowDownToLine, Search, X } from 'lucide-react'
 
 export interface LogEntry {
   type: string
@@ -562,10 +562,12 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const mobileSearchInputRef = useRef<HTMLInputElement>(null)
   const toolbarRef = useRef<HTMLDivElement>(null)
   const [autoScroll, setAutoScroll] = useState(true)
   const [isUserScrolledUp, setIsUserScrolledUp] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
+  const [isMobileSearchOpen, setIsMobileSearchOpen] = useState(false)
   const [filterLevel, setFilterLevel] = useState<'all' | 'error' | 'warning' | 'success'>('all')
   const [copied, setCopied] = useState(false)
   const [statusMessage, setStatusMessage] = useState('')
@@ -1014,15 +1016,66 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
       </p>
 
       {/* Header Toolbar: Single-row, container-responsive filters + right-aligned action icons */}
-      <div className="logs-toolbar-container w-full flex flex-nowrap items-center gap-1.5 px-2.5 py-1.5 bg-neutral-950 border-b border-neutral-800/80 text-neutral-400 shrink-0">
+      <div className="logs-toolbar-container w-full flex flex-nowrap items-center gap-1.5 px-2 sm:px-2.5 py-1.5 bg-neutral-950 border-b border-neutral-800/80 text-neutral-400 shrink-0">
+        {/* Desktop search input */}
         <input
           type="text"
           placeholder="Поиск в логах..."
           aria-label="Поиск в логах"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
-          className="logs-search-input bg-neutral-900 border border-neutral-800 text-neutral-200 placeholder-neutral-500 px-2.5 py-1 text-xs focus:outline-none focus:border-neutral-600 font-sans rounded-none"
+          className="hidden lg:block logs-search-input bg-neutral-900 border border-neutral-800 text-neutral-200 placeholder-neutral-500 px-2.5 py-1 text-xs focus:outline-none focus:border-neutral-600 font-sans rounded-none"
         />
+
+        {/* Mobile search cube button or expanded input */}
+        {isMobileSearchOpen ? (
+          <div className="flex lg:hidden items-center gap-1 flex-1 min-w-0">
+            <input
+              ref={mobileSearchInputRef}
+              type="text"
+              placeholder="Поиск в логах..."
+              aria-label="Поиск в логах"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setIsMobileSearchOpen(false)
+                }
+              }}
+              className="flex-1 min-w-0 bg-neutral-900 border border-neutral-700 text-neutral-200 placeholder-neutral-500 px-2 py-1 text-xs focus:outline-none focus:border-neutral-500 font-sans rounded-none"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('')
+                setIsMobileSearchOpen(false)
+              }}
+              aria-label="Закрыть поиск"
+              title="Закрыть поиск"
+              className="logs-toolbar-btn p-1.5 rounded-none bg-neutral-900 border border-neutral-800 text-neutral-300 hover:text-white hover:bg-neutral-800 cursor-pointer flex items-center justify-center shrink-0"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              setIsMobileSearchOpen(true)
+              window.setTimeout(() => mobileSearchInputRef.current?.focus(), 0)
+            }}
+            aria-label="Поиск в логах"
+            aria-expanded={false}
+            title={searchQuery ? `Поиск: ${searchQuery}` : 'Поиск в логах'}
+            className={`lg:hidden logs-toolbar-btn p-1.5 rounded-none border cursor-pointer flex items-center justify-center shrink-0 ${
+              searchQuery
+                ? 'bg-white text-neutral-950 border-white'
+                : 'bg-neutral-900 border-neutral-800 text-neutral-300 hover:text-white hover:bg-neutral-800'
+            }`}
+          >
+            <Search className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        )}
 
         <div
           ref={toolbarRef}
@@ -1030,10 +1083,16 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
           aria-label="Фильтры и действия с логами"
           aria-controls="logs-output"
           {...({ focusgroup: 'toolbar wrap' } as Record<string, string>)}
-          className="flex flex-nowrap items-center justify-between gap-1.5 flex-1 min-w-0"
+          className={`flex flex-nowrap items-center justify-between gap-1.5 min-w-0 ${
+            isMobileSearchOpen ? 'shrink-0 lg:flex-1' : 'flex-1'
+          }`}
         >
           {/* Status Filtering */}
-          <div role="group" aria-label="Фильтр по уровню" className="flex flex-nowrap items-center gap-1 shrink-0">
+          <div
+            role="group"
+            aria-label="Фильтр по уровню"
+            className={`${isMobileSearchOpen ? 'hidden lg:flex' : 'flex'} flex-nowrap items-center gap-1 shrink-0`}
+          >
             <button
               type="button"
               onClick={() => setFilterLevel('all')}
