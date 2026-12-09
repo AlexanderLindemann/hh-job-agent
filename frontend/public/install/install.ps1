@@ -124,6 +124,20 @@ Invoke-NativeChecked $VenvPy -m pip install -r requirements.txt -q
 Write-Host "==> Установка браузера Chromium для Playwright..."
 Invoke-NativeChecked $VenvPy -m playwright install chromium
 
+# frontend/dist не хранится в git — собираем его, чтобы QR-доступ с телефона работал сразу
+if ((Test-Path ".\frontend\package.json") -and (Get-Command npm -ErrorAction SilentlyContinue)) {
+    Write-Host "==> Сборка интерфейса (frontend/dist) для QR-доступа..."
+    Push-Location frontend
+    try {
+        Invoke-NativeChecked npm install --silent
+        Invoke-NativeChecked npm run build
+    } catch {
+        Write-Host "Предупреждение: не удалось собрать фронтенд — QR-страница на телефоне может быть недоступна" -ForegroundColor Yellow
+    } finally {
+        Pop-Location
+    }
+}
+
 Write-Host "==> Регистрация протокола hhagent://..."
 Invoke-NativeChecked $VenvPy bridge_launcher.py --register-protocol
 

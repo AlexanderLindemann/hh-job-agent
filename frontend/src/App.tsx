@@ -114,6 +114,25 @@ export default function App() {
     }
   }, [])
 
+  // Автоподключение: пока мост офлайн, страница сама пробуждает его каждые 3 секунды,
+  // поэтому запуск агента (hhagent://start или клик по плашке ОФЛАЙН) подхватывается без перезагрузки.
+  useEffect(() => {
+    if (isLocalOrigin() || bridgeState === 'online') return
+    const timer = window.setInterval(() => {
+      void verifyBridgeConnection()
+    }, 3000)
+    return () => window.clearInterval(timer)
+  }, [bridgeState])
+
+  // Клик по плашке ОФЛАЙН будит установленного агента через протокол hhagent://
+  const handleReconnectClick = () => {
+    if (isLocalOrigin()) {
+      window.location.reload()
+    } else {
+      window.location.href = 'hhagent://start'
+    }
+  }
+
   const applyStagesPayload = (payload: { stages?: Stage[]; deferred?: Stage | null }) => {
     if (!payload || !Array.isArray(payload.stages)) return
     const deferredStage = payload.deferred || payload.stages.find((s) => s.id === 'deferred')
@@ -723,6 +742,7 @@ export default function App() {
           <ConnectionStatusWidget
             isConnected={isConnected}
             onShutdown={handleOpenShutdownDialog}
+            onReconnect={handleReconnectClick}
             onOpenWizard={() => {
               fetchOnboardingStatus()
               setWizardInitialStep(undefined)

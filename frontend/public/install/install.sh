@@ -54,6 +54,13 @@ echo "==> Установка зависимостей Python..."
 echo "==> Установка браузера Chromium для Playwright..."
 "$VENV_PY" -m playwright install chromium
 
+# frontend/dist не хранится в git — собираем его, чтобы QR-доступ с телефона работал сразу
+if [ -d "frontend" ] && command -v npm >/dev/null 2>&1; then
+  echo "==> Сборка интерфейса (frontend/dist) для QR-доступа..."
+  (cd frontend && npm install --silent && npm run build) || \
+    echo "Предупреждение: не удалось собрать фронтенд — QR-страница на телефоне может быть недоступна"
+fi
+
 echo "==> Регистрация протокола hhagent://..."
 "$VENV_PY" bridge_launcher.py --register-protocol
 

@@ -127,6 +127,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [showManualTokenBox, setShowManualTokenBox] = useState(bridgeState === 'auth_required')
   const [isConnectingBridge, setIsConnectingBridge] = useState(false)
   const [bridgeFeedback, setBridgeFeedback] = useState<string | null>(null)
+  const [isLaunchingAgent, setIsLaunchingAgent] = useState(false)
   const [copiedCmd, setCopiedCmd] = useState(false)
 
   // Step 2: Local LLM scan & setup
@@ -223,6 +224,13 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       runLlmScan()
     }
   }, [bridgeState, activeStep, scanData, isScanningLlm, runLlmScan])
+
+  // Будит установленного агента через протокол hhagent:// — страница подключится автоматически
+  const handleLaunchAgent = () => {
+    setIsLaunchingAgent(true)
+    setBridgeFeedback('Запускаем агента на этом компьютере. Подключение произойдёт автоматически.')
+    window.location.href = 'hhagent://start'
+  }
 
   const handleBridgeConnect = async (e?: React.FormEvent) => {
     if (e) e.preventDefault()
@@ -543,12 +551,13 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-4 text-xs text-neutral-500 pt-0.5">
-                      <a
-                        href="hhagent://start"
-                        className="hover:text-neutral-200 transition-colors"
+                      <button
+                        type="button"
+                        onClick={handleLaunchAgent}
+                        className="hover:text-neutral-200 transition-colors cursor-pointer"
                       >
-                        Запустить установленный
-                      </a>
+                        Запустить установленный агент
+                      </button>
                       <button
                         type="button"
                         onClick={() => setShowManualTokenBox((v) => !v)}
@@ -618,7 +627,10 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                         </div>
 
                         {(bridgeFeedback || bridgeError) && (
-                          <p className="text-xs text-red-300/90" role="alert">
+                          <p
+                            className={`text-xs ${isLaunchingAgent ? 'text-neutral-300' : 'text-red-300/90'}`}
+                            role="alert"
+                          >
                             {bridgeFeedback || bridgeError}
                           </p>
                         )}

@@ -18,12 +18,15 @@ interface ConnectionStatusWidgetProps {
   isConnected: boolean
   onShutdown?: () => void
   onOpenWizard?: () => void
+  /** Будит локального агента (hhagent://start) — вызывается при клике по плашке ОФЛАЙН. */
+  onReconnect?: () => void
 }
 
 export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
   isConnected,
   onShutdown,
-  onOpenWizard
+  onOpenWizard,
+  onReconnect
 }) => {
   const [isOpen, setIsOpen] = useState(false)
   const [data, setData] = useState<DiagnosticsData | null>(null)
@@ -166,10 +169,17 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
       className={`relative w-auto lg:w-[245px] shrink-0 ${isOpen ? 'shadow-2xl z-50' : ''}`}
       ref={containerRef}
     >
-      {/* Кнопка-плашка сервера */}
+      {/* Кнопка-плашка сервера: офлайн — будит агента, онлайн — открывает диагностику */}
       <button
         type="button"
-        onClick={() => setIsOpen((prev) => !prev)}
+        title={!isConnected ? 'Агент офлайн — нажмите, чтобы запустить его и подключиться' : undefined}
+        onClick={() => {
+          if (!isConnected && onReconnect) {
+            onReconnect()
+            return
+          }
+          setIsOpen((prev) => !prev)
+        }}
         className={`w-full h-8 flex items-center justify-between gap-1.5 lg:gap-0 px-2 lg:px-3 text-[11px] lg:text-xs font-mono font-semibold rounded-none cursor-pointer select-none transition-colors ${
           isOpen
             ? 'bg-white text-neutral-950'
