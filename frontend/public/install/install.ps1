@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $RepoUrl = "https://github.com/AlexanderLindemann/hh-job-agent.git"
@@ -48,13 +48,13 @@ if ((Test-Path ".git") -and (Test-Path ".\bridge_launcher.py") -and (Get-Command
     $ErrorActionPreference = $prevPref
 }
 
-# Ищем рабочий Python 3.10+ (отсеиваем заглушку Microsoft Store в WindowsApps)
-$PythonCmd = $null
-$PythonPrefixArgs = @()
+# Ищем рабочий Python 3.10+ и получаем точный путь к python.exe (отсеиваем заглушку Microsoft Store в WindowsApps)
+$PythonExe = $null
 $candidates = @(
-    @{ cmd = "py"; prefix = @("-3") },
     @{ cmd = "python"; prefix = @() },
-    @{ cmd = "python3"; prefix = @() }
+    @{ cmd = "python3"; prefix = @() },
+    @{ cmd = "py"; prefix = @() },
+    @{ cmd = "py"; prefix = @("-3") }
 )
 
 foreach ($cand in $candidates) {
@@ -63,24 +63,27 @@ foreach ($cand in $candidates) {
     }
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & $cand.cmd @($cand.prefix + @("-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)")) 2>$null | Out-Null
-    $ok = ($LASTEXITCODE -eq 0)
+    $probeArgs = $cand.prefix + @("-c", "import sys; print(sys.executable) if sys.version_info >= (3, 10) else sys.exit(1)")
+    $exeOut = (& $cand.cmd @probeArgs 2>$null | Select-Object -First 1)
+    $exitCode = $LASTEXITCODE
     $ErrorActionPreference = $prevPref
-    if ($ok) {
-        $PythonCmd = $cand.cmd
-        $PythonPrefixArgs = $cand.prefix
-        break
+    if ($exitCode -eq 0 -and $exeOut) {
+        $resolved = $exeOut.ToString().Trim()
+        if ($resolved -and (Test-Path $resolved)) {
+            $PythonExe = $resolved
+            break
+        }
     }
 }
 
-if (-not $PythonCmd) {
+if (-not $PythonExe) {
     Write-Host "Ошибка: Python 3.10+ не найден. Установите Python 3.10+ (https://www.python.org/downloads/) с опцией 'Add python.exe to PATH' и повторите." -ForegroundColor Red
     return
 }
 
 if (-not (Test-Path ".venv\Scripts\python.exe")) {
     Write-Host "==> Создание .venv..."
-    Invoke-NativeChecked $PythonCmd @($PythonPrefixArgs + @("-m", "venv", ".venv"))
+    Invoke-NativeChecked $PythonExe -m venv .venv
 }
 
 $VenvPy = Join-Path $AppDir ".venv\Scripts\python.exe"
