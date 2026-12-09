@@ -13,7 +13,7 @@
       "https://www.codingjobboard.com/job/ai-engineer-at-wrs-health-remote/37773"
     ],
     "login_command": null,
-    "enabled": false,
+    "enabled": true,
     "is_custom": true,
     "icon": "Globe",
     "color": "#06b6d4"
@@ -32,7 +32,7 @@
       "https://welldin.app/jobPosition/02db4083-7f2e-468b-8acc-7e1226502d74/application"
     ],
     "login_command": null,
-    "enabled": false,
+    "enabled": true,
     "is_custom": true,
     "icon": "Globe",
     "color": "#06b6d4"

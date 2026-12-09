@@ -151,8 +151,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     osName === 'Windows'
       ? `irm ${installOrigin}/install/install.ps1 | iex`
       : `curl -fsSL ${installOrigin}/install/install.sh | bash`
-  const installFileHref = osName === 'Windows' ? '/install/install.ps1' : '/install/install.sh'
-  const installFileName = osName === 'Windows' ? 'install-hh-agent.ps1' : 'install-hh-agent.sh'
 
   useEffect(() => {
     llmLogsEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -517,53 +515,33 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                       : step1Done
                         ? 'Всё готово для настройки нейросети.'
                         : osName === 'Windows'
-                          ? 'Скачайте и запустите установщик для Windows.'
+                          ? 'Откройте PowerShell и выполните эту команду.'
                           : 'Откройте Терминал и выполните эту команду.'}
                   </p>
                 </div>
 
                 {!step1Done && bridgeState !== 'checking' && (
                   <div className="space-y-3">
-                    {osName === 'Windows' ? (
-                      <div className="flex flex-wrap items-center gap-2.5">
-                        <a
-                          href={installFileHref}
-                          download={installFileName}
-                          className="h-10 px-4 rounded-xl border border-white/15 bg-white/[0.04] hover:bg-white/[0.09] text-sm font-medium text-white inline-flex items-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
-                        >
-                          Скачать установщик
-                        </a>
-                        <a
-                          href="hhagent://start"
-                          className="h-10 px-4 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] text-sm text-neutral-300 hover:text-white inline-flex items-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
-                        >
-                          Уже установлен
-                        </a>
-                      </div>
-                    ) : (
-                      <div className="bg-white/[0.04] rounded-xl px-4 py-3 flex items-center justify-between gap-3">
-                        <code className="text-xs font-mono text-neutral-200 truncate select-all">
-                          {installCommand}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={handleCopyCommand}
-                          className="text-xs font-medium text-neutral-300 hover:text-white px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
-                        >
-                          {copiedCmd ? 'Скопировано' : 'Копировать'}
-                        </button>
-                      </div>
-                    )}
+                    <div className="bg-white/[0.04] rounded-xl px-4 py-3 flex items-center justify-between gap-3">
+                      <code className="text-xs font-mono text-neutral-200 truncate select-all">
+                        {installCommand}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={handleCopyCommand}
+                        className="text-xs font-medium text-neutral-300 hover:text-white px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+                      >
+                        {copiedCmd ? 'Скопировано' : 'Копировать'}
+                      </button>
+                    </div>
 
                     <div className="flex flex-wrap items-center gap-4 text-xs text-neutral-500 pt-0.5">
-                      {osName !== 'Windows' && (
-                        <a
-                          href="hhagent://start"
-                          className="hover:text-neutral-200 transition-colors"
-                        >
-                          Запустить установленный
-                        </a>
-                      )}
+                      <a
+                        href="hhagent://start"
+                        className="hover:text-neutral-200 transition-colors"
+                      >
+                        Запустить установленный
+                      </a>
                       <button
                         type="button"
                         onClick={() => setShowManualTokenBox((v) => !v)}
