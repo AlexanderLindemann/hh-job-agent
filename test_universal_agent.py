@@ -3502,6 +3502,185 @@ def test_ashby_radio_questions_unique_signatures_and_portal_vacancy_relevance():
     print("✓ test_ashby_radio_questions_unique_signatures_and_portal_vacancy_relevance")
 
 
+def test_active_modal_isolates_background_apply_buttons_and_prioritizes_form():
+    from vision_inspector import SubmissionAuditResult
+
+    bg_links = "\n".join(f'<a href="/nav/{i}">Nav item {i}</a>' for i in range(20))
+    html = f"""
+    <html><body>
+      <nav>{bg_links}</nav>
+      <h1>Solution Architect</h1>
+      <button id="apply_top" onclick="document.getElementById('apply_modal').style.display='block';">Откликнуться</button>
+      <p>Vacancy description text...</p>
+      <button id="apply_bottom" onclick="document.getElementById('apply_modal').style.display='block';">Откликнуться (низ)</button>
+
+      <div id="apply_modal" role="dialog" aria-modal="true" style="display:none;position:fixed;inset:100px;width:520px;height:360px;background:#fff;z-index:999;">
+        <h2>Отклик на вакансию</h2>
+        <label for="modal_letter">Сопроводительное письмо</label>
+        <textarea id="modal_letter" required></textarea>
+        <button id="modal_submit" type="submit" onclick="
+          if (document.getElementById('modal_letter').value.trim()) {{
+            document.getElementById('apply_modal').style.display='none';
+            document.getElementById('done_msg').style.display='block';
+          }}
+        ">Отправить отклик</button>
+      </div>
+      <div id="done_msg" style="display:none">Вы откликнулись</div>
+    </body></html>
+    """
+    captured_prompts = []
+
+    def fake_react(client, model, messages, **kwargs):
+        prompt = messages[-1]["content"]
+        captured_prompts.append(prompt)
+        step_num = len(captured_prompts)
+        if step_num == 1:
+            cur_els_1, _, _, _ = universal_agent.extract_semantic_state(page)
+            apply_top = next(e for e in cur_els_1 if (e.get("text") or e.get("label")) == "Откликнуться")
+            return _make_llm_response({
+                "thought": "Open apply modal",
+                "action": "click",
+                "element_id": apply_top["id"],
+                "value": "",
+                "is_advancing": True,
+                "is_final_submit": False,
+            })
+        if step_num == 2:
+            # Verify Step 2 prompt isolated modal elements and hid background buttons in INTERACTIVE ELEMENTS
+            assert "Active Modal Dialog: OPEN" in prompt, prompt[:600]
+            inter_sec = prompt.split("INTERACTIVE ELEMENTS:")[1].split("DECISION RULES:")[0]
+            assert "Откликнуться (низ)" not in inter_sec, f"Background apply button must be hidden: {inter_sec}"
+            assert "Nav item 0" not in inter_sec, f"Background nav links must be hidden: {inter_sec}"
+            assert "Отправить отклик" in inter_sec and "Сопроводительное письмо" in inter_sec, inter_sec
+            cur_els, _, _, scroll_inf = universal_agent.extract_semantic_state(page)
+            assert scroll_inf.get("activeModalHasForm") is True
+            modal_els = [e for e in cur_els if e.get("inActiveModal")]
+            ta = next(e for e in modal_els if e["tag"] == "textarea")
+            return _make_llm_response({
+                "thought": "Fill modal cover letter",
+                "action": "batch_fill",
+                "fields": [{"element_id": ta["id"], "action": "fill", "value": "Готов обсудить архитектуру"}],
+            })
+        cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
+        sub = next(e for e in cur_els if e.get("inActiveModal") and e["tag"] == "button")
+        return _make_llm_response({
+            "thought": "Submit modal application",
+            "action": "click",
+            "element_id": sub["id"],
+            "value": "",
+            "is_advancing": True,
+            "is_final_submit": True,
+        })
+
+    def fake_vis(page, exec_items, *args, **kwargs):
+        return {
+            "page_state": "form",
+            "items": [
+                {"element_id": it["element_id"], "action": it["action_name"], "status": "confirmed", "note": "filled"}
+                for it in exec_items
+            ],
+        }
+
+    def fake_proof(client, model_name, pg, vision_model="mock"):
+        done = pg.evaluate("() => document.getElementById('done_msg').style.display === 'block'")
+        return SubmissionAuditResult(
+            is_confirmed=bool(done),
+            proof_quote="Вы откликнулись" if done else "None",
+            audit_reason="Confirmed" if done else "Still open",
+            has_validation_errors=False,
+        )
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page.set_content(html)
+            with patch("universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                 patch("universal_agent.get_llm_client", return_value=object()), \
+                 patch("universal_agent.safe_chat_completion", side_effect=fake_react), \
+                 patch("universal_agent.diagnose_and_unblock_overlay", return_value=(False, "")), \
+                 patch("universal_agent.verify_microbatch_visually", side_effect=fake_vis), \
+                 patch("universal_agent.verify_submission_with_neural_proof", side_effect=fake_proof), \
+                 patch("universal_agent.wait_for_page_hydration"), \
+                 patch("universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                 patch("universal_agent._finalize_playbook_learning"), \
+                 patch("db.get_ats_playbook", return_value=None):
+                ok_m, rsn_m = universal_agent.run_universal_react_agent(
+                    page=page,
+                    candidate_cfg={"email": "a@b.c", "name": "Александр Линдеманн"},
+                    cover_letter="Готов обсудить архитектуру",
+                    pdf_path="",
+                    qa_cfg={},
+                    vacancy_title="Solution Architect",
+                    company="РСХБ-Интех",
+                    max_steps=5,
+                    dry_run=False,
+                    lang="ru",
+                )
+            assert ok_m is True, f"Expected modal isolation flow to succeed, got: {ok_m}, {rsn_m}"
+            assert len(captured_prompts) == 3
+        finally:
+            browser.close()
+
+    print("✓ test_active_modal_isolates_background_apply_buttons_and_prioritizes_form")
+
+
+def test_corner_chat_widget_not_treated_as_blocking_modal_and_modal_iframe_preserved():
+    # 1) Угловой чат-виджет (role="dialog" без aria-modal) НЕ должен прятать форму на странице
+    chat_html = """
+    <html><body>
+      <form id="app_form">
+        <label for="email">Email</label><input id="email" type="email" required />
+        <button type="submit">Apply</button>
+      </form>
+      <div role="dialog" style="position:fixed;right:12px;bottom:12px;width:280px;height:200px;background:#fff;">
+        <textarea placeholder="Ask support..."></textarea>
+        <button type="button">Send</button>
+      </div>
+    </body></html>
+    """
+    # 2) Модалка с iframe внутри: activeModalHasIframe=True, элементы дочернего iframe сохраняются
+    iframe_modal_html = """
+    <html><body>
+      <button id="bg_btn">Apply Background</button>
+      <div role="dialog" aria-modal="true" style="position:fixed;left:100px;top:80px;width:640px;height:480px;background:#fff;">
+        <button id="close_btn">Close</button>
+        <iframe style="width:600px;height:400px;" srcdoc='
+          <html><body>
+            <form><input id="f_name" type="text" placeholder="Full Name" required /><button type="submit">Submit</button></form>
+          </body></html>
+        '></iframe>
+      </div>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page1 = browser.new_page(viewport={"width": 1280, "height": 900})
+            page1.set_content(chat_html)
+            els1, _, _, si1 = universal_agent.extract_semantic_state(page1)
+            assert not si1.get("activeModalIsStrict"), f"Non-modal corner chat widget must not set activeModalIsStrict: {si1}"
+            fmt1 = universal_agent.format_elements_for_llm(els1)
+            assert "Email" in fmt1 and "Apply" in fmt1, fmt1
+
+            page2 = browser.new_page(viewport={"width": 1280, "height": 900})
+            page2.set_content(iframe_modal_html)
+            page2.wait_for_timeout(300)
+            els2, _, _, si2 = universal_agent.extract_semantic_state(page2)
+            assert si2.get("activeModalHasForm") is True, si2
+            assert si2.get("activeModalHasIframe") is True, si2
+            modal_scoped = [
+                e for e in els2
+                if e.get("inActiveModal") or e.get("inFloatingPortal") or (si2.get("activeModalHasIframe") and e.get("inChildFrame"))
+            ]
+            assert any(e.get("placeholder") == "Full Name" for e in modal_scoped), modal_scoped
+            assert not any(e.get("text") == "Apply Background" for e in modal_scoped), modal_scoped
+        finally:
+            browser.close()
+
+    print("✓ test_corner_chat_widget_not_treated_as_blocking_modal_and_modal_iframe_preserved")
+
+
 if __name__ == "__main__":
     test_dom_extraction_floating_placeholders_and_overlay_cards()
     test_perform_file_upload_guards_and_success()
@@ -3533,4 +3712,6 @@ if __name__ == "__main__":
     test_cross_domain_apply_button_triggers_external_site_handoff()
     test_confirm_submitted_accepts_already_applied_state_and_prompt_warns_against_second_resume()
     test_ashby_radio_questions_unique_signatures_and_portal_vacancy_relevance()
+    test_active_modal_isolates_background_apply_buttons_and_prioritizes_form()
+    test_corner_chat_widget_not_treated_as_blocking_modal_and_modal_iframe_preserved()
     print("\n🎉 ALL UNIVERSAL AGENT TESTS PASSED!")

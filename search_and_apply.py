@@ -2054,6 +2054,8 @@ def apply_with_letter_in_modal(
         letter_inserted = False
         submit_clicked_at_least_once = False
         apply_clicked = False
+        last_audit_has_validation_errors = False
+        last_audit_has_captcha = False
 
         def check_submission_with_neural_proof(context_label: str = "") -> tuple[bool, str]:
             """
@@ -2063,11 +2065,14 @@ def apply_with_letter_in_modal(
             3. Если обнаружена капча — запускает решение и перепроверяет.
             4. Возвращает (is_confirmed: bool, reason_or_proof: str).
             """
-            nonlocal letter_inserted, submit_clicked_at_least_once, apply_clicked
+            nonlocal letter_inserted, submit_clicked_at_least_once, apply_clicked, last_audit_has_validation_errors, last_audit_has_captcha
+            last_audit_has_validation_errors = False
+            last_audit_has_captcha = False
             has_cap, cap_desc = is_any_captcha_on_page(page)
             if has_cap:
                 print(f"🛑 [Нейропроверка] На странице обнаружена капча ({cap_desc}) [{context_label}]...")
                 if not check_and_solve_captcha(page, f"Капча во время отклика ({context_label})", client=llm_client, vision_model=vision_model):
+                    last_audit_has_captcha = True
                     return False, f"Капча не решена пользователем ({cap_desc})"
                 page.wait_for_timeout(2000)
 
@@ -2086,10 +2091,14 @@ def apply_with_letter_in_modal(
             if audit_res.is_captcha:
                 print(f"🛑 [Нейропроверка] Нейросеть обнаружила капчу ({audit_res.captcha_type}): {audit_res.audit_reason}")
                 if not check_and_solve_captcha(page, "Нейросеть зафиксировала капчу на экране", client=llm_client, vision_model=vision_model):
+                    last_audit_has_captcha = True
                     return False, f"Капча на экране не решена: {audit_res.audit_reason}"
                 page.wait_for_timeout(2000)
                 update_stream(action=f"Повторная нейропроверка экрана ({context_label})", page=page)
                 audit_res = audit_submission_visual_proof(page=page, client=llm_client, vision_model=vision_model, text_model=model_name)
+
+            last_audit_has_validation_errors = bool(getattr(audit_res, "has_validation_errors", False))
+            last_audit_has_captcha = bool(getattr(audit_res, "is_captcha", False))
 
             is_confirmed_res = bool(getattr(audit_res, "is_confirmed", False))
             is_already_res = bool(getattr(audit_res, "is_already_applied", False))
@@ -2480,12 +2489,12 @@ def apply_with_letter_in_modal(
                         if is_ok:
                             update_stream(action=f"Отклик подтвержден: {reason}", page=page)
                             return True, reason
-                        if not is_ok and ("капча" in reason.lower() or "captcha" in reason.lower()):
+                        if not is_ok and last_audit_has_captcha:
                             print(f"🛑 [Отклик остановлен] Капча на странице не была решена: {reason}")
                             return False, reason
 
-                        # Если нейропроверка зафиксировала ошибки валидации / красные рамки:
-                        if any(k in reason.lower() for k in ["error", "red border", "tooltip", "visibly displayed", "required", "валидац", "обязательн"]):
+                        # Если нейропроверка зафиксировала ошибки валидации (строго по булеву флагу от Vision LLM):
+                        if last_audit_has_validation_errors:
                             has_cap_err, _ = is_any_captcha_on_page(page)
                             if has_cap_err:
                                 print("🛑 [Нейропроверка] На странице капча — повторный клик отправки заблокирован.")

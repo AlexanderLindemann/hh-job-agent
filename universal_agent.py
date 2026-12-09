@@ -181,6 +181,40 @@ EXTRACT_DOM_JS = """(startId) => {
         }
     }
 
+    let activeModalRoot = null;
+    let activeModalHasForm = false;
+    let activeModalHasIframe = false;
+    let activeModalIsStrict = false;
+    try {
+        const modalCands = _queryAllDeep(
+            'dialog[open], [role="dialog"]:not([aria-hidden="true"]):not([data-aria-hidden="true"]), ' +
+            '[role="alertdialog"]:not([aria-hidden="true"]):not([data-aria-hidden="true"]), ' +
+            '[aria-modal="true"]:not([aria-hidden="true"]):not([data-aria-hidden="true"])'
+        );
+        for (let mi = modalCands.length - 1; mi >= 0; mi--) {
+            const mc = modalCands[mi];
+            if (!isNodeVisible(mc)) continue;
+            const mr = mc.getBoundingClientRect();
+            if (mr.width <= 0 || mr.height <= 0) continue;
+            const outerDialog = mc.closest('dialog[open], [role="dialog"]:not([aria-hidden="true"]), [aria-modal="true"]:not([aria-hidden="true"])');
+            const effModal = (outerDialog && isNodeVisible(outerDialog)) ? outerDialog : mc;
+            const modalIframe = Array.from(effModal.querySelectorAll('iframe')).find(fr => {
+                const frR = fr.getBoundingClientRect();
+                return frR.width > 0 && frR.height > 0 && isNodeVisible(fr);
+            });
+            const hasControls = Boolean(modalIframe || effModal.querySelector('input, textarea, select, button, [role="button"], [role="radio"], [role="checkbox"], [role="combobox"]'));
+            if (!hasControls) continue;
+            activeModalRoot = effModal;
+            activeModalHasIframe = Boolean(modalIframe);
+            activeModalHasForm = Boolean(modalIframe || effModal.querySelector('input:not([type="hidden"]), textarea, select, [role="radio"], [role="checkbox"], [role="combobox"], form'));
+            activeModalIsStrict = Boolean(
+                effModal.getAttribute('aria-modal') === 'true' ||
+                effModal.tagName.toLowerCase() === 'dialog'
+            );
+            break;
+        }
+    } catch(e) {}
+
     function isHiddenAriaCompanion(node) {
         if (!node || (node.tagName || '').toLowerCase() !== 'input') return false;
         const tp = (node.getAttribute('type') || '').toLowerCase();
@@ -1053,6 +1087,8 @@ EXTRACT_DOM_JS = """(startId) => {
         }
 
         const inNavOrFooter = Boolean(el.closest('nav, header, footer'));
+        const inActiveModal = Boolean(activeModalRoot && activeModalRoot.contains(el));
+        const inFloatingPortal = Boolean(activeModalRoot && el.closest('[role="listbox"], [role="menu"], [data-radix-popper-content-wrapper]'));
 
         items.push({
             id: idx,
@@ -1081,6 +1117,8 @@ EXTRACT_DOM_JS = """(startId) => {
             isPhonePrefix: isPhonePrefix,
             options: options,
             inNavOrFooter: inNavOrFooter,
+            inActiveModal: inActiveModal,
+            inFloatingPortal: inFloatingPortal,
             y: absY,
             inViewport: inViewport
         });
@@ -1150,6 +1188,7 @@ EXTRACT_DOM_JS = """(startId) => {
         nextId: idx,
         alerts: alerts,
         openDropdown: openDropdown,
+        activeModal: activeModalRoot ? { hasForm: activeModalHasForm, hasIframe: activeModalHasIframe, isStrict: activeModalIsStrict } : null,
         title: document.title || '',
         url: window.location.href || '',
         scrollInfo: {
@@ -1180,6 +1219,8 @@ def extract_semantic_state(page) -> Tuple[List[dict], Dict[int, Any], List[str],
             res = frame.evaluate(EXTRACT_DOM_JS, next_id)
             items = res.get("items", [])
             for item in items:
+                if frame != page.main_frame:
+                    item["inChildFrame"] = True
                 all_items.append(item)
                 frame_map[item["id"]] = frame
             next_id = res.get("nextId", next_id)
@@ -1190,6 +1231,13 @@ def extract_semantic_state(page) -> Tuple[List[dict], Dict[int, Any], List[str],
                 scroll_info = res["scrollInfo"]
             if res.get("openDropdown") and "openDropdown" not in scroll_info:
                 scroll_info["openDropdown"] = res["openDropdown"]
+            if isinstance(res.get("activeModal"), dict):
+                if res["activeModal"].get("hasForm"):
+                    scroll_info["activeModalHasForm"] = True
+                if res["activeModal"].get("hasIframe"):
+                    scroll_info["activeModalHasIframe"] = True
+                if res["activeModal"].get("isStrict"):
+                    scroll_info["activeModalIsStrict"] = True
         except Exception:
             continue
 
@@ -1264,8 +1312,8 @@ def format_elements_for_llm(
                 chosen_ids.add(e["id"])
             
         chosen = [e for e in elements if e["id"] in chosen_ids]
-        # Сохраняем естественный порядок DOM (сверху вниз)
-        chosen.sort(key=lambda x: x["id"])
+    # Сохраняем естественный порядок DOM (сверху вниз), но элементы открытой модалки ставим первыми
+    chosen = sorted(chosen, key=lambda x: (0 if (x.get("inActiveModal") or x.get("inFloatingPortal")) else 1, x["id"]))
 
     lines = []
     if open_dropdown:
@@ -1393,6 +1441,8 @@ def format_elements_for_llm(
             parts.append(f"text='{e['text'][:50]}'")
         if e.get("options"):
             parts.append(f"options={e['options'][:18]}")
+        if e.get("inActiveModal"):
+            parts.append("[IN_ACTIVE_MODAL]")
         if e.get("inViewport"):
             parts.append("[IN_VIEW]")
         elif e.get("y") is not None:
@@ -2824,6 +2874,17 @@ def run_universal_react_agent(
             active_page.wait_for_timeout(3500)
             elements, frame_map, alerts, scroll_info = extract_semantic_state(active_page)
 
+        active_modal_scoped = False
+        if scroll_info.get("activeModalIsStrict") and scroll_info.get("activeModalHasForm"):
+            include_child_frames = bool(scroll_info.get("activeModalHasIframe"))
+            modal_only = [
+                e for e in elements
+                if e.get("inActiveModal") or e.get("inFloatingPortal") or (include_child_frames and e.get("inChildFrame"))
+            ]
+            if modal_only:
+                elements = modal_only
+                active_modal_scoped = True
+
         has_form_inputs = any(
             (e.get("tag") or "").lower() in ("input", "textarea", "select", "combobox")
             or e.get("isCombobox")
@@ -3237,6 +3298,7 @@ PAGE CONTEXT:
 - Title: "{page_title_str}"
 - Main Heading (H1): "{page_h1_str or 'None'}"
 - URL: "{active_page.url}"
+- Active Modal Dialog: {"OPEN (showing ONLY modal form elements below — background page elements hidden)" if active_modal_scoped else "None"}
 - Form Inputs on Page: {form_inputs_status}
 - File Upload Field in DOM: {"PRESENT ([EXPECTS: RESUME_FILE])" if has_file_upload else "NONE (do NOT use action 'upload' — pass resume URL instead if asked for links/CV)"}
 - Agent Turn: {step} of {max_steps} max allowable turns (internal turn counter, not the website's step count)
