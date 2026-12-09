@@ -3,6 +3,7 @@ import { ChevronRight, ChevronLeft } from 'lucide-react'
 
 export interface HorizontalWorkspaceLayoutHandle {
   scrollToStats: () => void
+  scrollToLogs: () => void
   scrollToBrowser: () => void
 }
 
@@ -34,10 +35,32 @@ export const HorizontalWorkspaceLayout = forwardRef<
   browserPanel,
   activeView,
   onViewChange,
+  isRunning = false,
   isBrowserActive = false,
   className = ''
 }, ref) => {
   const containerRef = useRef<HTMLDivElement>(null)
+  const [isMobile, setIsMobile] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(max-width: 1023px)').matches : false
+  )
+  const [mobileTab, setMobileTab] = useState<'stats' | 'logs' | 'browser'>(() =>
+    activeView === 'browser' ? 'browser' : 'stats'
+  )
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const mq = window.matchMedia('(max-width: 1023px)')
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches)
+    setIsMobile(mq.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+
+  useEffect(() => {
+    if (activeView === 'browser') {
+      setMobileTab('browser')
+    }
+  }, [activeView])
 
   // Split ratio for Left/Right outer block width (percentage, 25% - 75%)
   const [splitRatio, setSplitRatio] = useState<number>(() => {
@@ -297,6 +320,11 @@ export const HorizontalWorkspaceLayout = forwardRef<
   }
 
   const scrollToStats = () => {
+    if (isMobile) {
+      setMobileTab('stats')
+      onViewChange('stats')
+      return
+    }
     if (containerRef.current) {
       isProgrammaticScrollRef.current = true
       if (scrollTimeoutRef.current) clearTimeout(scrollTimeoutRef.current)
@@ -308,7 +336,21 @@ export const HorizontalWorkspaceLayout = forwardRef<
     }
   }
 
+  const scrollToLogs = () => {
+    if (isMobile) {
+      setMobileTab('logs')
+      onViewChange('stats')
+      return
+    }
+    scrollToStats()
+  }
+
   const scrollToBrowser = () => {
+    if (isMobile) {
+      setMobileTab('browser')
+      onViewChange('browser')
+      return
+    }
     if (containerRef.current) {
       const w = containerRef.current.clientWidth
       const offset = (w * splitRatio) / 100
@@ -324,6 +366,7 @@ export const HorizontalWorkspaceLayout = forwardRef<
 
   useImperativeHandle(ref, () => ({
     scrollToStats,
+    scrollToLogs,
     scrollToBrowser
   }))
 
@@ -345,6 +388,77 @@ export const HorizontalWorkspaceLayout = forwardRef<
   const statsWidthPct = splitRatio
   const logsWidthPct = 100 - splitRatio
   const browserWidthPct = splitRatio
+
+  if (isMobile) {
+    return (
+      <div className={`w-full h-full min-h-0 flex flex-col overflow-hidden ${className}`}>
+        <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
+          {mobileTab === 'stats'
+            ? statsPanel
+            : mobileTab === 'logs'
+              ? logsPanel
+              : browserPanel}
+        </div>
+        <nav
+          aria-label="Навигация разделов"
+          className="shrink-0 mt-2 grid grid-cols-3 bg-neutral-900 p-0.5 gap-0.5 border border-neutral-800/80"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              setMobileTab('stats')
+              onViewChange('stats')
+            }}
+            className={`h-9 flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+              mobileTab === 'stats'
+                ? 'bg-white text-neutral-950 font-bold'
+                : 'text-neutral-400 hover:text-white'
+            }`}
+          >
+            {isRunning && (
+              <span
+                className={`w-1.5 h-1.5 rounded-full animate-pulse ${
+                  mobileTab === 'stats' ? 'bg-neutral-950' : 'bg-white'
+                }`}
+              />
+            )}
+            <span>Этапы</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMobileTab('logs')
+              onViewChange('stats')
+            }}
+            className={`h-9 flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+              mobileTab === 'logs'
+                ? 'bg-white text-neutral-950 font-bold'
+                : 'text-neutral-400 hover:text-white'
+            }`}
+          >
+            <span>Логи</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMobileTab('browser')
+              onViewChange('browser')
+            }}
+            className={`h-9 flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+              mobileTab === 'browser'
+                ? 'bg-white text-neutral-950 font-bold'
+                : 'text-neutral-400 hover:text-white'
+            }`}
+          >
+            {isBrowserActive && (
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+            )}
+            <span>Браузер</span>
+          </button>
+        </nav>
+      </div>
+    )
+  }
 
   return (
     <div className={`relative w-full h-full min-h-0 select-none overflow-hidden ${className}`}>

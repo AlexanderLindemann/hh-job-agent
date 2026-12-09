@@ -15,6 +15,7 @@ import {
   apiFetch,
   getApiBase,
   getBridgeToken,
+  isLocalOrigin,
   readNdjsonStream,
   setBridgeToken,
   setCustomApiBase
@@ -114,7 +115,13 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   })
 
   // Step 1: Local agent bridge
-  const [apiBaseInput, setApiBaseInput] = useState(() => getApiBase() || DEFAULT_LOCAL_API_BASE)
+  const [apiBaseInput, setApiBaseInput] = useState(
+    () =>
+      getApiBase() ||
+      (isLocalOrigin() && typeof window !== 'undefined'
+        ? window.location.origin
+        : DEFAULT_LOCAL_API_BASE)
+  )
   const [tokenInput, setTokenInput] = useState(() => getBridgeToken())
   const [showToken, setShowToken] = useState(false)
   const [showManualTokenBox, setShowManualTokenBox] = useState(bridgeState === 'auth_required')

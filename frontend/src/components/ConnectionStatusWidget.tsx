@@ -163,7 +163,7 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
 
   return (
     <div
-      className={`relative w-[245px] shrink-0 ${isOpen ? 'shadow-2xl z-50' : ''}`}
+      className={`relative w-full sm:w-[245px] shrink-0 ${isOpen ? 'shadow-2xl z-50' : ''}`}
       ref={containerRef}
     >
       {/* Кнопка-плашка сервера */}
@@ -177,9 +177,9 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
         }`}
       >
         {/* Левая часть: хост и порт */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 min-w-0">
           <Server className={`w-3.5 h-3.5 shrink-0 ${isOpen ? 'text-neutral-950' : 'text-neutral-400'}`} />
-          <span>{getDisplayServerAddress().split(':')[0]}:{data?.port || getDisplayServerAddress().split(':')[1] || 8000}</span>
+          <span className="truncate">{getDisplayServerAddress().split(':')[0]}:{data?.port || getDisplayServerAddress().split(':')[1] || 8000}</span>
         </div>
 
         <span className={`shrink-0 ${isOpen ? 'text-neutral-300' : 'text-neutral-700'}`}>|</span>
@@ -193,7 +193,7 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
 
       {/* Выпадающее меню сервера */}
       <div
-        className={`absolute top-full left-0 min-w-[270px] w-full mt-0 bg-white text-neutral-950 p-3 pt-2.5 z-50 text-xs font-mono rounded-none shadow-2xl transition-[opacity,transform] duration-150 ease-out ${
+        className={`absolute top-full left-0 w-full sm:min-w-[270px] max-w-[calc(100vw-1.25rem)] mt-0 bg-white text-neutral-950 p-3 pt-2.5 z-50 text-xs font-mono rounded-none shadow-2xl transition-[opacity,transform] duration-150 ease-out ${
           isOpen
             ? 'opacity-100 translate-y-0 pointer-events-auto'
             : 'opacity-0 -translate-y-1 pointer-events-none'
