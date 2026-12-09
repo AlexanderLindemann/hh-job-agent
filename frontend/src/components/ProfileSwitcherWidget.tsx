@@ -130,7 +130,7 @@ export const ProfileSwitcherWidget: React.FC<ProfileSwitcherWidgetProps> = ({
         onClick={() => setIsOpen((v) => !v)}
         disabled={isRunning}
         title="Переключение профиля (Профиль 1 — основной, Профиль 2 — холодный старт)"
-        className={`h-[30px] px-2.5 flex items-center gap-1.5 text-xs font-mono font-bold rounded-none border transition-colors cursor-pointer select-none whitespace-nowrap disabled:opacity-50 ${
+        className={`h-[30px] px-2 sm:px-2.5 flex items-center gap-1 sm:gap-1.5 text-[11px] sm:text-xs font-mono font-bold rounded-none border transition-colors cursor-pointer select-none whitespace-nowrap disabled:opacity-50 ${
           isOpen
             ? 'bg-white text-neutral-950 border-white'
             : isSandbox

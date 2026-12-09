@@ -358,14 +358,14 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
 
   return (
     <div
-      className={`relative w-[calc(50%-0.25rem)] min-w-[140px] lg:w-[210px] shrink-0 ${isOpen ? 'shadow-2xl z-50' : ''}`}
+      className={`relative flex-1 min-w-0 lg:flex-none lg:w-[210px] shrink-0 ${isOpen ? 'shadow-2xl z-50' : ''}`}
       ref={containerRef}
     >
       {/* Плашка нейросети: иконка + название + кол-во операций */}
       <button
         type="button"
         onClick={() => setIsOpen((prev) => !prev)}
-        className={`w-full h-8 flex items-center justify-between gap-2 px-3 text-xs font-mono font-semibold rounded-none cursor-pointer select-none transition-colors ${
+        className={`w-full h-8 flex items-center justify-between gap-1.5 lg:gap-2 px-2 lg:px-3 text-[11px] lg:text-xs font-mono font-semibold rounded-none cursor-pointer select-none transition-colors ${
           isOpen
             ? 'bg-white text-neutral-950'
             : isAnimating
@@ -374,7 +374,7 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
         }`}
         title={`${modelInfo?.name || (type === 'text' ? 'Текстовая нейросеть' : 'Зрительная нейросеть')}: ${requestCount} операций обработано`}
       >
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-1.5 lg:gap-2 min-w-0">
           {/* Иконка с индивидуальной анимацией */}
           <div className="shrink-0 flex items-center justify-center">
             {icon}
@@ -386,7 +386,7 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="hidden lg:flex items-center gap-1.5 shrink-0">
           {/* Разделитель */}
           <span className={`text-[10px] ${isOpen ? 'text-neutral-400' : 'text-neutral-600'}`}>
             •
@@ -407,9 +407,9 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
         </div>
       </button>
 
-      {/* Выпадающее меню: по ширине ровно по плашке (w-full) */}
+      {/* Выпадающее меню: по ширине ровно по плашке на десктопе (lg:w-full) */}
       <div
-        className={`absolute top-full left-0 w-full mt-0 bg-white text-neutral-950 p-2.5 z-50 text-[10px] font-mono rounded-none shadow-2xl transition-[opacity,transform] duration-150 ease-out ${
+        className={`absolute top-full ${type === 'vision' ? 'right-0 lg:right-auto lg:left-0' : 'left-0'} w-[220px] max-w-[calc(100vw-1.25rem)] lg:w-full mt-0 bg-white text-neutral-950 p-2.5 z-50 text-[10px] font-mono rounded-none shadow-2xl transition-[opacity,transform] duration-150 ease-out ${
           isOpen
             ? 'opacity-100 translate-y-0 pointer-events-auto'
             : 'opacity-0 -translate-y-1 pointer-events-none'
@@ -696,7 +696,7 @@ export const LlmStatusWidget: React.FC<LlmStatusWidgetProps> = ({
     activity?.models_stats?.vision?.requests ?? 0
 
   return (
-    <div className="flex items-center gap-2 flex-wrap lg:flex-nowrap w-full lg:w-auto shrink-0">
+    <div className="flex items-center gap-1.5 lg:gap-2 flex-nowrap flex-1 min-w-0 lg:flex-none lg:w-auto">
       {/* Плашка Текстовой модели (Text LLM) */}
       <SingleModelCard
         type="text"

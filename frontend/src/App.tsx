@@ -718,7 +718,7 @@ export default function App() {
           JOB AGENT
         </h1>
 
-        <div className="order-3 lg:order-2 flex flex-wrap lg:flex-nowrap items-center gap-2 lg:gap-3 min-w-0 lg:overflow-x-clip w-full lg:w-auto lg:flex-1">
+        <div className="order-3 lg:order-2 flex flex-nowrap items-center gap-1.5 lg:gap-3 min-w-0 lg:overflow-x-clip w-full lg:w-auto lg:flex-1">
           {/* Connection Status Dropdown Widget */}
           <ConnectionStatusWidget
             isConnected={isConnected}
@@ -741,7 +741,7 @@ export default function App() {
         </div>
 
         {/* Правая группа: QR -> Резюме -> Инциденты -> Профиль -> Завершить */}
-        <div className="order-2 lg:order-3 flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 shrink-0 ml-auto lg:ml-2">
+        <div className="order-2 lg:order-3 flex flex-wrap items-center justify-end gap-1 sm:gap-2 max-w-full min-w-0 lg:shrink-0 ml-auto lg:ml-2">
           <LanQrWidget />
           <ResumeSummaryWidget
             refreshTrigger={bridgeGeneration + resumeRefreshTick}
@@ -780,7 +780,7 @@ export default function App() {
           <button
             type="button"
             onClick={handleOpenShutdownDialog}
-            className="h-[30px] px-2.5 lg:px-3.5 text-[11px] lg:text-xs font-bold uppercase tracking-wider text-neutral-300 hover:text-white bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 hover:border-neutral-700 transition-colors cursor-pointer whitespace-nowrap"
+            className="h-[30px] px-2 sm:px-3.5 text-[10px] sm:text-xs font-bold uppercase tracking-wider text-neutral-300 hover:text-white bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 hover:border-neutral-700 transition-colors cursor-pointer whitespace-nowrap"
           >
             Завершить
           </button>

@@ -257,7 +257,7 @@ export const RecurringErrorsWidget: React.FC<{ isRunning?: boolean }> = ({ isRun
               ? `Контроль правок (${verifyingItems.length})`
               : 'Повторяющихся ошибок не обнаружено'
         }
-        className={`h-[30px] px-2.5 flex items-center gap-1.5 text-xs font-mono font-bold rounded-none border transition-colors cursor-pointer select-none whitespace-nowrap ${
+        className={`h-[30px] px-2 sm:px-2.5 flex items-center gap-1 sm:gap-1.5 text-[11px] sm:text-xs font-mono font-bold rounded-none border transition-colors cursor-pointer select-none whitespace-nowrap ${
           isOpen
             ? 'bg-white text-red-700 border-white shadow-2xl'
             : count > 0
