@@ -75,6 +75,8 @@ def run_custom_url_apply(target_url: str) -> bool:
                 enforce_min_score=False,
                 skip_if_settled=False,
                 playwright_instance=p,
+                defer_nested_external=True,
+                queue_source="custom_url",
             )
         finally:
             ctx_mgr.close()
@@ -86,12 +88,16 @@ def run_custom_url_apply(target_url: str) -> bool:
     duration = round(time.time() - start_time, 2)
     ok = outcome.success and outcome.status in ("applied", "already_applied", "routed_to_contacts")
     status_label = (
-        "УЖЕ_ОТКЛИКНУЛИСЬ"
-        if outcome.status == "already_applied"
+        "ПЕРЕНЕСЕНО В ОТЛОЖЕННЫЕ"
+        if outcome.status == "routed_to_contacts"
         else (
-            "ПРОПУЩЕНО (Регистрация)"
-            if outcome.status == "skipped_auth"
-            else ("УСПЕШНО ОТПРАВЛЕНО" if ok else "НЕ УДАЛОСЬ ОТКЛИКНУТЬСЯ")
+            "УЖЕ_ОТКЛИКНУЛИСЬ"
+            if outcome.status == "already_applied"
+            else (
+                "ПРОПУЩЕНО (Регистрация)"
+                if outcome.status == "skipped_auth"
+                else ("УСПЕШНО ОТПРАВЛЕНО" if ok else "НЕ УДАЛОСЬ ОТКЛИКНУТЬСЯ")
+            )
         )
     )
     platform_label = outcome.platform_label or "Прямой URL"
@@ -106,21 +112,22 @@ def run_custom_url_apply(target_url: str) -> bool:
     print(f"💬 [CUSTOM_URL] Детали: {outcome.reason}")
     print("-" * 70)
 
-    try:
-        log_application(
-            platform=platform_label,
-            title=title,
-            company=company,
-            url=final_url,
-            score=outcome.score or 10,
-            lang=outcome.lang or "ru",
-            status=status_label,
-            reason=outcome.reason,
-            verdict=verdict,
-            cover_letter=outcome.cover_letter or None,
-        )
-    except Exception as e_log:
-        print(f"⚠️ Ошибка записи в log/SQLite: {e_log}")
+    if outcome.status != "routed_to_contacts":
+        try:
+            log_application(
+                platform=platform_label,
+                title=title,
+                company=company,
+                url=final_url,
+                score=outcome.score or 10,
+                lang=outcome.lang or "ru",
+                status=status_label,
+                reason=outcome.reason,
+                verdict=verdict,
+                cover_letter=outcome.cover_letter or None,
+            )
+        except Exception as e_log:
+            print(f"⚠️ Ошибка записи в log/SQLite: {e_log}")
 
     return ok
 

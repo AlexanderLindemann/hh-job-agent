@@ -2573,6 +2573,15 @@ def process_all_unread_chats(page, llm_client, model_name, resume_text, qa_cfg, 
         update_stream(action="Открытие раздела чатов hh.ru", url="https://hh.ru/chat", page=page)
         page.goto("https://hh.ru/chat", wait_until="domcontentloaded")
         page.wait_for_timeout(2500)
+        try:
+            from auth_verifier import check_hh_structure, AuthState
+            hh_auth = check_hh_structure(page)
+            if hh_auth and hh_auth.status == AuthState.LOGIN_REQUIRED:
+                print("[AUTH_REQUIRED] hh")
+                print("⚠️ [HH.RU] Требуется авторизация на hh.ru — нажмите кнопку «Логин» рядом с этапом.")
+                return {"answered": 0, "reminded": 0, "auth_required": True}
+        except Exception:
+            pass
         update_stream(action="Раздел чатов hh.ru загружен", url=page.url, page=page)
         check_and_solve_captcha(page, "Открытие чата")
     except Exception as e_nav:

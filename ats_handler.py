@@ -842,6 +842,10 @@ def _run_ats_queue_internal(
                 "hirify": "Hirify.me",
                 "telegram": "Telegram",
                 "linkedin": "LinkedIn",
+                "hh": "HeadHunter",
+                "habr": "Хабр Карьера",
+                "getmatch": "GetMatch",
+                "custom_url": "Прямой URL",
             }.get(item_src, item_src.capitalize() if item_src else "Отложенные")
 
             try:

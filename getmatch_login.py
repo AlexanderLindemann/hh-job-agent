@@ -33,11 +33,14 @@ def run_login():
             viewport={"width": 1080, "height": 1920}
         )
 
-        page = context.new_page()
+        page = context.pages[0] if context.pages else context.new_page()
         try:
-            page.goto("https://getmatch.ru", wait_until="domcontentloaded", timeout=45000)
+            page.goto("https://getmatch.ru", wait_until="commit", timeout=4000)
         except Exception as e:
-            print(f"⚠️ Загрузка: {e}")
+            if "Timeout" in str(e):
+                print("ℹ️ Страница входа загружается в окне Chrome...")
+            else:
+                print(f"⚠️ Загрузка: {e}")
 
         success = smart_auth_login_watcher(
             page=page,
@@ -56,4 +59,4 @@ def run_login():
         return success
 
 if __name__ == "__main__":
-    run_login()
+    sys.exit(0 if run_login() else 1)

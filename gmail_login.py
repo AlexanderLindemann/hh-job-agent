@@ -31,14 +31,18 @@ def main():
             user_data_dir=GMAIL_USER_DATA_DIR,
             headless=is_headless,
             viewport={"width": 1080, "height": 1920},
-            user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+            user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            prefer_system_chrome=True,
         )
 
-        page = context.new_page()
+        page = context.pages[0] if context.pages else context.new_page()
         try:
-            page.goto("https://mail.google.com/mail/u/0/#inbox", wait_until="domcontentloaded", timeout=45000)
+            page.goto("https://mail.google.com/mail/u/0/#inbox", wait_until="commit", timeout=4000)
         except Exception as e:
-            print(f"⚠️ Загрузка: {e}")
+            if "Timeout" in str(e):
+                print("ℹ️ Страница входа загружается в окне Chrome...")
+            else:
+                print(f"⚠️ Загрузка: {e}")
 
         # Запускаем интеллектуальный надзор за авторизацией
         success = smart_auth_login_watcher(
@@ -58,4 +62,4 @@ def main():
         return success
 
 if __name__ == "__main__":
-    main()
+    sys.exit(0 if main() else 1)

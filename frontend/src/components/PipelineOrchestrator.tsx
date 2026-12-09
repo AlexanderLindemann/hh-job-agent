@@ -28,6 +28,7 @@ export interface Stage {
   url?: string
   period?: string
   queue_count?: number
+  needs_login?: boolean
   substages?: SubStage[]
 }
 
@@ -267,6 +268,15 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
 
   const allEnabled = stages.length > 0 && stages.every((s) => s.enabled)
 
+  const shouldHighlightLogin = (stage: Stage): boolean => {
+    if (!stage.login_command) return false
+    if (currentStage === `login_${stage.id}`) return false
+    if (stageStatuses[stage.id] === 'auth_required') return true
+    if (stageStatuses[stage.id] === 'success') return false
+    if (!stage.enabled) return false
+    return Boolean(stage.needs_login)
+  }
+
   const handleToggleAll = () => {
     if (isRunning || stages.length === 0) return
     const targetState = !allEnabled
@@ -396,7 +406,7 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                     <span className="w-2 h-2 rounded-full bg-white shrink-0 animate-pulse" />
                   ) : status === 'success' ? (
                     <span className="w-2 h-2 rounded-full bg-white shrink-0" />
-                  ) : status === 'error' ? (
+                  ) : status === 'error' || status === 'auth_required' ? (
                     <span className="w-2 h-2 rounded-full bg-neutral-400 ring-1 ring-white shrink-0" />
                   ) : isExcluded ? (
                     <span className="w-2 h-2 rounded-full border border-neutral-600 bg-transparent shrink-0" title="Этап выключен" />
@@ -475,7 +485,16 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                       type="button"
                       disabled={isRunning}
                       onClick={() => onLogin(stage.id)}
-                      className={STAGE_PILL_BTN_CLS}
+                      className={
+                        shouldHighlightLogin(stage)
+                          ? `${STAGE_PILL_BTN_CLS} login-btn-blink`
+                          : STAGE_PILL_BTN_CLS
+                      }
+                      title={
+                        shouldHighlightLogin(stage)
+                          ? `Требуется авторизация — нажмите «Логин» (${stage.name})`
+                          : undefined
+                      }
                     >
                       Логин
                     </button>

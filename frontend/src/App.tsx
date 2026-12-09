@@ -58,9 +58,10 @@ export default function App() {
   const [bridgeError, setBridgeError] = useState<string | null>(null)
   const [bridgeGeneration, setBridgeGeneration] = useState(0)
   const [onboardingStatus, setOnboardingStatus] = useState<OnboardingStatusPayload | null>(null)
+  const [onboardingChecked, setOnboardingChecked] = useState(false)
+  const [onboardingActive, setOnboardingActive] = useState(false)
   const [isWizardManuallyOpen, setIsWizardManuallyOpen] = useState(false)
   const [wizardInitialStep, setWizardInitialStep] = useState<1 | 2 | 3 | undefined>(undefined)
-  const [wizardDismissed, setWizardDismissed] = useState(false)
   const [resumeRefreshTick, setResumeRefreshTick] = useState(0)
 
   const wsRef = useRef<WebSocket | null>(null)
@@ -69,11 +70,19 @@ export default function App() {
   const fetchOnboardingStatus = async (): Promise<OnboardingStatusPayload | null> => {
     try {
       const res = await apiFetch('/api/onboarding/status')
-      if (!res.ok) return null
+      if (!res.ok) {
+        setOnboardingChecked(true)
+        return null
+      }
       const data: OnboardingStatusPayload = await res.json()
       setOnboardingStatus(data)
+      setOnboardingChecked(true)
+      if (data.needs_onboarding) {
+        setOnboardingActive(true)
+      }
       return data
     } catch {
+      setOnboardingChecked(true)
       return null
     }
   }
@@ -687,9 +696,19 @@ export default function App() {
   const isDeferredRunning =
     currentStage === 'deferred' || Boolean(currentStage && currentStage.startsWith('deferred_'))
 
+  const showOnboardingWizard =
+    !isShutdownComplete &&
+    (bridgeState !== 'online' || isWizardManuallyOpen || onboardingActive)
+  const showMainApp =
+    !isShutdownComplete &&
+    bridgeState === 'online' &&
+    onboardingChecked &&
+    !onboardingActive &&
+    !isWizardManuallyOpen
+
   return (
-    <div className="h-screen w-screen bg-neutral-950 text-neutral-100 font-sans p-4 lg:p-6 flex flex-col overflow-hidden">
-      {bridgeState === 'online' && (
+    <div className="h-screen w-screen bg-[#09090b] text-neutral-100 font-sans p-4 lg:p-6 flex flex-col overflow-hidden">
+      {showMainApp && (
         <Fragment key={bridgeGeneration}>
       {/* Header Bar (Sharp, Grayscale, No Borders, No Icons) */}
       <header className="relative z-40 flex items-center justify-between gap-3 pb-4 border-b border-neutral-900 shrink-0 min-w-0 flex-nowrap">
@@ -705,7 +724,6 @@ export default function App() {
             onOpenWizard={() => {
               fetchOnboardingStatus()
               setWizardInitialStep(undefined)
-              setWizardDismissed(false)
               setIsWizardManuallyOpen(true)
             }}
           />
@@ -727,8 +745,20 @@ export default function App() {
             onOpenResumeSetup={() => {
               fetchOnboardingStatus()
               setWizardInitialStep(3)
-              setWizardDismissed(false)
               setIsWizardManuallyOpen(true)
+            }}
+            onSummaryUpdated={async () => {
+              try {
+                const res = await apiFetch('/api/qa')
+                if (res.ok) {
+                  const data = await res.json()
+                  if (data && Array.isArray(data.answers)) {
+                    setQaItems(data.answers)
+                  }
+                }
+              } catch {
+                // ignore
+              }
             }}
           />
           <RecurringErrorsWidget isRunning={isRunning} />
@@ -739,7 +769,7 @@ export default function App() {
               await fetchOnboardingStatus()
               setWizardInitialStep(undefined)
               setIsWizardManuallyOpen(false)
-              setWizardDismissed(!needsOnboarding)
+              setOnboardingActive(needsOnboarding)
               setResumeRefreshTick((t) => t + 1)
               setBridgeGeneration((g) => g + 1)
             }}
@@ -988,50 +1018,46 @@ export default function App() {
         </div>
       )}
 
-      {/* 3-шаговый Мастер первичной настройки / подключения к локальному агенту */}
-      {!isShutdownComplete &&
-        (bridgeState !== 'online' ||
-          isWizardManuallyOpen ||
-          (!wizardDismissed && Boolean(onboardingStatus?.needs_onboarding))) && (
-          <OnboardingWizard
-            bridgeState={bridgeState}
-            bridgeError={bridgeError}
-            onboardingStatus={onboardingStatus}
-            isManualOpen={isWizardManuallyOpen}
-            initialStep={wizardInitialStep}
-            onRetryBridge={verifyBridgeConnection}
-            onRefreshOnboarding={async () => {
-              setResumeRefreshTick((t) => t + 1)
-              return fetchOnboardingStatus()
-            }}
-            onOpenQaView={async () => {
-              try {
-                const res = await apiFetch('/api/qa')
-                if (res.ok) {
-                  const data = await res.json()
-                  if (data && Array.isArray(data.answers)) {
-                    setQaItems(data.answers)
-                  }
+      {/* 3-шаговый полноэкранный мастер первичной настройки */}
+      {showOnboardingWizard && (
+        <OnboardingWizard
+          bridgeState={bridgeState}
+          bridgeError={bridgeError}
+          onboardingStatus={onboardingStatus}
+          isManualOpen={isWizardManuallyOpen}
+          initialStep={wizardInitialStep}
+          onRetryBridge={verifyBridgeConnection}
+          onRefreshOnboarding={async () => {
+            setResumeRefreshTick((t) => t + 1)
+            return fetchOnboardingStatus()
+          }}
+          onComplete={async () => {
+            try {
+              const res = await apiFetch('/api/qa')
+              if (res.ok) {
+                const data = await res.json()
+                if (data && Array.isArray(data.answers)) {
+                  setQaItems(data.answers)
                 }
-              } catch {
-                // ignore
               }
-              setIsWizardManuallyOpen(false)
-              setWizardInitialStep(undefined)
-              setWizardDismissed(true)
-              setRightView('qa')
-              setResumeRefreshTick((t) => t + 1)
-              setBridgeGeneration((g) => g + 1)
-            }}
-            onClose={() => {
-              setIsWizardManuallyOpen(false)
-              setWizardInitialStep(undefined)
-              setWizardDismissed(true)
-              setResumeRefreshTick((t) => t + 1)
-              setBridgeGeneration((g) => g + 1)
-            }}
-          />
-        )}
+            } catch {
+              // ignore
+            }
+            setIsWizardManuallyOpen(false)
+            setWizardInitialStep(undefined)
+            setOnboardingActive(false)
+            setResumeRefreshTick((t) => t + 1)
+            setBridgeGeneration((g) => g + 1)
+          }}
+          onClose={() => {
+            setIsWizardManuallyOpen(false)
+            setWizardInitialStep(undefined)
+            setOnboardingActive(false)
+            setResumeRefreshTick((t) => t + 1)
+            setBridgeGeneration((g) => g + 1)
+          }}
+        />
+      )}
 
       {/* Экран завершения работы после выгрузки */}
       {isShutdownComplete && (

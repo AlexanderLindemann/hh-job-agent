@@ -1006,6 +1006,27 @@ def clear_gmail_inbox_threads() -> int:
         """)
         return cur.rowcount
 
+
+def clear_linkedin_skipped_history() -> int:
+    """
+    Удаляет из таблицы vacancies пропущенные или завершившиеся ошибкой записи LinkedIn
+    (сохраняя успешные отклики и полученные отказы).
+    Возвращает количество удалённых записей.
+    """
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT id, platform, status FROM vacancies WHERE lower(platform) LIKE '%linkedin%'"
+        ).fetchall()
+        ids_to_delete = []
+        for r in rows:
+            st = (r["status"] or "").strip().lower()
+            if any(k in st for k in ("пропущ", "ошибк", "не удал")):
+                ids_to_delete.append((r["id"],))
+        if not ids_to_delete:
+            return 0
+        conn.executemany("DELETE FROM vacancies WHERE id = ?", ids_to_delete)
+        return len(ids_to_delete)
+
 # --- Telegram Contacts ---
 
 def get_telegram_contacts() -> Dict[str, Dict[str, Any]]:

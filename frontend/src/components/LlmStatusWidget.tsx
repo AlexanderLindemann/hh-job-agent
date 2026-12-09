@@ -111,6 +111,7 @@ interface LlmStatusWidgetProps {
 // - Если готова -> статичный белый
 function formatTaskName(task: string): string {
   if (!task) return ''
+  if (task === 'vacancy_market_classification') return 'Классификация рынка вакансии'
   if (task === 'vacancy_matching') return 'Оценка соответствия'
   if (task === 'universal_react_step') return 'Веб-агент форм'
   if (task === 'ats_page_analysis') return 'Анализ страницы сайта'
@@ -131,6 +132,7 @@ function formatTaskName(task: string): string {
   if (task === 'analyze_tg_chat') return 'Анализ чата Telegram'
   if (task === 'error_incident_clustering') return 'Кластеризация ошибок'
   if (task === 'select_modal_button' || task === 'select_job_apply_button') return 'Выбор кнопки отклика'
+  if (task === 'linkedin_expand_description') return 'Раскрытие описания вакансии'
   if (task === 'extract_contacts') return 'Поиск контактов'
   if (task === 'visual_proof_audit') return 'Визуальный аудит'
   if (task === 'text_proof_audit') return 'Веб-аудит'

@@ -844,6 +844,115 @@ def test_post_submit_promo_modal_dismissed_before_visual_audit():
     assert events["reported_errors"] == []
 
 
+def test_post_submit_applied_state_tagged_already_applied_succeeds_without_rescue():
+    """
+    Регрессионный тест инцидента hh:apply_with_letter_in_modal:hh_application_already_submitted_status_mismatch:
+    1) После отправки формы в модалке HH закрывает модалку, скрывает 'Откликнуться' и показывает
+       'Вы откликнулись' + 'Отклик другим резюме'.
+    2) Даже если Vision-модель вернула is_already_applied=True, is_genuinely_submitted=False,
+       apply_with_letter_in_modal распознаёт это как подтверждённую отправку с 1-й попытки (без повторов,
+       без отчёта об ошибке и без выставления outcome_meta['status']='already_applied').
+    3) Если даже Vision не подтвердила отклик после переоткрытия страницы, inspect_hh_vacancy_status
+       фиксирует статус 'Уже откликнулись' ('Отклик другим резюме') и возвращает True.
+    """
+    import vision_inspector
+
+    html = """
+    <html><body>
+      <h1>Product Builder (AI)</h1>
+      <button id="apply_top" data-qa="vacancy-response-link-top" onclick="
+        document.getElementById('resp_dialog').style.display='block';
+      ">Откликнуться</button>
+      <div id="resp_dialog" role="dialog" style="display:none;">
+        <div data-qa="vacancy-response-popup">
+          <textarea data-qa="vacancy-response-popup-form-letter-input"></textarea>
+          <button type="submit" data-qa="vacancy-response-submit-popup" onclick="
+            document.getElementById('resp_dialog').style.display='none';
+            document.getElementById('apply_top').style.display='none';
+            document.getElementById('applied_badge').style.display='block';
+            document.getElementById('other_resume_btn').style.display='inline-block';
+          ">Откликнуться</button>
+        </div>
+      </div>
+      <div id="applied_badge" data-qa="vacancy-response-already-applied" style="display:none">Вы откликнулись</div>
+      <button id="other_resume_btn" data-qa="vacancy-response-link-top-again" style="display:none">Отклик другим резюме</button>
+    </body></html>
+    """
+    events = {"vlm_calls": 0, "reported_errors": []}
+
+    def fake_vlm(**kwargs):
+        events["vlm_calls"] += 1
+        return _make_llm_response(json.dumps({
+            "is_genuinely_submitted": False,
+            "is_already_applied": True,
+            "is_submission_pending": False,
+            "is_captcha_active": False,
+            "captcha_type": "none",
+            "confidence": 10,
+            "proof_evidence": "Вы откликнулись",
+            "has_validation_errors": False,
+            "error_details": "None",
+            "reason": "На странице вакансии указан статус 'Вы откликнулись'",
+        }))
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(html)
+
+        hh_meta = {}
+        with patch("search_and_apply.check_and_solve_captcha", return_value=True), \
+             patch("search_and_apply.update_stream"), \
+             patch("search_and_apply.dismiss_hh_promo_or_survey_modal", return_value=False), \
+             patch.object(vision_inspector, "safe_chat_completion", side_effect=fake_vlm), \
+             patch("search_and_apply.error_reporter.report_failure_incident", side_effect=lambda **kw: events["reported_errors"].append(kw)):
+            ok, reason = search_and_apply.apply_with_letter_in_modal(
+                page=page,
+                letter="Сопроводительное письмо кандидата для отклика",
+                llm_client=object(),
+                model_name="test-model",
+                resume_text="Senior Java Developer",
+                qa_cfg={},
+                lang="ru",
+                vision_model="test-vision",
+                outcome_meta=hh_meta,
+            )
+
+        # Сценарий 2: модалка закрыта, Vision-аудит ошибочно вернул False/False, но DOM HH в откликнутом состоянии
+        events_fallback = {"reported_errors": []}
+        page2 = browser.new_page()
+        page2.set_content(html)
+        no_proof = vision_inspector.SubmissionAuditResult(
+            is_confirmed=False, proof_quote="None", audit_reason="Не найдено", is_already_applied=False
+        )
+        hh_meta_2 = {}
+        with patch("search_and_apply.check_and_solve_captcha", return_value=True), \
+             patch("search_and_apply.update_stream"), \
+             patch("search_and_apply.dismiss_hh_promo_or_survey_modal", return_value=False), \
+             patch("search_and_apply.audit_submission_visual_proof", return_value=no_proof), \
+             patch("search_and_apply.error_reporter.report_failure_incident", side_effect=lambda **kw: events_fallback["reported_errors"].append(kw)):
+            ok2, reason2 = search_and_apply.apply_with_letter_in_modal(
+                page=page2,
+                letter="Сопроводительное письмо кандидата для отклика",
+                llm_client=object(),
+                model_name="test-model",
+                resume_text="Senior Java Developer",
+                qa_cfg={},
+                lang="ru",
+                vision_model="test-vision",
+                outcome_meta=hh_meta_2,
+            )
+        browser.close()
+
+    assert ok is True, f"Expected post-submit applied state to succeed, got: {ok}, {reason}"
+    assert events["vlm_calls"] == 1, f"Expected single audit call without retries, got {events['vlm_calls']}"
+    assert hh_meta.get("status") != "already_applied", f"Fresh submit must not be downgraded to already_applied: {hh_meta}"
+    assert events["reported_errors"] == []
+
+    assert ok2 is True, f"Expected inspect_hh_vacancy_status fallback to confirm applied state, got: {ok2}, {reason2}"
+    assert events_fallback["reported_errors"] == []
+
+
 if __name__ == "__main__":
     test_extract_modal_choice_groups_ignores_textarea_labels()
     test_resolve_modal_action_button_includes_form_context()
@@ -856,4 +965,5 @@ if __name__ == "__main__":
     test_apply_with_letter_in_modal_excludes_non_advancing_button_and_submits()
     test_magritte_split_footer_excludes_generate_cover_letter_and_submits()
     test_post_submit_promo_modal_dismissed_before_visual_audit()
+    test_post_submit_applied_state_tagged_already_applied_succeeds_without_rescue()
     print("✅ All HH modal fix tests passed!")

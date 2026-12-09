@@ -1061,6 +1061,209 @@ def test_restricted_telegram_skips_without_error_incident_and_dismisses_ats_queu
     print("✓ test_restricted_telegram_skips_without_error_incident_and_dismisses_ats_queue")
 
 
+def test_unified_cross_domain_apply_deferral_and_custom_url_and_hh():
+    import tempfile
+    from pathlib import Path
+    import db
+    import custom_url_agent
+    import search_and_apply
+    from playwright.sync_api import sync_playwright
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        orig_db = db.DB_PATH
+        db.close_thread_connection()
+        db.DB_PATH = Path(tmp_dir) / "test_unified_defer.db"
+        db.init_db()
+        try:
+            # 1. External aggregator (codingjobboard.com) -> Apply opens another ATS (wrshealth.applytojob.com)
+            #    в режиме defer_nested_external=True сохраняется в SQLite multichannel_queue со status=routed_to_contacts
+            ext_page = _make_fake_page(
+                "https://www.codingjobboard.com/job/ai-engineer-at-wrs-health-remote/37773",
+                title="AI Engineer",
+            )
+            target_ats = "https://wrshealth.applytojob.com/apply/cADv8XJRH2/AI-Engineer"
+
+            def fake_react_cross_domain(*_args, **kwargs):
+                ext_cb = kwargs.get("on_external_site_handoff")
+                assert ext_cb is not None, "on_external_site_handoff must be passed when defer_nested_external=True"
+                return ext_cb(target_ats)
+
+            with patch("platform_router.check_and_solve_captcha", return_value=True), \
+                 patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+                 patch("universal_agent.run_universal_react_agent", side_effect=fake_react_cross_domain):
+                out = platform_router.dispatch_on_open_page(
+                    page=ext_page,
+                    cfg={"min_fit_score": 7},
+                    vacancy_title="AI Engineer",
+                    company="WRS Health",
+                    cover_letter="Hello!",
+                    pdf_path="/tmp/cv_en.pdf",
+                    score=8,
+                    lang="en",
+                    rescore=False,
+                    defer_nested_external=True,
+                    queue_source="custom_url",
+                )
+
+            assert out.success and out.status == "routed_to_contacts", out
+            pending = db.get_pending_queue_items(channel_type="ats")
+            assert len(pending) == 1, pending
+            assert pending[0]["target"] == target_ats, pending[0]
+            assert pending[0]["source"] == "custom_url", pending[0]
+
+            # 2. custom_url_agent передаёт defer_nested_external=True, queue_source="custom_url"
+            #    и при routed_to_contacts не записывает ложно "УСПЕШНО ОТПРАВЛЕНО" в log_application
+            captured_kwargs = {}
+
+            def fake_route_and_apply(**kwargs):
+                captured_kwargs.update(kwargs)
+                return platform_router.RouteOutcome(
+                    success=True,
+                    status="routed_to_contacts",
+                    platform_key="external",
+                    platform_label="External ATS",
+                    reason=f"Внешняя ссылка сохранена в отложенные сообщения: {target_ats}",
+                    title="AI Engineer",
+                    company="WRS Health",
+                    final_url="https://www.codingjobboard.com/job/ai-engineer-at-wrs-health-remote/37773",
+                    score=8,
+                    lang="en",
+                )
+
+            with patch("custom_url_agent.load_json", return_value={"candidate": {}, "cover_letters": {}, "cv_files": {}}), \
+                 patch("custom_url_agent.sync_playwright") as mock_sp, \
+                 patch("custom_url_agent.BrowserStreamer"), \
+                 patch("custom_url_agent.BrowserContextManager"), \
+                 patch("custom_url_agent.route_and_apply", side_effect=fake_route_and_apply), \
+                 patch("custom_url_agent.log_application") as mock_log_custom:
+                mock_sp.return_value.__enter__.return_value = MagicMock()
+                ok_custom = custom_url_agent.run_custom_url_apply(
+                    "https://www.codingjobboard.com/job/ai-engineer-at-wrs-health-remote/37773"
+                )
+
+            assert ok_custom is True
+            assert captured_kwargs.get("defer_nested_external") is True, captured_kwargs
+            assert captured_kwargs.get("queue_source") == "custom_url", captured_kwargs
+            mock_log_custom.assert_not_called()
+
+            # 3. HH внешний таб (_handle_hh_external_tab) с defer_external_fn кладёт URL в реальную SQLite БД и закрывает вкладку
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                try:
+                    ctx = browser.new_context()
+                    hh_tab = ctx.new_page()
+                    ext_tab = ctx.new_page()
+                    ext_tab.route("https://external-company.example/apply", lambda route: route.fulfill(status=200, body="<html><body>Apply</body></html>"))
+                    ext_tab.goto("https://external-company.example/apply", wait_until="domcontentloaded")
+                    hh_meta = {}
+                    ok_hh, rsn_hh = search_and_apply._handle_hh_external_tab(
+                        ext_tab,
+                        candidate_cfg={},
+                        letter="Здравствуйте!",
+                        pdf_path="/tmp/cv_ru.pdf",
+                        qa_cfg={},
+                        vacancy_title="Backend Engineer",
+                        company="Acme",
+                        outcome_meta=hh_meta,
+                        defer_external_fn=lambda u: platform_router._enqueue_external_target_to_queue(
+                            target_url=u,
+                            vac_url="https://hh.ru/vacancy/999000",
+                            source="hh",
+                            title="Backend Engineer",
+                            company="Acme",
+                            cover_letter="Здравствуйте!",
+                            pdf_path="/tmp/cv_ru.pdf",
+                            score=9,
+                            lang="ru",
+                        ),
+                    )
+                    assert ok_hh is True, rsn_hh
+                    assert hh_meta.get("status") == "routed_to_contacts", hh_meta
+                    assert ext_tab.is_closed(), "External tab must close after deferral"
+                    assert not hh_tab.is_closed()
+                finally:
+                    browser.close()
+
+            hh_queued = db.get_queued_vac_urls(source="hh")
+            assert "https://hh.ru/vacancy/999000" in hh_queued, hh_queued
+        finally:
+            db.close_thread_connection()
+            db.DB_PATH = orig_db
+
+    print("✓ test_unified_cross_domain_apply_deferral_and_custom_url_and_hh")
+
+
+def test_portal_discovered_low_score_propagates_skipped_low_score():
+    """Проверяет, что skipped_low_score из Universal ReAct Agent пробрасывается в RouteOutcome без записи ошибки."""
+    fake_page = MagicMock()
+    fake_page.url = "https://careers.example.com/"
+    fake_page.is_closed.return_value = False
+    fake_page.title.return_value = "Careers"
+    fake_page.evaluate.return_value = False
+    fake_page.inner_text.return_value = "Careers portal open positions"
+
+    def _fake_react(**kwargs):
+        meta = kwargs.get("outcome_meta")
+        meta["status"] = "skipped_low_score"
+        meta["score"] = 4
+        meta["title"] = "Senior Backend (San Francisco)"
+        meta["verdict"] = "Офис без визового спонсорства"
+        meta["final_url"] = "https://careers.example.com/job/123"
+        return False, "Вакансия не подходит (4/7)"
+
+    with patch("universal_agent.run_universal_react_agent", side_effect=_fake_react), \
+         patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "ok")), \
+         patch("ats_handler.dismiss_cookie_banners"):
+        outcome = platform_router.dispatch_on_open_page(
+            page=fake_page,
+            cfg={"min_fit_score": 7},
+            candidate_cfg={"name_en": "Aleksandr Lindemann"},
+            qa_cfg={},
+            vacancy_title="Senior Backend",
+            company="ExampleCo",
+            cover_letter="Hi",
+            pdf_path="/tmp/cv.pdf",
+            score=9,
+            lang="en",
+            enforce_min_score=True,
+        )
+
+    assert outcome.success is False
+    assert outcome.status == "skipped_low_score", outcome
+    assert outcome.score == 4, outcome
+    assert outcome.title == "Senior Backend (San Francisco)", outcome
+    assert outcome.final_url == "https://careers.example.com/job/123", outcome
+    print("✓ test_portal_discovered_low_score_propagates_skipped_low_score")
+
+
+def test_route_and_apply_preresolves_hirify_go_redirect_before_opening_hirify_profile():
+    li_url = "https://ro.linkedin.com/jobs/view/founding-software-engineer-4499886428"
+    li_page = _make_fake_page(li_url, title="Founding Software Engineer")
+    ctx_mgr = MagicMock()
+    ctx_mgr.streamer = None
+    ctx_mgr.get_page_for.return_value = (MagicMock(), li_page)
+
+    with patch("hirify_agent.resolve_hirify_redirect_url", return_value=li_url) as mock_resolve, \
+         patch("platform_router._check_settled_history", return_value=None), \
+         patch("platform_router.browser_resilience.navigate_and_verify", return_value=(True, li_page, "ok")), \
+         patch("platform_router.dispatch_on_open_page", return_value=platform_router.RouteOutcome(
+             True, "applied", "linkedin", "LinkedIn", "OK", final_url=li_url
+         )) as mock_disp:
+        out = platform_router.route_and_apply(
+            url="https://api.hirify.me/go/4oSU9",
+            context_manager=ctx_mgr,
+            cfg={"min_fit_score": 7},
+            rescore=True,
+        )
+
+    assert out.success and out.platform_key == "linkedin"
+    mock_resolve.assert_called_once_with(None, "https://api.hirify.me/go/4oSU9")
+    assert [c.args[0] for c in ctx_mgr.get_page_for.call_args_list] == ["linkedin"]
+    mock_disp.assert_called_once()
+    print("✓ test_route_and_apply_preresolves_hirify_go_redirect_before_opening_hirify_profile")
+
+
 if __name__ == "__main__":
     test_detect_platform_and_profiles()
     test_known_platform_auth_required_blocks_react_fallback()
@@ -1086,4 +1289,7 @@ if __name__ == "__main__":
     test_linkedin_post_comments_disabled_routes_links()
     test_mid_react_mailto_and_telegram_deferred_in_ats_mode()
     test_restricted_telegram_skips_without_error_incident_and_dismisses_ats_queue()
+    test_unified_cross_domain_apply_deferral_and_custom_url_and_hh()
+    test_portal_discovered_low_score_propagates_skipped_low_score()
+    test_route_and_apply_preresolves_hirify_go_redirect_before_opening_hirify_profile()
     print("\n🎉 ALL PLATFORM ROUTER TESTS PASSED!")

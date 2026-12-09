@@ -223,6 +223,18 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
         self.assertIn("ГигаРекрутер", captured["prompt"])
         self.assertIn("SmartDeal", captured["prompt"])
 
+    def test_build_candidate_knowledge_context_includes_visa_and_citizenship(self):
+        cand = {
+            "name_en": "Aleksandr Lindemann",
+            "citizenship": "Russian Federation",
+            "work_authorization": "Requires visa sponsorship / Remote B2B contract",
+            "visa_sponsorship_required": True,
+        }
+        ctx_en = llm.build_candidate_knowledge_context(cand=cand, lang="en")
+        self.assertIn("Russian Federation", ctx_en)
+        self.assertIn("Requires visa sponsorship", ctx_en)
+        self.assertIn("Visa Sponsorship Required: YES", ctx_en)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

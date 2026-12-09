@@ -1,22 +1,13 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
 import {
-  Server,
-  Cpu,
-  FileText,
-  CheckCircle2,
-  RefreshCw,
-  KeyRound,
-  Terminal,
-  Copy,
-  Check,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  Download,
-  Upload,
-  ArrowRight,
-  X
-} from 'lucide-react'
+  Stepper,
+  StepperDescription,
+  StepperIndicator,
+  StepperItem,
+  StepperSeparator,
+  StepperTitle,
+  StepperTrigger
+} from '@/components/ui/stepper'
 import {
   type BridgeHealthResult,
   type BridgeProbeState,
@@ -82,7 +73,7 @@ interface OnboardingWizardProps {
   initialStep?: 1 | 2 | 3
   onRetryBridge: (customBase?: string, token?: string) => Promise<BridgeHealthResult>
   onRefreshOnboarding: () => Promise<OnboardingStatusPayload | null>
-  onOpenQaView: () => void
+  onComplete: () => void
   onClose?: () => void
 }
 
@@ -112,7 +103,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   initialStep,
   onRetryBridge,
   onRefreshOnboarding,
-  onOpenQaView,
+  onComplete,
   onClose
 }) => {
   const [activeStep, setActiveStep] = useState<1 | 2 | 3>(() => {
@@ -122,7 +113,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     return 3
   })
 
-  // Step 1: Bridge connection state
+  // Step 1: Local agent bridge
   const [apiBaseInput, setApiBaseInput] = useState(() => getApiBase() || DEFAULT_LOCAL_API_BASE)
   const [tokenInput, setTokenInput] = useState(() => getBridgeToken())
   const [showToken, setShowToken] = useState(false)
@@ -131,40 +122,25 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [bridgeFeedback, setBridgeFeedback] = useState<string | null>(null)
   const [copiedCmd, setCopiedCmd] = useState(false)
 
-  // Step 2: LLM Scan & Install state
+  // Step 2: Local LLM scan & setup
   const [scanData, setScanData] = useState<ScanLlmResponse | null>(null)
   const [isScanningLlm, setIsScanningLlm] = useState(false)
   const [selectedModelKey, setSelectedModelKey] = useState<string>('')
   const [isSettingUpLlm, setIsSettingUpLlm] = useState(false)
-  const [llmSetupLabel, setLlmSetupLabel] = useState<string | null>(null)
+  const [llmLogs, setLlmLogs] = useState<string[]>([])
   const [llmSetupError, setLlmSetupError] = useState<string | null>(null)
+  const llmLogsEndRef = useRef<HTMLDivElement>(null)
 
-  // Step 3: Resume Upload + Live Logs + Search Queries
+  // Step 3: Resume upload + logs
   const [isProcessingRu, setIsProcessingRu] = useState(false)
   const [isProcessingEn, setIsProcessingEn] = useState(false)
-  const [resumeStageLabel, setResumeStageLabel] = useState<string | null>(null)
   const [resumeError, setResumeError] = useState<string | null>(null)
   const [resumeLogs, setResumeLogs] = useState<string[]>([])
+  const [ruUploaded, setRuUploaded] = useState(false)
+  const [enUploaded, setEnUploaded] = useState(false)
+  const ruInputRef = useRef<HTMLInputElement>(null)
+  const enInputRef = useRef<HTMLInputElement>(null)
   const resumeLogsEndRef = useRef<HTMLDivElement>(null)
-  const [ruDoneInfo, setRuDoneInfo] = useState<{
-    filename?: string
-    title?: string
-    qaAdded?: number
-    qaTotal?: number
-    needsReview?: number
-  } | null>(null)
-  const [enDoneInfo, setEnDoneInfo] = useState<{
-    filename?: string
-    title?: string
-    qaAdded?: number
-    qaTotal?: number
-    needsReview?: number
-  } | null>(null)
-
-  const [queriesInput, setQueriesInput] = useState('')
-  const [cityInput, setCityInput] = useState('')
-  const [onlyRemote, setOnlyRemote] = useState(false)
-  const [isSavingSearch, setIsSavingSearch] = useState(false)
 
   const osName = detectBrowserOs()
   const installOrigin =
@@ -175,22 +151,16 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     osName === 'Windows'
       ? `irm ${installOrigin}/install/install.ps1 | iex`
       : `curl -fsSL ${installOrigin}/install/install.sh | bash`
-  const installFileHref =
-    osName === 'Windows'
-      ? '/install/install.ps1'
-      : osName === 'macOS'
-        ? '/install/install-mac.command'
-        : '/install/install.sh'
-  const installFileName =
-    osName === 'Windows'
-      ? 'install-hh-agent.ps1'
-      : osName === 'macOS'
-        ? 'install-hh-agent.command'
-        : 'install-hh-agent.sh'
+  const installFileHref = osName === 'Windows' ? '/install/install.ps1' : '/install/install.sh'
+  const installFileName = osName === 'Windows' ? 'install-hh-agent.ps1' : 'install-hh-agent.sh'
+
+  useEffect(() => {
+    llmLogsEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [llmLogs, llmSetupError])
 
   useEffect(() => {
     resumeLogsEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [resumeLogs])
+  }, [resumeLogs, resumeError])
 
   useEffect(() => {
     if (bridgeState !== 'online') {
@@ -209,20 +179,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     }
   }, [bridgeState, onboardingStatus, isManualOpen])
 
-  useEffect(() => {
-    const r = onboardingStatus?.step3_resumes
-    if (!r) return
-    if (r.search_queries && r.search_queries.length > 0 && !queriesInput) {
-      setQueriesInput(r.search_queries.join(', '))
-    }
-    if (r.city && !cityInput) {
-      setCityInput(r.city)
-    }
-    if (typeof r.only_remote === 'boolean') {
-      setOnlyRemote(r.only_remote)
-    }
-  }, [onboardingStatus, queriesInput, cityInput])
-
   const runLlmScan = useCallback(async () => {
     if (bridgeState !== 'online') return
     setIsScanningLlm(true)
@@ -232,15 +188,30 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data: ScanLlmResponse = await res.json()
       setScanData(data)
-      if (data.recommended_model) {
+
+      const configuredUrl = onboardingStatus?.step2_config?.lm_studio_url?.replace(/\/+$/, '') || ''
+      const configuredModel = onboardingStatus?.step2_config?.model_name || ''
+      const matchedConfigured = configuredModel
+        ? data.models.find(
+            (m) =>
+              m.model_id === configuredModel &&
+              (!configuredUrl || m.base_url.replace(/\/+$/, '') === configuredUrl)
+          )
+        : undefined
+
+      if (matchedConfigured) {
+        setSelectedModelKey(`${matchedConfigured.base_url}||${matchedConfigured.model_id}`)
+      } else if (data.recommended_model) {
         setSelectedModelKey(`${data.recommended_model.base_url}||${data.recommended_model.model_id}`)
       }
     } catch (err) {
-      setLlmSetupError(`Не удалось просканировать локальные нейросети: ${err instanceof Error ? err.message : String(err)}`)
+      setLlmSetupError(
+        `Не удалось найти модели: ${err instanceof Error ? err.message : String(err)}`
+      )
     } finally {
       setIsScanningLlm(false)
     }
-  }, [bridgeState])
+  }, [bridgeState, onboardingStatus?.step2_config?.lm_studio_url, onboardingStatus?.step2_config?.model_name])
 
   useEffect(() => {
     if (bridgeState === 'online' && activeStep === 2 && !scanData && !isScanningLlm) {
@@ -262,14 +233,10 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       if (res.state === 'auth_required') {
         setShowManualTokenBox(true)
         setBridgeFeedback(
-          cleanedToken
-            ? 'Сервер отклонил токен (401). Проверьте токен из окна терминала или .bridge_token.'
-            : 'Для подключения к локальному агенту введите Bridge Token.'
+          cleanedToken ? 'Неверный ключ подключения.' : 'Введите ключ из терминала.'
         )
       } else if (res.state === 'offline') {
-        setBridgeFeedback(
-          `Локальный сервер не отвечает на ${cleanedBase || DEFAULT_LOCAL_API_BASE}${res.error ? ` (${res.error})` : ''}`
-        )
+        setBridgeFeedback('Агент ещё не запущен на этом компьютере.')
       } else {
         const status = await onRefreshOnboarding()
         setActiveStep(status?.step2_llm_ready ? 3 : 2)
@@ -289,11 +256,17 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     }
   }
 
+  const appendLlmLog = (line: string) => {
+    setLlmLogs((prev) => (prev[prev.length - 1] === line ? prev : [...prev, line]))
+  }
+
   const handleSetupLlm = async (mode: 'connect' | 'install_ollama') => {
     if (isSettingUpLlm) return
     setIsSettingUpLlm(true)
     setLlmSetupError(null)
-    setLlmSetupLabel(mode === 'install_ollama' ? 'Подготовка установки Ollama...' : 'Подключение к нейросети...')
+    setLlmLogs([
+      mode === 'install_ollama' ? 'Подготовка установки Ollama...' : 'Подключение к нейросети...'
+    ])
 
     let baseUrl = ''
     let modelName = ''
@@ -314,14 +287,15 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       let finishedOk = false
       await readNdjsonStream<{ type: string; label?: string; message?: string }>(res, (evt) => {
         if (evt.type === 'stage' && evt.label) {
-          setLlmSetupLabel(evt.label)
+          appendLlmLog(evt.label)
         } else if (evt.type === 'error') {
-          setLlmSetupError(evt.message || 'Ошибка настройки нейросети')
+          setLlmSetupError(evt.message || 'Ошибка подключения нейросети')
         } else if (evt.type === 'result') {
           finishedOk = true
         }
       })
       if (finishedOk) {
+        appendLlmLog('Нейросеть готова к работе.')
         await onRefreshOnboarding()
         setActiveStep(3)
       }
@@ -329,7 +303,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       setLlmSetupError(err instanceof Error ? err.message : String(err))
     } finally {
       setIsSettingUpLlm(false)
-      setLlmSetupLabel(null)
     }
   }
 
@@ -342,8 +315,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     const setBusy = lang === 'ru' ? setIsProcessingRu : setIsProcessingEn
     setBusy(true)
     setResumeError(null)
-    setResumeStageLabel(`Загрузка ${lang.toUpperCase()}-резюме (${file.name})...`)
-    appendResumeLog(`Загрузка ${lang.toUpperCase()}-файла: ${file.name} (${Math.round(file.size / 1024)} KB)...`)
+    appendResumeLog(`Загрузка файла: ${file.name}`)
 
     try {
       const buf = await file.arrayBuffer()
@@ -365,40 +337,18 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
         label?: string
         text?: string
         message?: string
-        data?: {
-          resume_title?: string
-          search_queries?: string[]
-          city?: string
-          only_remote?: boolean
-          qa_added?: number
-          qa_total?: number
-          needs_review_count?: number
-        }
       }>(res, (evt) => {
         if (evt.type === 'stage' && evt.label) {
-          setResumeStageLabel(evt.label)
+          appendResumeLog(evt.label)
         } else if (evt.type === 'log' && evt.text) {
           appendResumeLog(evt.text)
         } else if (evt.type === 'error') {
           const errText = evt.message || 'Ошибка обработки резюме'
           setResumeError(errText)
-          appendResumeLog(`ОШИБКА: ${errText}`)
-        } else if (evt.type === 'result' && evt.data) {
-          const info = {
-            filename: file.name,
-            title: evt.data.resume_title,
-            qaAdded: evt.data.qa_added,
-            qaTotal: evt.data.qa_total,
-            needsReview: evt.data.needs_review_count
-          }
-          if (lang === 'ru') setRuDoneInfo(info)
-          else setEnDoneInfo(info)
-
-          if (evt.data.search_queries && evt.data.search_queries.length > 0) {
-            setQueriesInput(evt.data.search_queries.join(', '))
-          }
-          if (evt.data.city) setCityInput(evt.data.city)
-          if (typeof evt.data.only_remote === 'boolean') setOnlyRemote(evt.data.only_remote)
+          appendResumeLog(`Ошибка: ${errText}`)
+        } else if (evt.type === 'result') {
+          if (lang === 'ru') setRuUploaded(true)
+          else setEnUploaded(true)
         }
       })
 
@@ -406,622 +356,548 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setResumeError(msg)
-      appendResumeLog(`ОШИБКА: ${msg}`)
+      appendResumeLog(`Ошибка: ${msg}`)
     } finally {
       setBusy(false)
-      setResumeStageLabel(null)
-    }
-  }
-
-  const handleFinishToQa = async (openQaTab: boolean) => {
-    setIsSavingSearch(true)
-    try {
-      const parsedQueries = queriesInput
-        .split(',')
-        .map((q) => q.trim())
-        .filter(Boolean)
-      if (parsedQueries.length > 0 || cityInput.trim()) {
-        await apiFetch('/api/onboarding/search_settings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            search_queries: parsedQueries,
-            target_query: parsedQueries[0] || '',
-            city: cityInput.trim(),
-            only_remote: onlyRemote
-          })
-        })
-      }
-      await onRefreshOnboarding()
-      if (openQaTab) {
-        onOpenQaView()
-      } else {
-        onClose?.()
-      }
-    } finally {
-      setIsSavingSearch(false)
     }
   }
 
   const step1Done = bridgeState === 'online'
   const step2Done = Boolean(onboardingStatus?.step2_llm_ready)
-  const step3HasResume = Boolean(
-    ruDoneInfo || enDoneInfo || onboardingStatus?.step3_resumes?.has_ru || onboardingStatus?.step3_resumes?.has_en
-  )
+  const hasRu = ruUploaded || Boolean(onboardingStatus?.step3_resumes?.has_ru)
+  const hasEn = enUploaded || Boolean(onboardingStatus?.step3_resumes?.has_en)
+  const step3HasResume = hasRu || hasEn
   const canClose = step1Done && (isManualOpen || (step2Done && step3HasResume))
 
+  const configuredModelKey =
+    onboardingStatus?.step2_config?.lm_studio_url && onboardingStatus?.step2_config?.model_name
+      ? `${onboardingStatus.step2_config.lm_studio_url.replace(/\/+$/, '')}||${onboardingStatus.step2_config.model_name}`
+      : ''
+  const normalizedSelectedKey = selectedModelKey
+    ? `${selectedModelKey.split('||')[0].replace(/\/+$/, '')}||${selectedModelKey.split('||')[1] || ''}`
+    : ''
+  const isSelectedAlreadyConfigured =
+    step2Done && Boolean(configuredModelKey) && normalizedSelectedKey === configuredModelKey
+
+  const isBusyAny = isConnectingBridge || isSettingUpLlm || isProcessingRu || isProcessingEn
+
+  const handleStepSelect = (step: number) => {
+    if (isBusyAny) return
+    if (step === 1) setActiveStep(1)
+    else if (step === 2 && step1Done) setActiveStep(2)
+    else if (step === 3 && step1Done && step2Done) setActiveStep(3)
+  }
+
+  const handlePrimaryContinue = () => {
+    if (activeStep === 1) {
+      if (step1Done) {
+        setActiveStep(2)
+      } else {
+        handleBridgeConnect()
+      }
+      return
+    }
+    if (activeStep === 2) {
+      if (isSelectedAlreadyConfigured) {
+        setActiveStep(3)
+      } else if (scanData && scanData.models.length === 0) {
+        handleSetupLlm('install_ollama')
+      } else {
+        handleSetupLlm('connect')
+      }
+      return
+    }
+    if (activeStep === 3 && step3HasResume) {
+      onComplete()
+    }
+  }
+
+  const showStep3Logs =
+    resumeLogs.length > 0 || isProcessingRu || isProcessingEn || Boolean(resumeError)
+  const showStep2Logs = isSettingUpLlm || llmLogs.length > 0 || Boolean(llmSetupError)
+
+  const primaryLabel =
+    activeStep === 1
+      ? isConnectingBridge
+        ? 'Проверка...'
+        : 'Продолжить'
+      : activeStep === 2
+        ? isSettingUpLlm
+          ? 'Подключение...'
+          : scanData && scanData.models.length === 0 && !isSelectedAlreadyConfigured
+            ? 'Установить и продолжить'
+            : 'Продолжить'
+        : 'Завершить'
+
+  const primaryDisabled =
+    activeStep === 1
+      ? isConnectingBridge || bridgeState === 'checking'
+      : activeStep === 2
+        ? isSettingUpLlm ||
+          isScanningLlm ||
+          (!isSelectedAlreadyConfigured &&
+            Boolean(scanData && scanData.models.length > 0 && !selectedModelKey))
+        : !step3HasResume || isProcessingRu || isProcessingEn
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-neutral-950/95 backdrop-blur-sm p-4 overflow-y-auto">
-      <div className="w-full max-w-2xl bg-neutral-900 border border-neutral-800 shadow-2xl p-6 space-y-5 font-sans my-auto">
-        {/* Header + Close (when configured) */}
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h2 className="text-sm font-bold uppercase tracking-wider text-white">
-              Первичная настройка Job Agent
-            </h2>
-            <p className="text-xs text-neutral-400 mt-0.5">
-              Все браузеры, база SQLite и нейросеть работают локально на вашем компьютере ({osName}).
-            </p>
-          </div>
+    <main className="fixed inset-0 z-50 bg-[#09090b] text-neutral-100 flex flex-col items-center justify-center px-6 py-8 overflow-y-auto font-sans">
+      <div className="w-full max-w-[600px] flex flex-col">
+        {/* Top bar (reserved height so layout never shifts) */}
+        <div className="h-8 mb-6 flex items-center justify-end shrink-0">
           {canClose && onClose && (
             <button
               type="button"
               onClick={onClose}
-              className="p-1 text-neutral-400 hover:text-white transition-colors cursor-pointer"
-              title="Закрыть мастер"
+              className="text-xs text-neutral-500 hover:text-white transition-colors px-2 py-1 rounded-md cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
             >
-              <X className="w-4 h-4" />
+              Закрыть
             </button>
           )}
         </div>
 
-        {/* 3-Step Bar */}
-        <div className="grid grid-cols-3 gap-2">
-          {[
-            { num: 1 as const, label: 'Локальный агент', done: step1Done, icon: Server },
-            { num: 2 as const, label: 'Нейросеть', done: step2Done, icon: Cpu },
-            { num: 3 as const, label: 'Резюме и Q&A', done: step3HasResume, icon: FileText }
-          ].map((s) => {
-            const Icon = s.icon
-            const isActive = activeStep === s.num
-            const canClick = s.num === 1 || (s.num === 2 && step1Done) || (s.num === 3 && step1Done && step2Done)
-            return (
-              <button
-                key={s.num}
-                type="button"
-                disabled={!canClick}
-                onClick={() => canClick && setActiveStep(s.num)}
-                className={`p-2.5 border text-left transition-colors flex items-center gap-2 ${
-                  isActive
-                    ? 'bg-neutral-950 border-white text-white'
-                    : s.done
-                      ? 'bg-neutral-950/60 border-emerald-800/70 text-emerald-300 hover:border-emerald-600'
-                      : 'bg-neutral-950/30 border-neutral-800 text-neutral-500'
-                } ${canClick ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'}`}
-              >
-                {s.done ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                ) : (
-                  <Icon className="w-4 h-4 shrink-0" />
-                )}
-                <div className="min-w-0">
-                  <div className="text-[10px] font-mono uppercase text-neutral-400">Шаг {s.num}</div>
-                  <div className="text-xs font-semibold truncate">{s.label}</div>
-                </div>
-              </button>
-            )
-          })}
-        </div>
+        {/* Airy 3-step Stepper */}
+        <Stepper
+          value={activeStep}
+          onValueChange={handleStepSelect}
+          className="mb-10 shrink-0"
+        >
+          <StepperItem step={1} completed={step1Done}>
+            <StepperTrigger disabled={isBusyAny}>
+              <StepperIndicator />
+              <div>
+                <StepperTitle>Агент</StepperTitle>
+                <StepperDescription className="max-sm:hidden">Подключение</StepperDescription>
+              </div>
+            </StepperTrigger>
+            <StepperSeparator />
+          </StepperItem>
 
-        {/* STEP 1: LOCAL BRIDGE */}
-        {activeStep === 1 && (
-          <div className="space-y-4">
-            <div className="bg-neutral-950 border border-neutral-800 p-4 space-y-3">
-              <div className="flex items-start gap-3">
-                {bridgeState === 'auth_required' ? (
-                  <KeyRound className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-                ) : step1Done ? (
-                  <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
-                ) : (
-                  <Server className="w-5 h-5 text-neutral-300 shrink-0 mt-0.5" />
-                )}
-                <div className="text-xs text-neutral-300 space-y-1">
-                  <div className="font-bold text-white uppercase tracking-wider">
-                    {step1Done
-                      ? 'Локальный агент подключён, базы инициализированы'
-                      : bridgeState === 'auth_required'
-                        ? 'Локальный агент найден — требуется ключ подключения'
-                        : `Подключите локальный агент (${osName})`}
-                  </div>
-                  <p className="text-neutral-400 leading-relaxed">
-                    {step1Done
-                      ? 'Связь с 127.0.0.1:8000 активна. Файлы job_agent.db, config.json и qa_answers.json готовы.'
-                      : 'Запустите локальный агент на вашем компьютере — он поднимет сервер на 127.0.0.1:8000, создаст SQLite-базу и подключит браузер.'}
+          <StepperItem step={2} completed={step2Done}>
+            <StepperTrigger disabled={!step1Done || isBusyAny}>
+              <StepperIndicator />
+              <div>
+                <StepperTitle>Нейросеть</StepperTitle>
+                <StepperDescription className="max-sm:hidden">Выбор модели</StepperDescription>
+              </div>
+            </StepperTrigger>
+            <StepperSeparator />
+          </StepperItem>
+
+          <StepperItem step={3} completed={step3HasResume}>
+            <StepperTrigger disabled={!step1Done || !step2Done || isBusyAny}>
+              <StepperIndicator />
+              <div>
+                <StepperTitle>Резюме</StepperTitle>
+                <StepperDescription className="max-sm:hidden">Загрузка файла</StepperDescription>
+              </div>
+            </StepperTrigger>
+            <StepperSeparator />
+          </StepperItem>
+        </Stepper>
+
+        {/* Fixed-height Middle Zone — prevents any vertical jump across steps */}
+        <div className="h-[380px] shrink-0 flex flex-col">
+          {/* STEP 1: LOCAL AGENT */}
+          {activeStep === 1 && (
+            <div className="h-full flex flex-col justify-between">
+              <div className="space-y-5 overflow-y-auto pr-1 scroll-dark">
+                <div className="space-y-1.5">
+                  <h1 className="text-xl font-medium tracking-tight text-white">
+                    {bridgeState === 'checking'
+                      ? 'Проверка подключения'
+                      : step1Done
+                        ? 'Агент подключён'
+                        : bridgeState === 'auth_required'
+                          ? 'Требуется ключ доступа'
+                          : 'Подключите компьютер'}
+                  </h1>
+                  <p className="text-sm text-neutral-400 leading-relaxed">
+                    {bridgeState === 'checking'
+                      ? 'Ищем локальный агент на этом компьютере.'
+                      : step1Done
+                        ? 'Всё готово для настройки нейросети.'
+                        : osName === 'Windows'
+                          ? 'Скачайте и запустите установщик для Windows.'
+                          : 'Откройте Терминал и выполните эту команду.'}
                   </p>
                 </div>
-              </div>
 
-              {!step1Done && (
-                <>
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <a
-                      href={installFileHref}
-                      download={installFileName}
-                      className="h-9 px-4 bg-white hover:bg-neutral-200 text-neutral-950 text-xs font-bold uppercase tracking-wider flex items-center gap-2 transition-colors"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Установить агент ({osName})</span>
-                    </a>
-                    <a
-                      href="hhagent://start"
-                      className="h-9 px-3.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-100 text-xs font-semibold flex items-center gap-1.5 transition-colors"
-                      title="Если агент уже установлен на этом компьютере"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      <span>Запустить установленный</span>
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => handleBridgeConnect()}
-                      disabled={isConnectingBridge}
-                      className="h-9 px-3.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-100 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${isConnectingBridge ? 'animate-spin' : ''}`} />
-                      <span>Проверить</span>
-                    </button>
-                  </div>
+                {!step1Done && bridgeState !== 'checking' && (
+                  <div className="space-y-3">
+                    {osName === 'Windows' ? (
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <a
+                          href={installFileHref}
+                          download={installFileName}
+                          className="h-10 px-4 rounded-xl border border-white/15 bg-white/[0.04] hover:bg-white/[0.09] text-sm font-medium text-white inline-flex items-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+                        >
+                          Скачать установщик
+                        </a>
+                        <a
+                          href="hhagent://start"
+                          className="h-10 px-4 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] text-sm text-neutral-300 hover:text-white inline-flex items-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+                        >
+                          Уже установлен
+                        </a>
+                      </div>
+                    ) : (
+                      <div className="bg-white/[0.04] rounded-xl px-4 py-3 flex items-center justify-between gap-3">
+                        <code className="text-xs font-mono text-neutral-200 truncate select-all">
+                          {installCommand}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={handleCopyCommand}
+                          className="text-xs font-medium text-neutral-300 hover:text-white px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+                        >
+                          {copiedCmd ? 'Скопировано' : 'Копировать'}
+                        </button>
+                      </div>
+                    )}
 
-                  <div className="pt-2 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-neutral-400">
-                      <span className="flex items-center gap-1.5">
-                        <Terminal className="w-3.5 h-3.5" />
-                        <span>Либо одной командой (сам установит и откроет сайт с токеном):</span>
-                      </span>
+                    <div className="flex flex-wrap items-center gap-4 text-xs text-neutral-500 pt-0.5">
+                      {osName !== 'Windows' && (
+                        <a
+                          href="hhagent://start"
+                          className="hover:text-neutral-200 transition-colors"
+                        >
+                          Запустить установленный
+                        </a>
+                      )}
                       <button
                         type="button"
                         onClick={() => setShowManualTokenBox((v) => !v)}
-                        className="text-neutral-400 hover:text-white underline cursor-pointer shrink-0"
+                        className="hover:text-neutral-200 transition-colors cursor-pointer"
                       >
-                        {showManualTokenBox ? 'Скрыть токен' : 'Ввести токен вручную'}
+                        {showManualTokenBox ? 'Скрыть параметры' : 'Ввести ключ вручную'}
                       </button>
                     </div>
-                    <div className="flex items-center justify-between gap-2 bg-neutral-900 border border-neutral-800 px-3 py-2">
-                      <code className="text-xs font-mono text-emerald-400 truncate select-all">
-                        {installCommand}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={handleCopyCommand}
-                        className="p-1 text-neutral-400 hover:text-white cursor-pointer shrink-0"
-                        title="Копировать команду"
+
+                    {(showManualTokenBox || bridgeFeedback || (bridgeError && bridgeState === 'offline')) && (
+                      <form
+                        onSubmit={handleBridgeConnect}
+                        className="bg-white/[0.03] rounded-xl p-4 space-y-3"
                       >
-                        {copiedCmd ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                      </button>
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
-
-            {(showManualTokenBox || bridgeFeedback || (bridgeError && bridgeState === 'offline')) && !step1Done && (
-              <form onSubmit={handleBridgeConnect} className="bg-neutral-950 border border-neutral-800 p-4 space-y-3">
-                <div>
-                  <label className="block text-[11px] font-mono uppercase tracking-wider text-neutral-400 mb-1">
-                    Адрес локального сервера
-                  </label>
-                  <input
-                    type="text"
-                    value={apiBaseInput}
-                    onChange={(e) => setApiBaseInput(e.target.value)}
-                    placeholder={DEFAULT_LOCAL_API_BASE}
-                    className="w-full h-9 px-3 bg-neutral-900 border border-neutral-800 focus:border-neutral-500 outline-none text-xs font-mono text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-mono uppercase tracking-wider text-neutral-400 mb-1">
-                    Bridge Token
-                  </label>
-                  <div className="relative">
-                    <input
-                      type={showToken ? 'text' : 'password'}
-                      autoComplete="off"
-                      value={tokenInput}
-                      onChange={(e) => {
-                        setTokenInput(e.target.value)
-                        if (bridgeFeedback) setBridgeFeedback(null)
-                      }}
-                      placeholder="Вставьте токен из терминала или .bridge_token"
-                      className="w-full h-9 pl-3 pr-9 bg-neutral-900 border border-neutral-800 focus:border-neutral-500 outline-none text-xs font-mono text-white"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowToken((v) => !v)}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-neutral-400 hover:text-white cursor-pointer"
-                    >
-                      {showToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                    </button>
-                  </div>
-                </div>
-                {(bridgeFeedback || bridgeError) && (
-                  <div className="text-[11px] font-mono text-amber-300 bg-neutral-900 border border-amber-900/50 px-3 py-2 break-all">
-                    {bridgeFeedback || `Статус: ${bridgeError}`}
-                  </div>
-                )}
-                <button
-                  type="submit"
-                  disabled={isConnectingBridge}
-                  className="h-9 px-4 bg-white hover:bg-neutral-200 text-neutral-950 text-xs font-bold uppercase tracking-wider flex items-center gap-2 cursor-pointer disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isConnectingBridge ? 'animate-spin' : ''}`} />
-                  <span>Подключить</span>
-                </button>
-              </form>
-            )}
-
-            {step1Done && (
-              <div className="flex justify-end">
-                <button
-                  type="button"
-                  onClick={() => setActiveStep(2)}
-                  className="h-9 px-4 bg-white hover:bg-neutral-200 text-neutral-950 text-xs font-bold uppercase tracking-wider flex items-center gap-2 cursor-pointer"
-                >
-                  <span>Далее: Нейросеть</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* STEP 2: LOCAL LLM SCAN & AUTO-INSTALL */}
-        {activeStep === 2 && (
-          <div className="space-y-4">
-            <div className="flex items-center justify-between gap-2 bg-neutral-950 border border-neutral-800 px-3.5 py-2.5">
-              <div className="text-xs text-neutral-300 font-mono">
-                Система: <span className="text-white font-bold">{osName}</span>
-                {scanData && (
-                  <span className="ml-3 text-neutral-400">
-                    RAM: <span className="text-white font-bold">{scanData.system_ram_gb} GB</span>
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={runLlmScan}
-                disabled={isScanningLlm || isSettingUpLlm}
-                className="text-xs font-mono text-neutral-300 hover:text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isScanningLlm ? 'animate-spin' : ''}`} />
-                <span>{isScanningLlm ? 'Сканирование...' : 'Пересканировать порты'}</span>
-              </button>
-            </div>
-
-            {scanData && scanData.models.length > 0 ? (
-              <div className="bg-neutral-950 border border-neutral-800 p-4 space-y-3">
-                <div className="text-xs font-bold uppercase tracking-wider text-white">
-                  Найденные локальные модели (приоритет: Vision + Text)
-                </div>
-                <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
-                  {scanData.models.map((m) => {
-                    const key = `${m.base_url}||${m.model_id}`
-                    const isSelected = selectedModelKey === key
-                    return (
-                      <label
-                        key={key}
-                        className={`flex items-center justify-between gap-2 p-2.5 border cursor-pointer transition-colors ${
-                          isSelected
-                            ? 'bg-neutral-900 border-white text-white'
-                            : 'bg-neutral-950 border-neutral-800 text-neutral-300 hover:border-neutral-700'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <input
-                            type="radio"
-                            name="llm_model_pick"
-                            checked={isSelected}
-                            onChange={() => setSelectedModelKey(key)}
-                            className="accent-white"
-                          />
-                          <div className="min-w-0">
-                            <div className="text-xs font-mono font-semibold truncate">{m.model_id}</div>
-                            <div className="text-[11px] text-neutral-400 font-mono">
-                              {m.provider_name} · {m.base_url}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label
+                              htmlFor="bridge-url-input"
+                              className="block text-xs text-neutral-400 mb-1.5"
+                            >
+                              Адрес
+                            </label>
+                            <input
+                              id="bridge-url-input"
+                              type="text"
+                              value={apiBaseInput}
+                              onChange={(e) => setApiBaseInput(e.target.value)}
+                              placeholder={DEFAULT_LOCAL_API_BASE}
+                              autoCorrect="off"
+                              autoCapitalize="none"
+                              spellCheck={false}
+                              className="w-full h-9 px-3 rounded-lg bg-white/[0.05] focus:bg-white/[0.08] outline-none text-xs font-mono text-white transition-colors focus-visible:ring-2 focus-visible:ring-white/30"
+                            />
+                          </div>
+                          <div>
+                            <label
+                              htmlFor="bridge-token-input"
+                              className="block text-xs text-neutral-400 mb-1.5"
+                            >
+                              Ключ доступа
+                            </label>
+                            <div className="relative">
+                              <input
+                                id="bridge-token-input"
+                                type={showToken ? 'text' : 'password'}
+                                autoComplete="off"
+                                autoCorrect="off"
+                                autoCapitalize="none"
+                                spellCheck={false}
+                                value={tokenInput}
+                                onChange={(e) => {
+                                  setTokenInput(e.target.value)
+                                  if (bridgeFeedback) setBridgeFeedback(null)
+                                }}
+                                placeholder="Вставьте ключ"
+                                className="w-full h-9 pl-3 pr-16 rounded-lg bg-white/[0.05] focus:bg-white/[0.08] outline-none text-xs font-mono text-white transition-colors focus-visible:ring-2 focus-visible:ring-white/30"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowToken((v) => !v)}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] text-neutral-400 hover:text-white px-1.5 py-0.5 cursor-pointer"
+                              >
+                                {showToken ? 'Скрыть' : 'Показать'}
+                              </button>
                             </div>
                           </div>
                         </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {m.is_multimodal && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-mono uppercase bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                              Vision + Text
-                            </span>
-                          )}
-                          {m.loaded && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-mono uppercase bg-neutral-800 text-neutral-200">
-                              Загружена
-                            </span>
-                          )}
-                        </div>
-                      </label>
-                    )
-                  })}
-                </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => handleSetupLlm('connect')}
-                    disabled={isSettingUpLlm || !selectedModelKey}
-                    className="h-9 px-4 bg-white hover:bg-neutral-200 text-neutral-950 text-xs font-bold uppercase tracking-wider flex items-center gap-2 cursor-pointer disabled:opacity-50"
-                  >
-                    <Cpu className="w-3.5 h-3.5" />
-                    <span>Подключить выбранную модель</span>
-                  </button>
-
-                  {step2Done && (
-                    <button
-                      type="button"
-                      onClick={() => setActiveStep(3)}
-                      className="h-9 px-3.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-100 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <span>Далее к резюме</span>
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-              </div>
-            ) : (
-              <div className="bg-neutral-950 border border-neutral-800 p-4 space-y-3">
-                <div className="text-xs font-bold uppercase tracking-wider text-white">
-                  Локальная нейросеть не найдена
-                </div>
-                <p className="text-xs text-neutral-400 leading-relaxed">
-                  Мы автоматически установим <b>Ollama</b> и скачаем мультимодальную модель{' '}
-                  <code className="text-emerald-300 font-mono">
-                    {scanData?.recommended_ollama_model || 'qwen2.5vl:7b'}
-                  </code>{' '}
-                  (подходит под вашу RAM и умеет работать с текстом, капчами и скриншотами форм).
-                </p>
-                <button
-                  type="button"
-                  onClick={() => handleSetupLlm('install_ollama')}
-                  disabled={isSettingUpLlm || isScanningLlm}
-                  className="h-9 px-4 bg-white hover:bg-neutral-200 text-neutral-950 text-xs font-bold uppercase tracking-wider flex items-center gap-2 cursor-pointer disabled:opacity-50"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Установить Ollama и модель автоматически</span>
-                </button>
-              </div>
-            )}
-
-            {/* Доступная автоустановка Ollama даже если что-то нашлось (как альтернатива) */}
-            {scanData && scanData.models.length > 0 && (
-              <div className="flex items-center justify-between text-[11px] text-neutral-400 px-1">
-                <span>Хотите развернуть Ollama + {scanData.recommended_ollama_model} автоматически?</span>
-                <button
-                  type="button"
-                  onClick={() => handleSetupLlm('install_ollama')}
-                  disabled={isSettingUpLlm}
-                  className="text-neutral-200 hover:text-white underline cursor-pointer font-mono"
-                >
-                  Установить Ollama ({scanData.recommended_ollama_model})
-                </button>
-              </div>
-            )}
-
-            {llmSetupLabel && (
-              <div className="bg-neutral-950 border border-neutral-800 px-3 py-2 text-xs font-mono text-emerald-300 flex items-center gap-2">
-                <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
-                <span className="truncate">{llmSetupLabel}</span>
-              </div>
-            )}
-
-            {llmSetupError && (
-              <div className="bg-neutral-950 border border-red-900/60 px-3 py-2 text-xs font-mono text-red-300 break-words">
-                {llmSetupError}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* STEP 3: CLEAN 2-BUTTON RESUME UPLOAD + LIVE LOGS + SEARCH QUERIES */}
-        {activeStep === 3 && (
-          <div className="space-y-3.5 max-h-[72vh] overflow-y-auto pr-1">
-            {/* Две чистые кнопки загрузки: RU и EN (PDF / DOC / DOCX) */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label
-                className={`p-4 bg-neutral-950 border transition-colors flex items-center justify-between gap-3 ${
-                  isProcessingRu || isProcessingEn
-                    ? 'opacity-60 cursor-wait border-neutral-800'
-                    : ruDoneInfo || onboardingStatus?.step3_resumes?.has_ru
-                      ? 'border-emerald-700/80 hover:border-emerald-500 cursor-pointer'
-                      : 'border-neutral-700 hover:border-white cursor-pointer'
-                }`}
-              >
-                <div className="min-w-0">
-                  <div className="text-xs font-bold uppercase tracking-wider text-white">
-                    Русское резюме
+                        {(bridgeFeedback || bridgeError) && (
+                          <p className="text-xs text-red-300/90" role="alert">
+                            {bridgeFeedback || bridgeError}
+                          </p>
+                        )}
+                      </form>
+                    )}
                   </div>
-                  <div className="text-[11px] font-mono text-neutral-400 truncate mt-0.5">
-                    {isProcessingRu
-                      ? 'Обработка...'
-                      : ruDoneInfo?.filename ||
-                        (onboardingStatus?.step3_resumes?.has_ru ? 'Загружено (нажмите для замены)' : 'PDF или DOC / DOCX')}
-                  </div>
-                </div>
-                <span className="h-8 px-3 bg-white text-neutral-950 text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5 shrink-0">
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>Файл</span>
-                </span>
-                <input
-                  type="file"
-                  accept=".pdf,.doc,.docx"
-                  disabled={isProcessingRu || isProcessingEn}
-                  onChange={(e) => {
-                    const f = e.target.files?.[0]
-                    if (f) submitResumeUpload('ru', f)
-                    e.target.value = ''
-                  }}
-                  className="hidden"
-                />
-              </label>
-
-              <label
-                className={`p-4 bg-neutral-950 border transition-colors flex items-center justify-between gap-3 ${
-                  isProcessingRu || isProcessingEn
-                    ? 'opacity-60 cursor-wait border-neutral-800'
-                    : enDoneInfo || onboardingStatus?.step3_resumes?.has_en
-                      ? 'border-sky-700/80 hover:border-sky-500 cursor-pointer'
-                      : 'border-neutral-800 hover:border-neutral-500 cursor-pointer'
-                }`}
-              >
-                <div className="min-w-0">
-                  <div className="text-xs font-bold uppercase tracking-wider text-white">
-                    Английское резюме
-                  </div>
-                  <div className="text-[11px] font-mono text-neutral-400 truncate mt-0.5">
-                    {isProcessingEn
-                      ? 'Обработка...'
-                      : enDoneInfo?.filename ||
-                        (onboardingStatus?.step3_resumes?.has_en
-                          ? 'Загружено (нажмите для замены)'
-                          : 'Опционально · PDF или DOC')}
-                  </div>
-                </div>
-                <span className="h-8 px-3 bg-neutral-800 text-white text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5 shrink-0">
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>Файл</span>
-                </span>
-                <input
-                  type="file"
-                  accept=".pdf,.doc,.docx"
-                  disabled={isProcessingRu || isProcessingEn}
-                  onChange={(e) => {
-                    const f = e.target.files?.[0]
-                    if (f) submitResumeUpload('en', f)
-                    e.target.value = ''
-                  }}
-                  className="hidden"
-                />
-              </label>
+                )}
+              </div>
             </div>
+          )}
 
-            {resumeStageLabel && (
-              <div className="bg-neutral-950 border border-neutral-800 px-3 py-2 text-xs font-mono text-emerald-300 flex items-center gap-2">
-                <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
-                <span>{resumeStageLabel}</span>
+          {/* STEP 2: LOCAL LLM */}
+          {activeStep === 2 && (
+            <div className="h-full flex flex-col">
+              <div className="flex items-baseline justify-between gap-3 mb-4 shrink-0">
+                <h1 className="text-xl font-medium tracking-tight text-white">
+                  Локальная нейросеть
+                </h1>
+                <button
+                  type="button"
+                  onClick={runLlmScan}
+                  disabled={isScanningLlm || isSettingUpLlm}
+                  className="text-xs text-neutral-400 hover:text-white transition-colors cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded px-1.5 py-0.5"
+                >
+                  {isScanningLlm ? 'Поиск...' : 'Обновить'}
+                </button>
               </div>
-            )}
 
-            {resumeError && (
-              <div className="bg-neutral-950 border border-red-900/60 px-3 py-2 text-xs font-mono text-red-300">
-                {resumeError}
-              </div>
-            )}
-
-            {/* Увеличенное окно логов обработки резюме */}
-            <div className="bg-neutral-950 border border-neutral-800">
-              <div className="px-3 py-1.5 border-b border-neutral-900 flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-neutral-400">
-                <span>Логи обработки резюме и генерации Q&A</span>
-                <span>{resumeLogs.length} строк</span>
-              </div>
-              <div className="h-52 overflow-y-auto p-3 font-mono text-[11px] leading-relaxed text-neutral-300 space-y-1 scroll-dark">
-                {resumeLogs.length === 0 ? (
-                  <div className="text-neutral-600">
-                    Выберите файл резюме выше — здесь в реальном времени отобразятся извлечение текста, запросы к нейросети, генерация Q&A и поисковых ключей.
+              {/* Fixed-height model picker area */}
+              <div className="h-[224px] shrink-0">
+                {isScanningLlm && !scanData ? (
+                  <div className="h-full bg-white/[0.03] rounded-xl flex items-center justify-center text-sm text-neutral-400">
+                    Поиск моделей на компьютере...
+                  </div>
+                ) : scanData && scanData.models.length > 0 ? (
+                  <div
+                    role="radiogroup"
+                    aria-label="Доступные модели"
+                    className="h-full overflow-y-auto space-y-2 pr-1 scroll-dark"
+                  >
+                    {scanData.models.map((m) => {
+                      const key = `${m.base_url}||${m.model_id}`
+                      const isSelected = selectedModelKey === key
+                      return (
+                        <label
+                          key={key}
+                          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl cursor-pointer transition-colors ${
+                            isSelected
+                              ? 'bg-white/[0.11] text-white'
+                              : 'bg-white/[0.03] hover:bg-white/[0.06] text-neutral-300'
+                          }`}
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <input
+                              type="radio"
+                              name="llm_model_pick"
+                              checked={isSelected}
+                              disabled={isSettingUpLlm}
+                              onChange={() => setSelectedModelKey(key)}
+                              className="accent-white shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <div className="text-sm font-medium truncate">
+                                {m.short_name || m.model_id}
+                              </div>
+                              <div className="text-xs text-neutral-500 truncate">
+                                {m.provider_name}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {m.is_multimodal && (
+                              <span className="px-2 py-0.5 rounded-md bg-white/[0.08] text-[11px] text-neutral-300">
+                                Текст и фото
+                              </span>
+                            )}
+                            {m.loaded && (
+                              <span className="px-2 py-0.5 rounded-md bg-white/[0.08] text-[11px] text-neutral-200">
+                                Активна
+                              </span>
+                            )}
+                          </div>
+                        </label>
+                      )
+                    })}
                   </div>
                 ) : (
-                  resumeLogs.map((line, idx) => (
-                    <div
-                      key={idx}
-                      className={
-                        line.includes('ОШИБКА')
-                          ? 'text-red-400'
-                          : line.includes('Готово!') || line.includes('сохранён') || line.includes('обновлена')
-                            ? 'text-emerald-300'
-                            : 'text-neutral-300'
-                      }
-                    >
-                      {line}
+                  <div className="h-full bg-white/[0.03] rounded-xl p-5 flex flex-col justify-center items-start gap-2.5">
+                    <div className="text-sm font-medium text-white">
+                      Модели не найдены
                     </div>
-                  ))
-                )}
-                <div ref={resumeLogsEndRef} />
-              </div>
-            </div>
-
-            {/* 3.3 Generated Search Queries & Finish */}
-            {step3HasResume && (
-              <div className="bg-neutral-950 border border-neutral-800 p-4 space-y-3">
-                <div className="text-xs font-bold uppercase tracking-wider text-white">
-                  Ключевые поисковые запросы для старта
-                </div>
-                <div>
-                  <label className="block text-[11px] font-mono text-neutral-400 mb-1">
-                    Поисковые запросы (через запятую):
-                  </label>
-                  <input
-                    type="text"
-                    value={queriesInput}
-                    onChange={(e) => setQueriesInput(e.target.value)}
-                    placeholder="Java, Kotlin, Spring Boot, AI Backend"
-                    className="w-full h-9 px-3 bg-neutral-900 border border-neutral-800 focus:border-neutral-500 outline-none text-xs font-mono text-white"
-                  />
-                </div>
-                <div className="flex flex-wrap items-center gap-4">
-                  <div className="flex-1 min-w-[160px]">
-                    <label className="block text-[11px] font-mono text-neutral-400 mb-1">Город</label>
-                    <input
-                      type="text"
-                      value={cityInput}
-                      onChange={(e) => setCityInput(e.target.value)}
-                      placeholder="Москва"
-                      className="w-full h-8 px-3 bg-neutral-900 border border-neutral-800 focus:border-neutral-500 outline-none text-xs font-mono text-white"
-                    />
+                    <p className="text-xs text-neutral-400 leading-relaxed max-w-md">
+                      Нажмите «Установить и продолжить» ниже — агент сам установит Ollama и скачает подходящую модель.
+                    </p>
                   </div>
-                  <label className="flex items-center gap-2 text-xs text-neutral-300 pt-4 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={onlyRemote}
-                      onChange={(e) => setOnlyRemote(e.target.checked)}
-                      className="accent-white"
-                    />
-                    <span>Только удалённая работа</span>
-                  </label>
-                </div>
+                )}
+              </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-neutral-800">
-                  <span className="text-[11px] font-mono text-amber-300">
-                    {(onboardingStatus?.step3_resumes?.needs_review_count ?? 0) > 0
-                      ? `Заполните ${onboardingStatus?.step3_resumes?.needs_review_count} отмеченных ответа (зарплата/виза/сроки) во вкладке Q&A`
-                      : 'Проверьте сгенерированные ответы перед первым запуском'}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    {onClose && (
-                      <button
-                        type="button"
-                        disabled={isSavingSearch}
-                        onClick={() => handleFinishToQa(false)}
-                        className="h-9 px-3.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-100 text-xs font-semibold cursor-pointer"
+              {/* Integrated reserved log/status slot — never shifts elements above or below */}
+              <div className="h-[96px] mt-4 shrink-0">
+                {showStep2Logs ? (
+                  <div
+                    aria-live="polite"
+                    className="h-full bg-white/[0.03] rounded-xl px-4 py-3 overflow-y-auto scroll-dark space-y-1 animate-log-row"
+                  >
+                    {llmLogs.map((line, idx) => (
+                      <div
+                        key={idx}
+                        className={`text-xs font-mono leading-relaxed ${
+                          idx === llmLogs.length - 1 && isSettingUpLlm
+                            ? 'text-white'
+                            : 'text-neutral-400'
+                        }`}
                       >
-                        В студию
-                      </button>
+                        {line}
+                      </div>
+                    ))}
+                    {llmSetupError && (
+                      <div className="text-xs font-mono text-red-300/90" role="alert">
+                        {llmSetupError}
+                      </div>
                     )}
+                    <div ref={llmLogsEndRef} />
+                  </div>
+                ) : scanData && scanData.models.length > 0 ? (
+                  <div className="pt-1 flex items-center justify-between text-xs text-neutral-500">
+                    <span>Нужна другая модель?</span>
                     <button
                       type="button"
-                      disabled={isSavingSearch}
-                      onClick={() => handleFinishToQa(true)}
-                      className="h-9 px-4 bg-white hover:bg-neutral-200 text-neutral-950 text-xs font-bold uppercase tracking-wider flex items-center gap-2 cursor-pointer"
+                      onClick={() => handleSetupLlm('install_ollama')}
+                      disabled={isSettingUpLlm}
+                      className="text-neutral-400 hover:text-white transition-colors cursor-pointer"
                     >
-                      <span>Вопросы и ответы</span>
-                      <ArrowRight className="w-3.5 h-3.5" />
+                      Установить Ollama автоматически
                     </button>
                   </div>
-                </div>
+                ) : null}
               </div>
-            )}
-          </div>
-        )}
+            </div>
+          )}
+
+          {/* STEP 3: RESUME UPLOAD + LOGS */}
+          {activeStep === 3 && (
+            <div className="h-full flex flex-col">
+              <div className="mb-4 shrink-0">
+                <h1 className="text-xl font-medium tracking-tight text-white">
+                  Загрузка резюме
+                </h1>
+              </div>
+
+              {/* Strictly two simple clean buttons */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 shrink-0">
+                {(
+                  [
+                    {
+                      lang: 'ru' as const,
+                      label: 'Резюме на русском',
+                      isProcessing: isProcessingRu,
+                      isUploaded: hasRu,
+                      inputRef: ruInputRef
+                    },
+                    {
+                      lang: 'en' as const,
+                      label: 'Резюме на английском',
+                      isProcessing: isProcessingEn,
+                      isUploaded: hasEn,
+                      inputRef: enInputRef
+                    }
+                  ] as const
+                ).map(({ lang, label, isProcessing, isUploaded, inputRef }) => (
+                  <React.Fragment key={lang}>
+                    <button
+                      type="button"
+                      disabled={isProcessingRu || isProcessingEn}
+                      onClick={() => inputRef.current?.click()}
+                      className={`h-14 px-5 rounded-xl flex flex-col items-center justify-center gap-0.5 text-sm font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-wait focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 ${
+                        isUploaded
+                          ? 'bg-white/[0.12] hover:bg-white/[0.16] border border-white/30 text-white'
+                          : 'bg-white/[0.04] hover:bg-white/[0.09] border border-white/15 text-neutral-100'
+                      }`}
+                    >
+                      <span>{isProcessing ? 'Обработка...' : label}</span>
+                      {!isProcessing && isUploaded && (
+                        <span className="text-[11px] font-normal text-neutral-300 leading-tight">
+                          загружено
+                        </span>
+                      )}
+                    </button>
+                    <input
+                      ref={inputRef}
+                      type="file"
+                      accept=".pdf,.doc,.docx"
+                      tabIndex={-1}
+                      disabled={isProcessingRu || isProcessingEn}
+                      onChange={(e) => {
+                        const f = e.target.files?.[0]
+                        if (f) submitResumeUpload(lang, f)
+                        e.target.value = ''
+                      }}
+                      className="sr-only"
+                    />
+                  </React.Fragment>
+                ))}
+              </div>
+
+              {/* Log field appears only after selecting a resume */}
+              <div className="mt-5 flex-1 min-h-0">
+                {showStep3Logs && (
+                  <div
+                    aria-live="polite"
+                    className="h-full bg-white/[0.03] rounded-xl p-4 overflow-y-auto scroll-dark font-mono text-xs leading-relaxed space-y-1 animate-log-row"
+                  >
+                    {resumeLogs.map((line, idx) => (
+                      <div
+                        key={idx}
+                        className={
+                          line.includes('Ошибка:')
+                            ? 'text-red-300/90'
+                            : line.includes('Готово') || line.includes('сохранён') || line.includes('обновлена')
+                              ? 'text-white'
+                              : 'text-neutral-400'
+                        }
+                      >
+                        {line}
+                      </div>
+                    ))}
+                    {resumeError && !resumeLogs.some((l) => l.includes(resumeError)) && (
+                      <div className="text-red-300/90" role="alert">
+                        {resumeError}
+                      </div>
+                    )}
+                    <div ref={resumeLogsEndRef} />
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Fixed Footer — Continue button stays on the exact same vertical level across all 3 steps */}
+        <div className="pt-6 mt-4 flex items-center justify-between shrink-0">
+          <button
+            type="button"
+            disabled={activeStep === 1 || isBusyAny}
+            onClick={() => setActiveStep((s) => (s === 3 ? 2 : 1))}
+            className={`h-10 px-4 rounded-xl text-sm font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 ${
+              activeStep === 1
+                ? 'invisible pointer-events-none'
+                : 'bg-white/[0.05] hover:bg-white/[0.1] text-neutral-300 hover:text-white disabled:opacity-40'
+            }`}
+          >
+            Назад
+          </button>
+
+          <button
+            type="button"
+            disabled={primaryDisabled}
+            onClick={handlePrimaryContinue}
+            className="h-10 px-6 rounded-xl bg-white hover:bg-neutral-200 text-neutral-950 text-sm font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50 focus-visible:ring-offset-2 focus-visible:ring-offset-[#09090b]"
+          >
+            {primaryLabel}
+          </button>
+        </div>
       </div>
-    </div>
+    </main>
   )
 }

@@ -2194,5 +2194,692 @@ class TestTelegramDialogueRealChain(unittest.TestCase, _TempDbMixin):
             browser.close()
 
 
+class TestLinkedInLaunchAndResilience(unittest.TestCase, _TempDbMixin):
+    def setUp(self):
+        self._setup_temp_db()
+
+    def tearDown(self):
+        self._teardown_temp_db()
+
+    def test_launch_auth_browser_supports_locale_timezone_and_offscreen(self):
+        import auth_verifier
+
+        captured = {}
+        fake_ctx = MagicMock()
+        fake_ctx.pages = []
+        fake_p = MagicMock()
+
+        def _fake_launch(**kwargs):
+            captured.update(kwargs)
+            return fake_ctx
+
+        fake_p.chromium.launch_persistent_context.side_effect = _fake_launch
+        with patch.object(auth_verifier, "cleanup_stale_singleton_lock"), \
+             patch.object(auth_verifier, "_find_chrome_browser_pid", return_value=None), \
+             patch.object(auth_verifier, "_hide_macos_chrome_by_pid"), \
+             patch.object(auth_verifier, "_schedule_hide_macos_chrome"):
+            ctx = auth_verifier.launch_auth_browser(
+                fake_p,
+                user_data_dir=self._tmp_dir.name,
+                headless=True,
+                offscreen_mode=True,
+                locale="en-US",
+                timezone_id="Europe/Moscow",
+            )
+
+        self.assertIs(ctx, fake_ctx)
+        self.assertEqual(captured.get("locale"), "en-US")
+        self.assertEqual(captured.get("timezone_id"), "Europe/Moscow")
+        self.assertIn("--window-position=-3200,-3200", captured.get("args", []))
+        if auth_verifier.sys.platform == "darwin":
+            self.assertFalse(captured.get("headless"))
+
+    def test_launch_auth_browser_defaults_to_silent_headless_chromium_without_windows(self):
+        import auth_verifier
+
+        captured = {}
+        fake_ctx = MagicMock()
+        fake_ctx.pages = []
+        fake_p = MagicMock()
+
+        def _fake_launch(**kwargs):
+            captured.update(kwargs)
+            return fake_ctx
+
+        fake_p.chromium.launch_persistent_context.side_effect = _fake_launch
+        with patch.object(auth_verifier, "cleanup_stale_singleton_lock"):
+            ctx = auth_verifier.launch_auth_browser(
+                fake_p,
+                user_data_dir=self._tmp_dir.name,
+                headless=True,
+            )
+
+        self.assertIs(ctx, fake_ctx)
+        self.assertTrue(captured.get("headless"))
+        self.assertEqual(captured.get("channel"), "chromium")
+        self.assertNotIn("--window-position=-3200,-3200", captured.get("args", []))
+
+    def test_linkedin_agent_recovers_from_connection_closed_via_navigate_and_verify(self):
+        import sys
+        import browser_resilience
+        import linkedin_agent
+        import check_llm_status
+
+        self.assertTrue(
+            browser_resilience.is_transient_network_error(
+                RuntimeError("Page.goto: net::ERR_CONNECTION_CLOSED at https://www.linkedin.com/jobs")
+            )
+        )
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = browser.new_context()
+            attempts = {"jobs": 0, "search": 0}
+
+            def _route_linkedin(route):
+                url = route.request.url
+                if url == "https://www.linkedin.com/jobs" or url == "https://www.linkedin.com/jobs/":
+                    attempts["jobs"] += 1
+                    if attempts["jobs"] == 1:
+                        route.abort("connectionreset")
+                        return
+                    route.fulfill(
+                        status=200,
+                        content_type="text/html; charset=utf-8",
+                        body=(
+                            "<html><body>"
+                            "<nav class='global-nav'><a href='/in/test-user/'>Profile</a></nav>"
+                            "<div>LinkedIn Jobs Portal Loaded Successfully - Explore Open Positions</div>"
+                            "</body></html>"
+                        ),
+                    )
+                    return
+                if "linkedin.com/jobs/search" in url:
+                    attempts["search"] += 1
+                    if attempts["search"] == 1:
+                        route.abort("connectionreset")
+                        return
+                    route.fulfill(
+                        status=200,
+                        content_type="text/html; charset=utf-8",
+                        body=(
+                            "<html><body>"
+                            "<nav class='global-nav'><a href='/in/test-user/'>Profile</a></nav>"
+                            "<div>No matching jobs found right now in this search feed</div>"
+                            "</body></html>"
+                        ),
+                    )
+                    return
+                route.abort()
+
+            ctx.route("**/*linkedin.com/**", _route_linkedin)
+            ctx.new_page()
+
+            fake_pw = MagicMock()
+            fake_pw.__enter__.return_value = MagicMock()
+            fake_pw.__exit__.return_value = False
+
+            cfg_file = Path(self._tmp_dir.name) / "config.json"
+            cfg_file.write_text(
+                json.dumps({
+                    "linkedin": {
+                        "search_queries": ["Java Developer"],
+                        "locations": ["Worldwide"],
+                        "time_filter": "r86400",
+                        "max_applications_per_run": 1,
+                    },
+                    "candidate": {"name_en": "Test User"},
+                }),
+                encoding="utf-8",
+            )
+            qa_file = Path(self._tmp_dir.name) / "qa.json"
+            qa_file.write_text("{}", encoding="utf-8")
+
+            import time as _time
+            _real_sleep = _time.sleep
+            with patch.object(linkedin_agent, "sync_playwright", return_value=fake_pw), \
+                 patch.object(linkedin_agent, "launch_auth_browser", return_value=ctx), \
+                 patch.object(linkedin_agent, "CONFIG_PATH", str(cfg_file)), \
+                 patch.object(linkedin_agent, "QA_PATH", str(qa_file)), \
+                 patch.object(check_llm_status, "ensure_llm_ready_or_exit"), \
+                 patch.object(linkedin_agent, "get_llm_client", return_value=MagicMock()), \
+                 patch.object(browser_resilience.time, "sleep", side_effect=lambda _s: _real_sleep(0.25)), \
+                 patch.object(sys, "argv", ["linkedin_agent.py", "--period", "1"]):
+                linkedin_agent.run_linkedin_agent()
+
+            self.assertEqual(attempts["jobs"], 2)
+            self.assertEqual(attempts["search"], 2)
+            browser.close()
+
+    def test_linkedin_agent_opens_and_validates_cards_sequentially_without_pointless_scroll(self):
+        import sys
+        import db
+        import linkedin_agent
+        import check_llm_status
+        import browser_resilience
+
+        sdui_search_html = """<!doctype html>
+        <html>
+        <head><style>
+          body { margin: 0; font-family: sans-serif; height: 2600px; }
+          .layout { display: flex; height: 900px; }
+          .left-list { width: 400px; height: 900px; overflow-y: auto; border-right: 1px solid #ccc; }
+          .right-pane { flex: 1; height: 900px; overflow-y: auto; padding: 16px; }
+          .card { padding: 16px; margin-bottom: 12px; border: 1px solid #ddd; cursor: pointer; }
+          .desc-spacer { height: 1400px; }
+        </style></head>
+        <body>
+          <nav class="global-nav"><a href="/in/test-user/">Profile</a><h1>Notifications</h1></nav>
+          <main>
+          <div class="layout">
+            <div class="left-list" id="left-list">
+              <div role="button" class="card" componentkey="job-card-component-ref-1001" onclick="selectJob('1001')">
+                <div>Java Backend Engineer</div><div>AlphaCorp</div><div>Applied</div>
+              </div>
+              <div role="button" class="card" componentkey="job-card-component-ref-1002" onclick="selectJob('1002')">
+                <div>Kotlin Senior Engineer</div><div>BetaLabs</div>
+              </div>
+              <div role="button" class="card" componentkey="job-card-component-ref-1003" onclick="selectJob('1003')">
+                <div>AI LLM Java Developer</div><div>GammaAI</div>
+              </div>
+            </div>
+            <div class="right-pane" id="right-pane">
+              <a id="rp-company-logo" href="/company/alphacorp/"><span style="display:inline-block;width:32px;height:32px"></span></a>
+              <h1 id="rp-title">Java Backend Engineer</h1>
+              <a id="rp-company" href="/company/alphacorp/">AlphaCorp</a>
+              <a id="rp-apply" href="https://ats.example.com/1001" aria-label="Apply on company website">Apply</a>
+              <div id="rp-spinner" role="progressbar" style="display:none;width:24px;height:24px">Loading...</div>
+              <div class="sdui-about-section">
+                <h2>About the job</h2>
+                <p id="rp-desc">Initial preselected job 1001 description with microservices and Java 21.</p>
+                <span id="rp-more" style="cursor:pointer" onclick="expandJob()">… more</span>
+                <div class="desc-spacer"></div>
+              </div>
+            </div>
+          </div>
+          </main>
+          <script>
+            window.__events = [];
+            let currentId = '1001';
+            const LONG_FILLER = 'Detailed engineering requirements and microservices architecture. '.repeat(90);
+            const JOBS = {
+              '1001': {
+                title: 'Java Backend Engineer',
+                company: 'AlphaCorp',
+                companyHref: '/company/alphacorp/',
+                applyHref: 'https://ats.example.com/1001',
+                desc: 'Initial preselected job 1001 description with microservices and Java 21.',
+                extra: ' FULL_EXPANDED_DETAILS_1001 ' + LONG_FILLER + ' TAIL_END_1001'
+              },
+              '1002': {
+                title: 'Kotlin Senior Engineer',
+                company: 'BetaLabs',
+                companyHref: '/company/betalabs/',
+                applyHref: 'https://ats.example.com/1002',
+                desc: 'Job 1002 working on Applied AI platform with Kotlin Coroutines and Spring Boot.',
+                extra: ' FULL_EXPANDED_DETAILS_1002 ' + LONG_FILLER + ' TAIL_END_1002'
+              },
+              '1003': {
+                title: 'AI LLM Java Developer',
+                company: 'GammaAI',
+                companyHref: '/company/gammaai/',
+                applyHref: 'https://ats.example.com/1003',
+                desc: 'Job 1003 building LLM agents in Java 21 and vector search.',
+                extra: ' FULL_EXPANDED_DETAILS_1003 ' + LONG_FILLER + ' TAIL_VISA_SPONSORSHIP_1003'
+              }
+            };
+            function expandJob() {
+              const idSnapshot = currentId;
+              setTimeout(() => {
+                const j = JOBS[idSnapshot];
+                document.getElementById('rp-desc').innerText = j.desc + j.extra;
+                document.getElementById('rp-more').style.display = 'none';
+              }, 450);
+            }
+            function selectJob(id) {
+              currentId = id;
+              const j = JOBS[id];
+              window.__events.push({
+                id,
+                winScrollY: window.scrollY,
+                leftScrollTop: document.getElementById('left-list').scrollTop,
+                rightScrollTop: document.getElementById('right-pane').scrollTop
+              });
+              history.replaceState({}, '', '/jobs/search/?keywords=Java&currentJobId=' + id);
+              document.getElementById('rp-spinner').style.display = 'block';
+              document.getElementById('rp-title').innerText = '';
+              document.getElementById('rp-company').innerText = '';
+              document.getElementById('rp-desc').innerText = '';
+              document.getElementById('rp-more').style.display = 'none';
+              setTimeout(() => {
+                document.getElementById('rp-spinner').style.display = 'none';
+                document.getElementById('rp-title').innerText = j.title;
+                document.getElementById('rp-company').innerText = j.company;
+                document.getElementById('rp-company-logo').setAttribute('href', j.companyHref);
+                document.getElementById('rp-company').setAttribute('href', j.companyHref);
+                document.getElementById('rp-apply').setAttribute('href', j.applyHref);
+                document.getElementById('rp-desc').innerText = j.desc;
+                document.getElementById('rp-more').style.display = 'inline';
+              }, 700);
+            }
+          </script>
+        </body>
+        </html>"""
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = browser.new_context(viewport={"width": 1080, "height": 1920})
+
+            def _route_linkedin(route):
+                url = route.request.url
+                if url == "https://www.linkedin.com/jobs" or url == "https://www.linkedin.com/jobs/":
+                    route.fulfill(
+                        status=200,
+                        content_type="text/html; charset=utf-8",
+                        body=(
+                            "<html><body>"
+                            "<nav class='global-nav'><a href='/in/test-user/'>Profile</a></nav>"
+                            "<div>LinkedIn Jobs Portal Loaded Successfully - Explore Open Positions</div>"
+                            "</body></html>"
+                        ),
+                    )
+                    return
+                if "linkedin.com/jobs/search" in url:
+                    route.fulfill(
+                        status=200,
+                        content_type="text/html; charset=utf-8",
+                        body=sdui_search_html,
+                    )
+                    return
+                route.abort()
+
+            ctx.route("**/*linkedin.com/**", _route_linkedin)
+            page = ctx.new_page()
+
+            fake_pw = MagicMock()
+            fake_pw.__enter__.return_value = MagicMock()
+            fake_pw.__exit__.return_value = False
+
+            cfg_file = Path(self._tmp_dir.name) / "config.json"
+            cfg_file.write_text(
+                json.dumps({
+                    "linkedin": {
+                        "search_queries": ["Java Developer"],
+                        "locations": ["Worldwide"],
+                        "time_filter": "r86400",
+                        "max_applications_per_run": 5,
+                    },
+                    "min_fit_score": 7,
+                    "candidate": {"name_en": "Test User"},
+                    "cover_letters": {"en": "Hello team, please find my CV attached."},
+                }),
+                encoding="utf-8",
+            )
+            qa_file = Path(self._tmp_dir.name) / "qa.json"
+            qa_file.write_text("{}", encoding="utf-8")
+
+            analyzed_calls = []
+
+            def _fake_analyze(**kwargs):
+                analyzed_calls.append({
+                    "title": kwargs["vacancy_title"],
+                    "company": kwargs["company_name"],
+                    "text": kwargs["vacancy_text"],
+                    "win_scroll_y": page.evaluate("() => window.scrollY"),
+                    "right_scroll_top": page.evaluate("() => document.getElementById('right-pane').scrollTop"),
+                    "left_scroll_top": page.evaluate("() => document.getElementById('left-list').scrollTop"),
+                    "events_snapshot": page.evaluate("() => window.__events"),
+                })
+                if "Kotlin" in kwargs["vacancy_title"]:
+                    return {"fit_score": 5, "verdict": "Too few Java details", "language": "en"}
+                return {
+                    "fit_score": 9,
+                    "verdict": "Strong fit",
+                    "language": "en",
+                    "cover_letter": "Dear hiring team, I am excited to apply for this backend engineering role.",
+                }
+
+            expand_llm_prompts = []
+
+            def _fake_safe_chat_completion(client, **kwargs):
+                user_msg = kwargs.get("messages", [{}, {}])[1].get("content", "")
+                expand_llm_prompts.append(user_msg)
+                # Выбираем элемент с id=0 (первый элемент из блока описания, который реально передан в промпте)
+                import re as _re
+                m = _re.search(r'"id":\s*(\d+)[^}]*"in_description_block":\s*true', user_msg)
+                tid = int(m.group(1)) if m else None
+                resp = MagicMock()
+                msg = MagicMock()
+                msg.content = json.dumps({
+                    "should_click": tid is not None,
+                    "target_id": tid,
+                    "reason": "Нажимаем кнопку раскрытия описания в блоке About the job",
+                })
+                msg.reasoning_content = ""
+                resp.choices = [MagicMock(message=msg)]
+                return resp
+
+            import llm
+            import time as _time
+            _real_sleep = _time.sleep
+            with patch.object(linkedin_agent, "sync_playwright", return_value=fake_pw), \
+                 patch.object(linkedin_agent, "launch_auth_browser", return_value=ctx), \
+                 patch.object(linkedin_agent, "CONFIG_PATH", str(cfg_file)), \
+                 patch.object(linkedin_agent, "QA_PATH", str(qa_file)), \
+                 patch.object(check_llm_status, "ensure_llm_ready_or_exit"), \
+                 patch.object(linkedin_agent, "get_llm_client", return_value=MagicMock()), \
+                 patch.object(llm, "safe_chat_completion", side_effect=_fake_safe_chat_completion), \
+                 patch.object(linkedin_agent, "analyze_linkedin_vacancy", side_effect=_fake_analyze), \
+                 patch.object(linkedin_agent.random, "uniform", return_value=0.05), \
+                 patch.object(browser_resilience.time, "sleep", side_effect=lambda _s: _real_sleep(0.05)), \
+                 patch.object(sys, "argv", ["linkedin_agent.py", "--period", "1"]):
+                linkedin_agent.run_linkedin_agent()
+
+            self.assertEqual(len(expand_llm_prompts), 3)
+            # Правая панель строго изолирована: в промпт LLM никогда не утекает левый список вакансий
+            self.assertNotIn("Kotlin Senior Engineer", expand_llm_prompts[0])
+            self.assertNotIn("GammaAI", expand_llm_prompts[0])
+
+            # 1. Карточки открылись и провалидировались строго по очереди 1001 -> 1002 -> 1003
+            self.assertEqual(
+                [(c["title"], c["company"]) for c in analyzed_calls],
+                [
+                    ("Java Backend Engineer", "AlphaCorp"),
+                    ("Kotlin Senior Engineer", "BetaLabs"),
+                    ("AI LLM Java Developer", "GammaAI"),
+                ],
+            )
+            # 2. Кнопка 'more' была нажата перед чтением, а ВЕСЬ длинный (>5500 симв.) раскрытый текст дошёл до LLM без обрезки на 4000/4500 симв.
+            self.assertIn("FULL_EXPANDED_DETAILS_1001", analyzed_calls[0]["text"])
+            self.assertIn("TAIL_END_1001", analyzed_calls[0]["text"])
+            self.assertGreater(len(analyzed_calls[0]["text"]), 5000)
+            self.assertIn("Job 1002 working on Applied AI", analyzed_calls[1]["text"])
+            self.assertIn("TAIL_END_1002", analyzed_calls[1]["text"])
+            self.assertIn("Job 1003 building LLM agents", analyzed_calls[2]["text"])
+            self.assertIn("TAIL_VISA_SPONSORSHIP_1003", analyzed_calls[2]["text"])
+
+            # Проверяем также _score_international_vacancy: передача длинного текста (>5000) и прозрачное пояснение при снижении скора до 4
+            captured_intl_prompt = []
+            def _fake_intl_chat(client, **kwargs):
+                captured_intl_prompt.append(kwargs["messages"][1]["content"])
+                r = MagicMock()
+                r.usage = MagicMock(completion_tokens=100, prompt_tokens=500, total_tokens=600)
+                m = MagicMock()
+                m.content = json.dumps({
+                    "is_target_stack": True,
+                    "is_primary_stack": True,
+                    "language": "en",
+                    "english_and_local_lang_ok": True,
+                    "work_format": "office_no_sponsor",
+                    "has_visa_or_citizenship_barrier": True,
+                    "fit_score": 8,
+                    "verdict": "Отличный стек",
+                    "cover_letter": "",
+                })
+                m.reasoning_content = ""
+                r.choices = [MagicMock(message=m)]
+                return r
+
+            with patch.object(llm, "safe_chat_completion", side_effect=_fake_intl_chat):
+                scored = llm._score_international_vacancy(
+                    MagicMock(), "gemma-4", "Java Backend", "GammaAI",
+                    analyzed_calls[2]["text"], "", vac_lang="en"
+                )
+            self.assertIn("TAIL_VISA_SPONSORSHIP_1003", captured_intl_prompt[0])
+            self.assertEqual(scored["fit_score"], 4)
+            self.assertIn("Оценка снижена с 8 до 4", scored["verdict"])
+
+            # 3. Левый список и страница не скроллились, а правый блок описания плавно прокрутился вниз для каждой вакансии
+            for c in analyzed_calls:
+                self.assertEqual(c["win_scroll_y"], 0)
+                self.assertEqual(c["left_scroll_top"], 0)
+                self.assertGreater(c["right_scroll_top"], 0)
+
+            events = analyzed_calls[-1]["events_snapshot"]
+            self.assertEqual([e["id"] for e in events], ["1001", "1002", "1003"])
+            self.assertEqual(events[0]["winScrollY"], 0)
+            self.assertEqual(events[0]["leftScrollTop"], 0)
+
+            # 4. Внешние ATS-ссылки сохранены в отложенных сообщениях, НЕ записаны в vacancies как ОТПРАВЛЕНО, а 1002 записана как Пропущено
+            queued = db.get_pending_queue_items(channel_type="ats", source="linkedin")
+            self.assertEqual([q["target"] for q in queued], [
+                "https://ats.example.com/1001",
+                "https://ats.example.com/1003",
+            ])
+            all_vacs = db.get_all_vacancies()
+            vac_urls = {v.get("url") for v in all_vacs}
+            self.assertNotIn("https://www.linkedin.com/jobs/view/1001/", vac_urls)
+            self.assertNotIn("https://www.linkedin.com/jobs/view/1003/", vac_urls)
+            settled, _failed = db.get_settled_and_failed_urls()
+            self.assertIn("https://www.linkedin.com/jobs/view/1002/", settled)
+
+            # 5. На повторном запуске уже сохранённые в отложенные сообщения и пропущенные вакансии не перепроверяются повторно
+            analyzed_count_before = len(analyzed_calls)
+            ctx2 = browser.new_context(viewport={"width": 1080, "height": 1920})
+            ctx2.route("**/*linkedin.com/**", _route_linkedin)
+            ctx2.new_page()
+            with patch.object(linkedin_agent, "sync_playwright", return_value=fake_pw), \
+                 patch.object(linkedin_agent, "launch_auth_browser", return_value=ctx2), \
+                 patch.object(linkedin_agent, "CONFIG_PATH", str(cfg_file)), \
+                 patch.object(linkedin_agent, "QA_PATH", str(qa_file)), \
+                 patch.object(check_llm_status, "ensure_llm_ready_or_exit"), \
+                 patch.object(linkedin_agent, "get_llm_client", return_value=MagicMock()), \
+                 patch.object(llm, "safe_chat_completion", side_effect=_fake_safe_chat_completion), \
+                 patch.object(linkedin_agent, "analyze_linkedin_vacancy", side_effect=_fake_analyze), \
+                 patch.object(linkedin_agent.random, "uniform", return_value=0.05), \
+                 patch.object(browser_resilience.time, "sleep", side_effect=lambda _s: _real_sleep(0.05)), \
+                 patch.object(sys, "argv", ["linkedin_agent.py", "--period", "1"]):
+                linkedin_agent.run_linkedin_agent()
+            self.assertEqual(len(analyzed_calls), analyzed_count_before)
+
+            browser.close()
+
+    def test_linkedin_share_profile_modal_enables_toggle_and_saves_ats_url(self):
+        import sys
+        import db
+        import llm
+        import linkedin_agent
+        import check_llm_status
+        import browser_resilience
+
+        search_html = """<!doctype html>
+        <html>
+        <body>
+          <nav class="global-nav"><a href="/in/test-user/">Profile</a></nav>
+          <main>
+            <div style="display:flex">
+              <div class="left-list">
+                <div role="button" componentkey="job-card-component-ref-4500022569" onclick="openJob('4500022569')">
+                  <div>Senior Software Engineer (Backend-focused)</div><div>GetYourGuide</div>
+                </div>
+                <div role="button" componentkey="job-card-component-ref-4500022570" onclick="openJob('4500022570')">
+                  <div>Java Platform Engineer</div><div>LeverCorp</div>
+                </div>
+              </div>
+              <div class="right-pane" style="flex:1;padding:16px">
+                <h1 id="rp-title">Senior Software Engineer (Backend-focused)</h1>
+                <a id="rp-company" href="/company/getyourguide/">GetYourGuide</a>
+                <button id="rp-apply-btn" aria-label="Apply on company website" onclick="openShareModal()">Apply</button>
+                <div id="job-details">
+                  <h2>About the job</h2>
+                  <p id="rp-desc">Senior Java Backend role working on distributed microservices, Kafka, Kubernetes, and AI workflows.</p>
+                </div>
+              </div>
+            </div>
+          </main>
+          <div id="share-modal" role="dialog" style="display:none;position:fixed;top:100px;left:100px;width:480px;height:260px;background:#fff;z-index:999">
+            <h2>Share your profile?</h2>
+            <p>Increase your chance of being viewed. Share your full profile with the job poster when you click apply.</p>
+            <button id="share-toggle" role="switch" aria-checked="false" onclick="toggleShare()">Off</button>
+            <a id="continue-link" role="button" href="#" onclick="handleContinue(event)">Continue</a>
+            <button aria-label="Dismiss" onclick="closeModal()">X</button>
+          </div>
+          <script>
+            let curJob = '4500022569';
+            window.__shareEvents = [];
+            function openJob(id) {
+              curJob = id;
+              document.getElementById('rp-title').innerText = id === '4500022569'
+                ? 'Senior Software Engineer (Backend-focused)'
+                : 'Java Platform Engineer';
+              document.getElementById('rp-company').innerText = id === '4500022569' ? 'GetYourGuide' : 'LeverCorp';
+              document.getElementById('rp-desc').innerText = 'Full backend description for job ' + id + ' with Java 21, Spring Boot, Kafka, Kubernetes.';
+              closeModal();
+            }
+            function openShareModal() {
+              const modal = document.getElementById('share-modal');
+              const toggle = document.getElementById('share-toggle');
+              const cont = document.getElementById('continue-link');
+              if (curJob === '4500022569') {
+                // Вариант 1: тумблер выключен, а после включения на кнопке Continue появляется редирект-ссылка
+                toggle.setAttribute('aria-checked', 'false');
+                toggle.innerText = 'Off';
+                cont.setAttribute('href', '#');
+              } else {
+                // Вариант 2: тумблер уже включён, а Continue открывает новую вкладку при клике
+                toggle.setAttribute('aria-checked', 'true');
+                toggle.innerText = 'On';
+                cont.removeAttribute('href');
+              }
+              modal.style.display = 'block';
+            }
+            function toggleShare() {
+              const toggle = document.getElementById('share-toggle');
+              const next = toggle.getAttribute('aria-checked') !== 'true';
+              toggle.setAttribute('aria-checked', next ? 'true' : 'false');
+              toggle.innerText = next ? 'On' : 'Off';
+              window.__shareEvents.push({ job: curJob, toggledOn: next });
+              if (curJob === '4500022569' && next) {
+                document.getElementById('continue-link').setAttribute(
+                  'href',
+                  'https://www.linkedin.com/redir/redirect?url=' + encodeURIComponent('https://boards.greenhouse.io/getyourguide/jobs/4500022569')
+                );
+              }
+            }
+            function handleContinue(e) {
+              if (curJob === '4500022570') {
+                e.preventDefault();
+                window.open('https://jobs.lever.co/levercorp/4500022570', '_blank');
+              }
+            }
+            function closeModal() {
+              document.getElementById('share-modal').style.display = 'none';
+            }
+          </script>
+        </body>
+        </html>"""
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = browser.new_context(viewport={"width": 1080, "height": 1920})
+
+            def _route_linkedin(route):
+                url = route.request.url
+                if url == "https://www.linkedin.com/jobs" or url == "https://www.linkedin.com/jobs/":
+                    route.fulfill(
+                        status=200,
+                        content_type="text/html; charset=utf-8",
+                        body=(
+                            "<html><body>"
+                            "<nav class='global-nav'><a href='/in/test-user/'>Profile</a></nav>"
+                            "<div>LinkedIn Jobs Portal Loaded Successfully - Explore Open Positions</div>"
+                            "</body></html>"
+                        ),
+                    )
+                    return
+                if "linkedin.com/jobs/search" in url:
+                    route.fulfill(status=200, content_type="text/html; charset=utf-8", body=search_html)
+                    return
+                if "jobs.lever.co" in url:
+                    route.fulfill(status=200, content_type="text/html; charset=utf-8", body="<html><body>Lever Job</body></html>")
+                    return
+                route.abort()
+
+            ctx.route("**/*", _route_linkedin)
+            page = ctx.new_page()
+
+            fake_pw = MagicMock()
+            fake_pw.__enter__.return_value = MagicMock()
+            fake_pw.__exit__.return_value = False
+
+            cfg_file = Path(self._tmp_dir.name) / "config.json"
+            cfg_file.write_text(
+                json.dumps({
+                    "linkedin": {
+                        "search_queries": ["Java Developer"],
+                        "locations": ["Worldwide"],
+                        "time_filter": "r86400",
+                        "max_applications_per_run": 5,
+                    },
+                    "min_fit_score": 7,
+                    "candidate": {"name_en": "Test User"},
+                    "cover_letters": {"en": "Hello team, please find my CV attached."},
+                }),
+                encoding="utf-8",
+            )
+            qa_file = Path(self._tmp_dir.name) / "qa.json"
+            qa_file.write_text("{}", encoding="utf-8")
+
+            share_events_snapshots = []
+
+            def _fake_safe_chat(client, **kwargs):
+                task = kwargs.get("task_name", "")
+                user_msg = kwargs.get("messages", [{}, {}])[1].get("content", "")
+                resp = MagicMock()
+                resp.usage = MagicMock(completion_tokens=60, prompt_tokens=200, total_tokens=260)
+                msg = MagicMock()
+                msg.reasoning_content = ""
+                if task == "linkedin_expand_description":
+                    msg.content = json.dumps({"should_click": False, "target_id": None, "reason": "Already expanded"})
+                elif task == "modal_action_analysis":
+                    # Парсим id переключателя (если checked=false) и кнопки Continue из реального промпта
+                    import re as _re
+                    m_sw = _re.search(r'"id":\s*(\d+)[^}]*"role":\s*"switch"[^}]*"checked":\s*false', user_msg)
+                    m_cont = _re.search(r'"id":\s*(\d+)[^}]*"text":\s*"Continue"', user_msg)
+                    msg.content = json.dumps({
+                        "share_toggle_id": int(m_sw.group(1)) if m_sw else None,
+                        "continue_target_id": int(m_cont.group(1)) if m_cont else None,
+                        "reason": "Согласие поделиться профилем и переход к отклику",
+                    })
+                else:
+                    msg.content = "{}"
+                resp.choices = [MagicMock(message=msg)]
+                return resp
+
+            def _fake_analyze(**kwargs):
+                share_events_snapshots.append(page.evaluate("() => window.__shareEvents"))
+                return {
+                    "fit_score": 9,
+                    "verdict": "Strong fit",
+                    "language": "en",
+                    "cover_letter": "I have extensive Java, Kafka, Kubernetes, and AI experience.",
+                }
+
+            import time as _time
+            _real_sleep = _time.sleep
+            with patch.object(linkedin_agent, "sync_playwright", return_value=fake_pw), \
+                 patch.object(linkedin_agent, "launch_auth_browser", return_value=ctx), \
+                 patch.object(linkedin_agent, "CONFIG_PATH", str(cfg_file)), \
+                 patch.object(linkedin_agent, "QA_PATH", str(qa_file)), \
+                 patch.object(check_llm_status, "ensure_llm_ready_or_exit"), \
+                 patch.object(linkedin_agent, "get_llm_client", return_value=MagicMock()), \
+                 patch.object(llm, "safe_chat_completion", side_effect=_fake_safe_chat), \
+                 patch.object(linkedin_agent, "analyze_linkedin_vacancy", side_effect=_fake_analyze), \
+                 patch.object(linkedin_agent, "notify_user_macos") as mock_notify, \
+                 patch.object(linkedin_agent.random, "uniform", return_value=0.05), \
+                 patch.object(browser_resilience.time, "sleep", side_effect=lambda _s: _real_sleep(0.05)), \
+                 patch.object(sys, "argv", ["linkedin_agent.py", "--period", "1"]):
+                linkedin_agent.run_linkedin_agent()
+
+            queued = db.get_pending_queue_items(channel_type="ats", source="linkedin")
+            self.assertEqual([q["target"] for q in queued], [
+                "https://boards.greenhouse.io/getyourguide/jobs/4500022569",
+                "https://jobs.lever.co/levercorp/4500022570",
+            ])
+            self.assertEqual(db.get_all_vacancies(), [])
+            mock_notify.assert_not_called()
+            browser.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -610,6 +610,113 @@ def llm_analyze_modal_action(client, model_name, page_title, dialog_text, intera
         print(f"⚠️ Ошибка LLM анализа модального окна: {e}")
         return None
 
+
+def llm_find_linkedin_expand_button(client, model_name, desc_preview: str, candidates: list):
+    """
+    Определяет через LLM, нужно ли нажать на кнопку раскрытия полного описания
+    вакансии LinkedIn (например, 'more', '...more', 'Show more', 'See more' в блоке 'About the job').
+    """
+    if not candidates:
+        return {"should_click": False, "target_id": None, "reason": "Нет кандидатов"}
+
+    prompt = f"""
+Ты веб-агент на странице вакансии LinkedIn (правая панель с описанием).
+Часто описание вакансии в блоке "About the job" показано в сокращённом виде и обрывается кнопкой/ссылкой раскрытия полного текста (например, "more", "… more", "Show more", "See more", "Показать больше" и т.п.).
+
+Фрагмент текста описания (начало и конец):
+\"\"\"{desc_preview[:1400]}\"\"\"
+
+Интерактивные элементы в правой панели карточки (с id и окружающим контекстом):
+{json.dumps(candidates[:20], ensure_ascii=False)}
+
+ЗАДАЧА:
+Определи, есть ли среди элементов кнопка или ссылка, нажатие на которую раскроет ПОЛНЫЙ текст описания вакансии.
+Правила:
+1. Выбирай элемент (should_click=true, target_id=<id>) ТОЛЬКО если он относится к раскрытию/разворачиванию текста описания вакансии (обычно находится внутри блока описания или сразу в конце обрезанного текста "About the job", имеет in_description_block=true или явное назначение раскрыть описание).
+2. НИКОГДА не выбирай кнопки отклика (Apply / Easy Apply), сохранения (Save), ссылки на компанию, профиль, фильтры, жалобы (Report), меню действий (More options / Share) или "See more jobs".
+3. Если описание уже раскрыто полностью или кнопки раскрытия описания нет — верни should_click=false, target_id=null.
+
+ВЕРНИ ТОЛЬКО JSON:
+{{
+  "should_click": true | false,
+  "target_id": <число id из списка или null>,
+  "reason": "<краткое пояснение на русском языке>"
+}}
+"""
+    try:
+        resp = safe_chat_completion(
+            client,
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "Ты экспертный веб-агент. Возвращай строго валидный JSON без пояснений."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.05,
+            max_tokens=512,
+            task_name="linkedin_expand_description",
+        )
+        msg = resp.choices[0].message
+        content = msg.content or ""
+        reasoning = getattr(msg, "reasoning_content", "") or ""
+        res = parse_general_json(content) or parse_general_json(reasoning)
+        if isinstance(res, dict):
+            return res
+        return None
+    except Exception as e:
+        print(f"⚠️ Ошибка LLM поиска кнопки раскрытия описания LinkedIn: {e}")
+        return None
+
+
+def llm_analyze_linkedin_external_modal(client, model_name, modal_text: str, interactive_elements: list):
+    """
+    Анализирует модальное окно LinkedIn перед внешним переходом (например, 'Share your profile?'):
+    - находит переключатель согласия поделиться профилем (если он выключен),
+    - находит кнопку/ссылку продолжения перехода к отклику на сайте работодателя ('Continue', 'Apply' и т.п.).
+    """
+    if not interactive_elements:
+        return None
+
+    prompt = f"""
+Ты веб-агент на странице вакансии LinkedIn. После нажатия кнопки 'Apply' открылось модальное окно перед переходом на внешний сайт работодателя (например, "Share your profile?").
+
+Текст модального окна:
+\"\"\"{modal_text[:1500]}\"\"\"
+
+Интерактивные элементы модального окна:
+{json.dumps(interactive_elements[:25], ensure_ascii=False)}
+
+ЗАДАЧА:
+1. Если в модальном окне есть переключатель / тумблер / чекбокс согласия поделиться профилем с автором вакансии ("Share your profile", "Increase your chance of being viewed", "Share your full profile...") и сейчас он ВЫКЛЮЧЕН (`checked: false`), укажи его id в `share_toggle_id`, чтобы включить его. Если он уже включён (`checked: true`) или его нет — верни `share_toggle_id: null`.
+2. Укажи `continue_target_id` для основной кнопки или ссылки, которая подтверждает и продолжает переход к отклику (например: "Continue", "Apply", "Proceed"). НЕ выбирай кнопку закрытия (Dismiss / Close / X) и ссылки на настройки приватности ("privacy settings").
+
+ВЕРНИ ТОЛЬКО JSON:
+{{
+  "share_toggle_id": <число id или null>,
+  "continue_target_id": <число id или null>,
+  "reason": "<краткое пояснение на русском>"
+}}
+"""
+    try:
+        resp = safe_chat_completion(
+            client,
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "Ты экспертный веб-агент. Возвращай строго валидный JSON."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.05,
+            max_tokens=512,
+            task_name="modal_action_analysis",
+        )
+        msg = resp.choices[0].message
+        content = msg.content or ""
+        reasoning = getattr(msg, "reasoning_content", "") or ""
+        res = parse_general_json(content) or parse_general_json(reasoning)
+        return res if isinstance(res, dict) else None
+    except Exception as e:
+        print(f"⚠️ Ошибка LLM анализа модального окна LinkedIn: {e}")
+        return None
+
 def llm_analyze_next_step(client, model_name, page_url, page_title, page_snippet, interactive_elements, last_action="", validation_errors=None):
     """
     Автономный LLM веб-анализатор следующего шага:
@@ -1452,30 +1559,190 @@ def get_candidate_profile():
     _CANDIDATE_CONFIG = {}
     return _CANDIDATE_CONFIG
 
+def get_cover_letter_tone() -> str:
+    """Возвращает пользовательскую настройку тона и акцентов сопроводительных писем из config.json."""
+    cfg = _load_config_cached()
+    raw = str(cfg.get("cover_letter_tone") or "").strip()
+    if not raw or (raw.startswith("<") and raw.endswith(">")) or "CHANGE_ME" in raw:
+        return ""
+    return raw
+
+
+def get_cover_letter_template(lang: str = "ru") -> str:
+    """Возвращает базовый шаблон сопроводительного письма для заданного языка из config.json."""
+    cfg = _load_config_cached()
+    letters = cfg.get("cover_letters")
+    if not isinstance(letters, dict):
+        return ""
+    lang_norm = "en" if str(lang).lower().startswith("en") else "ru"
+    raw = str(letters.get(lang_norm) or "").strip()
+    if not raw or (raw.startswith("<") and raw.endswith(">")) or "CHANGE_ME" in raw:
+        return ""
+    return raw
+
+
+def _is_config_placeholder(val: Any) -> bool:
+    s = str(val or "").strip()
+    if not s:
+        return True
+    if (s.startswith("<") and s.endswith(">")) or "CHANGE_ME" in s:
+        return True
+    return False
+
+
+def build_default_vacancy_validation_prompt(scope: str = "ru", cfg: Optional[dict] = None) -> str:
+    """Формирует базовый промпт критериев валидации вакансии из резюме и профиля кандидата."""
+    eff_cfg = cfg if isinstance(cfg, dict) else _load_config_cached()
+    cand = eff_cfg.get("candidate") if isinstance(eff_cfg.get("candidate"), dict) else {}
+    titles = eff_cfg.get("resume_titles") if isinstance(eff_cfg.get("resume_titles"), dict) else {}
+    queries = [str(q).strip() for q in (eff_cfg.get("search_queries") or []) if str(q).strip()]
+    scope_norm = "en" if str(scope).lower() in ("en", "international", "international_or_relocation") else "ru"
+
+    if scope_norm == "ru":
+        role_title = str(titles.get("ru") or cand.get("title") or "").strip()
+        queries_line = f"Ключевые направления поиска: {', '.join(queries)}." if queries else ""
+        role_line = f"Целевая специализация кандидата: {role_title}." if role_title else ""
+        return "\n".join(
+            p for p in [
+                "КРИТЕРИИ ВАЛИДАЦИИ ДЛЯ РОССИЙСКИХ КОМПАНИЙ (РЫНОК РФ):",
+                role_line,
+                queries_line,
+                "1. ЦЕЛЕВОЙ СТЕК И ТИП РОЛИ (is_target_stack = true, fit_score 7-10):",
+                "   - Вакансия соответствует основному стеку, целевым ролям и проектному опыту из структурированного резюме кандидата (включая смежные задачи и интеграцию AI/LLM, если они есть в профиле).",
+                "   - Грейд задач соответствует уровню кандидата (без стажёрских позиций и обучения с нуля).",
+                "2. ДИСКВАЛИФИЦИРУЮЩИЕ И НЕЦЕЛЕВЫЕ ВАКАНСИИ (is_target_stack = false, fit_score <= 4):",
+                "   - Позиции на чужой основной стек или роль (не соответствующие опыту и ограничениям стека в резюме), стажировки, реклама курсов или резюме соискателя.",
+                "3. ГРАНИЦЫ ПРОВЕРКИ ДЛЯ РФ:",
+                "   - НЕ снижай оценку за формат работы (офис / гибрид / удалёнка внутри РФ) — предпочтения по формату работы обрабатываются отдельно в блоке Вопросы и ответы.",
+                "   - НЕ применяй проверки зарубежного разрешения на работу, визового спонсорства и международного языкового барьера.",
+            ] if p
+        )
+
+    role_title = str(titles.get("en") or cand.get("title") or "").strip()
+    li_cfg = eff_cfg.get("linkedin") if isinstance(eff_cfg.get("linkedin"), dict) else {}
+    en_queries = [str(q).strip() for q in (li_cfg.get("search_queries") or queries) if str(q).strip()]
+    cand_english = str(cand.get("english_level") or "B2 (Upper Intermediate)").strip()
+    cand_citizenship = str(cand.get("citizenship") or "Russian Federation").strip()
+    cand_auth = str(cand.get("work_authorization") or "Requires visa sponsorship / Remote B2B contract").strip()
+    role_line = f"Target role & specialization: {role_title}." if role_title else ""
+    queries_line = f"Target keywords: {', '.join(en_queries)}." if en_queries else ""
+    return "\n".join(
+        p for p in [
+            "КРИТЕРИИ ВАЛИДАЦИИ ДЛЯ ЗАРУБЕЖНЫХ КОМПАНИЙ И РЕЛОКАЦИИ (МЕЖДУНАРОДНЫЙ РЫНОК):",
+            role_line,
+            queries_line,
+            f"Гражданство и разрешение на работу: {cand_citizenship}; {cand_auth}.",
+            f"Уровень английского кандидата: {cand_english} (Non-Native; других иностранных языков кроме русского и английского нет).",
+            "1. ОСЬ 1 — СТЕК И РОЛЬ (is_target_stack = true, база 7-10):",
+            "   - Соответствие ключевому стеку, специализации и грейду из резюме кандидата; нецелевые стеки/роли и стажировки -> is_target_stack = false, fit_score <= 4.",
+            "2. ОСЬ 2 — ФОРМАТ РАБОТЫ, ГЕО-ОГРАНИЧЕНИЯ И РЕЛОКАЦИЯ:",
+            "   - ПРИОРИТЕТ №1 (fit_score 9-10): Global Remote / Work from anywhere / Worldwide / Remote B2B / Contractor / EOR (Deel, Remote.com, Oyster) без требования местного ВНЖ или гражданства ЕС/США.",
+            "   - ЛОВУШКА «ЛОКАЛЬНЫЙ REMOTE» (ДИСКВАЛИФИКАЦИЯ, fit_score <= 4, has_visa_or_citizenship_barrier = true, work_format = \"remote_geo_locked\"): Remote в рамках EU/US/UK only, требование местного разрешения на работу без спонсорства, W2 only / no B2B.",
+            "   - ПРИОРИТЕТ №2 (fit_score 7-9): Офис или гибрид с реальной релокацией и визовым спонсорством (Visa Sponsorship / Relocation package / Blue Card) в дружественные и комфортные хабы (Кипр, Сербия, Черногория, Грузия, Армения, Казахстан, ОАЭ, Таиланд, Вьетнам, ЕС, Великобритания, Швейцария, США, Канада, Сингапур и др.).",
+            f"   - ДИСКВАЛИФИКАЦИЯ (fit_score <= 4): зарубежный офис/гибрид без визового спонсорства (office_no_sponsor) либо физическая релокация в небезопасные/нежелательные страны или юрисдикции с запретом найма для гражданства {cand_citizenship} (relocation_undesirable).",
+            "3. ОСЬ 3 — ЯЗЫКОВОЙ БАРЬЕР (english_and_local_lang_ok):",
+            f"   - Допустим рабочий/свободный английский уровня {cand_english} в международной команде без требования местного языка -> english_and_local_lang_ok = true.",
+            "   - Жёсткое требование Native / C2 / Bilingual English либо обязательное знание местного языка страны (немецкий, польский, нидерландский, французский и т.д.) -> english_and_local_lang_ok = false, fit_score <= 4.",
+            "4. ОСЬ 4 — ДРУЖЕЛЮБНАЯ СРЕДА (+1..+2 к fit_score, is_russian_friendly = true):",
+            "   - Русскоязычная команда/фаундеры, компании с корнями из РФ/СНГ в дружественных хабах, готовность к международному B2B/EOR или явная визовая поддержка и лояльность к B2 English.",
+            "   - ВАЖНО: даже если команда русскоязычная, но находится вне РФ, обязательная проверка релокации, визы и разрешения на работу из Оси 2 сохраняется.",
+        ] if p
+    )
+
+
+def get_vacancy_validation_prompt(scope: str = "ru", cfg: Optional[dict] = None) -> str:
+    """Возвращает пользовательский промпт валидации вакансии из config.json или базовый шаблон."""
+    eff_cfg = cfg if isinstance(cfg, dict) else _load_config_cached()
+    scope_norm = "en" if str(scope).lower() in ("en", "international", "international_or_relocation") else "ru"
+    key = f"vacancy_validation_prompt_{scope_norm}"
+    raw = str(eff_cfg.get(key) or "").strip()
+    if not _is_config_placeholder(raw):
+        return raw
+    return build_default_vacancy_validation_prompt(scope_norm, eff_cfg)
+
+
 def build_candidate_knowledge_context(cand=None, lang="ru", resume_text: str = "") -> str:
     """
-    Формирует структурированный контекст резюме и поведенческих правил соискателя для LLM.
-    Все персональные факты (ФИО, контакты, опыт по технологиям, позиция по тестовым/ИИ-интервью)
-    берутся из единой базы qa_answers.json и структурированной выжимки резюме без дублирования и хардкода.
+    Формирует структурированный контекст резюме, общих данных кандидата и поведенческих правил для LLM.
+    Персональные факты берутся из qa_answers.json, config.json['candidate'] и структурированной выжимки резюме.
     """
     if not cand:
         cand = get_candidate_profile()
     is_en = (lang == "en")
     resume_digest = get_structured_resume_context(lang="en" if is_en else "ru", resume_text=resume_text)
+
+    general_lines = []
+    if isinstance(cand, dict):
+        field_order = [
+            ("name_en" if is_en else "name", "Name" if is_en else "Имя"),
+            ("title", "Role" if is_en else "Должность"),
+            ("email", "Email"),
+            ("phone", "Phone" if is_en else "Телефон"),
+            ("phone_ru", "Phone (RU)" if is_en else "Телефон (РФ)"),
+            ("phone_vn", "Phone (Intl)" if is_en else "Телефон (международный)"),
+            ("telegram", "Telegram"),
+            ("github", "GitHub"),
+            ("linkedin", "LinkedIn"),
+            ("portfolio", "Portfolio" if is_en else "Портфолио"),
+            ("city_en" if is_en else "city_ru", "City" if is_en else "Город"),
+            ("location", "Location" if is_en else "Локация"),
+            ("citizenship" if is_en else "citizenship_ru", "Citizenship" if is_en else "Гражданство"),
+            ("work_authorization", "Work Authorization" if is_en else "Разрешение на работу"),
+            ("english_level", "English" if is_en else "Английский"),
+            ("current_employer", "Current company" if is_en else "Текущая компания"),
+            ("current_title", "Current role" if is_en else "Текущая роль"),
+            ("salary_expectation_usd" if is_en else "salary_expectation_rub", "Expected salary" if is_en else "Ожидаемая зарплата"),
+        ]
+        seen_keys = set()
+        for key, label in field_order:
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            val = cand.get(key)
+            if val is None:
+                continue
+            sval = str(val).strip()
+            if not sval or (sval.startswith("<") and sval.endswith(">")) or "CHANGE_ME" in sval:
+                continue
+            general_lines.append(f"- {label}: {sval}")
+        if "visa_sponsorship_required" in cand and cand.get("visa_sponsorship_required") is not None:
+            need_sp = bool(cand.get("visa_sponsorship_required"))
+            if is_en:
+                sp_txt = (
+                    "YES (requires employer visa sponsorship / relocation support for US/EU/foreign local employment)"
+                    if need_sp else
+                    "NO (does not require visa sponsorship)"
+                )
+                general_lines.append(f"- Visa Sponsorship Required: {sp_txt}")
+            else:
+                sp_txt = (
+                    "ДА (требуется визовое спонсорство/релокационная поддержка для локального найма в США/ЕС/за рубежом)"
+                    if need_sp else
+                    "НЕТ (визовое спонсорство не требуется)"
+                )
+                general_lines.append(f"- Требуется визовое спонсорство: {sp_txt}")
+
+    general_block = "\n".join(general_lines)
     if is_en:
-        return f"""STRUCTURED CANDIDATE RESUME:
-{resume_digest}
-
-CONTEXTUAL RULES (PHONE & LOCATION PRIVACY):
-- Phone rule: For international/English applications use Vietnam (+84) / 833018523 / +84833018523; for Russian vacancies use Russia (+7) / 9505421842 / +79505421842.
-- Location rule: Do NOT mention city or country of residence unless explicitly asked! If asked in an international/English context: Da Nang, Vietnam (Russian citizenship), open to remote B2B or relocation (choose Vietnam in country dropdowns; if neither Vietnam nor Russia is in the list, choose any available option). If asked in a Russian context (without relocation): Leninsk-Kuznetsky (Kemerovo region), Russia, MSK timezone — never mention Vietnam (choose Russia in country dropdowns; if neither Russia nor Vietnam is in the list, choose any available option)."""
+        parts = [f"STRUCTURED CANDIDATE RESUME:\n{resume_digest}"]
+        if general_block:
+            parts.append(f"GENERAL CANDIDATE INFO:\n{general_block}")
+        parts.append(
+            "CONTEXTUAL RULES (PHONE & LOCATION PRIVACY):\n"
+            "- If separate domestic vs international phone/city entries exist in Q&A or General Info, pick the one matching the vacancy language/region.\n"
+            "- Location rule: Do NOT mention city or country of residence unless explicitly asked! Never disclose foreign location in Russian-language applications."
+        )
+        return "\n\n".join(parts)
     else:
-        return f"""СТРУКТУРИРОВАННОЕ РЕЗЮМЕ СОИСКАТЕЛЯ:
-{resume_digest}
-
-КОНТЕКСТНЫЕ ПРАВИЛА (ТЕЛЕФОН И ПРИВАТНОСТЬ ЛОКАЦИИ):
-- Телефон: Для российских вакансий (на русском языке) всегда использовать российский номер +79505421842 (код Russia +7, локальный номер 9505421842). Для зарубежных/англоязычных — вьетнамский +84833018523 (Vietnam +84, 833018523).
-- Локация: НЕ упоминать город и страну проживания, если работодатель прямо об этом не спросил! Для российских компаний (без релокации за рубеж): г. Ленинск-Кузнецкий (Кемеровская область), удалённо по МСК — Вьетнам никогда не упоминать (в списках стран выбирать Россия / Russia). Для зарубежных/англоязычных или с релокацией: г. Дананг (Вьетнам), гражданство РФ (в списках стран выбирать Vietnam / Вьетнам). Если в списке стран нет ни России, ни Вьетнама — выбирать любую доступную страну из списка."""
+        parts = [f"СТРУКТУРИРОВАННОЕ РЕЗЮМЕ СОИСКАТЕЛЯ:\n{resume_digest}"]
+        if general_block:
+            parts.append(f"ОБЩИЕ ДАННЫЕ СОИСКАТЕЛЯ:\n{general_block}")
+        parts.append(
+            "КОНТЕКСТНЫЕ ПРАВИЛА (ТЕЛЕФОН И ПРИВАТНОСТЬ ЛОКАЦИИ):\n"
+            "- Если в Q&A или общих данных указаны раздельные контакты/города для РФ и зарубежных вакансий, выбирай вариант под язык и регион компании.\n"
+            "- Локация: НЕ упоминать город и страну проживания, если работодатель прямо об этом не спросил! Для российских компаний никогда не упоминать нахождение за границей."
+        )
+        return "\n\n".join(parts)
 
 
 def answer_screening_question(
@@ -2122,124 +2389,328 @@ def format_custom_cover_letter(body_text: str, lang: str = "ru") -> str:
     cleaned_body = re.sub(r'[\.:;\s]+$', '', cleaned_body).strip()
 
     is_en = (lang == "en")
+    cand = get_candidate_profile() or {}
+    has_cand_profile = any(
+        bool(str(v).strip()) and not (str(v).strip().startswith("<") or "CHANGE_ME" in str(v))
+        for v in cand.values()
+        if v is not None
+    )
+
+    cand_portfolio = str(cand.get("portfolio") or "").strip()
+    if cand_portfolio and not (cand_portfolio.startswith("<") or "CHANGE_ME" in cand_portfolio):
+        resume_link = cand_portfolio if cand_portfolio.rstrip("/").endswith("/cv") else f"{cand_portfolio.rstrip('/')}/cv" if "aleksandrs.store" in cand_portfolio else cand_portfolio
+    elif not has_cand_profile:
+        resume_link = "https://aleksandrs.store/cv"
+    else:
+        resume_link = ""
+
+    cand_tg = str(cand.get("telegram") or "").strip()
+    if cand_tg and not (cand_tg.startswith("<") or "CHANGE_ME" in cand_tg):
+        if cand_tg.startswith("http"):
+            tg_link = cand_tg
+        else:
+            tg_link = f"https://t.me/{cand_tg.lstrip('@')}"
+    elif not has_cand_profile:
+        tg_link = "https://t.me/A_lindemann"
+    else:
+        tg_link = ""
+
+    cand_email = str(cand.get("email") or "").strip()
+    if cand_email and not (cand_email.startswith("<") or "CHANGE_ME" in cand_email):
+        eff_email = cand_email
+    elif not has_cand_profile:
+        eff_email = "contact.lindemann@gmail.com"
+    else:
+        eff_email = ""
 
     if is_en:
         if not re.match(r'^(hello|hi|good day|dear)\b', cleaned_body, re.I):
             greeting = "Hello!"
         else:
             greeting = ""
-        
-        contacts = (
-            "Resume: https://aleksandrs.store/cv\n"
-            "Telegram: https://t.me/A_lindemann\n"
-            "Email: contact.lindemann@gmail.com"
-        )
+
+        contact_lines = []
+        if resume_link:
+            contact_lines.append(f"Resume: {resume_link}")
+        if tg_link:
+            contact_lines.append(f"Telegram: {tg_link}")
+        if eff_email:
+            contact_lines.append(f"Email: {eff_email}")
+        contacts = "\n".join(contact_lines)
     else:
         if not re.match(r'^(добрый день|привет|здравствуйте)\b', cleaned_body, re.I):
             greeting = "Добрый день!"
         else:
             greeting = ""
 
-        contacts = (
-            "Резюме: https://aleksandrs.store/cv\n"
-            "Telegram: https://t.me/A_lindemann\n"
-            "Email: contact.lindemann@gmail.com"
-        )
+        contact_lines = []
+        if resume_link:
+            contact_lines.append(f"Резюме: {resume_link}")
+        if tg_link:
+            contact_lines.append(f"Telegram: {tg_link}")
+        if eff_email:
+            contact_lines.append(f"Email: {eff_email}")
+        contacts = "\n".join(contact_lines)
 
     parts = []
     if greeting:
         parts.append(greeting)
     if cleaned_body and len(cleaned_body) > 15:
         parts.append(cleaned_body)
-    parts.append(contacts)
+    if contacts:
+        parts.append(contacts)
 
     return "\n".join(parts)
 
-def analyze_vacancy(client, model_name, vacancy_title, company_name, vacancy_text, resume_text):
-    """
-    Глубокая логическая оценка соответствия вакансии профилю соискателя строго через локальную LLM:
-    - 0% ключевых слов и эвристик: оценка проводится строго нейросетью.
-    - Проверяет, является ли Java или Kotlin ОСНОВНЫМ языком разработки бэкенда.
-    - Оценивает специализацию (разработчик/архитектор/тимлид vs DevOps/QA/PM).
-    - Определяет язык вакансии (ru или en).
-    - Генерирует лаконичное, живое сопроводительное письмо без шаблонов и клише.
-    - При сбое LLM НЕ подменяет результат эвристиками: возвращает is_error=True и fit_score=None.
-    """
-    v_text_lower = (vacancy_title + " " + vacancy_text).lower()
-
-    # Быстрый анализ языка для fallback
-    cyrillic_cnt = len(re.findall(r'[а-яА-ЯёЁ]', vacancy_title + " " + vacancy_text))
-    latin_cnt = len(re.findall(r'[a-zA-Z]', vacancy_title + " " + vacancy_text))
+def _detect_fallback_language(text: str) -> str:
+    """Определяет базовый язык текста по соотношению кириллицы и латиницы."""
+    cyrillic_cnt = len(re.findall(r'[а-яА-ЯёЁ]', text or ""))
+    latin_cnt = len(re.findall(r'[a-zA-Z]', text or ""))
     total_letters = cyrillic_cnt + latin_cnt
-    fallback_lang = "ru" if (total_letters > 0 and (cyrillic_cnt / total_letters) >= 0.15) else "en"
+    return "ru" if (total_letters > 0 and (cyrillic_cnt / total_letters) >= 0.15) else "en"
 
-    if len(v_text_lower.strip()) < 20:
+
+def _resolve_effective_language(raw_lang: str, text_to_check: str, fallback_lang: str) -> str:
+    """Уточняет язык вакансии (ru / en) по алфавиту текста и ответу LLM."""
+    cyr_letters = len(re.findall(r'[а-яА-ЯёЁ]', text_to_check or ""))
+    lat_letters = len(re.findall(r'[a-zA-Z]', text_to_check or ""))
+    if lat_letters > 60 and cyr_letters < 15:
+        return "en"
+    if cyr_letters >= 25:
+        return "ru"
+    norm = str(raw_lang or "").lower().strip()
+    if norm in ("ru", "russian", "rus"):
+        return "ru"
+    if norm in ("en", "english", "eng"):
+        return "en"
+    return fallback_lang
+
+
+def _extract_llm_usage_stats(response, model_name: str, elapsed: float) -> dict:
+    usage = getattr(response, "usage", None)
+    prompt_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
+    completion_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
+    tok_per_sec = round(completion_tokens / elapsed, 1) if elapsed > 0 and completion_tokens > 0 else 0
+    return {
+        "model": model_name,
+        "time_sec": round(elapsed, 2),
+        "speed_tok_s": tok_per_sec,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+    }
+
+
+def _merge_llm_stats(first: Optional[dict], second: Optional[dict], model_name: str) -> dict:
+    a = first if isinstance(first, dict) else {}
+    b = second if isinstance(second, dict) else {}
+    total_time = round(float(a.get("time_sec", 0) or 0) + float(b.get("time_sec", 0) or 0), 2)
+    prompt_tokens = int(a.get("prompt_tokens", 0) or 0) + int(b.get("prompt_tokens", 0) or 0)
+    completion_tokens = int(a.get("completion_tokens", 0) or 0) + int(b.get("completion_tokens", 0) or 0)
+    tok_per_sec = round(completion_tokens / total_time, 1) if total_time > 0 and completion_tokens > 0 else 0
+    return {
+        "model": b.get("model") or a.get("model") or model_name,
+        "time_sec": total_time,
+        "speed_tok_s": tok_per_sec,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+    }
+
+
+def _build_cover_letter_rules_block(is_international: bool = False) -> str:
+    tone = get_cover_letter_tone()
+    tone_instruction = (
+        f"\n  * ТОН И АКЦЕНТЫ ПИСЬМА (настройка соискателя): {tone}"
+        if tone
+        else ""
+    )
+    tpl_ru = get_cover_letter_template("ru")
+    tpl_en = get_cover_letter_template("en")
+    tpl_parts = []
+    if tpl_en and is_international:
+        tpl_parts.append(f'EN-шаблон:\n"""\n{tpl_en}\n"""')
+    if tpl_ru:
+        tpl_parts.append(f'RU-шаблон:\n"""\n{tpl_ru}\n"""')
+    if tpl_en and not is_international:
+        tpl_parts.append(f'EN-шаблон:\n"""\n{tpl_en}\n"""')
+    template_instruction = (
+        "\n  * БАЗОВЫЙ ШАБЛОН ПИСЬМА СОИСКАТЕЛЯ (обязательная основа):\n"
+        + "\n".join(tpl_parts)
+        + "\n    Формируй cover_letter НА ОСНОВЕ подходящего по языку шаблона (сохраняя подачу, структуру и ключевые смыслы) и точечно адаптируй под вакансию."
+        if tpl_parts
+        else ""
+    )
+    return f"""ИНСТРУКЦИИ ДЛЯ ПОЛЕЙ "language" И "cover_letter":
+- "language": определи язык вакансии. Строго "ru", если вакансия написана на русском языке. Строго "en", если на английском или любом другом иностранном языке.
+- "cover_letter": если fit_score >= 7, напиши 1-2 коротких живых предложения от 1-го лица на языке вакансии (ru или en) по сути опыта под главные требования вакансии.{tone_instruction}{template_instruction}
+  * ПРАВИЛА СТИЛЯ ДЛЯ cover_letter:
+    1. Пиши живо и естественно — как живой разработчик пишет тимлиду или рекрутеру.
+    2. ЗАПРЕЩЕНЫ нейросетевые штампы («с интересом ознакомился», «хочу предложить свою кандидатуру», «мои навыки идеально подходят», "I am excited to apply", "I was thrilled").
+    3. ЗАПРЕЩЕНЫ длинные тире «—» (используй дефис «-» или строй фразы без него).
+    4. Не ставь точки в конце предложений перед ссылками.
+    5. МАКСИМАЛЬНО ЛАКОНИЧНО: 1-2 коротких предложения по существу.
+    6. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать страну или город проживания (Вьетнам, Дананг, Ленинск-Кузнецкий, РФ и др.) в сопроводительном письме!
+    7. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать сайт, площадку или канал, где найдена вакансия (Hirify, Telegram, LinkedIn, Хабр, GetMatch, hh.ru и т.д.).
+    (Контакты и ссылки добавятся автоматически, напиши только суть обращения).
+  * Если fit_score < 7, оставь "cover_letter": ""."""
+
+
+def _finalize_cover_letter_for_result(
+    cl_raw: str,
+    vac_lang: str,
+    fit_score: int,
+    vacancy_title: str,
+    company_name: str,
+    resume_digest: str,
+) -> str:
+    if fit_score < 7:
+        return ""
+    cleaned = str(cl_raw or "").strip()
+    if vac_lang == "en" and re.search(r'[а-яА-ЯёЁ]', cleaned):
+        role_hint = str(vacancy_title or "this").strip()
+        comp_hint = str(company_name or "your company").strip()
+        cleaned = f"I have relevant commercial backend/engineering experience matching the core requirements for the {role_hint} role at {comp_hint}."
+    return format_custom_cover_letter(cleaned, lang=vac_lang)
+
+
+def classify_vacancy_market(client, model_name, vacancy_title, company_name, vacancy_text) -> dict:
+    """
+    Шаг 1 (Подход А): компактная семантическая классификация рынка/юрисдикции вакансии через LLM
+    без резюме и базы Q&A:
+    - "rf_domestic": российская компания и работа в РФ / удалёнка по РФ (виза и разрешение на работу за рубежом не нужны).
+    - "international_or_relocation": зарубежная компания ИЛИ русскоязычная команда/офис за пределами РФ (нужна релокация, виза или международный B2B/EOR).
+    """
+    raw_text = f"{vacancy_title or ''} {vacancy_text or ''}".strip()
+    fallback_lang = _detect_fallback_language(raw_text)
+
+    if len(raw_text) < 20:
         return {
-            "fit_score": None,
             "is_error": True,
-            "verdict": "Слишком короткий текст для анализа вакансии",
+            "market_scope": None,
             "language": fallback_lang,
-            "cover_letter": "",
-            "llm_stats": {"model": model_name, "time_sec": 0.01, "speed_tok_s": 0, "tokens": 0}
+            "reason": "Слишком короткий текст для анализа вакансии",
+            "llm_stats": {"model": model_name, "time_sec": 0.01, "speed_tok_s": 0, "tokens": 0},
         }
 
-    eff_resume = get_structured_resume_context(lang=fallback_lang, resume_text=resume_text)
-    qa_context = build_qa_knowledge_context(load_qa_answers(), lang=fallback_lang, max_items=None)
+    prompt = f"""Определи юрисдикцию (рынок найма) и язык вакансии строго по смыслу текста.
 
-    # Глубокий логический анализ через нейросеть
-    prompt = f"""
-Проведи строгую логическую оценку соответствия вакансии профилю соискателя и составь короткое сопроводительное письмо.
+ПРАВИЛА КЛАССИФИКАЦИИ "market_scope":
+1. "rf_domestic":
+   - Российская компания / проект, нанимающий в России (работа в РФ, удалёнка по РФ, оформление по ТК РФ / ИП РФ / ГПХ, зарплата в рублях, российский рынок).
+   - Гражданину РФ не требуется зарубежная виза, разрешение на работу в другой стране или международная релокация.
+   - ВАЖНО: офисный или гибридный формат внутри РФ для российской компании — это ВСЁ РАВНО "rf_domestic" (формат работы офис/удалёнка здесь не проверяется).
+2. "international_or_relocation":
+   - Любая зарубежная компания (включая Global Remote / B2B / EOR / Contractor в иностранную компанию, ЕС, США, Великобританию, Азию, ОАЭ и т.д.).
+   - ЛИБО русскоязычная компания/команда, находящаяся за пределами РФ или предлагающая/требующая релокацию/оформление в другой стране (Кипр, Сербия, Черногория, Грузия, Армения, Казахстан, ОАЭ, ЕС, США и т.д.), даже если текст написан на русском языке.
+
+ВАКАНСИЯ:
+Должность: {vacancy_title}
+Компания: {company_name}
+Фрагмент описания:
+{str(vacancy_text or "")[:1400]}
+
+ВЕРНИ ТОЛЬКО JSON:
+{{
+  "market_scope": "<rf_domestic | international_or_relocation>",
+  "language": "<ru | en>",
+  "reason": "<1 короткое предложение на русском>"
+}}"""
+
+    start_time = time.time()
+    try:
+        response = safe_chat_completion(
+            client,
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "Ты классификатор рынка найма вакансий. Отвечай строго валидным JSON."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.05,
+            max_tokens=180,
+            task_name="vacancy_market_classification",
+        )
+        elapsed = time.time() - start_time
+        llm_stats = _extract_llm_usage_stats(response, model_name, elapsed)
+
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        reasoning = getattr(choice.message, "reasoning_content", "") or ""
+        parsed = parse_general_json(content) or parse_general_json(reasoning)
+        if not isinstance(parsed, dict):
+            return {
+                "is_error": True,
+                "market_scope": None,
+                "language": fallback_lang,
+                "reason": "Нейросеть не вернула валидный JSON при классификации рынка вакансии",
+                "llm_stats": llm_stats,
+            }
+
+        raw_scope = str(parsed.get("market_scope") or "").strip().lower()
+        if raw_scope in ("rf_domestic", "rf", "russia", "domestic"):
+            market_scope = "rf_domestic"
+        elif raw_scope in ("international_or_relocation", "international", "foreign", "abroad", "relocation"):
+            market_scope = "international_or_relocation"
+        else:
+            return {
+                "is_error": True,
+                "market_scope": None,
+                "language": fallback_lang,
+                "reason": f"Неизвестное значение market_scope от LLM: {raw_scope!r}",
+                "llm_stats": llm_stats,
+            }
+
+        eff_lang = _resolve_effective_language(parsed.get("language", ""), raw_text, fallback_lang)
+        return {
+            "is_error": False,
+            "market_scope": market_scope,
+            "language": eff_lang,
+            "reason": str(parsed.get("reason") or "").strip(),
+            "llm_stats": llm_stats,
+        }
+    except Exception as e:
+        elapsed = time.time() - start_time
+        print(f"🛑 [LLM Error in classify_vacancy_market] Сбой классификации рынка: {e}")
+        return {
+            "is_error": True,
+            "market_scope": None,
+            "language": fallback_lang,
+            "reason": f"Сбой вызова нейросети при классификации рынка: {str(e)[:120]}",
+            "llm_stats": {"model": model_name, "time_sec": round(elapsed, 2), "speed_tok_s": 0, "tokens": 0},
+        }
+
+
+def _score_rf_domestic_vacancy(
+    client,
+    model_name: str,
+    vacancy_title: str,
+    company_name: str,
+    vacancy_text: str,
+    resume_text: str,
+    vac_lang: str,
+    market_info: dict,
+) -> dict:
+    """Шаг 2A (Подход А): валидация российской вакансии по готовому РФ-промпту без загран-визовых и форматных штрафов."""
+    raw_text = f"{vacancy_title or ''} {vacancy_text or ''}".strip()
+    eff_resume = get_structured_resume_context(lang=vac_lang, resume_text=resume_text)
+    qa_context = build_qa_knowledge_context(load_qa_answers(), lang=vac_lang, max_items=None)
+    validation_rules = get_vacancy_validation_prompt("ru")
+    cand = get_candidate_profile()
+    cand_name = str(cand.get("name") or cand.get("name_en") or "Соискатель").strip()
+    cand_title = str(cand.get("title") or "").strip()
+    cover_rules = _build_cover_letter_rules_block(is_international=False)
+
+    prompt = f"""Проведи строгую логическую оценку соответствия российской вакансии профилю соискателя и составь короткое сопроводительное письмо.
 
 ПРОФИЛЬ СОИСКАТЕЛЯ:
-- Александр Линдеманн, Senior Java / Kotlin Backend Developer & AI/LLM Backend Engineer (более 5 лет коммерческого опыта в Highload, распределенных системах и FinTech).
-- Специализация: высоконагруженный бэкенд на Java / Kotlin, микросервисная архитектура, а также прикладная LLM-инженерия, интеграция нейросетей и автономных AI-агентов.
-- Ключевой стек: Java (8-21), Kotlin (1.8+), Spring Boot, Spring Cloud, Kafka, PostgreSQL, Redis, Docker, Kubernetes, Spring AI, LangChain4j, LLM APIs (OpenAI, Gemini, Anthropic, Qwen, Ollama, vLLM), RAG-архитектура, векторные БД (pgvector, Qdrant, Chroma), AI-агенты (multi-agent workflows), n8n.
-- Ищет:
-  1) Позиции разработчика/архитектора/тимлида (Senior Java / Kotlin Backend).
-  2) Позиции LLM Engineer / AI Backend Engineer / GenAI Developer / Инженер ИИ-агентов, где требуется надежная программная инженерия, построение RAG-систем, агентных сценариев, API для нейросетей и интеграция моделей в корпоративный бэкенд.
+- {cand_name}{f' — {cand_title}' if cand_title else ''}
 
 СТРУКТУРИРОВАННОЕ РЕЗЮМЕ СОИСКАТЕЛЯ:
 {eff_resume}
 
 {qa_context}
 
-СОВРЕМЕННЫЕ РЕАЛИИ IT-РЫНКА И КРИТЕРИИ ЛОГИЧЕСКОЙ ОЦЕНКИ (AI / LLM ТРАНСФОРМАЦИЯ):
-Рынок активно трансформируется: современная бэкенд-разработка тесно сливается с LLM-инженерией и созданием автономных агентов. Бизнесу критически нужны не просто исследователи, а сильные бэкенд-разработчики, способные создавать надежные, высоконагруженные и отказоустойчивые сервисы вокруг нейросетей.
+{validation_rules}
 
-1. ЦЕЛЕВОЙ СТЕК И ТИП РОЛИ (is_target_stack = true, fit_score 7-10):
-   - Разработчик Java / Kotlin (Backend, Fullstack, Lead, Architect) -> fit_score 8-10.
-   - AI / LLM Engineering & Интеграция нейросетей (ПОВЫШАТЬ РЕЙТИНГ, fit_score 8-10!):
-     * Вакансии бэкенда, где требуются или упоминаются LLM, GenAI, нейросети, AI-агенты, RAG, Spring AI, LangChain4j, векторные БД -> ПРИОРИТЕТНОЕ СООТВЕТСТВИЕ (fit_score 8-10, повышать оценку из-за трансформации рынка!).
-     * Вакансии "LLM Engineer", "AI Engineer", "AI Backend Developer", "Инженер LLM / ИИ", "AI Agent Engineer": если вакансия подразумевает инженерные задачи (создание сервисов, API, интеграция моделей через API, оркестрация агентов, RAG, tool calling, работа с базами данных и очередями) -> это целевой профиль соискателя (fit_score 8-10)!
-     * Если для задач интеграции LLM и агентов требуется Python/FastAPI в связке с микросервисами или polyglot-бэкендом — для Senior бэкендера это полностью посильный и релевантный стек (fit_score 7-9).
-
-2. ДИСКВАЛИФИЦИРУЮЩИЕ И НЕЦЕЛЕВЫЕ ВАКАНСИИ (fit_score <= 4):
-   - Чистый ML Research / Data Science: обучение фундаментальных весов моделей с нуля (требования глубокой высшей математики, разработки ядер CUDA на C++/PyTorch, градиентных методов оптимизации БЕЗ разработки программных сервисов и бэкенда) -> fit_score <= 4.
-   - Вакансии на другие стеки БЕЗ Java/Kotlin и БЕЗ AI/LLM задач (чистый 1C, PHP, Ruby, C++, чистый Frontend/React, iOS/Swift) -> fit_score <= 4.
-   - Тестирование (QA/AQA) без активной разработки бэкенда -> fit_score <= 4.
-   - DevOps / SRE / Сисадмин -> fit_score <= 4.
-   - Преподаватель / Ментор / Менеджер / Scrum master -> fit_score <= 3.
-   - Резюме соискателя (#резюме / #cv) или викторина / реклама курсов -> fit_score 1-2.
-
-3. ГРЕЙД И ЗАДАЧИ:
-   - Middle+, Senior, Lead, Architect в enterprise/highload/AI -> fit_score 8-10.
-   - Стажерские вакансии или обучение с нуля -> fit_score <= 4.
-
-ИНСТРУКЦИИ ДЛЯ ПОЛЕЙ "language" И "cover_letter":
-- "language": определи язык вакансии. Строго "ru", если вакансия написана на русском языке. Строго "en", если на английском или любом другом иностранном языке.
-- "cover_letter": если fit_score >= 7, напиши короткое, живое сопроводительное письмо (1-2 коротких предложения) на языке вакансии (ru или en) под ключевые требования.
-  * Если вакансия с фокусом на Java/Kotlin: свяжи задачи вакансии с реальным опытом кандидата (Java, Kotlin, Spring Boot, Kafka, Highload).
-  * Если вакансия с фокусом на LLM / AI / Agents / нейросети: подчеркни синергию крепкого Senior бэкенда (микросервисы, архитектура, масштабируемость) и практического опыта работы с LLM API, Spring AI, RAG и мультиагентными системами!
-  * ПРАВИЛА СТИЛЯ ДЛЯ cover_letter:
-    1. Пиши живо и естественно — как живой Senior разработчик пишет тимлиду или рекрутеру.
-    2. ЗАПРЕЩЕНЫ нейросетевые штампы: не пиши «с интересом ознакомился», «хочу предложить свою кандидатуру», «мои навыки идеально подходят», «буду рад внести вклад», «данная вакансия привлекла внимание».
-    3. ЗАПРЕЩЕНЫ длинные тире «—» (используй дефис «-» или строй фразы без него).
-    4. Не ставь точки в конце предложений перед ссылками.
-    5. МАКСИМАЛЬНО ЛАКОНИЧНО: 1-2 коротких предложения по существу.
-    6. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать страну или город проживания (Вьетнам, Дананг, Ленинск-Кузнецкий и др.) в сопроводительном письме! В письме пишется ТОЛЬКО суть опыта под требования вакансии.
-    7. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать сайт, площадку или канал, где найдена вакансия (Hirify, Telegram, LinkedIn, Хабр, GetMatch, hh.ru и т.д.) — не пиши откуда сделан переход.
-    (Контакты и ссылки будут добавлены автоматически, напиши только суть обращения).
-  * Если fit_score < 7, оставь "cover_letter": "".
+{cover_rules}
 
 ВАКАНСИЯ:
 Должность: {vacancy_title}
@@ -2261,93 +2732,431 @@ def analyze_vacancy(client, model_name, vacancy_title, company_name, vacancy_tex
 """
     start_time = time.time()
     try:
-        response = safe_chat_completion(client, 
+        response = safe_chat_completion(
+            client,
             model=model_name,
             messages=[
-                {"role": "system", "content": "Ты экспертный технический рекрутер и Senior разработчик. Всегда возвращай валидный JSON строго по структуре. Оценивай вакансии строго логически по стеку и роли с учетом трансформации рынка в сторону AI/LLM."},
-                {"role": "user", "content": prompt}
+                {"role": "system", "content": "Ты экспертный технический рекрутер по рынку РФ. Всегда возвращай валидный JSON строго по структуре. Оценивай вакансии строго логически по стеку, роли и грейду из резюме, без штрафов за формат офис/удалёнка."},
+                {"role": "user", "content": prompt},
             ],
             temperature=0.15,
             max_tokens=700,
-            task_name="vacancy_matching"
+            task_name="vacancy_matching",
         )
         elapsed = time.time() - start_time
-        
-        usage = getattr(response, "usage", None)
-        prompt_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
-        completion_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
-        tok_per_sec = round(completion_tokens / elapsed, 1) if elapsed > 0 and completion_tokens > 0 else 0
-        
-        llm_stats = {
-            "model": model_name,
-            "time_sec": round(elapsed, 2),
-            "speed_tok_s": tok_per_sec,
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens
-        }
+        step_stats = _extract_llm_usage_stats(response, model_name, elapsed)
+        total_stats = _merge_llm_stats(market_info.get("llm_stats"), step_stats, model_name)
 
         choice = response.choices[0]
         content = choice.message.content or ""
         reasoning = getattr(choice.message, "reasoning_content", "") or ""
-        
         data = extract_json_safely(content) or extract_json_safely(reasoning)
-        if data:
-            data["llm_stats"] = llm_stats
-            # Дополнительная валидация логики: проверка целевого стека (Java/Kotlin или AI/LLM инженерия)
-            is_target = data.get("is_target_stack", data.get("is_primary_stack", True))
-            if is_target is False and data.get("fit_score", 0) > 4:
-                data["fit_score"] = 4
-                data["verdict"] = "Вакансия не соответствует целевому профилю (не Java/Kotlin бэкенд и не LLM/AI инженерия)"
+        if not data:
+            return {
+                "fit_score": None,
+                "is_error": True,
+                "verdict": "Нейросеть не сформировала валидный JSON результат",
+                "language": vac_lang,
+                "market_scope": "rf_domestic",
+                "market_scope_reason": market_info.get("reason", ""),
+                "cover_letter": "",
+                "llm_stats": total_stats,
+            }
 
-            # Автоматическое определение реального языка вакансии по символам текста
-            text_to_check = f"{vacancy_title} {vacancy_text}"
-            cyr_letters = len(re.findall(r'[а-яА-ЯёЁ]', text_to_check))
-            lat_letters = len(re.findall(r'[a-zA-Z]', text_to_check))
-            is_definitely_en = (lat_letters > 60 and cyr_letters < 15)
-            is_definitely_ru = (cyr_letters >= 25)
+        data["llm_stats"] = total_stats
+        data["market_scope"] = "rf_domestic"
+        data["market_scope_reason"] = market_info.get("reason", "")
 
-            # Валидация поля language
-            raw_lang = str(data.get("language", "")).lower().strip()
-            if is_definitely_en:
-                data["language"] = "en"
-            elif is_definitely_ru:
-                data["language"] = "ru"
-            elif raw_lang in ["ru", "russian", "rus"]:
-                data["language"] = "ru"
-            elif raw_lang in ["en", "english", "eng"]:
-                data["language"] = "en"
-            else:
-                data["language"] = fallback_lang
+        is_target = data.get("is_target_stack", data.get("is_primary_stack", True))
+        if is_target is False and int(data.get("fit_score") or 0) > 4:
+            data["fit_score"] = 4
+            data["verdict"] = "Вакансия не соответствует целевому профилю соискателя"
 
-            # Форматируем cover_letter с гарантированными ссылками и контактами
-            cl_raw = data.get("cover_letter", "")
-            # Если язык en, а в cl_raw осталась кириллица — заменяем на английский шаблон
-            if data["language"] == "en" and re.search(r'[а-яА-ЯёЁ]', cl_raw):
-                cl_raw = f"I have 5+ years of experience in Java/Kotlin backend development, microservices, Kafka, and Spring Boot, which aligns directly with the requirements for the {vacancy_title} role at {company_name}."
-            data["cover_letter"] = format_custom_cover_letter(cl_raw, lang=data["language"])
-
-            return data
-            
-        return {
-            "fit_score": None,
-            "is_error": True,
-            "verdict": "Нейросеть не сформировала валидный JSON результат",
-            "language": fallback_lang,
-            "cover_letter": "",
-            "llm_stats": llm_stats
-        }
+        eff_lang = _resolve_effective_language(data.get("language", ""), raw_text, vac_lang)
+        data["language"] = eff_lang
+        sc = int(data.get("fit_score") or 5)
+        data["fit_score"] = sc
+        data["cover_letter"] = _finalize_cover_letter_for_result(
+            data.get("cover_letter", ""),
+            eff_lang,
+            sc,
+            vacancy_title,
+            company_name,
+            eff_resume,
+        )
+        return data
     except Exception as e:
         elapsed = time.time() - start_time
-        llm_stats = {"model": model_name, "time_sec": round(elapsed, 2), "speed_tok_s": 0, "tokens": 0}
-        print(f"🛑 [LLM Error in analyze_vacancy] Сбой инференса нейросети: {e}")
+        total_stats = _merge_llm_stats(
+            market_info.get("llm_stats"),
+            {"model": model_name, "time_sec": round(elapsed, 2), "speed_tok_s": 0, "tokens": 0},
+            model_name,
+        )
+        print(f"🛑 [LLM Error in _score_rf_domestic_vacancy] Сбой инференса нейросети: {e}")
         return {
             "fit_score": None,
             "is_error": True,
             "verdict": f"Сбой вызова нейросети: {str(e)[:120]}. Принятие решения без LLM запрещено правилами проекта.",
+            "language": vac_lang,
+            "market_scope": "rf_domestic",
+            "market_scope_reason": market_info.get("reason", ""),
+            "cover_letter": "",
+            "llm_stats": total_stats,
+        }
+
+
+def _score_international_vacancy(
+    client,
+    model_name: str,
+    vacancy_title: str,
+    company_name: str,
+    vacancy_text: str,
+    resume_text: str,
+    candidate_cfg=None,
+    vac_lang: str = "en",
+    market_info: Optional[dict] = None,
+) -> dict:
+    """Шаг 2B (Подход А): валидация международной вакансии / русскоязычной команды вне РФ по 4 осям."""
+    raw_text = f"{vacancy_title or ''} {vacancy_text or ''}".strip()
+    m_info = market_info if isinstance(market_info, dict) else {}
+    cand = candidate_cfg if isinstance(candidate_cfg, dict) and candidate_cfg else get_candidate_profile()
+    cand_name = cand.get("name_en") or cand.get("name") or "Candidate"
+    cand_title = cand.get("title") or ""
+    cand_english = cand.get("english_level", "B2 (Upper Intermediate)")
+    cand_citizenship = cand.get("citizenship", "Russian Federation")
+    cand_loc = cand.get("location_foreign") or cand.get("location") or "Remote"
+    cand_auth = cand.get("work_authorization", "Requires visa sponsorship / Remote B2B contract")
+    cand_salary_usd = cand.get("salary_expectation_usd", "")
+    cand_salary_eur = cand.get("salary_expectation_eur", "")
+
+    resume_block = get_structured_resume_context(lang=vac_lang, resume_text=resume_text)
+    qa_context = build_qa_knowledge_context(load_qa_answers(), lang=vac_lang, max_items=None)
+    validation_rules = get_vacancy_validation_prompt("en")
+    cover_rules = _build_cover_letter_rules_block(is_international=True)
+    salary_line = f"- Ожидания по доходу: {' / '.join(p for p in [cand_salary_usd, cand_salary_eur] if p)}\n" if (cand_salary_usd or cand_salary_eur) else ""
+
+    prompt = f"""Проведи строгий многофакторный анализ международной вакансии (или русскоязычной команды за пределами РФ) для кандидата.
+
+ДОСЬЕ СОИСКАТЕЛЯ:
+- Имя и роль: {cand_name}{f' — {cand_title}' if cand_title else ''}
+- Гражданство: {cand_citizenship}. Текущая база: {cand_loc}.
+- Статус разрешения на работу: {cand_auth}.
+- Английский язык: {cand_english}.
+{salary_line}
+СТРУКТУРИРОВАННОЕ РЕЗЮМЕ СОИСКАТЕЛЯ:
+{resume_block}
+
+{qa_context}
+
+{validation_rules}
+
+{cover_rules}
+
+ВАКАНСИЯ:
+Должность: {vacancy_title}
+Компания: {company_name}
+Полное описание и требования:
+{str(vacancy_text or "")[:12000]}
+
+ВЕРНИ ТОЛЬКО JSON СТРОГО ПО СТРУКТУРЕ:
+{{
+  "is_target_stack": <true/false>,
+  "is_primary_stack": <true/false>,
+  "has_ai_or_llm_component": <true/false>,
+  "stack_verdict": "<краткое резюме по стеку на русском>",
+  "language": "<ru / en>",
+  "english_and_local_lang_ok": <true/false>,
+  "work_format": "<global_remote / b2b_contractor / relocation_comfortable / remote_geo_locked / office_no_sponsor / relocation_undesirable / unknown>",
+  "work_format_desc": "<краткое описание формата на русском; 'office_no_sponsor' ставь ТОЛЬКО если в тексте ЯВНО отказано в визовом спонсорстве или требуется уже имеющийся ВНЖ/гражданство>",
+  "relocation_status": "<not_needed_remote / visa_sponsored_friendly_country / visa_sponsored_developed_country / geo_locked_no_permit / no_visa_sponsor / relocation_undesirable>",
+  "relocation_desc": "<подробно: нужна ли релокация, какая страна, есть ли визовое спонсорство / B2B>",
+  "has_visa_or_citizenship_barrier": <true ТОЛЬКО если в тексте ЯВНО запрещено визовое спонсорство ("no visa sponsorship", "must already have EU work permit/citizenship") либо это remote с жёсткой гео-блокировкой без B2B; false если спонсорство даётся или просто не оговорено в тексте>,
+  "is_russian_friendly": <true/false>,
+  "russian_bonus_desc": "<найденные факторы в пользу кандидата или 'Международная англоязычная среда'>",
+  "fit_score": <число от 1 до 10>,
+  "match_level": "<🟢 ИДЕАЛЬНО (9-10/10) | 🟡 ХОРОШО (7-8/10) | 🟠 СОМНИТЕЛЬНО (5-6/10) | 🔴 НЕ ПОДХОДИТ (1-4/10)>",
+  "verdict": "<аргументированный вывод на русском: стек, формат/гео-ограничения, виза/релокация, языковой барьер и шансы>",
+  "cover_letter": "<1-2 коротких предложения по делу на языке вакансии или пустая строка>"
+}}
+"""
+    start_time = time.time()
+    try:
+        response = safe_chat_completion(
+            client,
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "Ты экспертный международный IT-рекрутер. Всегда возвращай валидный JSON строго по структуре. Оценивай вакансии семантически с учетом стека, реальных гео- и визовых ограничений, языкового барьера и факторов дружественной среды."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.1,
+            max_tokens=750,
+            task_name="vacancy_matching",
+        )
+        elapsed = time.time() - start_time
+        step_stats = _extract_llm_usage_stats(response, model_name, elapsed)
+        total_stats = _merge_llm_stats(m_info.get("llm_stats"), step_stats, model_name) if m_info.get("llm_stats") else step_stats
+
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        reasoning = getattr(choice.message, "reasoning_content", "") or ""
+        data = extract_json_safely(content) or extract_json_safely(reasoning)
+        if not data:
+            return {
+                "fit_score": None,
+                "is_error": True,
+                "language": vac_lang,
+                "market_scope": "international_or_relocation",
+                "market_scope_reason": m_info.get("reason", ""),
+                "match_level": "⚪ НЕ ОЦЕНЕНО",
+                "verdict": "Нейросеть не сформировала валидный JSON результат анализа международной вакансии",
+                "cover_letter": "",
+                "llm_stats": total_stats,
+            }
+
+        data["llm_stats"] = total_stats
+        data["market_scope"] = "international_or_relocation"
+        data["market_scope_reason"] = m_info.get("reason", "")
+
+        is_target = data.get("is_target_stack", data.get("is_primary_stack", True))
+        cur_score = int(data.get("fit_score") or 5)
+        existing_verdict = str(data.get("verdict") or "").strip()
+
+        def _apply_score_cap(reason_text: str):
+            data["fit_score"] = 4
+            data["match_level"] = "🔴 НЕ ПОДХОДИТ (1-4/10)"
+            data["verdict"] = f"Оценка снижена с {cur_score} до 4 ({reason_text}): {existing_verdict}" if existing_verdict else reason_text
+
+        if is_target is False and cur_score > 4:
+            _apply_score_cap("нецелевой стек или роль")
+        elif data.get("has_visa_or_citizenship_barrier") is True and cur_score > 4:
+            _apply_score_cap("требуется местное разрешение на работу/гражданство или нет визового спонсорства")
+        elif data.get("english_and_local_lang_ok") is False and cur_score > 4:
+            _apply_score_cap("языковой барьер: требуется Native/C2 английский или локальный язык")
+        elif data.get("work_format") in ("relocation_undesirable", "remote_geo_locked", "office_no_sponsor") and cur_score > 4:
+            _apply_score_cap(f"формат/гео-ограничение: {data.get('work_format')}")
+
+        sc = int(data.get("fit_score") or 5)
+        data["fit_score"] = sc
+        if not data.get("match_level"):
+            data["match_level"] = "🟢 ИДЕАЛЬНО (9-10/10)" if sc >= 9 else (
+                "🟡 ХОРОШО (7-8/10)" if sc >= 7 else (
+                    "🟠 СОМНИТЕЛЬНО (5-6/10)" if sc >= 5 else "🔴 НЕ ПОДХОДИТ (1-4/10)"
+                )
+            )
+        if not data.get("stack_verdict"):
+            if data.get("has_ai_or_llm_component") and not data.get("is_primary_stack"):
+                data["stack_verdict"] = "LLM / AI Engineering (целевое направление)"
+            else:
+                data["stack_verdict"] = "Целевой стек" if is_target else "Стек не совпадает"
+
+        wf = data.get("work_format", "")
+        if not data.get("work_format_desc"):
+            wf_map = {
+                "global_remote": "Global Remote (удаленка без гео-привязки)",
+                "b2b_contractor": "Remote B2B / Contractor",
+                "remote": "Full Remote (полная удаленка)",
+                "relocation_comfortable": "Релокация в комфортную/дружественную страну со спонсорством визы",
+                "remote_geo_locked": "Локальный Remote (требуется местное разрешение на работу)",
+                "office_no_sponsor": "Офис / Гибрид без визового спонсорства",
+                "relocation_undesirable": "Неподходящая локация для релокации",
+            }
+            data["work_format_desc"] = wf_map.get(wf, "Офис / Гибрид")
+        if not data.get("relocation_desc"):
+            data["relocation_desc"] = (
+                "Удаленно без релокации (гео-барьеров нет)"
+                if wf in ("global_remote", "b2b_contractor", "remote")
+                else "Требуется релокация / уточнение визовых условий"
+            )
+
+        eff_lang = _resolve_effective_language(data.get("language", ""), raw_text, vac_lang)
+        data["language"] = eff_lang
+        data["cover_letter"] = _finalize_cover_letter_for_result(
+            data.get("cover_letter", ""),
+            eff_lang,
+            sc,
+            vacancy_title,
+            company_name,
+            resume_block,
+        )
+        return data
+    except Exception as e:
+        elapsed = time.time() - start_time
+        total_stats = _merge_llm_stats(
+            m_info.get("llm_stats"),
+            {"model": model_name, "time_sec": round(elapsed, 2), "speed_tok_s": 0, "tokens": 0},
+            model_name,
+        ) if m_info.get("llm_stats") else {"model": model_name, "time_sec": round(elapsed, 2), "speed_tok_s": 0, "tokens": 0}
+        print(f"🛑 [LLM Error in _score_international_vacancy] Ошибка модели: {e}")
+        return {
+            "fit_score": None,
+            "is_error": True,
+            "language": vac_lang,
+            "market_scope": "international_or_relocation",
+            "market_scope_reason": m_info.get("reason", ""),
+            "match_level": "⚪ НЕ ОЦЕНЕНО",
+            "verdict": f"Сбой вызова нейросети: {str(e)[:120]}. Принятие решения без LLM запрещено правилами проекта.",
+            "cover_letter": "",
+            "llm_stats": total_stats,
+        }
+
+
+def analyze_vacancy(client, model_name, vacancy_title, company_name, vacancy_text, resume_text):
+    """
+    Двухшаговая семантическая оценка соответствия вакансии (Подход А):
+    1) classify_vacancy_market(): классифицирует юрисдикцию ("rf_domestic" vs "international_or_relocation") и язык.
+    2) Направляет в соответствующий готовый промпт валидации:
+       - rf_domestic -> _score_rf_domestic_vacancy() (без проверок визы, релокации и формата офис/удалёнка).
+       - international_or_relocation -> _score_international_vacancy() (4 оси: стек, релокация/B2B, язык B2, русскоязычный фактор).
+    При сбое LLM на любом этапе НЕ подменяет решение эвристиками: возвращает is_error=True и fit_score=None.
+    """
+    raw_text = f"{vacancy_title or ''} {vacancy_text or ''}".strip()
+    fallback_lang = _detect_fallback_language(raw_text)
+
+    if len(raw_text) < 20:
+        return {
+            "fit_score": None,
+            "is_error": True,
+            "verdict": "Слишком короткий текст для анализа вакансии",
             "language": fallback_lang,
             "cover_letter": "",
-            "llm_stats": llm_stats
+            "llm_stats": {"model": model_name, "time_sec": 0.01, "speed_tok_s": 0, "tokens": 0},
         }
+
+    market_info = classify_vacancy_market(client, model_name, vacancy_title, company_name, vacancy_text)
+    if market_info.get("is_error") or not market_info.get("market_scope"):
+        return {
+            "fit_score": None,
+            "is_error": True,
+            "verdict": market_info.get("reason") or "Сбой LLM при классификации рынка вакансии",
+            "language": market_info.get("language") or fallback_lang,
+            "market_scope": None,
+            "cover_letter": "",
+            "llm_stats": market_info.get("llm_stats") or {"model": model_name, "time_sec": 0.0, "speed_tok_s": 0, "tokens": 0},
+        }
+
+    vac_lang = market_info.get("language") or fallback_lang
+    if market_info["market_scope"] == "rf_domestic":
+        return _score_rf_domestic_vacancy(
+            client, model_name, vacancy_title, company_name, vacancy_text, resume_text, vac_lang, market_info
+        )
+
+    return _score_international_vacancy(
+        client,
+        model_name,
+        vacancy_title,
+        company_name,
+        vacancy_text,
+        resume_text,
+        candidate_cfg=None,
+        vac_lang=vac_lang,
+        market_info=market_info,
+    )
+
+
+def check_discovered_vacancy_fit(
+    client,
+    model_name: str,
+    page_url: str,
+    page_title: str,
+    page_h1: str,
+    page_text: str,
+    candidate_cfg=None,
+    expected_title: str = "",
+    expected_company: str = "",
+    min_fit_score: int = 7,
+) -> dict:
+    """
+    Семантически проверяет вакансию, найденную ReAct-агентом при навигации по стороннему карьерному порталу.
+    Сначала отличает реальную страницу вакансии с описанием от голой формы отклика и от каталога/поиска вакансий,
+    затем при наличии описания вакансии оценивает её через analyze_vacancy().
+    """
+    clean_text = re.sub(r"\s+", " ", str(page_text or "")).strip()
+    if len(clean_text) < 400:
+        return {"checked": False, "page_kind": "too_short", "should_skip": False}
+
+    classify_prompt = f"""Analyze this web page that a job application agent navigated to on an external careers site.
+Determine what kind of page this is:
+- "vacancy_with_description": A specific job posting page containing an actual job description (role responsibilities, requirements, tech stack, location/work format). May also include an embedded application form.
+- "bare_application_form": Only an application form (Name, Email, Phone, Resume upload, screening questions) WITHOUT a job description/requirements block.
+- "directory_or_listing": A careers homepage, search results page, or list of multiple job openings without a single specific job description.
+
+Page URL: {page_url}
+Page Title: {page_title}
+Main Heading (H1): {page_h1}
+Expected Company: {expected_company or 'Unknown'}
+Expected Role: {expected_title or 'Unknown'}
+Page Text Excerpt:
+{clean_text[:3500]}
+
+Respond strictly in valid JSON:
+{{
+  "page_kind": "vacancy_with_description" | "bare_application_form" | "directory_or_listing",
+  "vacancy_title": "<extracted job title or empty string>",
+  "company": "<extracted company name or empty string>"
+}}"""
+    try:
+        resp = safe_chat_completion(
+            client=client,
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "Classify career portal pages strictly in JSON without heuristics."},
+                {"role": "user", "content": classify_prompt},
+            ],
+            temperature=0.05,
+            max_tokens=300,
+            reasoning_effort="none",
+            task_name="vacancy_matching",
+        )
+        msg = resp.choices[0].message
+        cls_data = parse_general_json(msg.content or "") or parse_general_json(getattr(msg, "reasoning_content", "") or "")
+    except Exception as e_cls:
+        print(f"⚠️ [Universal Agent] Ошибка классификации открытой страницы вакансии: {e_cls}")
+        return {"checked": False, "page_kind": "llm_error", "should_skip": False, "is_error": True}
+
+    if not isinstance(cls_data, dict):
+        return {"checked": False, "page_kind": "llm_error", "should_skip": False, "is_error": True}
+
+    page_kind = str(cls_data.get("page_kind") or "").strip().lower()
+    if page_kind != "vacancy_with_description":
+        return {"checked": False, "page_kind": page_kind or "unknown", "should_skip": False}
+
+    eff_title = str(cls_data.get("vacancy_title") or page_h1 or expected_title or "Vacancy").strip()
+    eff_company = str(cls_data.get("company") or expected_company or "").strip()
+    cand = candidate_cfg if isinstance(candidate_cfg, dict) and candidate_cfg else get_candidate_profile()
+    resume_ctx = get_structured_resume_context(lang="en", resume_text="")
+    score_res = analyze_vacancy(
+        client,
+        model_name,
+        eff_title,
+        eff_company,
+        clean_text[:5000],
+        resume_ctx,
+    )
+    if not isinstance(score_res, dict) or score_res.get("is_error") or score_res.get("fit_score") is None:
+        return {
+            "checked": True,
+            "page_kind": "vacancy_with_description",
+            "should_skip": False,
+            "is_error": True,
+            "title": eff_title,
+            "company": eff_company,
+            "verdict": (score_res or {}).get("verdict", "Сбой LLM при проверке найденной вакансии"),
+        }
+
+    fit_score = int(score_res.get("fit_score") or 0)
+    should_skip = fit_score < int(min_fit_score)
+    return {
+        "checked": True,
+        "page_kind": "vacancy_with_description",
+        "should_skip": should_skip,
+        "is_error": False,
+        "fit_score": fit_score,
+        "verdict": str(score_res.get("verdict") or "").strip(),
+        "language": str(score_res.get("language") or "").strip(),
+        "cover_letter": str(score_res.get("cover_letter") or "").strip(),
+        "title": eff_title,
+        "company": eff_company,
+    }
 
 
 def analyze_recruiter_chat_history(client, model_name, chat_history_text, vacancy_title="", company="", qa_cfg=None, candidate_cfg=None):
@@ -3023,27 +3832,13 @@ def generate_followup_reminder(client, model_name, vacancy_title, company, days_
 
 def analyze_linkedin_vacancy(client, model_name, vacancy_title, company_name, vacancy_text, resume_text, candidate_cfg=None):
     """
-    Глубокая логическая оценка международной вакансии на LinkedIn для русскоязычного кандидата строго через локальную LLM:
-    - 0% эвристик и списков ключевых слов: вся семантическая оценка выполняется нейросетью.
-    - Ось 1 (Стек и роль): Senior/Lead Java/Kotlin Backend ИЛИ LLM Engineer / AI Backend / GenAI Developer.
-    - Ось 2 (География, удаленка и релокация):
-      * Приоритет №1: Global Remote / Anywhere / B2B Contractor / EOR (Deel, Remote.com) без гео-блокировки по ВНЖ.
-      * Отсев ловушки "локального Remote" (Remote EU/US/UK only с обязательным правом на работу без спонсорства).
-      * Приоритет №2: Релокация с визовым спонсорством в дружественные/комфортные страны (Кипр, Сербия, Черногория,
-        Грузия, Армения, Казахстан, ОАЭ, Таиланд, Вьетнам, ЕС, Великобритания, Швейцария, США, Канада, Сингапур и др.).
-      * Отсев нежелательных/небезопасных локаций при отсутствии удаленки.
-    - Ось 3 (Языковой барьер): у кандидата English B2 (не носитель) и нет знания локальных языков (немецкий, польский и т.д.).
-      Отсеиваются вакансии с жестким требованием Native/C2 English или обязательного локального языка страны.
-    - Ось 4 (Дружелюбная среда): русскоязычная команда/фаундеры, релокационные хабы СНГ, международный B2B/EOR,
-      явная визовая поддержка и лояльность к B2 English повышают оценку.
+    Оценка вакансии LinkedIn через общий двухшаговый пайплайн (Подход А):
+    - classify_vacancy_market() проверяет, российская ли это компания внутри РФ или зарубежная/релокационная вакансия.
+    - При international_or_relocation вызывается _score_international_vacancy() с 4 осями и готовым EN-промптом.
+    - При rf_domestic вызывается _score_rf_domestic_vacancy() с обогащением полей для лога LinkedIn.
     """
     raw_text = f"{vacancy_title or ''} {vacancy_text or ''}".strip()
-
-    # Минимальный структурный пред-фильтр для пустого/непрогруженного DOM + фолбэк языка
-    cyrillic_cnt = len(re.findall(r'[а-яА-ЯёЁ]', raw_text))
-    latin_cnt = len(re.findall(r'[a-zA-Z]', raw_text))
-    total_letters = cyrillic_cnt + latin_cnt
-    fallback_lang = "ru" if (total_letters > 0 and (cyrillic_cnt / total_letters) >= 0.15) else "en"
+    fallback_lang = _detect_fallback_language(raw_text)
 
     if len(raw_text) < 20:
         return {
@@ -3053,238 +3848,61 @@ def analyze_linkedin_vacancy(client, model_name, vacancy_title, company_name, va
             "match_level": "⚪ НЕ ОЦЕНЕНО",
             "verdict": "Слишком короткий текст для анализа вакансии",
             "cover_letter": "",
-            "llm_stats": {"model": model_name, "time_sec": 0.01, "speed_tok_s": 0, "tokens": 0}
+            "llm_stats": {"model": model_name, "time_sec": 0.01, "speed_tok_s": 0, "tokens": 0},
         }
 
-    cand = candidate_cfg if isinstance(candidate_cfg, dict) and candidate_cfg else get_candidate_profile()
-    cand_name = cand.get("name_en", "Aleksandr Lindemann")
-    cand_title = cand.get("title", "Senior Java / Kotlin Backend Developer & AI/LLM Engineer")
-    cand_english = cand.get("english_level", "B2 (Upper Intermediate)")
-    cand_citizenship = cand.get("citizenship", "Russian Federation")
-    cand_loc = cand.get("location_foreign", "Da Nang, Vietnam / Remote")
-    cand_auth = cand.get("work_authorization", "Requires visa sponsorship / Remote B2B contract")
-    cand_salary_usd = cand.get("salary_expectation_usd", "from 2400 USD / month")
-    cand_salary_eur = cand.get("salary_expectation_eur", "from 2200 EUR / month gross")
+    market_info = classify_vacancy_market(client, model_name, vacancy_title, company_name, vacancy_text)
+    if market_info.get("is_error") or not market_info.get("market_scope"):
+        return {
+            "fit_score": None,
+            "is_error": True,
+            "language": market_info.get("language") or fallback_lang,
+            "market_scope": None,
+            "match_level": "⚪ НЕ ОЦЕНЕНО",
+            "verdict": market_info.get("reason") or "Сбой LLM при классификации рынка вакансии LinkedIn",
+            "cover_letter": "",
+            "llm_stats": market_info.get("llm_stats") or {"model": model_name, "time_sec": 0.0, "speed_tok_s": 0, "tokens": 0},
+        }
 
-    resume_block = get_structured_resume_context(lang="en", resume_text=resume_text)
-    qa_context = build_qa_knowledge_context(load_qa_answers(), lang="en", max_items=None)
-
-    prompt = f"""Проведи строгий многофакторный анализ международной вакансии с LinkedIn для русскоязычного Senior разработчика (не носителя английского языка).
-
-ДОСЬЕ СОИСКАТЕЛЯ:
-- Имя и роль: {cand_name} — {cand_title} (5+ лет коммерческого опыта в Highload, Microservices, FinTech, Enterprise).
-- Ключевой стек: Java (8-21), Kotlin, Spring Boot, Spring Cloud, Kafka, RabbitMQ, PostgreSQL, Redis, Docker, Kubernetes, gRPC, Camunda, Spring AI, LangChain4j, LLM APIs (OpenAI, Gemini, Anthropic, Qwen), RAG, векторные БД (pgvector, Qdrant), автономные AI-агенты.
-- Гражданство: {cand_citizenship}. Текущая база: {cand_loc}.
-- Статус разрешения на работу: {cand_auth} (нет паспорта ЕС/США/Великобритании; открыт к B2B-контракту / EOR или к релокации при визовом спонсорстве).
-- Английский язык: {cand_english}. НЕ носитель (Non-Native): уверенно читает техдокументацию, переписывается и проходит технические интервью на английском, но НЕ владеет Native/C2 уровнем и НЕ знает других иностранных языков (немецкий, польский, нидерландский, французский, испанский, арабский, японский и т.д.).
-- Ожидания по доходу: {cand_salary_usd} / {cand_salary_eur}.
-
-СТРУКТУРИРОВАННОЕ РЕЗЮМЕ СОИСКАТЕЛЯ:
-{resume_block}
-
-{qa_context}
-ОЦЕНИВАЙ ВАКАНСИЮ ПО 4 ОСЯМ (СТРОГО ПО СМЫСЛУ ТЕКСТА):
-
-ОСЬ 1. ЦЕЛЕВОЙ СТЕК И РОЛЬ:
-- Целевые направления (is_target_stack = true, база 8-10/10):
-  1) Java / Kotlin Backend (Middle+, Senior, Lead, Architect, Fullstack с фокусом на Java/Kotlin).
-  2) LLM Engineer / AI Backend Engineer / GenAI Developer / AI Agent Engineer (интеграция LLM, RAG, агентные системы, API и микросервисы вокруг нейросетей; допускается Python/FastAPI в связке с бэкенд-инженерией).
-- Нецелевые (is_target_stack = false, fit_score <= 4):
-  * Другие языки без Java/Kotlin и без AI/LLM (чистый Frontend/React/Angular, PHP, Ruby, 1C, iOS/Android без бэкенда), QA/AQA, DevOps/SRE, PM/Scrum, стажеры, а также чистый ML Research (обучение весов моделей с нуля, CUDA/C++ ядра без разработки сервисов).
-
-ОСЬ 2. ФОРМАТ РАБОТЫ, ГЕО-ОГРАНИЧЕНИЯ И РЕЛОКАЦИЯ:
-- ПРИОРИТЕТ №1 (fit_score 9-10): Глобальная удаленка (Global Remote / Work from anywhere / Worldwide / Remote B2B / Contractor / EOR через Deel, Remote.com, Oyster) БЕЗ требования местного ВНЖ/гражданства ЕС или США -> work_format="global_remote" или "b2b_contractor".
-- ЛОВУШКА "ЛОКАЛЬНЫЙ REMOTE" (ДИСКВАЛИФИКАЦИЯ, fit_score <= 4):
-  Если на вакансии стоит пометка Remote, но в описании сказано *"Remote in EU/US/UK only"*, *"Must reside in Germany/Poland/UK/US"*, *"EU/US/UK work authorization required"*, *"W2 only / no C2C / no B2B"*, *"Tax residency in [country] required"* и НЕ предлагается визовое спонсорство -> это барьер: has_visa_or_citizenship_barrier=true, work_format="remote_geo_locked", fit_score <= 4.
-- ПРИОРИТЕТ №2 (fit_score 7-9): Офис или гибрид с РЕАЛЬНОЙ РЕЛОКАЦИЕЙ И ВИЗОВОЙ ПОДДЕРЖКОЙ (Visa Sponsorship / Relocation package / Work permit support) в дружественную или комфортную страну:
-  * Особо дружественные хабы для специалистов из РФ/СНГ (высокие шансы адаптации и легализации, сильное комьюнити): Кипр, Сербия, Черногория, Грузия, Армения, Казахстан, Узбекистан, ОАЭ (Дубай/Абу-Даби), Таиланд, Вьетнам, Индонезия (Бали), Малайзия, Турция.
-  * Развитые страны при наличии явного визового спонсорства / Blue Card / Relocation assistance: страны ЕС (Германия, Нидерланды, Испания, Португалия, Польша, Чехия, Австрия, Эстония, Литва, Латвия, Финляндия, Ирландия, Люксембург, Франция, Италия, Швеция, Дания, Бельгия, Греция, Мальта и др.), Великобритания, Швейцария, Норвегия, США, Канада, Австралия, Новая Зеландия, Сингапур, Япония, Южная Корея.
-- ДИСКВАЛИФИКАЦИЯ ПО ГЕО/ВИЗЕ (fit_score <= 4):
-  1) Офис/гибрид за рубежом БЕЗ визового спонсорства ("No visa sponsorship", "Must already be authorized to work", "Local candidates only", "US Citizens only", "Security clearance").
-  2) Физическая релокация (без полной удаленки) в некомфортные/небезопасные страны с низким уровнем жизни для экспата (Индия, Пакистан, Бангладеш, Нигерия, Египет, Кения, Афганистан и т.п.) или юрисдикции с прямым запретом на наем/визы для граждан РФ.
-
-ОСЬ 3. ЯЗЫКОВОЙ БАРЬЕР (НЕ-НОСИТЕЛЬ ENGLISH B2 И МЕСТНЫЕ ЯЗЫКИ):
-- Кандидат свободно работает на английском B2, но НЕ является носителем (Non-Native) и НЕ знает других иностранных языков кроме русского и английского.
-- Если в вакансии допустим B2/Good/Working/Fluent English в международной команде без требования местного языка -> english_and_local_lang_ok=true.
-- ЯЗЫКОВОЙ БАРЬЕР (english_and_local_lang_ok=false, fit_score <= 4):
-  1) Жесткое требование Native / C2 / Bilingual English (например, клиентский консалтинг, где нужен акцент/уровень носителя).
-  2) Обязательное знание локального языка страны (German B2/C1 required, Polish/Dutch/French/Spanish/Japanese/Arabic mandatory), без возможности работать на английском или русском.
-
-ОСЬ 4. ФАКТОРЫ, ПОВЫШАЮЩИЕ ШАНС РУССКОЯЗЫЧНОГО КАНДИДАТА (+1..+2 к fit_score, is_russian_friendly=true):
-Оценивай шире конкретных брендов — ищи любые смысловые сигналы в описании компании, локации и условий:
-1. Вакансия написана на русском языке, либо упоминается "Russian language is a plus", русскоязычная команда/фаундеры/инженерный центр.
-2. Компании с корнями из РФ/СНГ или международные продуктовые/финтех/геймдев/AI/crypto компании, активно нанимающие в дружественных хабах (Кипр, Сербия, Черногория, Грузия, Армения, ОАЭ, Прибалтика, Польша и др.).
-3. Явная готовность работать по международному B2B/Contractor/EOR (Deel, Remote.com, Oyster, Payoneer/Crypto) из любой страны без привязки к паспорту ЕС/США.
-4. Явная готовность спонсировать визу + релокацию, открытость к интернациональным кандидатам и уровню B2 English.
-
-ПРАВИЛА ДЛЯ ПОЛЕЙ "language" И "cover_letter":
-- "language": "ru", если текст вакансии преимущественно на русском; "en" — во всех остальных случаях.
-- "cover_letter": если fit_score >= 7, напиши 1-2 коротких живых предложения от 1-го лица на языке вакансии ("ru" или "en") по сути опыта под главные требования (Java/Kotlin/Highload/FinTech или LLM/AI/Agents/RAG).
-  * Запрещены штампы ("I am excited to apply", "I was thrilled", "с интересом ознакомился"), длинные тире «—», упоминание города/страны проживания (Вьетнам, Дананг, РФ и т.д.), а также упоминание сайта/площадки, с которой найдена вакансия (LinkedIn, Hirify, Telegram и т.д.). Ссылки и контакты добавятся автоматически.
-  * Если fit_score < 7, верни "".
-
-ВАКАНСИЯ:
-Должность: {vacancy_title}
-Компания: {company_name}
-Полное описание и требования:
-{vacancy_text[:4500]}
-
-ВЕРНИ ТОЛЬКО JSON СТРОГО ПО СТРУКТУРЕ:
-{{
-  "is_target_stack": <true/false>,
-  "is_primary_stack": <true/false>,
-  "has_ai_or_llm_component": <true/false>,
-  "stack_verdict": "<краткое резюме по стеку на русском>",
-  "language": "<ru / en>",
-  "english_and_local_lang_ok": <true/false>,
-  "work_format": "<global_remote / b2b_contractor / relocation_comfortable / remote_geo_locked / office_no_sponsor / relocation_undesirable / unknown>",
-  "work_format_desc": "<краткое описание формата на русском>",
-  "relocation_status": "<not_needed_remote / visa_sponsored_friendly_country / visa_sponsored_developed_country / geo_locked_no_permit / no_visa_sponsor / relocation_undesirable>",
-  "relocation_desc": "<подробно: нужна ли релокация, какая страна, есть ли визовое спонсорство / B2B>",
-  "has_visa_or_citizenship_barrier": <true/false>,
-  "is_russian_friendly": <true/false>,
-  "russian_bonus_desc": "<найденные факторы в пользу кандидата или 'Международная англоязычная среда'>",
-  "fit_score": <число от 1 до 10>,
-  "match_level": "<🟢 ИДЕАЛЬНО (9-10/10) | 🟡 ХОРОШО (7-8/10) | 🟠 СОМНИТЕЛЬНО (5-6/10) | 🔴 НЕ ПОДХОДИТ (1-4/10)>",
-  "verdict": "<аргументированный вывод на русском: стек, формат/гео-ограничения, виза/релокация, языковой барьер и шансы>",
-  "cover_letter": "<1-2 коротких предложения по делу на языке вакансии или пустая строка>"
-}}
-"""
-    start_time = time.time()
-    try:
-        response = safe_chat_completion(client,
-            model=model_name,
-            messages=[
-                {"role": "system", "content": "Ты экспертный международный IT-рекрутер. Всегда возвращай валидный JSON строго по структуре. Оценивай вакансии семантически с учетом стека, реальных гео- и визовых ограничений, языкового барьера B2 не-носителя и факторов дружественной среды для кандидата из РФ."},
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0.1,
-            max_tokens=750,
-            task_name="vacancy_matching"
+    vac_lang = market_info.get("language") or fallback_lang
+    if market_info["market_scope"] == "rf_domestic":
+        res = _score_rf_domestic_vacancy(
+            client, model_name, vacancy_title, company_name, vacancy_text, resume_text, vac_lang, market_info
         )
-        elapsed = time.time() - start_time
-
-        usage = getattr(response, "usage", None)
-        prompt_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
-        completion_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
-        tok_per_sec = round(completion_tokens / elapsed, 1) if elapsed > 0 and completion_tokens > 0 else 0
-
-        llm_stats = {
-            "model": model_name,
-            "time_sec": round(elapsed, 2),
-            "speed_tok_s": tok_per_sec,
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens
-        }
-
-        choice = response.choices[0]
-        content = choice.message.content or ""
-        reasoning = getattr(choice.message, "reasoning_content", "") or ""
-
-        data = extract_json_safely(content) or extract_json_safely(reasoning)
-        if data:
-            data["llm_stats"] = llm_stats
-            # Пост-валидация на базе структурированных флагов самой LLM (без keyword-эвристик)
-            is_target = data.get("is_target_stack", data.get("is_primary_stack", True))
-            cur_score = int(data.get("fit_score") or 5)
-
-            if is_target is False and cur_score > 4:
-                data["fit_score"] = 4
-                data["verdict"] = data.get("verdict") or "Вакансия не соответствует целевому профилю (не Java/Kotlin бэкенд и не LLM/AI инженерия)"
-            elif data.get("has_visa_or_citizenship_barrier") is True and cur_score > 4:
-                data["fit_score"] = 4
-                if not data.get("verdict"):
-                    data["verdict"] = "Требуется местное разрешение на работу/гражданство или отсутствует визовое спонсорство"
-            elif data.get("english_and_local_lang_ok") is False and cur_score > 4:
-                data["fit_score"] = 4
-                if not data.get("verdict"):
-                    data["verdict"] = "Языковой барьер: требуется Native/C2 английский или обязательный местный язык"
-            elif data.get("work_format") in ("relocation_undesirable", "remote_geo_locked", "office_no_sponsor") and cur_score > 4:
-                data["fit_score"] = 4
-                if not data.get("verdict"):
-                    data["verdict"] = "Неподходящие гео-условия или локация для релокации"
-
-            sc = int(data.get("fit_score") or 5)
-            data["fit_score"] = sc
-            if not data.get("match_level"):
-                data["match_level"] = "🟢 ИДЕАЛЬНО (9-10/10)" if sc >= 9 else (
-                    "🟡 ХОРОШО (7-8/10)" if sc >= 7 else (
-                        "🟠 СОМНИТЕЛЬНО (5-6/10)" if sc >= 5 else "🔴 НЕ ПОДХОДИТ (1-4/10)"
-                    )
+        if res.get("is_error") or res.get("fit_score") is None:
+            res.setdefault("match_level", "⚪ НЕ ОЦЕНЕНО")
+            return res
+        sc = int(res.get("fit_score") or 5)
+        is_target = res.get("is_target_stack", res.get("is_primary_stack", True))
+        res.setdefault(
+            "match_level",
+            "🟢 ИДЕАЛЬНО (9-10/10)" if sc >= 9 else (
+                "🟡 ХОРОШО (7-8/10)" if sc >= 7 else (
+                    "🟠 СОМНИТЕЛЬНО (5-6/10)" if sc >= 5 else "🔴 НЕ ПОДХОДИТ (1-4/10)"
                 )
-            if not data.get("stack_verdict"):
-                if data.get("has_ai_or_llm_component") and not data.get("is_primary_stack"):
-                    data["stack_verdict"] = "LLM / AI Backend Engineer (целевое направление)"
-                else:
-                    data["stack_verdict"] = "Java / Kotlin Backend" if is_target else "Стек не совпадает"
+            ),
+        )
+        res.setdefault("stack_verdict", "Целевой стек" if is_target else "Стек не совпадает")
+        res.setdefault("work_format", "rf_domestic")
+        res.setdefault("work_format_desc", "Российская компания (рынок РФ)")
+        res.setdefault("relocation_desc", "Релокация за рубеж и виза не требуются (РФ)")
+        res.setdefault("has_visa_or_citizenship_barrier", False)
+        res.setdefault("english_and_local_lang_ok", True)
+        res.setdefault("is_russian_friendly", True)
+        res.setdefault("russian_bonus_desc", "Российская компания")
+        return res
 
-            wf = data.get("work_format", "")
-            if not data.get("work_format_desc"):
-                wf_map = {
-                    "global_remote": "Global Remote (удаленка без гео-привязки)",
-                    "b2b_contractor": "Remote B2B / Contractor",
-                    "remote": "Full Remote (полная удаленка)",
-                    "relocation_comfortable": "Релокация в комфортную/дружественную страну со спонсорством визы",
-                    "remote_geo_locked": "Локальный Remote (требуется местное разрешение на работу)",
-                    "office_no_sponsor": "Офис / Гибрид без визового спонсорства",
-                    "relocation_undesirable": "Неподходящая локация для релокации",
-                }
-                data["work_format_desc"] = wf_map.get(wf, "Офис / Гибрид")
-            if not data.get("relocation_desc"):
-                data["relocation_desc"] = (
-                    "Удаленно без релокации (гео-барьеров нет)"
-                    if wf in ("global_remote", "b2b_contractor", "remote")
-                    else "Требуется релокация / уточнение визовых условий"
-                )
-
-            # Определение языка вакансии и единое форматирование сопроводительного письма
-            cyr_letters = len(re.findall(r'[а-яА-ЯёЁ]', raw_text))
-            lat_letters = len(re.findall(r'[a-zA-Z]', raw_text))
-            raw_lang = str(data.get("language", "")).lower().strip()
-            if lat_letters > 60 and cyr_letters < 15:
-                vac_lang = "en"
-            elif cyr_letters >= 25:
-                vac_lang = "ru"
-            elif raw_lang in ("ru", "russian", "rus"):
-                vac_lang = "ru"
-            elif raw_lang in ("en", "english", "eng"):
-                vac_lang = "en"
-            else:
-                vac_lang = fallback_lang
-            data["language"] = vac_lang
-
-            if sc >= 7:
-                cl_raw = (data.get("cover_letter") or "").strip()
-                if vac_lang == "en" and re.search(r'[а-яА-ЯёЁ]', cl_raw):
-                    cl_raw = f"I have 5+ years of experience in Java/Kotlin backend development, microservices, Kafka, and Spring Boot, which aligns directly with the requirements for the {vacancy_title} role at {company_name}."
-                data["cover_letter"] = format_custom_cover_letter(cl_raw, lang=vac_lang)
-            else:
-                data["cover_letter"] = ""
-
-            return data
-
-        return {
-            "fit_score": None,
-            "is_error": True,
-            "language": fallback_lang,
-            "match_level": "⚪ НЕ ОЦЕНЕНО",
-            "verdict": "Нейросеть не сформировала валидный JSON результат анализа LinkedIn вакансии",
-            "cover_letter": "",
-            "llm_stats": llm_stats
-        }
-    except Exception as e:
-        elapsed = time.time() - start_time
-        llm_stats = {"model": model_name, "time_sec": round(elapsed, 2), "speed_tok_s": 0, "tokens": 0}
-        print(f"🛑 [LLM Error in analyze_linkedin_vacancy] Ошибка модели: {e}")
-        return {
-            "fit_score": None,
-            "is_error": True,
-            "language": fallback_lang,
-            "match_level": "⚪ НЕ ОЦЕНЕНО",
-            "verdict": f"Сбой вызова нейросети: {str(e)[:120]}. Принятие решения без LLM запрещено правилами проекта.",
-            "cover_letter": "",
-            "llm_stats": llm_stats
-        }
+    return _score_international_vacancy(
+        client,
+        model_name,
+        vacancy_title,
+        company_name,
+        vacancy_text,
+        resume_text,
+        candidate_cfg=candidate_cfg,
+        vac_lang=vac_lang,
+        market_info=market_info,
+    )
 
 def llm_extract_recruiter_contacts(
     client,

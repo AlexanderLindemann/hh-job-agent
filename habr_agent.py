@@ -200,7 +200,7 @@ def fill_habr_response(page, letter, candidate_cfg, lang="ru", client=None, mode
                 text_model=model_name or "qwen/qwen3.5-9b"
             )
             if is_sub:
-                print(f"🎉 ОТКЛИК НА ХАБР КАРЬЕРЕ УСПЕШНО ПОДТВЕРЖДЕН НЕЙРОСЕТЬЮ!\n   Доказательство: '{proof_quote}'")
+                print(f"✅ Отклик на Хабр Карьере подтверждён: '{proof_quote}'")
                 print("⏳ Пауза безопасности 12 секунд перед следующим действием...")
                 time.sleep(12)
                 return True, f"Подтверждено нейросетью: {proof_quote}"
@@ -413,10 +413,11 @@ def main():
     qa_cfg = load_json(QA_PATH)
     history = db.get_all_vacancies()
     settled, failed = db.get_settled_and_failed_urls()
+    queued_habr = db.get_queued_vac_urls(source="habr")
     if "--retry-failed" in sys.argv:
-        applied_urls = set(settled)
+        applied_urls = set(settled) | queued_habr
     else:
-        applied_urls = set(settled) | set(failed)
+        applied_urls = set(settled) | set(failed) | queued_habr
 
     min_fit_score = cfg.get("min_fit_score", 7)
     queries = cfg.get("search_queries", ["Java Developer", "Java разработчик", "Java"])
@@ -505,6 +506,8 @@ def main():
             _attach_streamer_if_needed(streamer, page, context)
             return page
 
+        checked_habr_auth = False
+
         for query in queries:
             page = get_valid_page()
             print(f"\n🌐 Поиск вакансий на Хабре по запросу: '{query}'")
@@ -534,6 +537,24 @@ def main():
                     page = get_valid_page()
                     break
                 page.wait_for_timeout(1500)
+
+                if not checked_habr_auth:
+                    checked_habr_auth = True
+                    try:
+                        from auth_verifier import check_habr_structure, AuthState
+                        habr_auth = check_habr_structure(page)
+                        if habr_auth and habr_auth.status == AuthState.LOGIN_REQUIRED:
+                            print("[AUTH_REQUIRED] habr")
+                            print("⚠️ [Хабр Карьера] Вы не авторизованы — нажмите кнопку «Логин» рядом с этапом.")
+                            try:
+                                context.close()
+                            except Exception:
+                                pass
+                            sys.exit(3)
+                    except SystemExit:
+                        raise
+                    except Exception:
+                        pass
 
                 vacancy_links = []
                 seen_on_page = set()
@@ -734,6 +755,20 @@ def main():
                                 chosen_letter = ai_letter
                                 print(f"📝 [Нейро-письмо] Сгенерировано персональное письмо под вакансию")
                             
+                            def _defer_habr_external(ext_target_url: str):
+                                import platform_router
+                                return platform_router._enqueue_external_target_to_queue(
+                                    target_url=ext_target_url,
+                                    vac_url=item["url"],
+                                    source="habr",
+                                    title=item.get("title", ""),
+                                    company=company,
+                                    cover_letter=chosen_letter,
+                                    pdf_path=pdf_path,
+                                    score=score,
+                                    lang=lang,
+                                )
+
                             ok, habr_reason, habr_platform = submit_habr_application_on_page(
                                 page=page,
                                 vacancy_title=item.get("title", ""),
@@ -746,7 +781,8 @@ def main():
                                 cfg=cfg,
                                 llm_client=llm_client,
                                 playwright_instance=p,
-                                check_button_state=False
+                                check_button_state=False,
+                                defer_external_fn=_defer_habr_external,
                             )
                             page = get_valid_page()
 
@@ -770,7 +806,10 @@ def main():
                                 except Exception:
                                     pass
 
-                            if ok:
+                            if habr_platform == "deferred_external" and ok:
+                                print(f"🔀 [Хабр -> Отложенные] {habr_reason}")
+                                applied_urls.add(item["url"])
+                            elif ok:
                                 print(f"🎉 ОТКЛИК НА {habr_platform.upper()} УСПЕШНО ОТПРАВЛЕН! ({habr_reason})")
                                 log_application(
                                     platform=habr_platform,

@@ -541,7 +541,8 @@ def respawn_gmail_session(p, data_dir, headless, streamer, target_hash="#inbox",
             user_data_dir=data_dir,
             headless=headless,
             viewport={"width": 1080, "height": 1920},
-            offscreen_mode=headless
+            offscreen_mode=headless,
+            prefer_system_chrome=True,
         )
         inject_platform_cookies(new_ctx, "https://mail.google.com")
         new_p = new_ctx.pages[0] if (new_ctx.pages and not new_ctx.pages[0].is_closed()) else new_ctx.new_page()
@@ -2433,7 +2434,8 @@ def process_gmail_inbox(
                 user_data_dir=data_dir,
                 headless=headless,
                 viewport={"width": 1080, "height": 1920},
-                offscreen_mode=headless
+                offscreen_mode=headless,
+                prefer_system_chrome=True,
             )
             inject_platform_cookies(context, "https://mail.google.com")
         except Exception as e:
@@ -2496,7 +2498,9 @@ def process_gmail_inbox(
                             streamer.snap_and_send(page, "Вход выполнен")
                             break
                     else:
-                        print("❌ [Gmail] Время ожидания авторизации (60 сек) истекло. Авторизуйтесь через 'Вход' в Studio.")
+                        print("[AUTH_REQUIRED] gmail")
+                        print("❌ [Gmail] Время ожидания авторизации (60 сек) истекло. Нажмите «Логин» рядом с этапом Gmail.")
+                        results["auth_required"] = True
                         return results
 
             page = ensure_active_page(context, page)
@@ -2607,7 +2611,7 @@ def main():
     from check_llm_status import ensure_llm_ready_or_exit
     ensure_llm_ready_or_exit("Gmail Inbox")
 
-    process_gmail_inbox(
+    res = process_gmail_inbox(
         max_emails=args.max_emails,
         unread_only=args.unread_only,
         check_followups=not args.no_followups,
@@ -2618,6 +2622,8 @@ def main():
         dry_run=args.dry_run,
         period=args.period
     )
+    if isinstance(res, dict) and res.get("auth_required"):
+        sys.exit(3)
 
 if __name__ == "__main__":
     main()

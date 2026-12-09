@@ -445,6 +445,28 @@ dialog::backdrop {
   }
 }
 
+/* Smooth opacity blink for unauthenticated stage login buttons */
+@keyframes loginBtnBlink {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .login-btn-blink {
+    animation: loginBtnBlink 1.8s ease-in-out infinite;
+  }
+  .login-btn-blink:hover:not(:disabled) {
+    animation: none;
+    opacity: 1;
+  }
+}
+
+
+
 /* Wide container (>= 520px): restore full text labels and calm tinted backgrounds */
 @container logs-toolbar (min-width: 520px) {
   .logs-search-input {

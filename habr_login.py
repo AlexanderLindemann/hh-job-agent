@@ -38,12 +38,15 @@ def run_habr_login():
         except Exception:
             pass
 
-        page = context.new_page()
+        page = context.pages[0] if context.pages else context.new_page()
         print("🌐 Открываем страницу входа на Хабр Карьеру...")
         try:
-            page.goto("https://career.habr.com/users/auth/tmid", wait_until="domcontentloaded", timeout=45000)
+            page.goto("https://career.habr.com/users/auth/tmid", wait_until="commit", timeout=4000)
         except Exception as e:
-            print(f"⚠️ Загрузка: {e}")
+            if "Timeout" in str(e):
+                print("ℹ️ Страница входа загружается в окне Chrome...")
+            else:
+                print(f"⚠️ Загрузка: {e}")
 
         # Запускаем интеллектуальный надзор за авторизацией с авто-подтверждением связки
         success = smart_auth_login_watcher(
@@ -63,4 +66,4 @@ def run_habr_login():
         return success
 
 if __name__ == "__main__":
-    run_habr_login()
+    sys.exit(0 if run_habr_login() else 1)

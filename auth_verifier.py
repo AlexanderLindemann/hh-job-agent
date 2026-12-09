@@ -248,16 +248,22 @@ def launch_auth_browser(
     headless: Optional[bool] = None,
     viewport: Optional[Dict[str, int]] = None,
     user_agent: Optional[str] = None,
-    offscreen_mode: Optional[bool] = None
+    offscreen_mode: Optional[bool] = None,
+    locale: Optional[str] = None,
+    timezone_id: Optional[str] = None,
+    prefer_system_chrome: Optional[bool] = None,
 ) -> BrowserContext:
     """
     Универсальный запуск браузера для авторизации и работы агентов:
     - chromium_sandbox=True: УДАЛЯЕТ флаг --no-sandbox на уровне ядра Playwright!
     - '--test-type': подавляет любые предупреждающие инфобары Chromium.
     - '--disable-blink-features=AutomationControlled': скрывает автоматизацию.
-    - offscreen_mode=True (по умолчанию на macOS при headless=True): обходит 30-секундный таймаут
-      --headless в системном Chrome, запуская его в скрытом фоновом режиме (System Events visible=false)
-      с сохранением трансляции CDP Screencast в Studio без открытия отдельного окна на рабочем столе.
+    - В обычном фоновом режиме (headless=True, offscreen_mode=False по умолчанию) запускается
+      встроенный headless Chromium без создания отдельных окон на рабочем столе; трансляция
+      в Studio идёт через CDP Screencast.
+    - Отдельное видимое окно открывается только при headless=False (режим логина).
+    - Для системного Google Chrome (prefer_system_chrome=True + offscreen_mode=True, например Gmail)
+      используется скрытие по PID и минимизация окна, чтобы обойти 30-секундный таймаут --headless.
     """
     cleanup_stale_singleton_lock(user_data_dir)
     os.makedirs(user_data_dir, exist_ok=True)
@@ -268,13 +274,15 @@ def launch_auth_browser(
         headless = False
 
     if offscreen_mode is None:
-        offscreen_mode = (sys.platform == "darwin")
+        offscreen_mode = False
 
     if viewport is None:
         viewport = {"width": 1080, "height": 1920}
 
-    use_offscreen = bool(offscreen_mode and headless)
+    use_offscreen = bool(offscreen_mode and headless and sys.platform == "darwin")
     actual_headless = False if use_offscreen else headless
+    if prefer_system_chrome is None:
+        prefer_system_chrome = bool(use_offscreen)
 
     launch_args = [
         "--test-type",
@@ -283,8 +291,8 @@ def launch_auth_browser(
         "--no-first-run"
     ]
     if use_offscreen:
-        launch_args.append("--window-position=-3200,-3200")
-    else:
+        launch_args.extend(["--window-position=-3200,-3200", "--start-minimized"])
+    elif not actual_headless:
         launch_args.append("--start-maximized")
     if sys.platform.startswith("linux"):
         launch_args.extend(["--disable-dev-shm-usage", "--disable-gpu"])
@@ -300,37 +308,85 @@ def launch_auth_browser(
 
     if user_agent:
         kwargs["user_agent"] = user_agent
+    if locale:
+        kwargs["locale"] = locale
+    if timezone_id:
+        kwargs["timezone_id"] = timezone_id
+
+    # Системный Google Chrome запускаем только когда он явно нужен (offscreen_mode / prefer_system_chrome),
+    # иначе используем Playwright Chromium с channel="chromium" (--headless=new при headless=True),
+    # чтобы TLS/Client-Hints совпадали с реальным Chrome на macOS/Windows/Linux и без открытия окон.
+    if prefer_system_chrome:
+        try:
+            context = playwright_instance.chromium.launch_persistent_context(
+                channel="chrome",
+                **kwargs
+            )
+        except Exception:
+            context = playwright_instance.chromium.launch_persistent_context(
+                **kwargs
+            )
     else:
-        kwargs["user_agent"] = (
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-        )
+        try:
+            context = playwright_instance.chromium.launch_persistent_context(
+                channel="chromium",
+                **kwargs
+            )
+        except Exception:
+            context = playwright_instance.chromium.launch_persistent_context(
+                **kwargs
+            )
 
-    # Пробуем запустить системный Google Chrome, при ошибке откатываемся на встроенный Chromium
-    try:
-        context = playwright_instance.chromium.launch_persistent_context(
-            channel="chrome",
-            **kwargs
-        )
-    except Exception:
-        context = playwright_instance.chromium.launch_persistent_context(
-            **kwargs
-        )
-
-    # В скрытом фоновом режиме на macOS прячем окно конкретного процесса Chrome по PID,
+    # В скрытом фоновом режиме на macOS прячем окно конкретного процесса Chrome по PID и минимизируем его,
     # чтобы оно не дублировало трансляцию Studio на экране (и не всплывало при новых вкладках).
     if use_offscreen and sys.platform == "darwin":
-        chrome_pid = _find_chrome_browser_pid(user_data_dir)
+        chrome_pid = None
+        for _ in range(12):
+            chrome_pid = _find_chrome_browser_pid(user_data_dir)
+            if chrome_pid:
+                break
+            time.sleep(0.05)
         _hide_macos_chrome_by_pid(chrome_pid, user_data_dir)
-        _schedule_hide_macos_chrome(user_data_dir, chrome_pid, delay=0.35)
         try:
-            context.on("page", lambda _p: _schedule_hide_macos_chrome(user_data_dir, chrome_pid, delay=0.1))
+            for p_init in list(getattr(context, "pages", []) or []):
+                try:
+                    cdp = context.new_cdp_session(p_init)
+                    win_info = cdp.send("Browser.getWindowForTarget")
+                    if isinstance(win_info, dict) and win_info.get("windowId") is not None:
+                        cdp.send("Browser.setWindowBounds", {
+                            "windowId": win_info["windowId"],
+                            "bounds": {"windowState": "minimized"}
+                        })
+                except Exception:
+                    pass
         except Exception:
             pass
-    # Если открыто видимое окно для авторизации — выводим Chrome на передний план в macOS
-    elif not actual_headless and not use_offscreen:
+        _schedule_hide_macos_chrome(user_data_dir, chrome_pid, delay=0.15)
+        _schedule_hide_macos_chrome(user_data_dir, chrome_pid, delay=0.5)
+        _schedule_hide_macos_chrome(user_data_dir, chrome_pid, delay=1.2)
         try:
-            subprocess.run(["osascript", "-e", 'tell application "Google Chrome" to activate'], timeout=1.0)
+            context.on("page", lambda _p: _schedule_hide_macos_chrome(user_data_dir, chrome_pid, delay=0.05))
+        except Exception:
+            pass
+    # Если открыто видимое окно для авторизации — выводим конкретный процесс Chrome на передний план в macOS
+    elif not actual_headless and not use_offscreen and sys.platform == "darwin":
+        chrome_pid = None
+        for _ in range(3):
+            chrome_pid = _find_chrome_browser_pid(user_data_dir)
+            if chrome_pid:
+                break
+            time.sleep(0.2)
+        try:
+            if context.pages:
+                context.pages[0].bring_to_front()
+        except Exception:
+            pass
+        try:
+            if chrome_pid:
+                script = f'tell application "System Events" to set frontmost of (first process whose unix id is {chrome_pid}) to true'
+                subprocess.run(["osascript", "-e", script], capture_output=True, timeout=1.5)
+            else:
+                subprocess.run(["osascript", "-e", 'tell application "Google Chrome" to activate'], capture_output=True, timeout=1.5)
         except Exception:
             pass
 
@@ -340,6 +396,12 @@ def launch_auth_browser(
             Object.defineProperty(navigator, 'webdriver', {
                 get: () => undefined
             });
+            if (navigator.userAgent && navigator.userAgent.includes('HeadlessChrome')) {
+                const _cleanUa = navigator.userAgent.replace(/HeadlessChrome\\//g, 'Chrome/');
+                Object.defineProperty(navigator, 'userAgent', {
+                    get: () => _cleanUa
+                });
+            }
             const _origOpen = window.open;
             window.open = function(url, target, features) {
                 return _origOpen.call(this, url, target || '_blank');
@@ -841,10 +903,10 @@ def verify_auth_with_llm(
     page: Page,
     platform: str,
     client=None,
-    model: str = "qwen/qwen3.5-9b"
+    model: Optional[str] = None
 ) -> Optional[AuthCheckResult]:
     """
-    Интеллектуальный анализ состояния страницы через локальную нейросеть (Qwen 3.5 / Qwen2.5-VL):
+    Интеллектуальный анализ состояния страницы через локальную нейросеть:
     Извлекает DOM-структуру, заголовки, поля ввода, интерактивные кнопки, URL и текст.
     Определяет, авторизован ли пользователь, требуется ли клик подтверждения или ввод данных.
     """
@@ -854,8 +916,16 @@ def verify_auth_with_llm(
     try:
         if client is None:
             client = get_llm_client()
+        if not model:
+            try:
+                from llm import load_config
+                model = load_config().get("model_name") or "google/gemma-4-26b-a4b-qat"
+            except Exception:
+                model = "google/gemma-4-26b-a4b-qat"
 
-        url = page.url
+        url = page.url or ""
+        if not url or url == "about:blank" or url.startswith("chrome-error://"):
+            return None
         title = page.title()
 
         # Извлекаем видимые кнопки, поля ввода, заголовки и текст
@@ -1057,14 +1127,18 @@ def smart_auth_login_watcher(
     print(f"📁 Сессионный профиль: {user_data_dir}")
     print("=" * 70)
 
-    # Даем странице 2.5 секунды на выполнение начальных редиректов и восстановление cookies
-    page.wait_for_timeout(2500)
+    # Даем странице короткую паузу на начальные редиректы без подвисания при открытии окна
+    try:
+        page.bring_to_front()
+    except Exception:
+        pass
+    page.wait_for_timeout(400)
 
     from browser_streamer import BrowserStreamer, get_active_streamer
     streamer = get_active_streamer() or BrowserStreamer(stage_name=f"Вход {platform.upper()}")
+    streamer.idle_refresh_interval = 30.0
     streamer.attach(page, context)
-    streamer.update(action=f"🔐 Проверка авторизации {platform.upper()}...", url=getattr(page, "url", ""))
-    streamer.snap_and_send(page, f"Авторизация {platform.upper()}")
+    streamer.update(action=f"🔐 Авторизация {platform.upper()}...", url=getattr(page, "url", ""))
 
     def _save_auth_state_files():
         try:
@@ -1077,11 +1151,32 @@ def smart_auth_login_watcher(
         except Exception as e_save:
             print(f"⚠️ Ошибка сохранения storage_state: {e_save}")
 
+    def _is_external_oauth_or_login_url(url_str: str) -> bool:
+        low = (url_str or "").lower()
+        return any(
+            h in low
+            for h in (
+                "appleid.apple.com",
+                "accounts.google.com/signin",
+                "accounts.google.com/v3/signin",
+                "accounts.google.com/o/oauth2",
+                "login.live.com",
+                "github.com/login",
+                "oauth.vk.com",
+            )
+        )
+
     # 1. ПЕРВИЧНАЯ ПРОВЕРКА: вдруг пользователь УЖЕ авторизован?
     for p in reversed(context.pages):
         if not p.is_closed():
-            init_res = classify_auth_state(p, platform, use_llm=True)
-            if init_res.is_logged_in:
+            p_url = getattr(p, "url", "") or ""
+            if not p_url or p_url == "about:blank" or p_url.startswith("chrome-error://"):
+                continue
+            fast_init = classify_auth_state(p, platform, use_llm=False)
+            if fast_init and fast_init.status == AuthState.LOGIN_REQUIRED:
+                continue
+            init_res = fast_init if (fast_init and fast_init.is_logged_in) else classify_auth_state(p, platform, use_llm=True)
+            if init_res and init_res.is_logged_in:
                 print("\n" + "✨ " * 25)
                 print(f"🎉 [{platform.upper()}] АККАУНТ УЖЕ ПОЛНОСТЬЮ АВТОРИЗОВАН!")
                 print(f"📋 Статус: {init_res.details}")
@@ -1095,31 +1190,85 @@ def smart_auth_login_watcher(
 
     print("\n" + "👉 " * 25)
     print(f"🔑 Пожалуйста, выполните вход в свой аккаунт {platform.upper()} в открывшемся окне Chrome.")
-    print("🤖 Нейросеть в реальном времени отслеживает процесс и подтвердит успешный вход.")
+    print("🤖 Ожидаем завершения авторизации...")
     print("👉 " * 25 + "\n")
 
     start_time = time.time()
     last_consent_click_time = 0.0
     last_llm_check_time = 0.0
+    last_llm_page_sig: Dict[int, str] = {}
     last_log_time = time.time()
+    login_confirmed = False
+    reported_net_error = False
+
+    def _pump_wait(pg: Optional[Page], seconds: float):
+        ms = max(50, int(seconds * 1000))
+        if pg:
+            try:
+                if not pg.is_closed():
+                    pg.wait_for_timeout(ms)
+                    return
+            except Exception:
+                pass
+        time.sleep(seconds)
 
     while time.time() - start_time < timeout:
         active_pages = [p for p in reversed(context.pages) if not p.is_closed()]
         if not active_pages:
-            print("ℹ️ Окно браузера было закрыто пользователем.")
-            _save_auth_state_files()
-            return True
+            if login_confirmed:
+                print("ℹ️ Окно браузера закрыто, сессия сохранена.")
+                _save_auth_state_files()
+                return True
+            print(f"ℹ️ [{platform.upper()}] Окно авторизации закрыто до завершения входа.")
+            return False
 
         current_res = None
         target_page = active_pages[0]
+        # Прокачиваем event loop Playwright, чтобы url и список вкладок всегда были актуальны
+        _pump_wait(target_page, 0.05)
+        active_pages = [p for p in reversed(context.pages) if not p.is_closed()]
+        if not active_pages:
+            continue
+        target_page = active_pages[0]
+        target_url = ""
+        try:
+            target_url = target_page.url or ""
+        except Exception:
+            target_url = ""
+
+        if target_url.startswith("chrome-error://"):
+            if not reported_net_error:
+                reported_net_error = True
+                err_hint = ""
+                try:
+                    body_txt = (target_page.inner_text("body") or "").strip()
+                    m_err = re.search(r"ERR_[A-Z0-9_]+", body_txt)
+                    if m_err:
+                        err_hint = f" ({m_err.group(0)})"
+                except Exception:
+                    pass
+                print(
+                    f"⚠️ [{platform.upper()}] Не удалось загрузить страницу входа{err_hint}. "
+                    f"Если сервис недоступен в вашей сети, включите VPN и обновите страницу в открывшемся окне Chrome."
+                )
+            if streamer:
+                streamer.update(
+                    action=f"⚠️ Нет соединения при входе в {platform.upper()} — проверьте VPN/сеть и обновите вкладку",
+                    url=target_url
+                )
+            _pump_wait(target_page, check_interval)
+            continue
+        else:
+            reported_net_error = False
 
         if streamer:
             streamer.process_interactions(target_page)
             if streamer.active_page != target_page:
                 streamer.attach(target_page, context)
-            streamer.update(action=f"🔑 Ожидание авторизации {platform.upper()}...", url=getattr(target_page, "url", ""))
+            streamer.update(action=f"🔑 Ожидание авторизации {platform.upper()}...", url=target_url)
 
         # 1. Быстрая проверка всех активных вкладок (структурная + API)
+        pages_explicit_login = set()
         for p in active_pages:
             fast_res = classify_auth_state(p, platform, use_llm=False)
             if fast_res and fast_res.is_logged_in:
@@ -1129,9 +1278,12 @@ def smart_auth_login_watcher(
             elif fast_res and fast_res.is_consent_required and not current_res:
                 current_res = fast_res
                 target_page = p
+            elif fast_res and fast_res.status == AuthState.LOGIN_REQUIRED:
+                pages_explicit_login.add(id(p))
 
         # 2. УСПЕШНЫЙ ВХОД ЗАФИКСИРОВАН (структурно или через API)
         if current_res and current_res.is_logged_in:
+            login_confirmed = True
             print("\n" + "🎉 " * 25)
             print(f"✅ [{platform.upper()}] УСПЕШНАЯ АВТОРИЗАЦИЯ ОБНАРУЖЕНА И ПОДТВЕРЖДЕНА!")
             print(f"📋 Детали: {current_res.details}")
@@ -1171,41 +1323,55 @@ def smart_auth_login_watcher(
                         target_page.wait_for_timeout(2500)
                         continue
 
-        # 4. Регулярная проверка через локальную нейросеть (раз в 4 секунды)
-        if time.time() - last_llm_check_time >= 4.0:
-            last_llm_check_time = time.time()
+        # 4. Проверка через локальную нейросеть (только когда URL не распознан структурно как форма входа и страница изменилась или прошло >= 12с)
+        now_t = time.time()
+        if now_t - last_llm_check_time >= 4.0:
             for p in active_pages:
-                if p.url and p.url != "about:blank":
-                    print(f"🧠 [Smart Auth] Проверка состояния страницы через нейросеть (URL: {p.url[:60]})...")
-                    llm_res = verify_auth_with_llm(p, platform)
-                    if llm_res and llm_res.is_logged_in:
-                        print("\n" + "🎉 " * 25)
-                        print(f"✅ [{platform.upper()}] УСПЕШНАЯ АВТОРИЗАЦИЯ ПОДТВЕРЖДЕНА НЕЙРОСЕТЬЮ!")
-                        print(f"📋 Детали: {llm_res.details}")
-                        if llm_res.user_info:
-                            print(f"👤 Профиль: {llm_res.user_info}")
-                        print(f"💾 Сессия надежно сохранена в папку {os.path.basename(user_data_dir)}.")
-                        print("🎉 " * 25 + "\n")
-                        _save_auth_state_files()
-                        p.wait_for_timeout(2000)
-                        return True
-                    elif llm_res and llm_res.is_consent_required and on_consent_auto_click and llm_res.action_button:
-                        btn_text = llm_res.action_button
-                        print(f"👉 [Smart Auth] Нейросеть обнаружила кнопку подтверждения '{btn_text}', нажимаем...")
-                        for selector in [
-                            f'button:has-text("{btn_text}")',
-                            f'a:has-text("{btn_text}")',
-                            f'input[value="{btn_text}"]',
-                            f'[role="button"]:has-text("{btn_text}")'
-                        ]:
-                            btn = p.query_selector(selector)
-                            if btn and btn.is_visible():
-                                try:
-                                    btn.click()
-                                    last_consent_click_time = time.time()
-                                    break
-                                except Exception:
-                                    pass
+                p_url = getattr(p, "url", "") or ""
+                if (
+                    not p_url
+                    or p_url == "about:blank"
+                    or p_url.startswith("chrome-error://")
+                    or id(p) in pages_explicit_login
+                    or _is_external_oauth_or_login_url(p_url)
+                ):
+                    continue
+                sig = p_url
+                if last_llm_page_sig.get(id(p)) == sig and (now_t - last_llm_check_time < 12.0):
+                    continue
+                last_llm_check_time = now_t
+                last_llm_page_sig[id(p)] = sig
+                print(f"🧠 [Smart Auth] Проверка состояния страницы через нейросеть (URL: {p_url[:60]})...")
+                llm_res = verify_auth_with_llm(p, platform)
+                if llm_res and llm_res.is_logged_in:
+                    login_confirmed = True
+                    print("\n" + "🎉 " * 25)
+                    print(f"✅ [{platform.upper()}] УСПЕШНАЯ АВТОРИЗАЦИЯ ПОДТВЕРЖДЕНА НЕЙРОСЕТЬЮ!")
+                    print(f"📋 Детали: {llm_res.details}")
+                    if llm_res.user_info:
+                        print(f"👤 Профиль: {llm_res.user_info}")
+                    print(f"💾 Сессия надежно сохранена в папку {os.path.basename(user_data_dir)}.")
+                    print("🎉 " * 25 + "\n")
+                    _save_auth_state_files()
+                    p.wait_for_timeout(2000)
+                    return True
+                elif llm_res and llm_res.is_consent_required and on_consent_auto_click and llm_res.action_button:
+                    btn_text = llm_res.action_button
+                    print(f"👉 [Smart Auth] Нейросеть обнаружила кнопку подтверждения '{btn_text}', нажимаем...")
+                    for selector in [
+                        f'button:has-text("{btn_text}")',
+                        f'a:has-text("{btn_text}")',
+                        f'input[value="{btn_text}"]',
+                        f'[role="button"]:has-text("{btn_text}")'
+                    ]:
+                        btn = p.query_selector(selector)
+                        if btn and btn.is_visible():
+                            try:
+                                btn.click()
+                                last_consent_click_time = time.time()
+                                break
+                            except Exception:
+                                pass
 
         # Логирование ожидания раз в 10 секунд
         if time.time() - last_log_time >= 10.0:
@@ -1213,7 +1379,7 @@ def smart_auth_login_watcher(
             print(f"⏳ [Smart Auth] Ожидание завершения авторизации ({elapsed}/{timeout} сек, URL: {target_page.url[:65]})...")
             last_log_time = time.time()
 
-        time.sleep(check_interval)
+        _pump_wait(target_page, check_interval)
 
     print(f"\n⚠️ [{platform.upper()}] Время ожидания авторизации ({timeout} сек) истекло.")
     return False

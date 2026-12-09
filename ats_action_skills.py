@@ -47,6 +47,13 @@ STRATEGY_DEFAULTS: Dict[str, List[str]] = {
     "OPTION_CLICK": ["S1_playwright_click", "S2_force_click", "S3_js_click"],
     "UPLOAD_CV": ["S1_set_input_files", "S2_ancestor_input", "S3_file_chooser"],
     "NAV_CLICK": ["S1_playwright_click", "S2_force_click", "S3_js_click"],
+    "SUBMIT_CLICK": [
+        "S1_playwright_click",
+        "S2_js_click",
+        "S3_pointer_mouse_click",
+        "S4_form_request_submit",
+        "S5_force_click",
+    ],
     "PAGE_SCROLL": [
         "S1_element_scroll",
         "S2_window_scroll",
@@ -109,6 +116,8 @@ def build_element_signature(el: Optional[dict]) -> str:
     ftype = (el.get("type") or "").lower()
     role = (el.get("role") or "").lower()
     gkey = (el.get("groupKey") or "").strip().lower()[:60]
+    if not gkey and (ftype in ("checkbox", "radio") or role in ("checkbox", "radio", "switch")):
+        gkey = (el.get("domKey") or "").strip().lower()[:60]
     label = (el.get("label") or el.get("text") or el.get("placeholder") or "").strip().lower()[:120]
     return f"{tag}:{ftype}:{role}:{gkey}:{label}" if gkey else f"{tag}:{ftype}:{role}:{label}"
 
@@ -764,8 +773,9 @@ def execute_option_or_nav_click(
     url: str = "",
     action_name: str = "NAV_CLICK",
     session_failed_strategies: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+    defer_telemetry: bool = False,
 ) -> ActionResult:
-    """Кликает по option-кнопке (Yes/No) или навигационной кнопке/ссылке с перебором стратегий."""
+    """Кликает по option-кнопке (Yes/No), навигационной кнопке или кнопке Submit с перебором стратегий."""
     label = (target_el.get("label") or target_el.get("text") or "").strip()
     sig = build_element_signature(target_el)
 
@@ -789,9 +799,9 @@ def execute_option_or_nav_click(
         try:
             if sid == "S1_playwright_click":
                 loc.click(timeout=3000)
-            elif sid == "S2_force_click":
+            elif sid in ("S2_force_click", "S5_force_click"):
                 loc.click(timeout=2000, force=True)
-            elif sid == "S3_js_click":
+            elif sid in ("S2_js_click", "S3_js_click"):
                 target_frame.evaluate(
                     """(id) => {
 """
@@ -805,7 +815,70 @@ def execute_option_or_nav_click(
                 }""",
                     eid,
                 )
-            _record_strategy_outcome(url, action_name, sid, sig, True, "", session_failed_strategies)
+            elif sid == "S3_pointer_mouse_click":
+                try:
+                    loc.scroll_into_view_if_needed(timeout=1500)
+                except Exception:
+                    pass
+                box = None
+                try:
+                    box = loc.bounding_box(timeout=1500)
+                except Exception:
+                    box = None
+                if box and box.get("width", 0) > 0 and box.get("height", 0) > 0 and active_page is not None:
+                    active_page.mouse.click(
+                        box["x"] + box["width"] / 2.0,
+                        box["y"] + box["height"] / 2.0,
+                    )
+                else:
+                    target_frame.evaluate(
+                        """(id) => {
+"""
+                        + find_el_js
+                        + """
+                        const el = _findAgentEl(id);
+                        if (!el) return;
+                        el.scrollIntoView({block: 'center', inline: 'center'});
+                        for (const evType of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+                            el.dispatchEvent(new MouseEvent(evType, {bubbles: true, cancelable: true, view: window}));
+                        }
+                    }""",
+                        eid,
+                    )
+            elif sid == "S4_form_request_submit":
+                submitted_via_form = bool(
+                    target_frame.evaluate(
+                        """(id) => {
+"""
+                        + find_el_js
+                        + """
+                        const el = _findAgentEl(id);
+                        if (!el) return false;
+                        el.scrollIntoView({block: 'center', inline: 'center'});
+                        const form = el.form || el.closest('form');
+                        if (form && typeof form.requestSubmit === 'function') {
+                            try {
+                                form.requestSubmit(el);
+                                return true;
+                            } catch (e) {
+                                form.requestSubmit();
+                                return true;
+                            }
+                        }
+                        if (form && typeof form.submit === 'function') {
+                            form.submit();
+                            return true;
+                        }
+                        return false;
+                    }""",
+                        eid,
+                    )
+                )
+                if not submitted_via_form:
+                    loc.focus(timeout=1500)
+                    loc.press("Enter", timeout=1500)
+            if not defer_telemetry:
+                _record_strategy_outcome(url, action_name, sid, sig, True, "", session_failed_strategies)
             opt_txt = (target_el.get("text") or value or label)[:30]
             return ActionResult(
                 status="DONE",
@@ -815,7 +888,7 @@ def execute_option_or_nav_click(
                 intended_value=value,
                 strategy_id=sid,
                 detail=opt_txt,
-                dom_changed=(action_name == "NAV_CLICK"),
+                dom_changed=(action_name in ("NAV_CLICK", "SUBMIT_CLICK")),
             )
         except Exception as e_clk:
             last_err = str(e_clk)[:80]

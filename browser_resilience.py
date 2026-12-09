@@ -18,6 +18,7 @@ TRANSIENT_NETWORK_ERRORS = (
     "err_name_not_resolved",
     "err_internet_disconnected",
     "err_network_changed",
+    "err_connection_closed",
     "err_connection_reset",
     "err_connection_aborted",
     "err_connection_timed_out",
