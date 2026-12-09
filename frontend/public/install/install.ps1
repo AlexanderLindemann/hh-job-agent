@@ -1,6 +1,11 @@
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
+# Подхватываем свежий PATH из реестра (если Python/Git только что установили без перезапуска PowerShell)
+$machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
+$userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+$env:Path = (@($machinePath, $userPath, $env:Path) | Where-Object { $_ }) -join ";"
+
 $RepoUrl = "https://github.com/AlexanderLindemann/hh-job-agent.git"
 $Branch = "develop"
 $WebUrl = if ($env:JOB_AGENT_WEB_URL) { $env:JOB_AGENT_WEB_URL } else { "https://hh-job-agent.vercel.app" }
@@ -48,33 +53,58 @@ if ((Test-Path ".git") -and (Test-Path ".\bridge_launcher.py") -and (Get-Command
     $ErrorActionPreference = $prevPref
 }
 
-# Ищем рабочий Python 3.10+ и получаем точный путь к python.exe (отсеиваем заглушку Microsoft Store в WindowsApps)
-$PythonExe = $null
-$candidates = @(
-    @{ cmd = "python"; prefix = @() },
-    @{ cmd = "python3"; prefix = @() },
-    @{ cmd = "py"; prefix = @() },
-    @{ cmd = "py"; prefix = @("-3") }
-)
-
-foreach ($cand in $candidates) {
-    if (-not (Get-Command $cand.cmd -ErrorAction SilentlyContinue)) {
-        continue
-    }
-    $prevPref = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    $probeArgs = $cand.prefix + @("-c", "import sys; print(sys.executable) if sys.version_info >= (3, 10) else sys.exit(1)")
-    $exeOut = (& $cand.cmd @probeArgs 2>$null | Select-Object -First 1)
-    $exitCode = $LASTEXITCODE
-    $ErrorActionPreference = $prevPref
-    if ($exitCode -eq 0 -and $exeOut) {
-        $resolved = $exeOut.ToString().Trim()
-        if ($resolved -and (Test-Path $resolved)) {
-            $PythonExe = $resolved
-            break
+# Ищем рабочий Python 3.10+ (в PATH и в стандартных папках установки Windows, отсеивая заглушку Microsoft Store)
+function Resolve-Python310 {
+    $candidates = @()
+    foreach ($cmd in @("python", "python3", "py")) {
+        $gc = Get-Command $cmd -ErrorAction SilentlyContinue
+        if ($gc -and $gc.Source -and ($gc.Source -notlike "*\WindowsApps\*")) {
+            $candidates += $gc.Source
         }
     }
+
+    $patterns = @()
+    if ($env:LOCALAPPDATA) {
+        $patterns += (Join-Path $env:LOCALAPPDATA "Programs\Python\Python*\python.exe")
+        $patterns += (Join-Path $env:LOCALAPPDATA "Python\pythoncore-*\python.exe")
+    }
+    if ($env:ProgramFiles) {
+        $patterns += (Join-Path $env:ProgramFiles "Python*\python.exe")
+    }
+    if (${env:ProgramFiles(x86)}) {
+        $patterns += (Join-Path ${env:ProgramFiles(x86)} "Python*\python.exe")
+    }
+    $patterns += "C:\Python*\python.exe"
+
+    foreach ($pat in $patterns) {
+        Get-Item -Path $pat -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            ForEach-Object { $candidates += $_.FullName }
+    }
+
+    foreach ($exe in ($candidates | Select-Object -Unique)) {
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $outLines = & $exe -c "import sys; print(sys.version_info[0]); print(sys.version_info[1]); print(sys.executable)" 2>$null
+        $exitCode = $LASTEXITCODE
+        $ErrorActionPreference = $prevPref
+        if ($exitCode -eq 0 -and $outLines -and $outLines.Count -ge 3) {
+            $maj = 0
+            $min = 0
+            if ([int]::TryParse($outLines[0].ToString().Trim(), [ref]$maj) -and [int]::TryParse($outLines[1].ToString().Trim(), [ref]$min)) {
+                if (($maj -gt 3) -or ($maj -eq 3 -and $min -ge 10)) {
+                    $resolved = $outLines[2].ToString().Trim()
+                    if ($resolved -and (Test-Path $resolved)) {
+                        return $resolved
+                    }
+                }
+            }
+        }
+    }
+    return $null
 }
+
+$PythonExe = Resolve-Python310
 
 if (-not $PythonExe) {
     Write-Host "Ошибка: Python 3.10+ не найден. Установите Python 3.10+ (https://www.python.org/downloads/) с опцией 'Add python.exe to PATH' и повторите." -ForegroundColor Red
@@ -82,7 +112,7 @@ if (-not $PythonExe) {
 }
 
 if (-not (Test-Path ".venv\Scripts\python.exe")) {
-    Write-Host "==> Создание .venv..."
+    Write-Host "==> Создание .venv ($PythonExe)..."
     Invoke-NativeChecked $PythonExe -m venv .venv
 }
 

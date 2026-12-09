@@ -1,5 +1,5 @@
-import React, { useRef, useState } from 'react'
-import { FileText, Check, HelpCircle, ArrowUp } from 'lucide-react'
+import React, { useEffect, useRef, useState } from 'react'
+import { FileText, Check, HelpCircle, ArrowUp, ChevronDown, ChevronUp } from 'lucide-react'
 import { apiFetch } from '@/lib/api'
 
 export interface VacancyItem {
@@ -62,6 +62,9 @@ function formatDateLabel(dateStr: string): string {
 interface DayCardProps {
   day: DayStat
   isLatest: boolean
+  isMobile?: boolean
+  isExpanded?: boolean
+  onToggleExpand?: () => void
   onVacancyLogSelect?: (v: VacancyItem, platform: string) => void
   onManualApply?: (url: string, platform: string, vacancy: VacancyItem) => Promise<void>
 }
@@ -69,6 +72,9 @@ interface DayCardProps {
 const DayCard: React.FC<DayCardProps> = ({
   day,
   isLatest,
+  isMobile = false,
+  isExpanded = true,
+  onToggleExpand,
   onVacancyLogSelect,
   onManualApply
 }) => {
@@ -177,6 +183,37 @@ const DayCard: React.FC<DayCardProps> = ({
     return dtB.localeCompare(dtA)
   })
 
+  if (isMobile && !isExpanded) {
+    return (
+      <button
+        type="button"
+        onClick={onToggleExpand}
+        aria-expanded={false}
+        title="Развернуть статистику за день"
+        className={`w-[196px] h-[64px] shrink-0 snap-start select-none px-3 py-2 flex flex-col justify-between text-left rounded-none transition-colors cursor-pointer ${
+          isLatest
+            ? 'bg-neutral-200 text-neutral-900 hover:bg-neutral-100'
+            : 'bg-neutral-900 text-neutral-100 hover:bg-neutral-850'
+        }`}
+      >
+        <div className="w-full flex items-center justify-between gap-2 text-xs font-mono">
+          <span className={`font-bold truncate ${isLatest ? 'text-neutral-950' : 'text-neutral-100'}`}>
+            {formatDateLabel(day.date)}
+          </span>
+          <ChevronDown className={`w-3.5 h-3.5 shrink-0 ${isLatest ? 'text-neutral-600' : 'text-neutral-400'}`} />
+        </div>
+        <div className="flex items-baseline gap-1.5 font-mono">
+          <span className={`text-lg font-bold leading-none ${isLatest ? 'text-neutral-950' : 'text-white'}`}>
+            {day.applied}
+          </span>
+          <span className={`text-[11px] leading-none ${isLatest ? 'text-neutral-700' : 'text-neutral-400'}`}>
+            ({day.scanned})
+          </span>
+        </div>
+      </button>
+    )
+  }
+
   return (
     <div className="w-[310px] h-[250px] shrink-0 perspective-1000 snap-start select-none">
       <div
@@ -193,7 +230,12 @@ const DayCard: React.FC<DayCardProps> = ({
           }`}
         >
           {/* Дата и общее количество (верхняя строка) */}
-          <div className="flex items-baseline justify-between text-xs font-mono h-4 shrink-0">
+          <div
+            onClick={isMobile ? onToggleExpand : undefined}
+            className={`flex items-center justify-between text-xs font-mono h-4 shrink-0 ${
+              isMobile ? 'cursor-pointer' : ''
+            }`}
+          >
             <span
               className={`font-bold ${
                 isLatest ? 'text-neutral-950' : 'text-neutral-100'
@@ -201,13 +243,18 @@ const DayCard: React.FC<DayCardProps> = ({
             >
               {formatDateLabel(day.date)}
             </span>
-            <span
-              className={`text-[10px] ${
-                isLatest ? 'text-neutral-600' : 'text-neutral-500'
-              }`}
-            >
-              Всего: {day.scanned}
-            </span>
+            <div className="flex items-center gap-1.5">
+              <span
+                className={`text-[10px] ${
+                  isLatest ? 'text-neutral-600' : 'text-neutral-500'
+                }`}
+              >
+                Всего: {day.scanned}
+              </span>
+              {isMobile && (
+                <ChevronUp className={`w-3.5 h-3.5 shrink-0 ${isLatest ? 'text-neutral-600' : 'text-neutral-400'}`} />
+              )}
+            </div>
           </div>
 
           {/* Основная цифра откликов (фиксированная высота и отступ — ВСЕГДА на одном уровне во всех карточках) */}
@@ -539,10 +586,23 @@ export const DailyStatsCarousel: React.FC<DailyStatsCarouselProps> = ({
   totalApplied
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null)
+  const [isMobile, setIsMobile] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(max-width: 1023px)').matches : false
+  )
+  const [isMobileExpanded, setIsMobileExpanded] = useState(false)
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const mq = window.matchMedia('(max-width: 1023px)')
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches)
+    setIsMobile(mq.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
 
   const handleScroll = (direction: 'left' | 'right') => {
     if (scrollRef.current) {
-      const scrollAmount = 320
+      const scrollAmount = isMobile && !isMobileExpanded ? 206 : 320
       scrollRef.current.scrollBy({
         left: direction === 'left' ? -scrollAmount : scrollAmount,
         behavior: 'smooth'
@@ -555,15 +615,12 @@ export const DailyStatsCarousel: React.FC<DailyStatsCarouselProps> = ({
   }
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-2.5 lg:space-y-3">
       {/* Header with Navigation - styled with matching height and container to right switcher */}
       <div className="w-full flex items-center justify-between bg-neutral-900 px-3 p-1 border border-neutral-850 shrink-0 h-[38px]">
         <div className="flex items-center gap-2">
           <span className="font-semibold text-white uppercase tracking-wider text-[11px]">
             Проанализировано: <span className="font-mono font-bold text-white text-xs">{totalApplied ?? stats.reduce((acc, s) => acc + (s.applied || 0), 0)}</span>
-          </span>
-          <span className="text-[11px] font-mono text-neutral-400">
-            (статистика по дням)
           </span>
         </div>
         <div className="flex items-center gap-1">
@@ -597,6 +654,9 @@ export const DailyStatsCarousel: React.FC<DailyStatsCarouselProps> = ({
             key={day.date}
             day={day}
             isLatest={idx === 0}
+            isMobile={isMobile}
+            isExpanded={!isMobile || isMobileExpanded}
+            onToggleExpand={() => setIsMobileExpanded((prev) => !prev)}
             onVacancyLogSelect={onVacancyLogSelect}
             onManualApply={onManualApply}
           />
