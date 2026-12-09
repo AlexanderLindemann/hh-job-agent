@@ -11,10 +11,34 @@ import json
 import time
 import base64
 import re
+import contextvars
 from typing import Tuple, Optional, Dict, Any, List
 from PIL import Image
 
 from llm import safe_chat_completion, parse_general_json
+
+_POST_SUBMIT_DIFF_CTX: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "_POST_SUBMIT_DIFF_CTX", default=None
+)
+
+
+def set_post_submit_diff_context(
+    newly_appeared_texts: Optional[List[str]] = None,
+    diff_zoomed_b64: Optional[str] = None,
+):
+    """Устанавливает контекст DOM/визуального diff после клика Submit для audit_submission_visual_proof."""
+    return _POST_SUBMIT_DIFF_CTX.set({
+        "newly_appeared_texts": list(newly_appeared_texts or []),
+        "diff_zoomed_b64": diff_zoomed_b64,
+    })
+
+
+def reset_post_submit_diff_context(token) -> None:
+    """Сбрасывает контекст post-submit diff."""
+    try:
+        _POST_SUBMIT_DIFF_CTX.reset(token)
+    except Exception:
+        pass
 
 def prepare_high_quality_screenshot_b64(raw_bytes: bytes, max_width: int = 1600, quality: int = 95) -> str:
     """
@@ -242,7 +266,8 @@ class SubmissionAuditResult(tuple):
         confidence: int = 0,
         has_validation_errors: bool = False,
         error_details: str = "None",
-        is_pending: bool = False
+        is_pending: bool = False,
+        is_already_applied: bool = False,
     ):
         obj = super().__new__(cls, (is_confirmed, proof_quote, audit_reason))
         obj.is_confirmed = is_confirmed
@@ -254,6 +279,7 @@ class SubmissionAuditResult(tuple):
         obj.has_validation_errors = has_validation_errors
         obj.error_details = error_details
         obj.is_pending = is_pending
+        obj.is_already_applied = is_already_applied
         return obj
 
     def __repr__(self):
@@ -289,7 +315,9 @@ def audit_submission_visual_proof(
     client,
     vision_model: Optional[str] = None,
     text_model: str = "qwen/qwen3.5-9b",
-    logger=print
+    logger=print,
+    newly_appeared_texts: Optional[List[str]] = None,
+    diff_zoomed_b64: Optional[str] = None,
 ) -> SubmissionAuditResult:
     """
     МУЛЬТИМОДАЛЬНЫЙ НЕЙРОСЕТЕВОЙ АУДИТОР ПОДТВЕРЖДЕНИЯ ОТПРАВКИ:
@@ -313,6 +341,18 @@ def audit_submission_visual_proof(
 
     if not client:
         return SubmissionAuditResult(False, "None", "LLM клиент не инициализирован")
+
+    diff_ctx = _POST_SUBMIT_DIFF_CTX.get() or {}
+    eff_new_texts = [
+        str(t).strip()
+        for t in (newly_appeared_texts if newly_appeared_texts is not None else (diff_ctx.get("newly_appeared_texts") or []))
+        if str(t).strip()
+    ]
+    eff_diff_b64 = diff_zoomed_b64 if diff_zoomed_b64 is not None else diff_ctx.get("diff_zoomed_b64")
+    diff_text_block = ""
+    if eff_new_texts:
+        diff_lines = "\n".join(f"- {t[:240]}" for t in eff_new_texts[:12])
+        diff_text_block = f"\nNEWLY APPEARED TEXT AFTER CLICKING SUBMIT (HIGHEST PRIORITY — READ CAREFULLY!):\n{diff_lines}\n"
 
     try:
         if hasattr(page, "wait_for_load_state"):
@@ -450,39 +490,53 @@ def audit_submission_visual_proof(
                             err_b64_img = prepare_high_quality_screenshot_b64(err_bytes)
                     except Exception:
                         pass
+                if isinstance(cur_sy, (int, float)) and cur_sy > 150:
+                    try:
+                        page.evaluate("(y) => window.scrollTo({top: y, behavior: 'auto'})", cur_sy)
+                    except Exception:
+                        pass
         except Exception as e_ss:
             logger(f"⚠️ [Visual Proof Audit] Не удалось сделать скриншот: {e_ss}")
 
     if b64_img and vision_model:
-        v_prompt = f"""You are a strict, objective QA auditor verifying whether a job application was GENUINELY AND SUCCESSFULLY SUBMITTED.
+        diff_img_note = (
+            "\nIMPORTANT: An extra 2.5x MAGNIFIED PNG comparison crop (BEFORE SUBMIT vs AFTER SUBMIT around the Submit button / newly appeared notice) is attached. Inspect it carefully for small inline notifications above/below the button!\n"
+            if eff_diff_b64
+            else ""
+        )
+        v_prompt = f"""You are a strict, objective QA auditor verifying whether a job application was GENUINELY AND SUCCESSFULLY SUBMITTED (or ALREADY APPLIED previously).
 Examine this screenshot of the browser window and page details.
 
 PAGE URL: {page_url}
 PAGE TITLE: {page_title}
-PAGE TEXT EXCERPT:
+{diff_text_block}{diff_img_note}PAGE TEXT EXCERPT:
 {text_sample[:1800]}
 
 YOUR TASK:
-Determine whether the application was genuinely registered and completed by the employer/platform, or if it is still unsubmitted, blocked by a CAPTCHA, or failed.
+Determine whether the application was genuinely registered and completed by the employer/platform, or ALREADY applied earlier, or if it is still unsubmitted, blocked by a CAPTCHA, or failed.
 
 CRITICAL EVALUATION RULES (LANGUAGE AGNOSTIC - WORKS FOR RU, EN, DE, PL, VN, ETC.):
-1. FALSE SUCCESS / BLOCKERS (MUST return is_genuinely_submitted=false):
+1. HOW JOB BOARDS CONFIRM SUBMISSION vs DUPLICATE REJECTION:
+   - Most job boards do NOT always show a separate "Thank You" page after submitting; very often they simply close the modal and switch the vacancy page into an **applied state** (an applied status/badge, a link/button to view the application or chat, or an option to apply again with a *different* resume). Since this audit checks the outcome of an application flow, seeing the vacancy in an applied state IS confirmation that the application is submitted (`is_genuinely_submitted=true`, `is_already_applied=false`).
+   - Set `is_already_applied=true` (with `is_genuinely_submitted=false`, `has_validation_errors=false`) ONLY when the site explicitly indicates that your current attempt was rejected/skipped because a prior application already exists (e.g., an inline duplicate-application warning appearing next to a still-open form). Quote the exact phrase in `proof_evidence`.
+2. FALSE SUCCESS / BLOCKERS (MUST return is_genuinely_submitted=false):
    - CAPTCHA / BOT CHALLENGE: Any genuine bot verification prompt asking to prove human identity, enter words/letters/numbers from an image ('Пройдите капчу', 'Текст с картинки', 'Enter characters from image', 'Enter two words'), select picture tiles (traffic lights, hydrants), puzzle slider, Cloudflare Turnstile, or reCAPTCHA 'I am not a robot' widget. If any captcha is present, you MUST set is_captcha_active=true and specify captcha_type ('text_image', 'checkbox', 'image_select', 'slider', 'turnstile'). IMPORTANT: Standard form consent/privacy checkboxes (e.g. 'Согласие на обработку персональных данных', 'I agree to the Privacy Policy', 'Terms of Service', newsletter opt-ins) are NOT CAPTCHAs — NEVER mark them as is_captcha_active=true!
-   - ACTIVE APPLICATION FORM: An application dialog, questionnaire, or form is still visibly displayed with input fields, textareas, file upload controls, or an active 'Submit'/'Send'/'Откликнуться'/'Отправить' button waiting to be sent. In this case, set is_genuinely_submitted=false, has_validation_errors=false, and error_details='None' (an unsubmitted form or active 'Откликнуться'/'Submit' button is NOT a validation error!). NOTE: Do NOT confuse an unsubmitted 'Apply'/'Откликнуться' button with a post-submission status button/link like 'Открыть отклик', 'Посмотреть отклик', 'Мой отклик', 'Open application', or 'View application' — those indicate the application HAS ALREADY BEEN SUBMITTED and can now be opened/viewed.
-   - VALIDATION ERRORS: ONLY set has_validation_errors=true if there are actual visible red borders, error tooltips, 'Required'/'Поле обязательно'/'Неверный формат', or 'Submission failed' notices.
+   - ACTIVE APPLICATION FORM: An application dialog, questionnaire, or form is still visibly displayed with input fields, textareas, file upload controls, or an active 'Submit'/'Send'/'Откликнуться'/'Отправить' button waiting to be sent WITHOUT any new confirmation or already-applied notice. In this case, set is_genuinely_submitted=false, has_validation_errors=false, and error_details='None' (an unsubmitted form or active 'Откликнуться'/'Submit' button is NOT a validation error!). NOTE: Do NOT dismiss a real submission confirmation or 'already applied' message (especially in NEWLY APPEARED TEXT or the zoomed crop) merely because the form or 'Send application' / 'Sign in to apply' button is still visible on the page! Also do NOT confuse an unsubmitted 'Apply'/'Откликнуться' button with a post-submission status button/link like 'Открыть отклик', 'Посмотреть отклик', 'Мой отклик', 'Open application', or 'View application' — those indicate the application HAS ALREADY BEEN SUBMITTED.
+   - VALIDATION ERRORS: ONLY set has_validation_errors=true if there are actual visible red borders, error tooltips, 'Required'/'Поле обязательно'/'Неверный формат', or 'Submission failed' notices (NOT 'already applied').
    - PENDING CONFIGURATION / IN-PROGRESS SUBMISSION: Dialogs asking to change resume visibility, consent checkboxes, or terms agreement before applying; OR a submission currently in progress (e.g. loading spinner, disabled button saying 'Sending, please do not close...' / 'Отправляем...'). If the submission is actively in progress/loading (no errors, no CAPTCHA), set is_submission_pending=true.
-2. GENUINE SUCCESS (ONLY return is_genuinely_submitted=true if):
-   - A clear, unambiguous confirmation indicator that the resume/application was successfully received, delivered, registered, or queued for the employer (e.g. 'Вы откликнулись', 'Отклик отправлен', 'Отклик был отправлен в ...', 'Отклик уйдёт рекрутёру...', 'Ваше резюме отправлено', 'Открыть отклик', 'Посмотреть отклик', 'Мой отклик', 'Application submitted', 'Thank you for applying', 'Application received', 'View application', 'Open application', 'Bewerbung eingegangen', 'Dziękujemy za aplikację', or equivalent checkmark badge / confirmation notice, with no open application form). An application or requisition tracking number is optional and NOT required.
+3. GENUINE SUCCESS (ONLY return is_genuinely_submitted=true if):
+   - A clear, unambiguous confirmation indicator that the resume/application was successfully received, delivered, registered, or queued for the employer (e.g. 'Вы откликнулись', 'Отклик отправлен', 'Отклик был отправлен в ...', 'Отклик уйдёт рекрутёру...', 'Ваше резюме отправлено', 'Открыть отклик', 'Посмотреть отклик', 'Мой отклик', 'Application submitted', 'Thank you for applying', 'Application received', 'View application', 'Open application', 'Bewerbung eingegangen', 'Dziękujemy za aplikację', or equivalent checkmark badge / confirmation notice). An application or requisition tracking number is optional and NOT required.
    - You MUST quote the visible text phrase proving submission in 'proof_evidence' (or describe the confirmation message). If there is definitely no confirmation, set proof_evidence='None' and is_genuinely_submitted=false.
 
 Respond strictly in valid JSON:
 {{
   "is_genuinely_submitted": true | false,
+  "is_already_applied": true | false,
   "is_submission_pending": true | false,
   "is_captcha_active": true | false,
   "captcha_type": "text_image" | "checkbox" | "image_select" | "slider" | "turnstile" | "none",
   "confidence": <integer 1 to 10>,
-  "proof_evidence": "<exact quote from the screen confirming submission, or 'None'>",
+  "proof_evidence": "<exact quote from the screen confirming submission or already applied, or 'None'>",
   "has_validation_errors": true | false,
   "error_details": "<description of errors or missing fields, or 'None'>",
   "reason": "<clear explanation in Russian>"
@@ -493,6 +547,10 @@ Respond strictly in valid JSON:
                 {"type": "text", "text": v_prompt},
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}}
             ]
+            if eff_diff_b64:
+                user_content.append(
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{eff_diff_b64}"}}
+                )
             if top_b64_img and top_b64_img != b64_img:
                 user_content.append(
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{top_b64_img}"}}
@@ -521,6 +579,7 @@ Respond strictly in valid JSON:
 
             if data and isinstance(data, dict):
                 is_sub = bool(data.get("is_genuinely_submitted"))
+                is_already = bool(data.get("is_already_applied"))
                 is_pend = bool(data.get("is_submission_pending"))
                 is_cap = bool(data.get("is_captcha_active"))
                 cap_type = str(data.get("captcha_type", "none")).strip().lower()
@@ -532,7 +591,7 @@ Respond strictly in valid JSON:
 
                 if is_cap or (cap_type and cap_type != "none"):
                     if _verify_captcha_against_dom(page, cap_type, logger=logger):
-                        logger(f"🛑 [Visual Proof Audit] Qwen2.5-VL обнаружил капчу на экране ({cap_type})!\n   Причина: {reason}")
+                        logger(f"🛑 [Визуальный аудит] Капча ({cap_type}): {reason}")
                         return SubmissionAuditResult(
                             is_confirmed=False,
                             proof_quote="None",
@@ -546,6 +605,19 @@ Respond strictly in valid JSON:
                     is_cap = False
                     cap_type = "none"
                     reason = "Форма/страница активна, виджетов капчи в DOM не обнаружено"
+
+                effective_proof = proof if (proof and proof.lower() != "none" and len(proof) >= 3) else ""
+
+                if is_already and not is_cap and (effective_proof or conf >= 7):
+                    logger(f"⏭️ [Visual Proof Audit] Обнаружено уведомление о повторном отклике: '{effective_proof}' ({reason})")
+                    return SubmissionAuditResult(
+                        is_confirmed=False,
+                        proof_quote=effective_proof or "Вы уже откликались ранее",
+                        audit_reason=reason or "Отклик уже был отправлен ранее",
+                        is_captcha=False,
+                        confidence=conf or 9,
+                        is_already_applied=True,
+                    )
 
                 if has_errs:
                     logger(f"⚠️ [Visual Proof Audit] Форма НЕ отправлена (обнаружены ошибки: {err_details})")
@@ -561,10 +633,9 @@ Respond strictly in valid JSON:
 
                 # Строго доверяем структурированному булеву вердикту модели (без эвристик по подстрокам в reason,
                 # чтобы фразы вроде "no application was submitted" не вызывали ложный успех).
-                effective_proof = proof if (proof and proof.lower() != "none" and len(proof) >= 3) else ""
-
                 if is_sub and not is_cap and not has_errs and (effective_proof or conf >= 7):
-                    logger(f"👁️ [Visual Proof Audit] УСПЕХ ПОДТВЕРЖДЕН Qwen2.5-VL (уверенность {conf or 9}/10)!\n   Доказательство: '{effective_proof}'\n   Причина: {reason}")
+                    proof_msg = f"'{effective_proof}'" if effective_proof else reason
+                    logger(f"👁️ [Визуальный аудит] Подтверждено ({conf or 9}/10): {proof_msg}")
                     return SubmissionAuditResult(
                         is_confirmed=True,
                         proof_quote=effective_proof or "Подтверждено визуальной моделью",
@@ -587,32 +658,36 @@ Respond strictly in valid JSON:
             logger(f"⚠️ [Visual Proof Audit] Ошибка Vision-модели: {e_v}. Запускаем смысловой текстовый аудит...")
 
     # 2. Текстовый / семантический аудит (через Qwen3.5-9B)
-    if text_model and len(text_sample) >= 20:
-        t_prompt = f"""You are a strict, objective QA auditor verifying whether a job application was GENUINELY AND SUCCESSFULLY SUBMITTED based on the website DOM and modal text state.
+    if text_model and (len(text_sample) >= 20 or eff_new_texts):
+        t_prompt = f"""You are a strict, objective QA auditor verifying whether a job application was GENUINELY AND SUCCESSFULLY SUBMITTED (or ALREADY APPLIED previously) based on the website DOM and modal text state.
 
 PAGE URL: {page_url}
 PAGE TITLE: {page_title}
-PAGE TEXT CONTENT:
+{diff_text_block}PAGE TEXT CONTENT:
 {text_sample[:2500]}
 
 CRITICAL RULES (LANGUAGE AGNOSTIC):
-1. FALSE SUCCESS / BLOCKERS (MUST return is_genuinely_submitted=false):
+1. HOW JOB BOARDS CONFIRM SUBMISSION vs DUPLICATE REJECTION:
+   - Many job boards confirm submission by transitioning the vacancy page into an **applied state** (applied badge/status, link to view the application/chat, or secondary option to apply with a different resume) rather than a "Thank You" screen. When the vacancy page shows that an application is active/submitted, set `is_genuinely_submitted=true` and `is_already_applied=false`.
+   - Set `is_already_applied=true` (with `is_genuinely_submitted=false`, `has_validation_errors=false`) ONLY when the page or NEWLY APPEARED TEXT explicitly informs about a duplicate/previous application (e.g. rejecting a repeat submission on an open form). Quote it in `proof_evidence`.
+2. FALSE SUCCESS / BLOCKERS (MUST return is_genuinely_submitted=false):
    - CAPTCHA / BOT CHALLENGE: Prompts asking to enter text from picture ('Пройдите капчу', 'Текст с картинки', 'Enter captcha'), solve puzzles, select images, or human verification checkboxes. If present, set is_captcha_active=true.
-   - FORM STILL ACTIVE: Dialog or form is still waiting for input, submission, or next step button click (note: post-submission status links/buttons like 'Открыть отклик', 'Посмотреть отклик', 'View application', 'Open application' mean ALREADY submitted, NOT an active unsubmitted form). If a button/spinner indicates submission is currently in progress (e.g. 'Sending...', 'Отправляем...'), set is_submission_pending=true.
+   - FORM STILL ACTIVE: Dialog or form is still waiting for input, submission, or next step button click (note: post-submission status links/buttons like 'Открыть отклик', 'Посмотреть отклик', 'View application', 'Open application' mean ALREADY submitted, NOT an active unsubmitted form; also do NOT ignore explicit confirmation or already-applied messages in NEWLY APPEARED TEXT even if buttons remain visible). If a button/spinner indicates submission is currently in progress (e.g. 'Sending...', 'Отправляем...'), set is_submission_pending=true.
    - VALIDATION ERRORS: Missing required fields, error alerts.
    - PROFILE SETTINGS: Requests to change resume visibility or accept policy.
-2. GENUINE SUCCESS (ONLY return is_genuinely_submitted=true if):
+3. GENUINE SUCCESS (ONLY return is_genuinely_submitted=true if):
    - Clear unambiguous confirmation phrase that the application/resume was received, registered, or sent (e.g. 'Вы откликнулись', 'Отклик отправлен', 'Открыть отклик', 'Посмотреть отклик', 'Мой отклик', 'Application submitted', 'Thank you for applying', 'View application', 'Open application', 'Bewerbung eingegangen').
    - You MUST quote the exact text from the page in 'proof_evidence'. If there is no real quote, return 'None' and false.
 
 Respond strictly in valid JSON:
 {{
   "is_genuinely_submitted": true | false,
+  "is_already_applied": true | false,
   "is_submission_pending": true | false,
   "is_captcha_active": true | false,
   "captcha_type": "text_image" | "checkbox" | "image_select" | "slider" | "turnstile" | "none",
   "confidence": <integer 1 to 10>,
-  "proof_evidence": "<exact quote confirming submission, or 'None'>",
+  "proof_evidence": "<exact quote confirming submission or already applied, or 'None'>",
   "has_validation_errors": true | false,
   "reason": "<explanation in Russian>"
 }}"""
@@ -632,6 +707,7 @@ Respond strictly in valid JSON:
             t_data = parse_general_json(t_resp.choices[0].message.content)
             if t_data and isinstance(t_data, dict):
                 is_sub = bool(t_data.get("is_genuinely_submitted"))
+                is_already = bool(t_data.get("is_already_applied"))
                 is_pend = bool(t_data.get("is_submission_pending"))
                 is_cap = bool(t_data.get("is_captcha_active"))
                 cap_type = str(t_data.get("captcha_type", "none")).strip().lower()
@@ -642,7 +718,7 @@ Respond strictly in valid JSON:
 
                 if is_cap or (cap_type and cap_type != "none"):
                     if _verify_captcha_against_dom(page, cap_type, logger=logger):
-                        logger(f"🛑 [Text Proof Audit] Семантический аудит обнаружил капчу ({cap_type})!\n   Причина: {reason}")
+                        logger(f"🛑 [Текстовый аудит] Капча ({cap_type}): {reason}")
                         return SubmissionAuditResult(
                             is_confirmed=False,
                             proof_quote="None",
@@ -658,8 +734,20 @@ Respond strictly in valid JSON:
 
                 effective_proof = proof if (proof and proof.lower() != "none" and len(proof) >= 3) else ""
 
+                if is_already and not is_cap and (effective_proof or conf >= 7):
+                    logger(f"⏭️ [Text Proof Audit] Обнаружено уведомление о повторном отклике: '{effective_proof}' ({reason})")
+                    return SubmissionAuditResult(
+                        is_confirmed=False,
+                        proof_quote=effective_proof or "Вы уже откликались ранее",
+                        audit_reason=reason or "Отклик уже был отправлен ранее",
+                        is_captcha=False,
+                        confidence=conf or 9,
+                        is_already_applied=True,
+                    )
+
                 if is_sub and not is_cap and not has_errs and (effective_proof or conf >= 7):
-                    logger(f"📝 [Text Proof Audit] УСПЕХ ПОДТВЕРЖДЕН Qwen3.5 (уверенность {conf or 9}/10)!\n   Доказательство: '{effective_proof}'\n   Причина: {reason}")
+                    proof_msg = f"'{effective_proof}'" if effective_proof else reason
+                    logger(f"📝 [Текстовый аудит] Подтверждено ({conf or 9}/10): {proof_msg}")
                     return SubmissionAuditResult(
                         is_confirmed=True,
                         proof_quote=effective_proof or "Подтверждено текстовой моделью",
@@ -695,7 +783,8 @@ def advise_stuck_agent_visually(
     client,
     vision_model: Optional[str] = None,
     failed_context: str = "",
-    logger=print
+    logger=print,
+    dom_state_summary: str = "",
 ) -> str:
     """
     Визуальный советник для ReAct-агента при зацикливании (stagnation >= 2 шагов без прогресса):
@@ -723,7 +812,7 @@ def advise_stuck_agent_visually(
             doc_h = int(page.evaluate(
                 "() => Math.max(document.body?.scrollHeight || 0, document.documentElement?.scrollHeight || 0)"
             ) or 0)
-            use_full_page = 0 < doc_h <= 6000
+            use_full_page = 0 < doc_h <= 1800
         except Exception:
             use_full_page = False
         screenshot_bytes = (
@@ -737,15 +826,21 @@ def advise_stuck_agent_visually(
     except Exception:
         return ""
 
+    dom_truth_block = (
+        f"\nDOM GROUND TRUTH (do NOT claim already-filled/checked fields are empty unless a visible validation error is shown on them):\n{dom_state_summary}\n"
+        if dom_state_summary
+        else ""
+    )
+
     v_prompt = f"""You are a visual co-pilot advising a stuck web form automation agent.
 Recent failed/stagnant attempts by the agent:
 {failed_context or 'Multiple steps without progress.'}
-
+{dom_truth_block}
 Look closely at the screenshot and concisely diagnose:
 1. Is an open dropdown/popup/modal covering the form or waiting for selection/Escape?
-2. Which required fields, dropdowns (e.g. phone country code), or consent checkboxes are still empty/unchecked?
-3. Are there visible validation error messages or disabled buttons?
-4. What exact next action should the agent take (in 2-3 clear sentences)?
+2. Which required fields, dropdowns (e.g. phone country code), or consent checkboxes are ACTUALLY still empty/unchecked or showing an error (like character limit overflow)?
+3. Are there visible validation error messages, an unsolved CAPTCHA checkbox, or an ENABLED vs DISABLED Submit button?
+4. What exact next action should the agent take (in 2-3 clear sentences — if all fields are valid and Submit is enabled, tell it to click Submit immediately)?
 
 Reply with plain concise text (no markdown headers)."""
 
@@ -764,10 +859,10 @@ Reply with plain concise text (no markdown headers)."""
                 },
             ],
             temperature=0.1,
-            max_tokens=1500,
+            max_tokens=500,
             retries=1,
             task_name="stuck_agent_vision_advice",
-            reasoning_effort="low",
+            reasoning_effort="none",
         )
         msg_adv = resp.choices[0].message
         advice = (msg_adv.content or "").strip() or (getattr(msg_adv, "reasoning_content", "") or "").strip()

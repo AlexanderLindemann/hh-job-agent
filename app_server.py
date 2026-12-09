@@ -781,6 +781,7 @@ class PipelineManager:
         self.stage_statuses: Dict[str, str] = {
             s: "idle" for s in (DEFAULT_STAGE_ORDER + ["deferred", "deferred_telegram", "deferred_email", "deferred_ats"])
         }
+        self.stage_auth_needed: Dict[str, bool] = {}
         self.current_browser_state: Dict[str, Any] = {
             "url": "",
             "title": "",
@@ -1023,12 +1024,16 @@ class PipelineManager:
             )
 
             last_stats_broadcast = time.time()
+            auth_required_detected = False
             while True:
                 line = await self.current_process.stdout.readline()
                 if not line:
                     break
                 decoded = line.decode("utf-8", errors="replace").rstrip()
                 if decoded:
+                    if decoded.startswith("[AUTH_REQUIRED]"):
+                        auth_required_detected = True
+                        continue
                     level = "info"
                     lower = decoded.lower()
                     if "error" in lower or "ошибка" in lower or "failed" in lower or "exception" in lower:
@@ -1085,11 +1090,30 @@ class PipelineManager:
 
             if ret_code == 0:
                 self.stage_statuses[stage_id] = "success"
+                auth_group = ["hh", "hh_chats"] if stage_id in ("hh", "hh_chats") else [stage_id]
+                for sid in auth_group:
+                    self.stage_auth_needed[sid] = False
                 success_msg = f"✅ Авторизация успешно сохранена: {STAGES_CONFIG[stage_id]['name']}" if is_login else f"✅ Этап завершен успешно: {STAGES_CONFIG[stage_id]['name']}"
                 await self.broadcast_log(success_msg, stage_id, "success")
                 await self.broadcast_stats()
                 await self.broadcast_stages()
+                await self.broadcast_status()
                 return True
+            elif not is_login and (ret_code == 3 or auth_required_detected):
+                self.stage_statuses[stage_id] = "auth_required"
+                auth_group = ["hh", "hh_chats"] if stage_id in ("hh", "hh_chats") else [stage_id]
+                for sid in auth_group:
+                    self.stage_auth_needed[sid] = True
+                stage_name = STAGES_CONFIG.get(stage_id, {}).get("name", stage_id)
+                await self.broadcast_log(
+                    f"🔑 Для этапа «{stage_name}» требуется вход в аккаунт — нажмите кнопку «Логин» рядом с этапом.",
+                    stage_id,
+                    "warning"
+                )
+                await self.broadcast_stats()
+                await self.broadcast_stages()
+                await self.broadcast_status()
+                return False
             else:
                 self.stage_statuses[stage_id] = "error"
                 if not is_login and ret_code == 2:
@@ -1098,6 +1122,7 @@ class PipelineManager:
                 await self.broadcast_log(fail_msg, stage_id, "error")
                 await self.broadcast_stats()
                 await self.broadcast_stages()
+                await self.broadcast_status()
                 return False
 
         except Exception as e:
@@ -1494,6 +1519,25 @@ class QaUpdateRequest(BaseModel):
     auto_learned: Optional[bool] = False
     needs_review: Optional[bool] = False
     source_questions: Optional[List[str]] = None
+    candidate_field: Optional[str] = None
+
+
+class ResumeSummaryUpdateRequest(BaseModel):
+    resume_title: Optional[str] = None
+    resume_titles: Optional[Dict[str, str]] = None
+    target_query: Optional[str] = None
+    search_queries: Optional[List[str]] = None
+    linkedin_queries: Optional[List[str]] = None
+    city: Optional[str] = None
+    only_remote: Optional[bool] = None
+    min_fit_score: Optional[int] = None
+    cover_letter_tone: Optional[str] = None
+    cover_letters: Optional[Dict[str, str]] = None
+    candidate: Optional[Dict[str, str]] = None
+    resume_structured_ru: Optional[str] = None
+    resume_structured_en: Optional[str] = None
+    vacancy_validation_prompt_ru: Optional[str] = None
+    vacancy_validation_prompt_en: Optional[str] = None
 
 class OnboardingSetupLlmRequest(BaseModel):
     mode: str = "connect"
@@ -1563,31 +1607,45 @@ def update_qa_answer(req: QaUpdateRequest):
     if req.index is not None and 0 <= req.index < len(answers):
         existing = answers[req.index] if isinstance(answers[req.index], dict) else {}
         src_qs = req.source_questions if req.source_questions is not None else existing.get("source_questions", [])
-        answers[req.index] = {
+        cand_field = req.candidate_field if req.candidate_field is not None else existing.get("candidate_field")
+        updated_item: Dict[str, Any] = {
             "keywords": clean_kw,
             "answer": clean_ans,
             "auto_learned": bool(req.auto_learned),
             "needs_review": bool(req.needs_review),
             "source_questions": src_qs,
         }
+        if cand_field:
+            updated_item["candidate_field"] = cand_field
+        answers[req.index] = updated_item
     else:
-        answers.append({
+        updated_item = {
             "keywords": clean_kw,
             "answer": clean_ans,
             "auto_learned": bool(req.auto_learned),
             "needs_review": bool(req.needs_review),
             "source_questions": req.source_questions or [],
-        })
-        
+        }
+        if req.candidate_field:
+            updated_item["candidate_field"] = req.candidate_field
+        answers.append(updated_item)
+
     with open(qa_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
-        
+
+    if updated_item.get("candidate_field"):
+        try:
+            import onboarding
+            onboarding.sync_qa_item_to_candidate(_data_dir(), updated_item)
+        except Exception:
+            pass
+
     try:
         import llm
         llm.invalidate_runtime_caches()
     except Exception:
         pass
-        
+
     return {"status": "ok", "answers": answers}
 
 @app.post("/api/qa/delete")
@@ -1662,9 +1720,58 @@ def get_stages():
 
     apply_saved_stages_settings()
 
+    def _stage_has_saved_auth(sid: str) -> bool:
+        auth_files_map = {
+            "hh": (["hh_auth_state.json", "browser_data/auth_state.json"], None),
+            "hh_chats": (["hh_auth_state.json", "browser_data/auth_state.json"], None),
+            "habr": (["habr_auth_state.json", "habr_browser_data/auth_state.json"], None),
+            "getmatch": (["getmatch_auth_state.json", "getmatch_browser_data/auth_state.json"], None),
+            "hirify": (["hirify_auth_state.json", "hirify_browser_data/auth_state.json"], None),
+            "telegram": (["telegram_auth_state.json", "telegram_browser_data/auth_state.json"], None),
+            "gmail": (["gmail_auth_state.json", "gmail_browser_data/auth_state.json"], None),
+            "linkedin": (["linkedin_auth_state.json", "linkedin_browser_data/auth_state.json"], "li_at"),
+        }
+        spec = auth_files_map.get(sid)
+        if not spec:
+            return True
+        candidates, required_cookie = spec
+        for rel in candidates:
+            p = PROJECT_DIR / rel
+            if p.exists() and p.stat().st_size > 10:
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    cookies = data.get("cookies") if isinstance(data, dict) else None
+                    origins = data.get("origins") if isinstance(data, dict) else None
+                    if required_cookie:
+                        if isinstance(cookies, list) and any(
+                            isinstance(c, dict) and c.get("name") == required_cookie and c.get("value")
+                            for c in cookies
+                        ):
+                            return True
+                    else:
+                        if (isinstance(cookies, list) and len(cookies) > 0) or (
+                            sid == "telegram" and isinstance(origins, list) and len(origins) > 0
+                        ):
+                            return True
+                except Exception:
+                    pass
+        if sid == "telegram":
+            tg_ls = PROJECT_DIR / "telegram_browser_data" / "Default" / "Local Storage" / "leveldb"
+            if tg_ls.exists() and any(tg_ls.iterdir()):
+                return True
+        return False
+
     def enrich_stage(st: Dict[str, Any]) -> Dict[str, Any]:
         d = dict(st)
         import db
+        sid = d.get("id", "")
+        if d.get("login_command"):
+            if sid in pipeline_mgr.stage_auth_needed:
+                d["needs_login"] = bool(pipeline_mgr.stage_auth_needed[sid])
+            else:
+                d["needs_login"] = not _stage_has_saved_auth(sid)
+        else:
+            d["needs_login"] = False
         if d.get("substages"):
             stage_period = d.get("period")
             counts = db.get_queue_counts(d["id"], period=stage_period)
@@ -2752,6 +2859,13 @@ def onboarding_save_search_settings(req: OnboardingSearchSettingsRequest):
 def get_resume_summary_endpoint():
     import onboarding
     return onboarding.get_resume_summary(_data_dir())
+
+
+@app.post("/api/resume_summary/update")
+def update_resume_summary_endpoint(req: ResumeSummaryUpdateRequest):
+    import onboarding
+    payload = req.model_dump(exclude_none=True)
+    return onboarding.save_resume_summary_edits(_data_dir(), payload)
 
 
 @app.get("/api/profiles")

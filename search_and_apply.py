@@ -1921,6 +1921,62 @@ def _is_broken_xml_or_empty_page(page) -> tuple[bool, str]:
     return False, ""
 
 
+def _handle_hh_external_tab(
+    ext_tab,
+    *,
+    candidate_cfg,
+    letter: str,
+    pdf_path: str,
+    qa_cfg: dict,
+    vacancy_title: str,
+    company: str,
+    playwright_instance=None,
+    outcome_meta=None,
+    defer_external_fn=None,
+):
+    """Обрабатывает или откладывает в multichannel_queue открытую внешнюю вкладку HH."""
+    ext_tab.wait_for_load_state("domcontentloaded")
+    ext_url = (ext_tab.url or "").strip()
+    if defer_external_fn is not None and ext_url and ext_url != "about:blank":
+        try:
+            if not ext_tab.is_closed():
+                ext_tab.close()
+        except Exception:
+            pass
+        ok_def, def_reason = defer_external_fn(ext_url)
+        if isinstance(outcome_meta, dict):
+            outcome_meta["status"] = "routed_to_contacts" if ok_def else "failed"
+            outcome_meta["final_url"] = ext_url
+        return ok_def, def_reason
+
+    ext_tab.bring_to_front()
+    ok, ext_reason = apply_to_external_site(
+        ext_tab,
+        candidate_cfg or {},
+        letter,
+        pdf_path,
+        qa_cfg,
+        vacancy_title=vacancy_title,
+        company=company,
+        playwright_instance=playwright_instance,
+        outcome_meta=outcome_meta,
+    )
+    is_dry = load_config().get("dry_run", False)
+    if not is_dry:
+        try:
+            if not ext_tab.is_closed():
+                ext_tab.close()
+        except Exception:
+            pass
+    else:
+        print(f"👁️ [DRY RUN] Вкладка внешнего отклика сохранена открытой: {ext_tab.url}")
+        try:
+            ext_tab.bring_to_front()
+        except Exception:
+            pass
+    return ok, ext_reason
+
+
 def apply_with_letter_in_modal(
     page,
     letter,
@@ -1936,7 +1992,8 @@ def apply_with_letter_in_modal(
     lang="ru",
     target_resume_title="Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Разработчик",
     vision_model=None,
-    outcome_meta=None
+    outcome_meta=None,
+    defer_external_fn=None,
 ):
     """
     Отправляет отклик на HH.ru:
@@ -1962,6 +2019,8 @@ def apply_with_letter_in_modal(
         initial_vacancy_url = page.url or ""
         recovered_from_broken_page = False
         letter_inserted = False
+        submit_clicked_at_least_once = False
+        apply_clicked = False
 
         def check_submission_with_neural_proof(context_label: str = "") -> tuple[bool, str]:
             """
@@ -1971,7 +2030,7 @@ def apply_with_letter_in_modal(
             3. Если обнаружена капча — запускает решение и перепроверяет.
             4. Возвращает (is_confirmed: bool, reason_or_proof: str).
             """
-            nonlocal letter_inserted
+            nonlocal letter_inserted, submit_clicked_at_least_once, apply_clicked
             has_cap, cap_desc = is_any_captcha_on_page(page)
             if has_cap:
                 print(f"🛑 [Нейропроверка] На странице обнаружена капча ({cap_desc}) [{context_label}]...")
@@ -1999,12 +2058,18 @@ def apply_with_letter_in_modal(
                 update_stream(action=f"Повторная нейропроверка экрана ({context_label})", page=page)
                 audit_res = audit_submission_visual_proof(page=page, client=llm_client, vision_model=vision_model, text_model=model_name)
 
-            if audit_res.is_confirmed:
-                proof_clean = (audit_res.proof_quote or "").strip()
+            is_confirmed_res = bool(getattr(audit_res, "is_confirmed", False))
+            is_already_res = bool(getattr(audit_res, "is_already_applied", False))
+            if is_confirmed_res or is_already_res:
+                proof_clean = (getattr(audit_res, "proof_quote", "") or "").strip()
                 if not proof_clean or proof_clean.lower() == "none":
-                    proof_clean = audit_res.audit_reason[:60]
+                    proof_clean = (getattr(audit_res, "audit_reason", "") or "")[:60]
+                if is_already_res and not is_confirmed_res and not (submit_clicked_at_least_once or apply_clicked):
+                    if isinstance(outcome_meta, dict):
+                        outcome_meta["status"] = "already_applied"
+                    print(f"⏭️ [Нейропроверка] Отклик уже был отправлен ранее: '{proof_clean}'")
+                    return True, f"Вы уже откликались на эту вакансию ранее: {proof_clean}"
                 proof_label = proof_clean if proof_clean.startswith("Подтверждено нейросетью:") else f"Подтверждено нейросетью: {proof_clean}"
-                print(f"🎉 [Нейросеть подтвердила] ОТКЛИК УСПЕШНО ПОДТВЕРЖДЕН НЕЙРОСЕТЬЮ ({context_label})!\n   Доказательство: '{proof_clean}'\n   Причина: {audit_res.audit_reason}")
                 if not letter_inserted:
                     letter_inserted = insert_and_submit_cover_letter(page, letter)
                 return True, proof_label
@@ -2033,6 +2098,7 @@ def apply_with_letter_in_modal(
         except Exception:
             pass
         apply_btn.click()
+        apply_clicked = True
         _wait_for_hh_apply_outcome(page, before_pages, timeout_ms=5500)
         update_stream(action="Открытие формы отклика...", page=page)
 
@@ -2060,34 +2126,19 @@ def apply_with_letter_in_modal(
             ext_tab.wait_for_load_state("domcontentloaded")
             if "hh.ru" not in ext_tab.url.lower():
                 print(f"🌐 Клик 'Откликнуться' открыл сайт работодателя: {ext_tab.url}")
-                ext_tab.bring_to_front()
                 pdf_path = f"/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_{lang}.pdf"
-                cand_cfg = candidate_cfg or {}
-                ok, ext_reason = apply_to_external_site(
+                return _handle_hh_external_tab(
                     ext_tab,
-                    cand_cfg,
-                    letter,
-                    pdf_path,
-                    qa_cfg,
+                    candidate_cfg=candidate_cfg,
+                    letter=letter,
+                    pdf_path=pdf_path,
+                    qa_cfg=qa_cfg,
                     vacancy_title=vacancy_title,
                     company=company,
                     playwright_instance=playwright_instance,
                     outcome_meta=outcome_meta,
+                    defer_external_fn=defer_external_fn,
                 )
-                is_dry = load_config().get("dry_run", False)
-                if not is_dry:
-                    try:
-                        if not ext_tab.is_closed():
-                            ext_tab.close()
-                    except Exception:
-                        pass
-                else:
-                    print(f"👁️ [DRY RUN] Вкладка внешнего отклика сохранена открытой: {ext_tab.url}")
-                    try:
-                        ext_tab.bring_to_front()
-                    except Exception:
-                        pass
-                return ok, ext_reason
             else:
                 page = ext_tab
 
@@ -2108,7 +2159,6 @@ def apply_with_letter_in_modal(
                     insert_and_submit_cover_letter(page, letter)
                     return True, reason_reg
 
-        submit_clicked_at_least_once = False
         retried_closed_modal = False
         excluded_button_keys = set()
 
@@ -2153,6 +2203,11 @@ def apply_with_letter_in_modal(
                             return True, reason_reload
 
                         is_avail_after, vac_stat_after, vac_reason_after, retry_apply_btn = inspect_hh_vacancy_status(page)
+                        if vac_stat_after in ("Уже откликнулись", "Приглашение"):
+                            if not (submit_clicked_at_least_once or apply_clicked) and isinstance(outcome_meta, dict):
+                                outcome_meta["status"] = "already_applied"
+                            print(f"🎉 [Восстановление HH] На странице вакансии подтверждён откликнутый статус: {vac_reason_after}")
+                            return True, f"Отклик зафиксирован после перезагрузки ({vac_reason_after})"
                         if is_avail_after and retry_apply_btn:
                             submit_clicked_at_least_once = False
                             print("🔄 [Восстановление HH] На свежей странице отклик не найден — повторно открываем модалку...")
@@ -2169,6 +2224,10 @@ def apply_with_letter_in_modal(
                             continue
                     else:
                         is_avail_after, vac_stat_after, vac_reason_after, _ = inspect_hh_vacancy_status(page)
+                        if vac_stat_after in ("Уже откликнулись", "Приглашение"):
+                            if not (submit_clicked_at_least_once or apply_clicked) and isinstance(outcome_meta, dict):
+                                outcome_meta["status"] = "already_applied"
+                            return True, f"Отклик зафиксирован ({vac_reason_after})"
 
                     error_reporter.report_failure_incident(
                         platform="hh",
@@ -2223,29 +2282,19 @@ def apply_with_letter_in_modal(
                 new_pages = [p for p in page.context.pages if p not in before_pages and not p.is_closed()]
                 if new_pages:
                     ext_tab = new_pages[-1]
-                    ext_tab.wait_for_load_state("domcontentloaded")
-                    ext_tab.bring_to_front()
                     pdf_path = f"/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_{lang}.pdf"
-                    cand_cfg = candidate_cfg or {}
-                    ok, ext_reason = apply_to_external_site(
+                    return _handle_hh_external_tab(
                         ext_tab,
-                        cand_cfg,
-                        letter,
-                        pdf_path,
-                        qa_cfg,
+                        candidate_cfg=candidate_cfg,
+                        letter=letter,
+                        pdf_path=pdf_path,
+                        qa_cfg=qa_cfg,
                         vacancy_title=vacancy_title,
                         company=company,
                         playwright_instance=playwright_instance,
                         outcome_meta=outcome_meta,
+                        defer_external_fn=defer_external_fn,
                     )
-                    is_dry = load_config().get("dry_run", False)
-                    if not is_dry:
-                        try:
-                            if not ext_tab.is_closed():
-                                ext_tab.close()
-                        except Exception:
-                            pass
-                    return ok, ext_reason
 
             # 1. Выбираем нужное резюме в модальном окне
             select_resume_in_modal(page, target_resume_title, llm_client=llm_client, model_name=model_name)
@@ -2393,8 +2442,7 @@ def apply_with_letter_in_modal(
                     try:
                         is_ok, reason = check_submission_with_neural_proof(f"после клика кнопки формы (попытка {check_attempt})")
                         if is_ok:
-                            print(f"🎉 [Нейросеть подтвердила] Отклик успешно проверен и подтвержден нейросетью: {reason}")
-                            update_stream(action=f"Отклик подтвержден нейросетью: {reason}", page=page)
+                            update_stream(action=f"Отклик подтвержден: {reason}", page=page)
                             return True, reason
                         if not is_ok and ("капча" in reason.lower() or "captcha" in reason.lower()):
                             print(f"🛑 [Отклик остановлен] Капча на странице не была решена: {reason}")
@@ -2453,7 +2501,6 @@ def apply_with_letter_in_modal(
                         update_stream(action="Зафиксирован отклик — отправлено на подтверждение нейросети...", page=page)
                         is_ok_1click, reason_1click = check_submission_with_neural_proof("проверка экрана без модалки и submit")
                         if is_ok_1click:
-                            print(f"🎉 [Нейросеть подтвердила] Отклик подтвержден нейросетью: {reason_1click}")
                             return True, reason_1click
                         break
                     else:
@@ -2523,7 +2570,7 @@ def main():
     qa_cfg = load_json(QA_PATH)
     history = db.get_all_vacancies()
     settled_urls, failed_urls = db.get_settled_and_failed_urls()
-    applied_urls = set(settled_urls)
+    applied_urls = set(settled_urls) | db.get_queued_vac_urls(source="hh")
     session_attempted_urls = set()
 
     min_fit_score = cfg.get("min_fit_score", 7)
@@ -2564,7 +2611,7 @@ def main():
             print("\n🔍 Анализ прошедшей работы за 24 часа: перепроверка неуспешных откликов на HH.ru...")
             run_retry_failed_vacancies(only_platform="HeadHunter")
             settled_urls, _ = db.get_settled_and_failed_urls()
-            applied_urls = set(settled_urls)
+            applied_urls = set(settled_urls) | db.get_queued_vac_urls(source="hh")
         except Exception as e_retry:
             print(f"ℹ️ Пропуск этапа повторной проверки HH: {e_retry}")
 
@@ -2681,6 +2728,9 @@ def main():
             print("❌ Критическая ошибка: не удалось инициализировать браузер для поиска вакансий.")
             return
 
+        # Проверяем авторизацию на hh.ru перед началом поиска
+        checked_hh_auth = False
+
         for query in queries:
             print(f"\n🌐 Поиск вакансий по запросу: '{query}'")
             max_pages = 30
@@ -2701,6 +2751,24 @@ def main():
                 except Exception as e:
                     print(f"⚠️ Ошибка загрузки страницы поиска: {e}")
                     break
+
+                if not checked_hh_auth:
+                    checked_hh_auth = True
+                    try:
+                        from auth_verifier import check_hh_structure, AuthState
+                        hh_auth = check_hh_structure(page)
+                        if hh_auth and hh_auth.status == AuthState.LOGIN_REQUIRED:
+                            print("[AUTH_REQUIRED] hh")
+                            print("⚠️ [HH.RU] Вы не авторизованы на hh.ru — нажмите кнопку «Логин» рядом с этапом.")
+                            try:
+                                context.close()
+                            except Exception:
+                                pass
+                            sys.exit(3)
+                    except SystemExit:
+                        raise
+                    except Exception:
+                        pass
 
                 # Анализируем реальный пагинатор на странице
                 pager_buttons = page.query_selector_all('[data-qa="pager-page"]')
@@ -2934,6 +3002,20 @@ def main():
                                     except Exception:
                                         pass
                             
+                            def _defer_hh_external(ext_target_url: str):
+                                import platform_router
+                                return platform_router._enqueue_external_target_to_queue(
+                                    target_url=ext_target_url,
+                                    vac_url=clean_item_url,
+                                    source="hh",
+                                    title=item["title"],
+                                    company=company,
+                                    cover_letter=chosen_letter,
+                                    pdf_path=pdf_path,
+                                    score=score,
+                                    lang=lang,
+                                )
+
                             # Проверяем кнопку отклика работодателя на внешнем сайте
                             ext_link = (
                                 page.query_selector('a[data-qa="vacancy-response-link-employer"]') or
@@ -2956,21 +3038,13 @@ def main():
                                         if new_pages:
                                             ext_p = new_pages[-1]
 
+                                    resolved_ext_url = ""
                                     if ext_p:
-                                        ext_p.wait_for_load_state("domcontentloaded")
-                                        ext_p.bring_to_front()
-                                        ext_meta = {}
-                                        ok, ext_reason = apply_to_external_site(
-                                            page=ext_p,
-                                            candidate_cfg=candidate_cfg,
-                                            cover_letter=chosen_letter,
-                                            pdf_path=pdf_path,
-                                            qa_cfg=qa_cfg,
-                                            vacancy_title=item["title"],
-                                            company=company,
-                                            playwright_instance=p,
-                                            outcome_meta=ext_meta,
-                                        )
+                                        try:
+                                            ext_p.wait_for_load_state("domcontentloaded", timeout=10000)
+                                        except Exception:
+                                            pass
+                                        resolved_ext_url = (ext_p.url or "").strip()
                                         try:
                                             if not ext_p.is_closed():
                                                 ext_p.close()
@@ -2982,34 +3056,13 @@ def main():
                                                 streamer.attach(page, context)
                                         except Exception:
                                             pass
-                                        if ok:
-                                            update_or_append_history(history, clean_item_url, {
-                                                "platform": "HeadHunter (ATS)",
-                                                "title": item["title"],
-                                                "company": company,
-                                                "url": clean_item_url,
-                                                "score": score,
-                                                "lang": lang,
-                                                "status": "УСПЕШНО ОТПРАВЛЕНО",
-                                                "reason": f"Внешний ATS: {ext_reason}",
-                                                "applied_at": datetime.now().isoformat()
-                                            })
-                                            applied_urls.add(clean_item_url)
-                                            session_attempted_urls.add(clean_item_url)
-                                            applications_count += 1
-                                        elif ext_meta.get("status") == "skipped_auth":
-                                            update_or_append_history(history, clean_item_url, {
-                                                "platform": "HeadHunter (ATS)",
-                                                "title": item["title"],
-                                                "company": company,
-                                                "url": clean_item_url,
-                                                "score": score,
-                                                "lang": lang,
-                                                "status": "ПРОПУЩЕНО (Регистрация)",
-                                                "reason": f"Внешний ATS: {ext_reason}",
-                                                "cover_letter": chosen_letter,
-                                                "applied_at": datetime.now().isoformat()
-                                            })
+                                    elif isinstance(ext_url, str) and ext_url.startswith(("http://", "https://")) and "hh.ru" not in ext_url.lower():
+                                        resolved_ext_url = ext_url.strip()
+
+                                    if resolved_ext_url and resolved_ext_url != "about:blank":
+                                        ok_def, def_reason = _defer_hh_external(resolved_ext_url)
+                                        if ok_def:
+                                            print(f"🔀 [HH -> Отложенные] {def_reason}")
                                             applied_urls.add(clean_item_url)
                                             session_attempted_urls.add(clean_item_url)
                                         else:
@@ -3021,12 +3074,12 @@ def main():
                                                 "score": score,
                                                 "lang": lang,
                                                 "status": "НЕ УДАЛОСЬ ОТКЛИКНУТЬСЯ",
-                                                "reason": f"Внешний ATS: {ext_reason}",
+                                                "reason": f"Внешний ATS: {def_reason}",
                                                 "applied_at": datetime.now().isoformat()
                                             })
                                             session_attempted_urls.add(clean_item_url)
                                     else:
-                                        ext_fail_reason = "Не удалось открыть внешнюю страницу отклика"
+                                        ext_fail_reason = "Не удалось получить URL внешнего сайта отклика"
                                         update_or_append_history(history, clean_item_url, {
                                             "platform": "HeadHunter (ATS)",
                                             "title": item["title"],
@@ -3040,7 +3093,7 @@ def main():
                                         })
                                         session_attempted_urls.add(clean_item_url)
                                 except Exception as e_ext:
-                                    ext_err_reason = f"Ошибка открытия внешнего сайта: {str(e_ext)[:60]}"
+                                    ext_err_reason = f"Ошибка получения внешнего сайта отклика: {str(e_ext)[:60]}"
                                     update_or_append_history(history, clean_item_url, {
                                         "platform": "HeadHunter (ATS)",
                                         "title": item["title"],
@@ -3072,8 +3125,9 @@ def main():
                                 target_resume_title=target_resume_title,
                                 vision_model=cfg.get("vision_model") or "qwen2.5-vl-7b-instruct",
                                 outcome_meta=hh_apply_meta,
+                                defer_external_fn=_defer_hh_external,
                             )
-                            if not success and hh_apply_meta.get("status") != "skipped_auth":
+                            if not success and hh_apply_meta.get("status") not in ("skipped_auth", "routed_to_contacts", "already_applied"):
                                 try:
                                     import platform_router
                                     success, apply_reason = platform_router.rescue_with_universal_react(
@@ -3093,7 +3147,26 @@ def main():
                                     )
                                 except Exception:
                                     pass
-                            if success:
+                            if hh_apply_meta.get("status") == "routed_to_contacts" and success:
+                                print(f"🔀 [HH -> Отложенные] {apply_reason}")
+                                applied_urls.add(clean_item_url)
+                                session_attempted_urls.add(clean_item_url)
+                            elif hh_apply_meta.get("status") == "already_applied" and success:
+                                print(f"⏭️ [HH.ru] Вакансия уже в откликнутом статусе: {apply_reason}")
+                                update_or_append_history(history, clean_item_url, {
+                                    "platform": "HeadHunter",
+                                    "title": item["title"],
+                                    "company": company,
+                                    "url": clean_item_url,
+                                    "score": score,
+                                    "lang": lang,
+                                    "status": "УЖЕ ОТКЛИКНУЛИСЬ",
+                                    "reason": apply_reason,
+                                    "applied_at": datetime.now().isoformat()
+                                })
+                                applied_urls.add(clean_item_url)
+                                session_attempted_urls.add(clean_item_url)
+                            elif success:
                                 update_or_append_history(history, clean_item_url, {
                                     "platform": "HeadHunter",
                                     "title": item["title"],
@@ -3110,7 +3183,7 @@ def main():
                                 applied_urls.add(clean_item_url)
                                 session_attempted_urls.add(clean_item_url)
                                 applications_count += 1
-                                print(f"🎉 [УСПЕХ] Отклик успешно подтвержден нейросетью! Запись в истории SQLite обновлена на 'УСПЕШНО ОТПРАВЛЕНО'.")
+                                print("✅ Отклик успешно отправлен.")
                                 time.sleep(2)
                             elif hh_apply_meta.get("status") == "skipped_auth":
                                 update_or_append_history(history, clean_item_url, {

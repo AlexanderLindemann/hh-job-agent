@@ -263,7 +263,8 @@ class BrowserContextManager:
             self.p,
             user_data_dir=target_dir,
             headless=self.is_headless,
-            offscreen_mode=self.is_headless,
+            offscreen_mode=False,
+            prefer_system_chrome=False,
         )
 
         if target_key == "habr":
@@ -273,10 +274,18 @@ class BrowserContextManager:
             except Exception:
                 pass
 
-        # Для LinkedIn дополнительно подгружаем cookies из linkedin_auth_state.json, если файл существует
-        if target_key == "linkedin":
+        # Подгружаем сохранённые cookies из *_auth_state.json для известных площадок
+        platform_cookie_urls = {
+            "hh": "https://hh.ru",
+            "habr": "https://career.habr.com",
+            "getmatch": "https://getmatch.ru",
+            "linkedin": "https://www.linkedin.com",
+            "hirify": "https://hirify.me",
+        }
+        cookie_hint_url = platform_cookie_urls.get(target_key)
+        if cookie_hint_url:
             try:
-                inject_platform_cookies(ctx, "https://www.linkedin.com")
+                inject_platform_cookies(ctx, cookie_hint_url)
             except Exception:
                 pass
 
@@ -976,7 +985,7 @@ def _enqueue_external_target_to_queue(
             lang=lang,
             vac_url=vac_url or clean_target,
         )
-        print(f"📥 [Router -> Отложенные Telegram] Контакт {tg_handle} сохранён в очередь (источник: {src})")
+        print(f"📥 [Router -> Отложенные Telegram] Контакт {tg_handle} сохранён в отложенные сообщения (источник: {src})")
         return True, f"Контакт Telegram сохранён в отложенные сообщения: {tg_handle}"
 
     if plat == "email":
@@ -995,7 +1004,7 @@ def _enqueue_external_target_to_queue(
             lang=lang,
             vac_url=vac_url or clean_target,
         )
-        print(f"📥 [Router -> Отложенные Email] Адрес {em} сохранён в очередь (источник: {src})")
+        print(f"📥 [Router -> Отложенные Email] Адрес {em} сохранён в отложенные сообщения (источник: {src})")
         return True, f"Email сохранён в отложенные сообщения: {em}"
 
     db.add_to_multichannel_queue(
@@ -1010,7 +1019,7 @@ def _enqueue_external_target_to_queue(
         lang=lang,
         vac_url=vac_url or clean_target,
     )
-    print(f"📥 [Router -> Отложенные ATS] Внешняя ссылка сохранена в очередь (источник: {src}): {clean_target}")
+    print(f"📥 [Router -> Отложенные ATS] Сторонняя ссылка сохранена в отложенные сообщения (источник: {src}): {clean_target}")
     return True, f"Внешняя ссылка сохранена в отложенные сообщения: {clean_target}"
 
 
@@ -1528,6 +1537,7 @@ def rescue_with_universal_react(
     pdf_path: str = "",
     lang: str = "ru",
     on_known_platform_redirect=None,
+    on_external_site_handoff=None,
     outcome_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
     """
@@ -1590,11 +1600,15 @@ def rescue_with_universal_react(
             dry_run=dry_run,
             lang=lang,
             on_known_platform_redirect=on_known_platform_redirect,
+            on_external_site_handoff=on_external_site_handoff,
             outcome_meta=react_meta,
         )
         if ok_r:
+            if react_meta.get("status") == "already_applied" and isinstance(outcome_meta, dict):
+                outcome_meta["status"] = "already_applied"
+                outcome_meta["final_url"] = react_meta.get("final_url") or page.url
             return True, f"[ReAct Rescue] {reason_r}"
-        if react_meta.get("status") == "skipped_auth":
+        if react_meta.get("status") in ("skipped_auth", "skipped_low_score"):
             return False, reason_r
         return False, f"{failure_reason} | ReAct: {reason_r}"
     except Exception as e_res:
@@ -2846,8 +2860,27 @@ def _dispatch_on_open_page_impl(
             target_resume_title=target_resume,
             vision_model=cfg.get("vision_model"),
             outcome_meta=hh_meta,
+            defer_external_fn=defer_cb,
         )
-        status_hh = "applied" if ok_hh else ("skipped_auth" if hh_meta.get("status") == "skipped_auth" else "failed")
+        if hh_meta.get("status") == "routed_to_contacts":
+            return RouteOutcome(
+                success=ok_hh,
+                status="routed_to_contacts" if ok_hh else "failed",
+                platform_key="hh",
+                platform_label="HeadHunter (ATS)",
+                reason=reason_hh,
+                title=effective_title,
+                company=effective_company,
+                final_url=curr_url,
+                score=effective_score,
+                lang=hh_lang,
+                cover_letter=hh_letter,
+                verdict=effective_verdict,
+            )
+        if ok_hh:
+            status_hh = "already_applied" if hh_meta.get("status") == "already_applied" else "applied"
+        else:
+            status_hh = "skipped_auth" if hh_meta.get("status") == "skipped_auth" else "failed"
         if status_hh == "failed":
             rescue_meta: Dict[str, Any] = {}
             ok_hh, reason_hh = rescue_with_universal_react(
@@ -2866,7 +2899,7 @@ def _dispatch_on_open_page_impl(
                 outcome_meta=rescue_meta,
             )
             if ok_hh:
-                status_hh = "applied"
+                status_hh = "already_applied" if rescue_meta.get("status") == "already_applied" else "applied"
             elif rescue_meta.get("status") == "skipped_auth":
                 status_hh = "skipped_auth"
         return RouteOutcome(
@@ -3123,7 +3156,22 @@ def _dispatch_on_open_page_impl(
 
     def _mid_react_redirect_cb(redirected_url: str) -> Tuple[bool, str]:
         redir_plat = detect_platform(redirected_url)
-        if defer_nested_external and redir_plat in ("telegram", "email"):
+        if defer_nested_external:
+            if redir_plat == "max":
+                fail_rsn = f"Мессенджер MAX не поддерживается ({redirected_url})"
+                redirect_holder["outcome"] = RouteOutcome(
+                    success=False,
+                    status="unsupported_max",
+                    platform_key="max",
+                    platform_label="MAX",
+                    reason=fail_rsn,
+                    title=effective_title,
+                    company=effective_company,
+                    final_url=curr_url,
+                    score=effective_score,
+                    lang=effective_lang,
+                )
+                return False, fail_rsn
             ok_def, def_reason = _enqueue_external_target_to_queue(
                 target_url=redirected_url,
                 vac_url=curr_url,
@@ -3194,12 +3242,24 @@ def _dispatch_on_open_page_impl(
         dry_run=dry_run,
         lang=effective_lang,
         on_known_platform_redirect=_mid_react_redirect_cb,
+        on_external_site_handoff=(_mid_react_redirect_cb if defer_nested_external else None),
         outcome_meta=react_meta,
+        min_fit_score=int(cfg.get("min_fit_score", 7)),
+        enforce_discovered_vacancy_fit=bool(enforce_min_score),
     )
     if "outcome" in redirect_holder:
         return redirect_holder["outcome"]
 
-    ext_status = "applied" if ok_ext else ("skipped_auth" if react_meta.get("status") == "skipped_auth" else "failed")
+    if react_meta.get("status") == "already_applied":
+        ext_status = "already_applied"
+    elif ok_ext:
+        ext_status = "applied"
+    elif react_meta.get("status") == "skipped_auth":
+        ext_status = "skipped_auth"
+    elif react_meta.get("status") == "skipped_low_score":
+        ext_status = "skipped_low_score"
+    else:
+        ext_status = "failed"
     ext_final_url = react_meta.get("final_url") or curr_url
     return RouteOutcome(
         success=ok_ext,
@@ -3207,13 +3267,13 @@ def _dispatch_on_open_page_impl(
         platform_key="external",
         platform_label="External ATS",
         reason=reason_ext,
-        title=effective_title,
+        title=react_meta.get("title") or effective_title,
         company=effective_company,
         final_url=ext_final_url,
-        score=effective_score,
+        score=int(react_meta.get("score") if react_meta.get("score") is not None else effective_score),
         lang=effective_lang,
         cover_letter=effective_letter,
-        verdict=effective_verdict,
+        verdict=react_meta.get("verdict") or effective_verdict,
     )
 
 
@@ -3300,6 +3360,16 @@ def route_and_apply(
         max_chain_steps = MAX_REDIRECT_HOPS + 3
 
         for step_idx in range(max_chain_steps):
+            try:
+                from hirify_agent import is_hirify_redirect_url, resolve_hirify_redirect_url
+                if is_hirify_redirect_url(current_url):
+                    pre_resolved = resolve_hirify_redirect_url(None, current_url)
+                    if pre_resolved and pre_resolved != current_url:
+                        print(f"🔀 [Router] Раскрыт Hirify-редирект до запуска браузера: {current_url} -> {pre_resolved}")
+                        current_url = pre_resolved
+            except Exception:
+                pass
+
             current_platform = detect_platform(current_url)
 
             if current_platform == "max":

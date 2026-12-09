@@ -74,7 +74,8 @@ def respawn_gmail_session(p, data_dir, headless, streamer, old_context=None):
             user_data_dir=data_dir,
             headless=headless,
             viewport={"width": 1080, "height": 1920},
-            offscreen_mode=headless
+            offscreen_mode=headless,
+            prefer_system_chrome=True,
         )
         inject_platform_cookies(new_ctx, "https://mail.google.com")
         new_p = new_ctx.pages[0] if new_ctx.pages else new_ctx.new_page()
@@ -1005,7 +1006,8 @@ def batch_send_gmail_applications(
             p,
             user_data_dir=GMAIL_USER_DATA_DIR,
             headless=is_headless,
-            offscreen_mode=is_headless
+            offscreen_mode=is_headless,
+            prefer_system_chrome=True,
         )
         inject_platform_cookies(ctx, "https://mail.google.com")
         try:

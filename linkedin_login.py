@@ -37,12 +37,19 @@ def run_linkedin_login():
         )
 
         page = context.pages[0] if context.pages else context.new_page()
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
 
         print("\n🌐 Переходим на страницу входа https://www.linkedin.com/login...")
         try:
-            page.goto("https://www.linkedin.com/login", wait_until="domcontentloaded", timeout=45000)
+            page.goto("https://www.linkedin.com/login", wait_until="commit", timeout=3500)
         except Exception as e:
-            print(f"⚠️ Ошибка начальной загрузки страницы: {e}")
+            if "Timeout" in str(e):
+                print("ℹ️ Страница входа LinkedIn загружается в открывшемся окне Chrome...")
+            else:
+                print(f"⚠️ Ошибка начальной загрузки страницы: {e}")
 
         success = smart_auth_login_watcher(
             page=page,
@@ -89,4 +96,4 @@ def is_linkedin_logged_in(page) -> bool:
         return False
 
 if __name__ == "__main__":
-    run_linkedin_login()
+    sys.exit(0 if run_linkedin_login() else 1)

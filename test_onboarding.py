@@ -117,19 +117,28 @@ class TestOnboardingFlow(unittest.TestCase):
             _make_fake_llm_response({
                 "resume_title": "Senior Java / Kotlin Backend Developer",
                 "resume_structured": "Java 21, Kotlin, Spring Boot, Kafka, PostgreSQL — 6 лет опыта.",
+                "vacancy_validation_prompt": "RU-критерии: Java/Kotlin Highload (7-10), без проверки удалёнки и загран-виз.",
                 "resume_short": "Senior Java/Kotlin разработчик с 6 годами опыта в highload.",
                 "cover_letter_template": "Здравствуйте! Направляю резюме на позицию Java/Kotlin.",
                 "cover_letter_tone": "Уверенный инженерный стиль",
                 "candidate": {"name": "Иван Петров", "email": "ivan@example.com", "city_ru": "Москва"},
             }),
+            # qa_hr chunk 1/2
             _make_fake_llm_response({
                 "items": [
                     {
-                        "keywords": ["зарплата", "доход", "salary"],
+                        "keywords": ["зарплата в рублях", "желаемый доход", "зарплатная вилка"],
                         "answer": "",
                         "needs_review": True,
                         "source_questions": ["Какие ваши зарплатные ожидания?"],
                     },
+                ]
+            }),
+            # qa_hr chunk 2/2
+            _make_fake_llm_response({"items": []}),
+            # qa_exp
+            _make_fake_llm_response({
+                "items": [
                     {
                         "keywords": ["опыт java", "java experience", "spring boot"],
                         "answer": "6 лет коммерческой разработки на Java и Spring Boot.",
@@ -138,9 +147,11 @@ class TestOnboardingFlow(unittest.TestCase):
                     },
                 ]
             }),
+            # qa_tech
+            _make_fake_llm_response({"items": []}),
             _make_fake_llm_response({
                 "target_query": "Java",
-                "search_queries": ["Java", "Kotlin", "Spring Boot"],
+                "search_queries": ["Java", "Kotlin", "Spring AI"],
                 "linkedin_queries": ["Java Developer"],
                 "city": "Москва",
                 "only_remote": False,
@@ -151,21 +162,15 @@ class TestOnboardingFlow(unittest.TestCase):
             _make_fake_llm_response({
                 "resume_title": "Senior Java/Kotlin Engineer",
                 "resume_structured": "6+ years in Java, Kotlin, Spring Boot, Kafka, AWS, LLM Agents.",
+                "vacancy_validation_prompt": "EN-критерии: Java/Kotlin + виза/Global Remote B2B + English B2 (без Native/C2).",
                 "resume_short": "Senior Java/Kotlin Engineer.",
                 "cover_letter_template": "Hello! Please find my CV attached.",
                 "cover_letter_tone": "Concise senior backend style",
                 "candidate": {"name_en": "Ivan Petrov"},
             }),
+            # qa_hr chunk 1/2
             _make_fake_llm_response({
                 "items": [
-                    # Дубль по 'java experience' не должен задублироваться
-                    {
-                        "keywords": ["java experience", "java"],
-                        "answer": "6+ years of Java",
-                        "needs_review": False,
-                        "source_questions": ["Years of Java experience?"],
-                    },
-                    # Новый международный вопрос должен добавиться
                     {
                         "keywords": ["visa sponsorship", "виза", "work authorization"],
                         "answer": "",
@@ -174,6 +179,21 @@ class TestOnboardingFlow(unittest.TestCase):
                     },
                 ]
             }),
+            # qa_hr chunk 2/2
+            _make_fake_llm_response({"items": []}),
+            # qa_exp (дубль по 'java experience' не должен задублироваться)
+            _make_fake_llm_response({
+                "items": [
+                    {
+                        "keywords": ["java experience", "java"],
+                        "answer": "6+ years of Java",
+                        "needs_review": False,
+                        "source_questions": ["Years of Java experience?"],
+                    },
+                ]
+            }),
+            # qa_tech
+            _make_fake_llm_response({"items": []}),
             _make_fake_llm_response({
                 "target_query": "Java",
                 "search_queries": ["Java", "Kotlin"],
@@ -244,6 +264,14 @@ class TestOnboardingFlow(unittest.TestCase):
             cfg_after = json.loads(cfg_path.read_text(encoding="utf-8"))
             self.assertEqual(cfg_after["search_queries"], ["Java", "Kotlin", "AI Backend"])
             self.assertTrue(cfg_after["only_remote"])
+            self.assertEqual(
+                cfg_after["vacancy_validation_prompt_ru"],
+                "RU-критерии: Java/Kotlin Highload (7-10), без проверки удалёнки и загран-виз.",
+            )
+            self.assertEqual(
+                cfg_after["vacancy_validation_prompt_en"],
+                "EN-критерии: Java/Kotlin + виза/Global Remote B2B + English B2 (без Native/C2).",
+            )
 
     def test_profile_switching_preserves_profile1_and_isolates_profile2_cold_start(self):
         # Настраиваем Профиль 1 в корне временного каталога с уникальными данными
@@ -286,10 +314,19 @@ class TestOnboardingFlow(unittest.TestCase):
             sum2 = client.get("/api/resume_summary").json()
             self.assertFalse(sum2["has_ru"])
             self.assertEqual(sum2["qa_total"], 0)
+            self.assertEqual(sum2["cover_letter_tone"], "")
+            self.assertEqual(sum2["candidate"], {})
+            self.assertEqual(sum2["cover_letters"], {})
+            self.assertEqual(sum2["resume_titles"], {"ru": "", "en": ""})
+            self.assertEqual(sum2["vacancy_validation_prompt_ru"], "")
+            self.assertEqual(sum2["vacancy_validation_prompt_en"], "")
 
             # Сброс Профиля 2 не трогает Профиль 1
             rst = client.post("/api/profiles/reset_sandbox")
             self.assertEqual(rst.status_code, 200)
+            sum2_after = client.get("/api/resume_summary").json()
+            self.assertEqual(sum2_after["cover_letter_tone"], "")
+            self.assertEqual(sum2_after["candidate"], {})
 
             # Возвращаемся на Профиль 1 — все данные без потерь
             sw1 = client.post("/api/profiles/switch", json={"profile_id": "profile_1"})
@@ -330,6 +367,285 @@ class TestOnboardingFlow(unittest.TestCase):
             url = bridge_launcher.open_web_ui(web_url="https://hh-job-agent.vercel.app")
         self.assertEqual(url, "https://hh-job-agent.vercel.app/#token=tok_abc_123")
         self.assertEqual(opened, ["https://hh-job-agent.vercel.app/#token=tok_abc_123"])
+
+    def test_hr_checklist_has_comprehensive_non_overlapping_topics(self):
+        self.assertGreaterEqual(len(onboarding.HR_CHECKLIST_ITEMS), 16)
+        seen_keywords = set()
+        for item in onboarding.HR_CHECKLIST_ITEMS:
+            kws = {k.strip().lower() for k in item.get("keywords", []) if k.strip()}
+            self.assertGreaterEqual(len(kws), 3)
+            overlap = seen_keywords & kws
+            self.assertEqual(overlap, set(), f"Duplicate HR checklist keywords: {overlap}")
+            seen_keywords |= kws
+
+    def test_resume_summary_edits_sync_qa_and_inject_tone_into_prompt(self):
+        import llm
+        cfg = {
+            "target_query": "Java",
+            "search_queries": ["Java", "Kotlin"],
+            "model_name": "gemma-4",
+            "vision_model": "gemma-4",
+            "resume_titles": {"ru": "Senior Java Developer"},
+            "resume_structured_ru": "Опыт Java 6 лет, Kafka, Spring Boot.",
+            "cover_letter_tone": "Старый тон",
+            "cover_letters": {"ru": "Старый шаблон"},
+            "candidate": {"name": "Иван Петров", "email": "old@example.com"},
+        }
+        (self.project_dir / "config.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        (self.project_dir / "qa_answers.json").write_text(
+            json.dumps(
+                {
+                    "answers": [
+                        {"keywords": ["номер телефона", "phone number"], "answer": "+70000000000", "needs_review": False}
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        db.set_active_data_dir(self.project_dir)
+
+        captured_prompts = []
+        market_mode = {"scope": "rf_domestic", "lang": "ru", "reason": "Российская компания"}
+        scoring_payload = {"current": {
+            "is_target_stack": True,
+            "is_primary_stack": True,
+            "fit_score": 9,
+            "language": "ru",
+            "verdict": "Подходит",
+            "cover_letter": "Имею 6 лет опыта в highload Java и Kafka",
+        }}
+
+        def fake_create(**kwargs):
+            user_prompt = kwargs["messages"][1]["content"]
+            captured_prompts.append(user_prompt)
+            if '"market_scope": "<rf_domestic | international_or_relocation>"' in user_prompt:
+                return _make_fake_llm_response({
+                    "market_scope": market_mode["scope"],
+                    "language": market_mode["lang"],
+                    "reason": market_mode["reason"],
+                })
+            return _make_fake_llm_response(scoring_payload["current"])
+
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))
+
+        with patch.object(app_server, "PROJECT_DIR", self.project_dir), \
+             patch.object(db, "PROJECT_DIR", self.project_dir), \
+             patch("llm.tempfile.gettempdir", return_value=str(self.project_dir)), \
+             patch("llm.LAST_VISION_TS_FILE", str(self.project_dir / "last_vision.time")), \
+             patch("llm.get_llm_client", return_value=fake_client):
+            app_server._sync_profile_paths()
+            llm.invalidate_runtime_caches()
+            client = TestClient(app_server.app)
+
+            upd = client.post(
+                "/api/resume_summary/update",
+                json={
+                    "resume_title": "Senior Java/Kotlin Backend Engineer",
+                    "search_queries": ["Java", "Kotlin", "Spring AI"],
+                    "linkedin_queries": ["Java Engineer", "AI Backend"],
+                    "cover_letter_tone": "Сдержанный инженерный тон с акцентом на Highload и Kafka",
+                    "cover_letters": {"ru": "Добрый день! Мое резюме: https://example.com"},
+                    "vacancy_validation_prompt_ru": "МОЙ_РУ_ПРОМПТ: оценивай Java/Kotlin в РФ без штрафа за офис.",
+                    "vacancy_validation_prompt_en": "МОЙ_ЕН_ПРОМПТ: проверяй визу, релокацию и B2 English.",
+                    "candidate": {"phone": "+79991112233", "email": "new@example.com", "telegram": "@new_tg"},
+                },
+            )
+            self.assertEqual(upd.status_code, 200)
+            body = upd.json()
+            self.assertEqual(body["resume_titles"]["ru"], "Senior Java/Kotlin Backend Engineer")
+            self.assertEqual(body["search_queries"], ["Java", "Kotlin", "Spring AI"])
+            self.assertEqual(body["linkedin_queries"], ["Java Engineer", "AI Backend"])
+            self.assertEqual(body["cover_letters"]["ru"], "Добрый день! Мое резюме: https://example.com")
+            self.assertEqual(body["vacancy_validation_prompt_ru"], "МОЙ_РУ_ПРОМПТ: оценивай Java/Kotlin в РФ без штрафа за офис.")
+            self.assertEqual(body["vacancy_validation_prompt_en"], "МОЙ_ЕН_ПРОМПТ: проверяй визу, релокацию и B2 English.")
+            self.assertEqual(body["candidate"]["phone"], "+79991112233")
+
+            # Проверяем, что телефон и новые поля появились в qa_answers.json
+            qa_after = json.loads((self.project_dir / "qa_answers.json").read_text(encoding="utf-8"))
+            answers = qa_after["answers"]
+            phone_entry = next(a for a in answers if "номер телефона" in a["keywords"])
+            self.assertEqual(phone_entry["answer"], "+79991112233")
+            email_entry = next(a for a in answers if a.get("candidate_field") == "email")
+            self.assertEqual(email_entry["answer"], "new@example.com")
+
+            # Проверяем обратную синхронизацию: правка в /api/qa/update обновляет candidate в config.json
+            email_idx = answers.index(email_entry)
+            qa_upd = client.post(
+                "/api/qa/update",
+                json={"index": email_idx, "keywords": email_entry["keywords"], "answer": "synced@example.com"},
+            )
+            self.assertEqual(qa_upd.status_code, 200)
+            cfg_after = json.loads((self.project_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg_after["candidate"]["email"], "synced@example.com")
+
+            # 1) РФ-вакансия: Подход А классифицирует как rf_domestic и подставляет RU-промпт валидации + тон + шаблон
+            res = llm.analyze_vacancy(
+                fake_client,
+                "gemma-4",
+                "Senior Java Engineer",
+                "Т-Банк",
+                "Ищем Senior Java разработчика с опытом Kafka, Spring Boot и распределенных систем в офис в Москве.",
+                "",
+            )
+            self.assertEqual(res["fit_score"], 9)
+            self.assertEqual(res["market_scope"], "rf_domestic")
+            self.assertEqual(len(captured_prompts), 2)
+            self.assertNotIn("Опыт Java 6 лет", captured_prompts[0])
+            self.assertIn("МОЙ_РУ_ПРОМПТ: оценивай Java/Kotlin в РФ без штрафа за офис.", captured_prompts[1])
+            self.assertIn("Сдержанный инженерный тон с акцентом на Highload и Kafka", captured_prompts[1])
+            self.assertIn("Добрый день! Мое резюме: https://example.com", captured_prompts[1])
+            self.assertIn("https://t.me/new_tg", res["cover_letter"])
+            self.assertIn("synced@example.com", res["cover_letter"])
+
+            # 2) Русскоязычная команда на Кипре без визового спонсорства: классифицируется как international_or_relocation,
+            #    использует EN-промпт валидации и режет score до 4 из-за has_visa_or_citizenship_barrier=True
+            captured_prompts.clear()
+            market_mode.update({"scope": "international_or_relocation", "lang": "ru", "reason": "Команда на Кипре, нужна релокация"})
+            scoring_payload["current"] = {
+                "is_target_stack": True,
+                "is_primary_stack": True,
+                "language": "ru",
+                "english_and_local_lang_ok": True,
+                "work_format": "office_no_sponsor",
+                "has_visa_or_citizenship_barrier": True,
+                "is_russian_friendly": True,
+                "fit_score": 8,
+                "verdict": "Русскоязычная команда на Кипре, но без визового спонсорства",
+                "cover_letter": "Привет!",
+            }
+            res_intl = llm.analyze_vacancy(
+                fake_client,
+                "gemma-4",
+                "Senior Java Developer",
+                "CyprusRuTech",
+                "Ищем Senior Java разработчика в русскоязычную команду в Лимассол, офис, только с действующим ВНЖ Кипра.",
+                "",
+            )
+            self.assertEqual(res_intl["market_scope"], "international_or_relocation")
+            self.assertEqual(res_intl["fit_score"], 4)
+            self.assertEqual(res_intl["language"], "ru")
+            self.assertEqual(len(captured_prompts), 2)
+            self.assertIn("МОЙ_ЕН_ПРОМПТ: проверяй визу, релокацию и B2 English.", captured_prompts[1])
+
+    def test_extract_resume_text_includes_docx_hyperlinks(self):
+        import docx
+        from docx.opc.constants import RELATIONSHIP_TYPE
+
+        doc = docx.Document()
+        p = doc.add_paragraph("Иван Петров — Senior Java Developer")
+        doc.part.relate_to("https://github.com/ivan-dev", RELATIONSHIP_TYPE.HYPERLINK, is_external=True)
+        buf = io.BytesIO()
+        doc.save(buf)
+
+        extracted = onboarding.extract_resume_text(filename="cv.docx", file_bytes=buf.getvalue())
+        self.assertIn("Иван Петров", extracted)
+        self.assertIn("https://github.com/ivan-dev", extracted)
+
+    def test_onboarding_llm_json_retries_on_invalid_json_and_validates_schema(self):
+        attempts = [
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="not a json at all", reasoning_content=""))]),
+            _make_fake_llm_response({"wrong_key": 123}),
+            _make_fake_llm_response({"items": [{"keywords": ["kafka"], "answer": "4 года"}]}),
+        ]
+        it = iter(attempts)
+        cfg = {"lm_studio_url": "http://127.0.0.1:1235/v1", "model_name": "gemma-4"}
+        with patch("llm.safe_chat_completion", side_effect=lambda *a, **kw: next(it)), \
+             patch("llm.get_llm_client", return_value=object()):
+            res = onboarding._call_onboarding_llm_json(
+                cfg,
+                "sys",
+                "usr",
+                required_keys=["items"],
+                max_attempts=3,
+            )
+        self.assertEqual(len(res["items"]), 1)
+        self.assertEqual(res["items"][0]["answer"], "4 года")
+
+    def test_onboarding_extracts_partial_items_from_truncated_json(self):
+        truncated = (
+            '{"items": ['
+            '{"keywords": ["java"], "answer": "6 лет", "needs_review": false}, '
+            '{"keywords": ["kafka"], "answer": "4 года", "needs_review": false}, '
+            '{"keywords": ["redis"], "answer": "обрыв на полуслове'
+        )
+        it = iter([
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=truncated, reasoning_content=""))]),
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=truncated, reasoning_content=""))]),
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=truncated, reasoning_content=""))]),
+        ])
+        cfg = {"lm_studio_url": "http://127.0.0.1:1235/v1", "model_name": "gemma-4"}
+        with patch("llm.safe_chat_completion", side_effect=lambda *a, **kw: next(it)), \
+             patch("llm.get_llm_client", return_value=object()):
+            res = onboarding._call_onboarding_llm_json(
+                cfg,
+                "sys",
+                "usr",
+                required_keys=["items"],
+                max_attempts=3,
+                allow_partial_items=True,
+            )
+        self.assertEqual(len(res["items"]), 2)
+        self.assertEqual(res["items"][1]["keywords"], ["kafka"])
+
+    def test_vacancy_market_classifier_error_and_linkedin_rf_domestic(self):
+        import llm
+
+        with patch("llm.tempfile.gettempdir", return_value=str(self.project_dir)), \
+             patch("llm.LAST_VISION_TS_FILE", str(self.project_dir / "last_vision.time")):
+            # 1) Сбой классификатора (битый JSON) не подменяется эвристикой — возвращается is_error=True
+            bad_client = SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=SimpleNamespace(
+                        create=lambda **kw: SimpleNamespace(
+                            choices=[SimpleNamespace(message=SimpleNamespace(content="invalid", reasoning_content=""))]
+                        )
+                    )
+                )
+            )
+            err_res = llm.analyze_vacancy(
+                bad_client,
+                "gemma-4",
+                "Senior Java Engineer",
+                "Acme",
+                "Looking for Senior Java developer with Kafka and Spring Boot.",
+                "",
+            )
+            self.assertTrue(err_res["is_error"])
+            self.assertIsNone(err_res["fit_score"])
+
+            # 2) Российская компания на LinkedIn классифицируется как rf_domestic и получает корректные поля LinkedIn
+            def li_rf_create(**kwargs):
+                user_prompt = kwargs["messages"][1]["content"]
+                if '"market_scope": "<rf_domestic | international_or_relocation>"' in user_prompt:
+                    return _make_fake_llm_response({
+                        "market_scope": "rf_domestic",
+                        "language": "ru",
+                        "reason": "Российская компания с наймом в РФ",
+                    })
+                return _make_fake_llm_response({
+                    "is_target_stack": True,
+                    "is_primary_stack": True,
+                    "language": "ru",
+                    "fit_score": 9,
+                    "verdict": "Отличный матч по Java/Kotlin",
+                    "cover_letter": "Привет! Интересна позиция.",
+                })
+
+            li_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=li_rf_create)))
+            li_res = llm.analyze_linkedin_vacancy(
+                li_client,
+                "gemma-4",
+                "Senior Java Developer",
+                "Яндекс",
+                "Разработка высоконагруженных сервисов на Java и Spring Boot в Москве.",
+                "",
+            )
+            self.assertFalse(li_res.get("is_error", False))
+            self.assertEqual(li_res["fit_score"], 9)
+            self.assertEqual(li_res["market_scope"], "rf_domestic")
+            self.assertEqual(li_res["work_format"], "rf_domestic")
+            self.assertFalse(li_res["has_visa_or_citizenship_barrier"])
 
 
 if __name__ == "__main__":

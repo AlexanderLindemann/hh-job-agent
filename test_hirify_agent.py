@@ -323,5 +323,138 @@ class TestHirifyScamModalAndLlmFallback(unittest.TestCase):
             browser.close()
 
 
+class TestHirifyRedirectResolver(unittest.TestCase):
+    def test_extract_redirect_target_from_hirify_html_variants(self):
+        html_hirify = """<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta http-equiv="refresh" content="2;url=https://ro.linkedin.com/jobs/view/founding-software-engineer-4499886428?trk=public_jobs">
+    <title>Redirecting...</title>
+    <script>window.location.href = "https:\\/\\/ro.linkedin.com\\/jobs\\/view\\/founding-software-engineer-4499886428?trk=public_jobs";</script>
+</head>
+<body>
+    <a href="https://ro.linkedin.com/jobs/view/founding-software-engineer-4499886428?trk=public_jobs" class="button">Continue</a>
+</body>
+</html>"""
+        self.assertEqual(
+            ha._extract_redirect_target_from_html(html_hirify, "https://api.hirify.me/go/4oSU9"),
+            "https://ro.linkedin.com/jobs/view/founding-software-engineer-4499886428?trk=public_jobs",
+        )
+
+        html_tg = '<script>location.replace("https:\\/\\/t.me\\/hr_recruiter");</script>'
+        self.assertEqual(
+            ha._extract_redirect_target_from_html(html_tg, "https://api.hirify.me/go/tg123"),
+            "https://t.me/hr_recruiter",
+        )
+
+        html_authwall = '<meta http-equiv="refresh" content="0;url=https://www.linkedin.com/authwall?trk=gf">'
+        self.assertEqual(
+            ha._extract_redirect_target_from_html(html_authwall, "https://www.linkedin.com/in/someone"),
+            "",
+        )
+
+    def test_resolve_hirify_redirect_with_hanging_destination_and_delayed_js(self):
+        import threading
+        import time as _time
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        port_holder = {}
+
+        class _RedirectHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                port = port_holder["port"]
+                if self.path == "/go/fast_to_hanging":
+                    target = f"http://127.0.0.1:{port}/slow_linkedin"
+                    body = (
+                        '<!doctype html><html><head>'
+                        f'<meta http-equiv="refresh" content="2;url={target}">'
+                        f'<script>window.location.href = "{target}";</script>'
+                        f'</head><body><a href="{target}">Continue</a></body></html>'
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/slow_linkedin":
+                    # Имитируем зависший domcontentloaded внешнего сайта (>15с)
+                    _time.sleep(2.5)
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                elif self.path == "/go/delayed_js":
+                    body = (
+                        '<!doctype html><html><body>Redirecting soon...'
+                        '<script>setTimeout(function(){ window.location.href = "/hop_302"; }, 350);</script>'
+                        '</body></html>'
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/hop_302":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{port}/final_apply")
+                    self.end_headers()
+                elif self.path == "/final_apply":
+                    body = b"<html><body><h1>Apply Form</h1></body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        port_holder["port"] = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+
+        try:
+            port = port_holder["port"]
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                context = browser.new_context()
+
+                # 1. Быстрое раскрытие прокладки, даже если целевой сайт медленный/зависает
+                t0 = _time.time()
+                res1 = ha.resolve_hirify_redirect_url(context, f"http://127.0.0.1:{port}/go/fast_to_hanging")
+                elapsed = _time.time() - t0
+                self.assertEqual(res1, f"http://127.0.0.1:{port}/slow_linkedin")
+                self.assertLess(elapsed, 6.0)
+
+                # 2. Фоновое ожидание отложенного JS-редиректа + 302 хоп до конечной ссылки
+                res2 = ha.resolve_hirify_redirect_url(context, f"http://127.0.0.1:{port}/go/delayed_js")
+                self.assertEqual(res2, f"http://127.0.0.1:{port}/final_apply")
+
+                # 3. route_and_dedupe_contacts правильно раскладывает раскрытые /go/ ссылки
+                with patch.object(ha, "resolve_hirify_redirect_url", side_effect=[
+                    "https://t.me/recruiter_hr",
+                    "mailto:hr@acme.dev",
+                    "https://boards.greenhouse.io/acme/jobs/777",
+                ]):
+                    tgs, emails, urls = ha.route_and_dedupe_contacts(
+                        context=context,
+                        tg_list=["https://api.hirify.me/go/tg1"],
+                        email_list=[],
+                        url_list=["https://api.hirify.me/go/em1", "https://api.hirify.me/go/ats1"],
+                    )
+                self.assertEqual(tgs, ["@recruiter_hr"])
+                self.assertEqual(emails, ["hr@acme.dev"])
+                self.assertEqual(urls, ["https://boards.greenhouse.io/acme/jobs/777"])
+
+                browser.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

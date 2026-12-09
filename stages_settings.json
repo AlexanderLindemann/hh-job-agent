@@ -52,23 +52,23 @@
     "period": "3"
   },
   "hh": {
-    "enabled": false,
+    "enabled": true,
     "period": "1"
   },
   "habr": {
-    "enabled": false,
+    "enabled": true,
     "period": "1"
   },
   "getmatch": {
-    "enabled": false,
+    "enabled": true,
     "period": "1"
   },
   "hirify": {
-    "enabled": false,
+    "enabled": true,
     "period": "3"
   },
   "telegram": {
-    "enabled": false,
+    "enabled": true,
     "period": "1",
     "substages": [
       {
@@ -236,7 +236,8 @@
         "icon": "Send",
         "enabled": true,
         "is_custom": true,
-        "description": "Поиск и отклик в @ilgiz_recrut"
+        "description": "Поиск и отклик в @ilgiz_recrut",
+        "queue_count": 0
       }
     ],
     "substages_order": [
@@ -257,7 +258,7 @@
     ]
   },
   "gmail": {
-    "enabled": false,
+    "enabled": true,
     "period": "all"
   },
   "linkedin": {
@@ -293,27 +294,35 @@
     "period": "all"
   },
   "custom_url_1796734821646": {
-    "enabled": true,
+    "enabled": false,
     "period": "all"
   },
   "custom_url_1796734833281": {
-    "enabled": true,
+    "enabled": false,
     "period": "all"
   },
   "custom_url_1796734843622": {
-    "enabled": true,
+    "enabled": false,
     "period": "all"
   },
   "custom_url_1796734850563": {
-    "enabled": true,
+    "enabled": false,
     "period": "all"
   },
   "custom_url_1796734857355": {
-    "enabled": true,
+    "enabled": false,
     "period": "all"
   },
   "custom_url_1796734869014": {
     "enabled": true,
+    "period": "all"
+  },
+  "custom_url_1796786036592": {
+    "enabled": false,
+    "period": "all"
+  },
+  "custom_url_1796786450568": {
+    "enabled": false,
     "period": "all"
   }
 }

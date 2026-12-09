@@ -97,8 +97,9 @@ def process_hh_negotiations():
         streamer = BrowserStreamer(stage_name="Чаты HeadHunter")
         streamer.attach(page, context)
 
+        auth_required = False
         try:
-            process_all_unread_chats(
+            chat_res = process_all_unread_chats(
                 page=page,
                 llm_client=llm_client,
                 model_name=cfg.get("model_name"),
@@ -106,6 +107,8 @@ def process_hh_negotiations():
                 qa_cfg=qa_cfg,
                 applied_urls=applied_urls
             )
+            if isinstance(chat_res, dict) and chat_res.get("auth_required"):
+                auth_required = True
         except Exception as e:
             print(f"⚠️ Ошибка обработки сообщений в чатах: {e}")
         finally:
@@ -113,6 +116,8 @@ def process_hh_negotiations():
                 context.close()
             except Exception:
                 pass
+        if auth_required:
+            sys.exit(3)
 
 if __name__ == "__main__":
     process_hh_negotiations()

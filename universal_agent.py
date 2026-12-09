@@ -10,6 +10,7 @@ import sys
 import json
 import time
 import re
+from urllib.parse import urlparse
 from typing import Tuple, Optional, Dict, Any, List, Set
 
 import db
@@ -19,11 +20,18 @@ from llm import (
     parse_general_json,
     build_candidate_knowledge_context,
     build_qa_knowledge_context,
+    check_discovered_vacancy_fit,
     distill_ats_playbook,
     format_ats_playbook_for_prompt,
 )
 from captcha_solver import is_any_captcha_on_page, check_and_solve_captcha
-from vision_inspector import diagnose_and_unblock_overlay, audit_submission_visual_proof, advise_stuck_agent_visually
+from vision_inspector import (
+    diagnose_and_unblock_overlay,
+    audit_submission_visual_proof,
+    advise_stuck_agent_visually,
+    set_post_submit_diff_context,
+    reset_post_submit_diff_context,
+)
 from browser_streamer import get_active_streamer, update_stream, capture_page_screenshot
 from dropdown_handler import select_dropdown_option
 from form_auditor import (
@@ -31,10 +39,12 @@ from form_auditor import (
     format_microbatch_vision_report,
     compute_focus_clip_for_eids,
     capture_unchecked_checkbox_sample,
+    _build_zoomed_comparison_png_b64,
 )
 from ats_action_skills import (
     MAX_MICROBATCH_ACTIONS,
     MAX_CHECKBOX_MICROBATCH,
+    STRATEGY_DEFAULTS,
     ActionResult,
     build_element_signature,
     classify_action_module,
@@ -45,6 +55,7 @@ from ats_action_skills import (
     execute_upload_cv,
     execute_page_scroll,
     _is_toggle_checked_in_dom as _skill_is_toggle_checked_in_dom,
+    _values_match as _skill_values_match,
 )
 
 _FIND_AGENT_EL_JS = """
@@ -775,7 +786,15 @@ EXTRACT_DOM_JS = """(startId) => {
         let groupLabel = '';
         let groupHasSelection = false;
         let optionSelected = false;
-        if (origTag === 'button' && !isCombobox && !isToggle && typeLower !== 'submit' && text && text.length <= 40) {
+        if (
+            origTag === 'button' &&
+            !isCombobox &&
+            !isToggle &&
+            typeLower !== 'submit' &&
+            text &&
+            text.length <= 40 &&
+            Boolean(el.closest('form, fieldset, [role="radiogroup"], [role="group"], [role="dialog"]'))
+        ) {
             const optGrp = findQuestionLabelForButtonGroup(el);
             if (optGrp && optGrp.label && optGrp.label !== text) {
                 isOptionButton = true;
@@ -832,8 +851,9 @@ EXTRACT_DOM_JS = """(startId) => {
                         if (hFor && _getByIdDeep(hFor, elRootGrp)) continue;
                     }
                     const ht = (h.innerText || h.textContent || '').trim().replace(/\\s+/g, ' ');
-                    if (ht && ht.length >= 2 && ht.length <= 240) {
-                        return { text: ht, node: h };
+                    if (ht && ht.length >= 2 && ht.length <= 1500) {
+                        const normHt = ht.length > 300 ? (ht.slice(0, 175) + ' ... ' + ht.slice(-115)) : ht;
+                        return { text: normHt, node: h };
                     }
                 }
                 return { text: '', node: null };
@@ -849,6 +869,12 @@ EXTRACT_DOM_JS = """(startId) => {
                     'input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"]):not([type="submit"]):not([type="button"]):not([type="reset"]), textarea, select, [role="combobox"]'
                 )).filter(n => !isHiddenAriaCompanion(n));
                 if (nonToggleCtrls.length > 1) return false;
+                if (origTag === 'input' && name) {
+                    const diffNamed = Array.from(node.querySelectorAll('input[type="radio"], input[type="checkbox"]')).some(
+                        ctrl => ctrl.name && ctrl.name !== name
+                    );
+                    if (diffNamed) return false;
+                }
                 if (node.querySelectorAll('h1, h2, h3, h4, h5, h6, legend, [role="heading"]').length > 1) return false;
                 return true;
             };
@@ -856,9 +882,9 @@ EXTRACT_DOM_JS = """(startId) => {
             const rawGrpContainer = isRadioToggle
                 ? (el.closest('fieldset, [role="radiogroup"]') || el.closest('[role="listitem"], [class*="question" i], [class*="field" i]'))
                 : (el.closest('fieldset, [role="group"], [role="list"]') || el.closest('[role="listitem"], [class*="checkbox-group" i], [class*="question" i], [class*="field" i]'));
-            const grpContainer = isSingleQuestionBoundary(rawGrpContainer) ? rawGrpContainer : null;
+            let grpContainer = isSingleQuestionBoundary(rawGrpContainer) ? rawGrpContainer : null;
             const rawQCard = el.closest('[role="listitem"], fieldset, [class*="question" i], [class*="field" i]');
-            const qCard = isSingleQuestionBoundary(rawQCard) ? rawQCard : null;
+            let qCard = isSingleQuestionBoundary(rawQCard) ? rawQCard : null;
 
             let qTxt = '';
             let qHeadNode = null;
@@ -866,6 +892,21 @@ EXTRACT_DOM_JS = """(startId) => {
                 const resGrp = readQuestionTextFromContainer(grpContainer);
                 qTxt = resGrp.text;
                 qHeadNode = resGrp.node;
+            }
+            if (!qTxt) {
+                let anc = (grpContainer || el).parentElement;
+                for (let depth = 0; depth < 4 && anc && anc !== document.body; depth++) {
+                    if (!isSingleQuestionBoundary(anc)) break;
+                    const resAnc = readQuestionTextFromContainer(anc);
+                    if (resAnc.text) {
+                        grpContainer = anc;
+                        qCard = anc;
+                        qTxt = resAnc.text;
+                        qHeadNode = resAnc.node;
+                        break;
+                    }
+                    anc = anc.parentElement;
+                }
             }
             const multiGroupsInCard = qCard
                 ? qCard.querySelectorAll('[role="radiogroup"], [role="group"], [role="list"]').length > 1
@@ -899,8 +940,10 @@ EXTRACT_DOM_JS = """(startId) => {
                 }
             }
 
+            const peerIsReq = peers.some(p => p.hasAttribute('required') || p.getAttribute('aria-required') === 'true' || p.getAttribute('required') !== null);
             const grpReq = Boolean(
                 isReq ||
+                peerIsReq ||
                 (grpContainer && (grpContainer.getAttribute('aria-required') === 'true' || grpContainer.hasAttribute('required'))) ||
                 (qCard && !multiGroupsInCard && (qCard.getAttribute('aria-required') === 'true' || qCard.hasAttribute('required'))) ||
                 isLabelElementRequired(qHeadNode) ||
@@ -935,17 +978,22 @@ EXTRACT_DOM_JS = """(startId) => {
                         }
                     }
                 }
+                const rawRadioGKey = (name && qTxt)
+                    ? `${name.slice(0, 24)}:${qTxt.slice(0, 52)}`
+                    : (qTxt || name || (peers.length >= 2 ? `radio_grp_${peers[0].id || idx}` : ''));
                 if (qTxt && qTxt !== label) {
-                    groupKey = qTxt.slice(0, 80);
-                    groupLabel = (scaleHint ? `${qTxt} ${scaleHint}` : qTxt).slice(0, 160);
+                    groupKey = rawRadioGKey.slice(0, 80);
+                    groupLabel = (scaleHint ? `${qTxt} ${scaleHint}` : qTxt).slice(0, 300);
                     groupRequired = grpReq;
                     groupHasSelection = peerHasSel;
+                    const qTxtShort = qTxt.length > 105 ? (qTxt.slice(0, 100) + '...') : qTxt;
                     if (!label) {
-                        label = qTxt;
+                        label = qTxtShort;
                     } else if (!label.toLowerCase().includes(qTxt.toLowerCase().slice(0, 24))) {
-                        label = `${qTxt}: ${label}`;
+                        label = `${qTxtShort}: ${label}`;
                     }
                 } else if (peers.length >= 2) {
+                    groupKey = rawRadioGKey.slice(0, 80);
                     groupRequired = grpReq;
                     groupHasSelection = peerHasSel;
                     if (grpReq && !peerHasSel) isReq = true;
@@ -975,6 +1023,23 @@ EXTRACT_DOM_JS = """(startId) => {
             }
         }
 
+        const maxLen = (
+            (origTag === 'input' || origTag === 'textarea') &&
+            typeof el.maxLength === 'number' &&
+            el.maxLength > 0 &&
+            el.maxLength < 100000
+        ) ? el.maxLength : 0;
+        if (!error && maxLen > 0 && val && val.length > maxLen) {
+            error = `Exceeds max length (${val.length}/${maxLen} chars)`;
+        }
+        const domKey = (
+            el.id ||
+            el.getAttribute('name') ||
+            el.getAttribute('data-testid') ||
+            el.getAttribute('data-name') ||
+            ''
+        ).trim().slice(0, 80);
+
         const curScrollY = window.scrollY || window.pageYOffset || 0;
         const absY = Math.round(rect.top + curScrollY);
         const inViewport = (rect.top >= -50 && rect.bottom <= (window.innerHeight + 50));
@@ -999,6 +1064,8 @@ EXTRACT_DOM_JS = """(startId) => {
             label: label,
             value: val,
             placeholder: cbPlaceholder,
+            maxLength: maxLen,
+            domKey: domKey,
             expanded: isExpanded,
             checked: isChecked || optionSelected,
             disabled: isDisabled,
@@ -1255,7 +1322,7 @@ def format_elements_for_llm(
             ]
             if len(peers) >= 2:
                 sel_labels = [(p.get("text") or p.get("label") or "").strip() for p in peers if p.get("checked")]
-                g_title = (e.get("groupLabel") or gkey).strip()[:120]
+                g_title = (e.get("groupLabel") or gkey).strip()[:300]
                 req_tag = " | *REQUIRED_CHOICE_UNSELECTED*" if (e.get("groupRequired") and not sel_labels) else ""
                 err_p = next((p.get("error") for p in peers if p.get("error")), "")
                 err_tag = f" | 🚨 [ERROR: '{err_p[:50]}']" if err_p else ""
@@ -1282,6 +1349,8 @@ def format_elements_for_llm(
             parts.append(f"[VISION_CONFIRMED: '{str(e['visionConfirmed'])[:35]}' — DO NOT RE-EDIT]")
         if e.get("expects"):
             parts.append(f"[EXPECTS: {e['expects']}]")
+        if e.get("maxLength"):
+            parts.append(f"[MAX_LEN: {e['maxLength']}]")
         if e.get("error"):
             parts.append(f"🚨 [ERROR: '{e['error'][:50]}']")
         if e.get("disabled"):
@@ -1312,6 +1381,8 @@ def format_elements_for_llm(
                     parts.append(f"[FILLED: '{val_str[:55]}...' ({len(val_str)} chars)]")
                 else:
                     parts.append(f"[FILLED: '{val_str}']")
+                if e.get("maxLength") and len(str(e["value"])) > int(e["maxLength"]):
+                    parts.append(f"🚨 [OVERFLOW: {len(str(e['value']))}/{e['maxLength']} chars]")
             elif e.get("isCombobox") and e.get("placeholder"):
                 parts.append(f"[UNSELECTED placeholder='{e['placeholder'][:40]}']")
             elif e.get("required") and not e.get("visionConfirmed"):
@@ -1341,6 +1412,162 @@ def verify_submission_with_neural_proof(client, model_name: str, page, vision_mo
         vision_model=vision_model,
         text_model=model_name
     )
+
+
+def _capture_visible_text_lines(page) -> List[str]:
+    """Снимает упорядоченный список видимых текстовых строк (body + Shadow DOM) для DOM-diff после Submit."""
+    if not page or not hasattr(page, "evaluate"):
+        return []
+    try:
+        lines = page.evaluate("""() => {
+""" + _FIND_AGENT_EL_JS + """
+            const out = [];
+            const seen = new Set();
+            const addBlock = (raw) => {
+                if (!raw) return;
+                for (const part of String(raw).split(/\\r?\\n/)) {
+                    const s = part.replace(/\\s+/g, ' ').trim();
+                    if (s.length >= 3 && s.length <= 300 && !seen.has(s)) {
+                        seen.add(s);
+                        out.push(s);
+                        if (out.length >= 600) return;
+                    }
+                }
+            };
+            if (document.body) addBlock(document.body.innerText);
+            for (const r of _getAllRoots(document)) {
+                if (r !== document && r.host) {
+                    for (const ch of Array.from(r.children || [])) {
+                        const tag = (ch.tagName || '').toLowerCase();
+                        if (tag === 'style' || tag === 'script' || tag === 'link') continue;
+                        addBlock(ch.innerText || ch.textContent);
+                    }
+                }
+            }
+            for (const al of _queryAllDeep('[role="alert"], [aria-live], .toast, [class*="toast" i], [class*="alert" i], [class*="notice" i], [class*="notification" i]')) {
+                try {
+                    const st = window.getComputedStyle(al);
+                    if (st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0.05) {
+                        addBlock(al.innerText || al.textContent);
+                    }
+                } catch (e) {}
+            }
+            return out;
+        }""")
+        return [str(x).strip() for x in (lines or []) if str(x).strip()]
+    except Exception:
+        return []
+
+
+def _prepare_submit_visual_diff_before(page, eid: Optional[int]) -> Dict[str, Any]:
+    """Сохраняет срез видимого текста и 2.5x область вокруг кнопки Submit до нажатия."""
+    lines = _capture_visible_text_lines(page)
+    sy, clip, crop_bytes = None, None, None
+    if eid is not None:
+        try:
+            sy, clip = compute_focus_clip_for_eids(
+                page, [int(eid)], pad_x=180, pad_top=260, pad_bottom=140
+            )
+            if clip:
+                crop_bytes = capture_page_screenshot(page, type="png", clip=clip)
+        except Exception:
+            sy, clip, crop_bytes = None, None, None
+    return {"lines": lines, "scroll_top": sy, "clip": clip, "crop_bytes": crop_bytes}
+
+
+def _collect_submit_visual_diff_after(
+    page, before_ctx: Optional[Dict[str, Any]], url_before: str
+) -> Tuple[List[str], Optional[str]]:
+    """Вычисляет появившийся после Submit текст и формирует 2.5x BEFORE/AFTER PNG для Vision."""
+    if not before_ctx:
+        return [], None
+    before_set = set(before_ctx.get("lines") or [])
+    after_lines = _capture_visible_text_lines(page)
+    newly_appeared = [ln for ln in after_lines if ln not in before_set][:15]
+
+    diff_zoomed_b64: Optional[str] = None
+    same_url = bool(page and getattr(page, "url", "") == url_before)
+    clip = before_ctx.get("clip")
+    before_crop = before_ctx.get("crop_bytes")
+    before_sy = before_ctx.get("scroll_top")
+
+    if same_url and clip and before_crop:
+        try:
+            if before_sy is not None:
+                page.evaluate("(top) => window.scrollTo({top, behavior: 'auto'})", int(before_sy))
+                if hasattr(page, "wait_for_timeout"):
+                    page.wait_for_timeout(100)
+            after_crop = capture_page_screenshot(page, type="png", clip=clip)
+            if after_crop and after_crop != before_crop:
+                diff_zoomed_b64 = _build_zoomed_comparison_png_b64(
+                    after_crop, before_crop_bytes=before_crop
+                )
+        except Exception:
+            diff_zoomed_b64 = None
+
+    if diff_zoomed_b64 is None and newly_appeared and hasattr(page, "evaluate"):
+        try:
+            target_phrase = newly_appeared[0][:120]
+            notice_box = page.evaluate(
+                """(phrase) => {
+""" + _FIND_AGENT_EL_JS + """
+                const vw = window.innerWidth || 1280;
+                const vh = window.innerHeight || 800;
+                const sy = window.scrollY || window.pageYOffset || 0;
+                let best = null;
+                let bestArea = Infinity;
+                for (const root of _getAllRoots(document)) {
+                    for (const el of root.querySelectorAll('*')) {
+                        const tag = (el.tagName || '').toLowerCase();
+                        if (['html', 'body', 'script', 'style', 'svg', 'path'].includes(tag)) continue;
+                        const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                        if (!txt || !txt.includes(phrase)) continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 4 || r.height <= 4) continue;
+                        const area = r.width * r.height;
+                        if (area < bestArea) {
+                            bestArea = area;
+                            best = {
+                                topDoc: r.top + sy,
+                                bottomDoc: r.bottom + sy,
+                                left: r.left,
+                                right: r.right,
+                                vw,
+                                vh,
+                            };
+                        }
+                    }
+                }
+                return best;
+            }""",
+                target_phrase,
+            )
+            if notice_box:
+                vh = int(notice_box["vh"] or 800)
+                vw = int(notice_box["vw"] or 1280)
+                mid_y = int((notice_box["topDoc"] + notice_box["bottomDoc"]) // 2)
+                target_sy = max(0, mid_y - round(vh * 0.4))
+                page.evaluate("(top) => window.scrollTo({top, behavior: 'auto'})", target_sy)
+                if hasattr(page, "wait_for_timeout"):
+                    page.wait_for_timeout(120)
+                actual_sy = int(page.evaluate("() => window.scrollY || window.pageYOffset || 0") or 0)
+                x1 = max(0.0, min(float(notice_box["left"]) - 140.0, float(vw - 260)))
+                x2 = min(float(vw), max(x1 + 420.0, float(notice_box["right"]) + 140.0))
+                y1 = max(0.0, min(float(notice_box["topDoc"] - actual_sy) - 70.0, float(vh - 140)))
+                y2 = min(float(vh), max(y1 + 160.0, float(notice_box["bottomDoc"] - actual_sy) + 90.0))
+                n_clip = {
+                    "x": round(x1, 1),
+                    "y": round(y1, 1),
+                    "width": round(max(40.0, x2 - x1), 1),
+                    "height": round(max(40.0, y2 - y1), 1),
+                }
+                notice_crop = capture_page_screenshot(page, type="png", clip=n_clip)
+                if notice_crop:
+                    diff_zoomed_b64 = _build_zoomed_comparison_png_b64(notice_crop)
+        except Exception:
+            pass
+
+    return newly_appeared, diff_zoomed_b64
 
 def load_config():
     cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
@@ -1523,6 +1750,16 @@ def _expand_cover_letter_placeholder(raw_val: Any, cover_letter: str) -> str:
         s,
         flags=re.IGNORECASE,
     )
+
+
+def _resolve_want_checked(target_el: Optional[dict], raw_val: Any) -> bool:
+    """Определяет целевое состояние checkbox/radio: выбор radio-опции (в т.ч. с value='No') всегда означает отметить её."""
+    el = target_el if isinstance(target_el, dict) else {}
+    is_radio = (el.get("type") or "").lower() == "radio" or (el.get("role") or "").lower() == "radio"
+    val_low = str(raw_val if raw_val is not None else "").lower().strip()
+    if is_radio:
+        return val_low not in ("false", "uncheck")
+    return val_low not in ("false", "off", "no", "uncheck", "0")
 
 
 def _is_placeholder_na(raw_val: Any) -> bool:
@@ -1875,6 +2112,49 @@ def _extract_visible_text_and_h1_deep(page) -> Tuple[str, str]:
     return h1_str, snippet
 
 
+_KNOWN_MULTI_LEVEL_TLDS = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk",
+    "com.au", "net.au", "org.au",
+    "com.br", "com.ua", "co.jp", "co.kr",
+    "com.sg", "com.hk", "com.tr", "com.pl",
+    "com.kz", "org.ru", "net.ru", "spb.ru", "msk.ru",
+}
+
+
+def _extract_site_root_domain(url: str) -> str:
+    """Извлекает регистрируемый корневой домен (или netloc для localhost/IP) для сравнения сайтов."""
+    raw = (url or "").strip()
+    if not raw.lower().startswith(("http://", "https://")):
+        return ""
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return ""
+    if host.startswith("www."):
+        host = host[4:]
+    if host in ("localhost", "127.0.0.1", "::1") or re.fullmatch(r"\d+\.\d+\.\d+\.\d+", host):
+        netloc = (parsed.netloc or host).strip().lower()
+        return netloc[4:] if netloc.startswith("www.") else netloc
+    parts = [p for p in host.split(".") if p]
+    if len(parts) >= 3 and ".".join(parts[-2:]) in _KNOWN_MULTI_LEVEL_TLDS:
+        return ".".join(parts[-3:])
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return host
+
+
+def _is_different_website(base_url: str, target_url: str) -> bool:
+    """Возвращает True, если target_url принадлежит другому внешнему сайту относительно base_url."""
+    base_root = _extract_site_root_domain(base_url)
+    target_root = _extract_site_root_domain(target_url)
+    if not base_root or not target_root:
+        return False
+    return base_root != target_root
+
+
 def run_universal_react_agent(
     page,
     candidate_cfg: dict,
@@ -1887,7 +2167,10 @@ def run_universal_react_agent(
     dry_run: bool = False,
     lang: Optional[str] = None,
     on_known_platform_redirect=None,
+    on_external_site_handoff=None,
     outcome_meta: Optional[Dict[str, Any]] = None,
+    min_fit_score: Optional[int] = None,
+    enforce_discovered_vacancy_fit: bool = True,
 ) -> Tuple[bool, str]:
     """
     Автономный ReAct-агент: воспринимает страницу, анализирует семантическое дерево
@@ -1940,8 +2223,9 @@ def run_universal_react_agent(
     latest_vision_observation: str = ""
     pending_step_event: Optional[dict] = None
     visited_urls: set = set()
-    if page.url:
-        visited_urls.add(page.url)
+    entry_url: str = (page.url or "").strip()
+    if entry_url:
+        visited_urls.add(entry_url)
 
     def record_step(
         step_num: int,
@@ -2006,6 +2290,12 @@ def run_universal_react_agent(
             pass
 
     entry_url = active_page.url
+    entry_url_norm = (entry_url or "").split("#")[0].rstrip("/")
+    eff_min_fit_score = int(min_fit_score if min_fit_score is not None else cfg.get("min_fit_score", 7))
+    checked_discovered_urls: Set[str] = set()
+    if entry_url_norm:
+        checked_discovered_urls.add(entry_url_norm)
+    any_form_filled = False
     used_playbooks: Dict[str, Dict[str, Any]] = {}
     playbook_cache_by_domain: Dict[str, Optional[Dict[str, Any]]] = {}
 
@@ -2035,9 +2325,12 @@ def run_universal_react_agent(
     last_action = ""
     last_url = active_page.url
     last_submit_rejected = False
+    last_submit_had_validation_errors = False
+    last_submit_diff_texts: List[str] = []
     prev_has_form_inputs: Optional[bool] = None
     session_failed_strategies: Dict[Tuple[str, str], Set[str]] = {}
     vision_confirmed_fields: Dict[str, str] = {}
+    vision_confirmed_meta: Dict[str, Dict[str, Any]] = {}
     vision_unconfirmed_sigs: Set[str] = set()
     checkbox_group_states: Dict[str, Dict[str, Any]] = {}
     cached_dropdown_options: Dict[str, List[str]] = {}
@@ -2213,15 +2506,42 @@ def run_universal_react_agent(
             if not matched_exec or not v_el:
                 continue
             sig_v = build_element_signature(v_el)
+            v_dom_key = (v_el.get("domKey") or "").strip()
+            v_tag = (v_el.get("tag") or "").lower()
+            v_type = (v_el.get("type") or "").lower()
+            v_y = v_el.get("y")
             if v_status == "confirmed":
                 conf_txt = str(matched_exec.get("selected_value") or matched_exec.get("intended_value") or matched_exec.get("detail") or "confirmed")
                 vision_confirmed_fields[sig_v] = conf_txt
+                vision_confirmed_meta[sig_v] = {
+                    "domKey": v_dom_key,
+                    "tag": v_tag,
+                    "type": v_type,
+                    "y": v_y,
+                }
                 vision_unconfirmed_sigs.discard(sig_v)
                 if v_el.get("isPhonePrefix"):
                     vision_confirmed_fields["__phone_prefix__"] = conf_txt
             elif v_status == "unconfirmed":
                 vision_confirmed_fields.pop(sig_v, None)
+                vision_confirmed_meta.pop(sig_v, None)
                 vision_unconfirmed_sigs.add(sig_v)
+                # Если подпись поля изменилась из-за текста ошибки (например, добавилось предупреждение о длине),
+                # сбрасываем прежнюю запись того же DOM-элемента, чтобы S0_vision_confirmed не блокировал исправление.
+                for old_sig in list(vision_confirmed_meta.keys()):
+                    meta_old = vision_confirmed_meta.get(old_sig) or {}
+                    same_dom_key = bool(v_dom_key and meta_old.get("domKey") == v_dom_key)
+                    same_geom = (
+                        meta_old.get("tag") == v_tag
+                        and meta_old.get("type") == v_type
+                        and isinstance(v_y, (int, float))
+                        and isinstance(meta_old.get("y"), (int, float))
+                        and abs(int(v_y) - int(meta_old["y"])) <= 45
+                    )
+                    if same_dom_key or same_geom:
+                        vision_confirmed_fields.pop(old_sig, None)
+                        vision_confirmed_meta.pop(old_sig, None)
+                        vision_unconfirmed_sigs.add(old_sig)
                 if v_el.get("isPhonePrefix"):
                     vision_confirmed_fields.pop("__phone_prefix__", None)
                 if matched_exec.get("dom_status") in ("DONE", "DOM_CHANGED"):
@@ -2247,6 +2567,140 @@ def run_universal_react_agent(
             }
         return vis_txt, None
 
+    def _adopt_new_tab_if_opened(pages_before: set, *, wait_appear_ms: int = 0) -> Optional[str]:
+        """
+        Если клик (в т.ч. с асинхронным window.open или стартовым about:blank) открыл новую вкладку
+        с реальным HTTP(S)-URL, переключает active_page и стример на неё вместо закрытия.
+        Возвращает 'adopted' | 'max' | None.
+        """
+        nonlocal active_page
+        if not active_page or not active_page.context:
+            return None
+
+        new_tabs = [p for p in active_page.context.pages if p not in pages_before and not p.is_closed()]
+        if not new_tabs and wait_appear_ms > 0:
+            waited = 0
+            while waited < wait_appear_ms:
+                try:
+                    active_page.wait_for_timeout(250)
+                except Exception:
+                    break
+                waited += 250
+                new_tabs = [p for p in active_page.context.pages if p not in pages_before and not p.is_closed()]
+                if new_tabs:
+                    break
+        if not new_tabs:
+            return None
+
+        new_tab = new_tabs[-1]
+        blank_waited = 0
+        while blank_waited < 4000:
+            cur_u = (new_tab.url or "").strip().lower()
+            if cur_u and "about:blank" not in cur_u:
+                break
+            try:
+                new_tab.wait_for_timeout(250)
+            except Exception:
+                break
+            blank_waited += 250
+
+        try:
+            new_tab.wait_for_load_state("domcontentloaded", timeout=15000)
+        except Exception:
+            pass
+
+        new_url = (new_tab.url or "").strip()
+        new_url_l = new_url.lower()
+        if not new_url or "about:blank" in new_url_l:
+            return None
+        if "max.ru" in new_url_l:
+            return "max"
+
+        print(f"📑 [Universal Agent] Клик открыл форму отклика в новой вкладке: {new_url}. Переключаемся...")
+        caller_pages.add(active_page)
+        active_page = new_tab
+        if streamer:
+            try:
+                streamer.attach(active_page, active_page.context)
+            except Exception:
+                pass
+        update_stream(action=f"📑 Переход на открытую вкладку формы: {active_page.url[:50]}", url=active_page.url, page=active_page)
+        return "adopted"
+
+    def _check_and_handoff_url(
+        target_url: str,
+        *,
+        allow_cross_domain: bool = False,
+        record_submit_step: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Tuple[bool, str]]:
+        """
+        Единая проверка перехода на известную площадку (hh/habr/getmatch/linkedin/hirify/telegram/email)
+        или другой внешний сайт (при allow_cross_domain=True) с передачей управления роутеру.
+        """
+        nonlocal active_page
+        clean_target = (target_url or "").strip()
+        if not clean_target:
+            return None
+        if on_known_platform_redirect is None and on_external_site_handoff is None:
+            return None
+        try:
+            from platform_router import detect_platform
+            plat = detect_platform(clean_target)
+        except Exception as e_det:
+            print(f"⚠️ [Universal Agent] Ошибка определения платформы для {clean_target}: {e_det}")
+            return None
+
+        is_known = plat in ("hh", "habr", "getmatch", "linkedin", "hirify", "telegram", "email", "max")
+        is_cross_site = (not is_known) and allow_cross_domain and _is_different_website(entry_url, clean_target)
+
+        if is_known and on_known_platform_redirect is not None:
+            cb = on_known_platform_redirect
+            log_kind = f"известную площадку ({plat})"
+        elif is_cross_site and on_external_site_handoff is not None:
+            cb = on_external_site_handoff
+            root_dom = _extract_site_root_domain(clean_target) or clean_target
+            log_kind = f"другой внешний сайт ({root_dom})"
+        else:
+            return None
+
+        if record_submit_step:
+            record_step(
+                record_submit_step["step"],
+                record_submit_step["thought"],
+                f"SUBMIT id={record_submit_step['eid']}",
+                "REDIRECTED",
+                "",
+                action_type="submit",
+                url_before=record_submit_step["url_before"],
+                url_after=clean_target,
+                has_form_before=record_submit_step["has_form_before"],
+                errors_before=record_submit_step["errors_before"],
+                element_meta=record_submit_step["element_meta"],
+                step_success=True,
+                opened_new_tab=record_submit_step["opened_new_tab"],
+            )
+
+        # Если открытая вкладка подхватилась только ради ссылки и откладывается в очередь — закрываем лишнюю вкладку
+        if on_external_site_handoff is not None and active_page not in caller_pages:
+            alive_callers = [cp for cp in caller_pages if not cp.is_closed()]
+            if alive_callers:
+                extra_tab = active_page
+                restored_tab = alive_callers[0]
+                try:
+                    if not extra_tab.is_closed():
+                        extra_tab.close()
+                except Exception:
+                    pass
+                active_page = restored_tab
+                if streamer:
+                    try:
+                        streamer.attach(active_page, active_page.context)
+                    except Exception:
+                        pass
+
+        print(f"🔀 [Universal Agent -> Router] Клик ведёт на {log_kind}: {clean_target}. Передаём управление роутеру...")
+        return cb(clean_target)
+
     for step in range(1, max_steps + 1):
         if streamer:
             try:
@@ -2254,26 +2708,52 @@ def run_universal_react_agent(
             except Exception:
                 pass
 
-        # Закрываем только случайные всплывающие pop-up вкладки, открытые этим сторонним сайтом во время отклика
-        if active_page.context and len(active_page.context.pages) > len(caller_pages):
+        def _handle_extra_tabs_before_step() -> Optional[Tuple[bool, str]]:
+            nonlocal last_url
+            if not (active_page.context and len(active_page.context.pages) > len(caller_pages)):
+                return None
+            # Если на прошлом шаге кликнули Apply/кнопку вне формы и сайт с задержкой открыл внешнюю вкладку —
+            # переключаемся на неё, а не закрываем её как случайный pop-up!
+            can_adopt = (prev_has_form_inputs is False) or (last_action in ("click", "advancing_click"))
+            if can_adopt:
+                res_ad = _adopt_new_tab_if_opened(caller_pages | {active_page}, wait_appear_ms=0)
+                if res_ad == "max":
+                    return False, "Новая вкладка требует мессенджер MAX, который недоступен у соискателя."
+                if res_ad == "adopted":
+                    last_url = active_page.url
+                    wait_for_page_hydration(active_page, timeout_sec=8)
+                    handoff_res = _check_and_handoff_url(active_page.url, allow_cross_domain=True)
+                    if handoff_res is not None:
+                        return handoff_res
+                    return None
             for extra_p in list(active_page.context.pages):
                 if extra_p != active_page and extra_p not in caller_pages and not extra_p.is_closed():
                     try:
                         extra_p.close()
                     except Exception:
                         pass
+            return None
+
+        tab_early_res = _handle_extra_tabs_before_step()
+        if tab_early_res is not None:
+            return tab_early_res
 
         wait_for_page_hydration(active_page, timeout_sec=8)
 
-        if on_known_platform_redirect is not None:
-            try:
-                from platform_router import detect_platform
-                cur_plat = detect_platform(active_page.url)
-                if cur_plat in ("hh", "habr", "getmatch", "linkedin", "hirify", "telegram", "email", "max"):
-                    print(f"🔀 [Universal Agent -> Router] Страница перешла на известную площадку ({cur_plat}): {active_page.url}. Передаём управление роутеру...")
-                    return on_known_platform_redirect(active_page.url)
-            except Exception as e_redir:
-                print(f"⚠️ [Universal Agent] Ошибка передачи редиректа в роутер: {e_redir}")
+        # Повторно проверяем появление отложенной вкладки (async window.open мог сработать во время гидратации)
+        tab_post_hyd_res = _handle_extra_tabs_before_step()
+        if tab_post_hyd_res is not None:
+            return tab_post_hyd_res
+
+        if step == 1 and not last_action and (active_page.url or "").strip().lower().startswith(("http://", "https://")):
+            entry_url = (active_page.url or "").strip()
+
+        top_handoff_res = _check_and_handoff_url(
+            active_page.url,
+            allow_cross_domain=(step > 1 and last_action in ("click", "advancing_click")),
+        )
+        if top_handoff_res is not None:
+            return top_handoff_res
 
         # 0. Автоматическая визуальная диагностика и снятие блокирующих оверлеев / cookie-баннеров (Vision)
         # Запускаем на шаге 1 только если в DOM присутствуют модалки/оверлеи/cookie-баннеры (иначе экономим ~25с;
@@ -2321,11 +2801,20 @@ def run_universal_react_agent(
                     latest_vision_observation = unblock_msg
 
         # 1. Проверяем РЕАЛЬНУЮ капчу (без ложных срабатываний на невидимые enterprise бейджи)
+        captcha_solved_this_step = False
         has_captcha, cap_reason = is_any_captcha_on_page(active_page)
         if has_captcha:
             print(f"⚠️ [Universal Agent] Обнаружена реальная капча: {cap_reason}")
             try:
-                check_and_solve_captcha(active_page, f"Universal Agent Step {step}")
+                cap_ok = check_and_solve_captcha(active_page, f"Universal Agent Step {step}")
+                if cap_ok:
+                    still_cap, _ = is_any_captcha_on_page(active_page)
+                    if not still_cap:
+                        captcha_solved_this_step = True
+                        try:
+                            active_page.wait_for_timeout(350)
+                        except Exception:
+                            pass
             except Exception as e_c:
                 print(f"⚠️ [Universal Agent] Ошибка модуля капчи: {e_c}")
 
@@ -2356,6 +2845,7 @@ def run_universal_react_agent(
                 and vision_confirmed_fields
             ):
                 vision_confirmed_fields.clear()
+                vision_confirmed_meta.clear()
             if active_page.url:
                 visited_urls.add(active_page.url)
             pending_step_event = None
@@ -2383,13 +2873,76 @@ def run_universal_react_agent(
                     trajectory_history=trajectory_history, used_playbooks=used_playbooks,
                     is_confirmed=True, dry_run=dry_run, steps_taken=step - 1,
                 )
-                print(f"🎉 [Universal Agent] Нейросеть подтвердила успешную отправку!\n   Доказательство: '{proof_quote}'\n   Причина: {audit_reason}")
+                print(f"✅ [Universal Agent] Отправка подтверждена: '{proof_quote}'")
                 return True, f"Отклик успешно отправлен и подтвержден доказательством: {proof_quote}"
             elif audit_reason and audit_reason.strip() and audit_reason.strip().lower() != "none":
                 if last_action == "submit" or not has_form_inputs:
                     latest_vision_observation = audit_reason.strip()
 
         prev_has_form_inputs = has_form_inputs
+
+        # Если агент перешёл со стартового портала/каталога на конкретную страницу вакансии с описанием —
+        # обязательно проверяем соответствие найденной вакансии критериям кандидата до заполнения формы.
+        cur_url_norm = (active_page.url or "").split("#")[0].rstrip("/")
+        if (
+            enforce_discovered_vacancy_fit
+            and not any_form_filled
+            and step > 1
+            and cur_url_norm
+            and cur_url_norm not in checked_discovered_urls
+        ):
+            checked_discovered_urls.add(cur_url_norm)
+            try:
+                disc_title = active_page.title() or ""
+            except Exception:
+                disc_title = ""
+            disc_h1, _ = _extract_visible_text_and_h1_deep(active_page)
+            try:
+                disc_body = (active_page.inner_text("body") or "")[:6000]
+            except Exception:
+                disc_body = ""
+            if len(disc_body.strip()) >= 400:
+                fit_res = check_discovered_vacancy_fit(
+                    client=client,
+                    model_name=model_name,
+                    page_url=active_page.url,
+                    page_title=disc_title,
+                    page_h1=disc_h1,
+                    page_text=disc_body,
+                    candidate_cfg=candidate_cfg,
+                    expected_title=vacancy_title,
+                    expected_company=company,
+                    min_fit_score=eff_min_fit_score,
+                )
+                if fit_res.get("checked") and not fit_res.get("is_error"):
+                    found_score = int(fit_res.get("fit_score") or 0)
+                    found_verdict = fit_res.get("verdict") or ""
+                    found_title = fit_res.get("title") or vacancy_title
+                    if fit_res.get("should_skip"):
+                        skip_msg = (
+                            f"Найденная на портале вакансия '{found_title}' не подходит по критериям "
+                            f"({found_score}/{eff_min_fit_score}): {found_verdict}"
+                        )
+                        print(f"⏭️ [Universal Agent] {skip_msg}")
+                        update_stream(action=f"⏭️ Вакансия не прошла проверку ({found_score}/{eff_min_fit_score})", url=active_page.url, page=active_page)
+                        if isinstance(outcome_meta, dict):
+                            outcome_meta["status"] = "skipped_low_score"
+                            outcome_meta["score"] = found_score
+                            outcome_meta["verdict"] = found_verdict
+                            outcome_meta["title"] = found_title
+                            outcome_meta["reason"] = skip_msg
+                            outcome_meta["final_url"] = active_page.url
+                        return False, skip_msg
+                    print(f"✅ [Universal Agent] Найденная вакансия проверена ({found_score}/{eff_min_fit_score}): {found_verdict[:120]}")
+                    if found_title:
+                        vacancy_title = found_title
+                    found_lang = fit_res.get("language")
+                    if found_lang in ("ru", "en") and found_lang != effective_lang:
+                        effective_lang = found_lang
+                        is_ru = (effective_lang == "ru")
+                        pdf_path = cfg.get("cv_files", {}).get(effective_lang, pdf_path)
+                        if fit_res.get("cover_letter"):
+                            cover_letter = fit_res["cover_letter"]
 
         # Расчет пространственного положения страницы и необходимости скролла
         cur_y = scroll_info.get("scrollY", 0)
@@ -2414,16 +2967,47 @@ def run_universal_react_agent(
             e_sig = build_element_signature(e)
             if not e.get("options") and cached_dropdown_options.get(e_sig):
                 e["options"] = cached_dropdown_options[e_sig]
+            if e.get("maxLength") and e.get("value") and len(str(e["value"])) > int(e["maxLength"]):
+                vision_confirmed_fields.pop(e_sig, None)
+                vision_confirmed_meta.pop(e_sig, None)
+                if not e.get("error"):
+                    e["error"] = f"Exceeds max length ({len(str(e['value']))}/{e['maxLength']} chars)"
             conf_val = vision_confirmed_fields.get(e_sig) or (
                 vision_confirmed_fields.get("__phone_prefix__") if e.get("isPhonePrefix") else None
             )
             if conf_val:
                 if e.get("error"):
                     vision_confirmed_fields.pop(e_sig, None)
+                    vision_confirmed_meta.pop(e_sig, None)
                     if e.get("isPhonePrefix"):
                         vision_confirmed_fields.pop("__phone_prefix__", None)
                 else:
                     e["visionConfirmed"] = conf_val
+
+        error_items = [e for e in elements if e.get("error")]
+        submit_candidates = [
+            e for e in elements
+            if (e.get("type") or "").lower() == "submit"
+            or (
+                (e.get("tag") or "").lower() == "button"
+                and (e.get("type") or "").lower() not in ("reset", "file")
+                and not e.get("isOptionButton")
+                and not e.get("isCombobox")
+                and not e.get("inNavOrFooter")
+            )
+        ]
+        # Приоритет кнопкам type="submit", затем остальным кнопкам формы
+        submit_candidates.sort(key=lambda b: (0 if (b.get("type") or "").lower() == "submit" else 1, b.get("id", 0)))
+        enabled_submit_candidates = [b for b in submit_candidates if not b.get("disabled")]
+        submit_btn_status_str = (
+            ", ".join(
+                f"[{b['id']}] '{(b.get('label') or b.get('text') or '')[:40]}' -> "
+                + ("DISABLED" if b.get("disabled") else "ENABLED (clickable now!)")
+                for b in submit_candidates[:4]
+            )
+            if submit_candidates
+            else "None detected"
+        )
 
         formatted_elements = format_elements_for_llm(
             elements,
@@ -2476,62 +3060,106 @@ def run_universal_react_agent(
                 break
             stagnation_streak += 1
 
+        ready_to_submit_notice = ""
         if stagnation_streak >= 2 and stagnation_streak % 2 == 0:
-            # Скроллим к первому незаполненному обязательному полю/группе или кнопке submit, чтобы Vision видел проблему
-            try:
-                focus_el = (
-                    next(
-                        (
-                            e for e in elements
-                            if e.get("error")
-                            or (e.get("required") and not e.get("value") and not e.get("checked"))
-                            or (e.get("groupRequired") and not e.get("groupHasSelection"))
-                        ),
-                        None,
-                    )
-                    or next(
-                        (e for e in elements if (e.get("type") or "").lower() == "submit"),
-                        None,
-                    )
-                    or next(
-                        (
-                            e for e in reversed(elements)
-                            if (e.get("tag") or "").lower() == "button"
-                            and not e.get("isOptionButton")
-                            and not e.get("inNavOrFooter")
-                        ),
-                        None,
-                    )
+            if not unfilled_req_sorted and not error_items and enabled_submit_candidates and not last_submit_rejected:
+                ready_btn = enabled_submit_candidates[0]
+                ready_lbl = (ready_btn.get("label") or ready_btn.get("text") or "Submit")[:45]
+                ready_to_submit_notice = (
+                    f"✅ ALL REQUIRED FIELDS FILLED & SUBMIT BUTTON ENABLED: "
+                    f"Click [{ready_btn['id']}] '{ready_lbl}' IMMEDIATELY with \"is_advancing\": true, \"is_final_submit\": true!\n"
                 )
-                if focus_el and focus_el.get("id") in frame_map:
-                    frame_map[focus_el["id"]].locator(f'[data-agent-id="{focus_el["id"]}"]').first.scroll_into_view_if_needed(timeout=1500)
-            except Exception:
-                pass
-            recent_summary = "\n".join(
-                f"Step {ev.get('step')}: {ev.get('action')} -> {ev.get('result')}"
-                for ev in trajectory_history[-stagnation_streak:]
-            )
-            vis_advice = advise_stuck_agent_visually(
-                active_page, client, vision_model=vision_model, failed_context=recent_summary
-            )
-            if vis_advice:
-                latest_vision_observation = (
-                    f"Visual Advisor: {vis_advice} | {latest_vision_observation}"
-                    if latest_vision_observation and not latest_vision_observation.startswith("Visual Advisor:")
-                    else f"Visual Advisor: {vis_advice}"
+            else:
+                # Скроллим к первому незаполненному обязательному полю/группе или кнопке submit, чтобы Vision видел проблему
+                try:
+                    focus_el = (
+                        next(
+                            (
+                                e for e in elements
+                                if e.get("error")
+                                or (e.get("required") and not e.get("value") and not e.get("checked"))
+                                or (e.get("groupRequired") and not e.get("groupHasSelection"))
+                            ),
+                            None,
+                        )
+                        or next(
+                            (e for e in elements if (e.get("type") or "").lower() == "submit"),
+                            None,
+                        )
+                        or next(
+                            (
+                                e for e in reversed(elements)
+                                if (e.get("tag") or "").lower() == "button"
+                                and not e.get("isOptionButton")
+                                and not e.get("inNavOrFooter")
+                            ),
+                            None,
+                        )
+                    )
+                    if focus_el and focus_el.get("id") in frame_map:
+                        frame_map[focus_el["id"]].locator(f'[data-agent-id="{focus_el["id"]}"]').first.scroll_into_view_if_needed(timeout=1500)
+                except Exception:
+                    pass
+                recent_summary = "\n".join(
+                    f"Step {ev.get('step')}: {ev.get('action')} -> {ev.get('result')}"
+                    for ev in trajectory_history[-stagnation_streak:]
                 )
+                filled_dom_cnt = sum(1 for e in elements if e.get("value") or e.get("checked") or e.get("visionConfirmed"))
+                err_summary_str = ", ".join(
+                    f"[{e['id']}] {e.get('error')}" for e in error_items[:4]
+                ) or "None"
+                dom_state_summary = (
+                    f"Filled/checked elements in DOM: {filled_dom_cnt}/{len(elements)} | "
+                    f"Unfilled required fields: {topmost_req_str} | "
+                    f"Errors: {err_summary_str} | "
+                    f"Submit buttons: {submit_btn_status_str}"
+                    + (" | CAPTCHA solved on this step" if captcha_solved_this_step else "")
+                )
+                vis_advice = advise_stuck_agent_visually(
+                    active_page,
+                    client,
+                    vision_model=vision_model,
+                    failed_context=recent_summary,
+                    dom_state_summary=dom_state_summary,
+                )
+                if vis_advice:
+                    latest_vision_observation = (
+                        f"Visual Advisor: {vis_advice} | {latest_vision_observation}"
+                        if latest_vision_observation and not latest_vision_observation.startswith("Visual Advisor:")
+                        else f"Visual Advisor: {vis_advice}"
+                    )
 
         # Выделяем критические ошибки валидации и предупреждение о зацикливании
-        error_items = [e for e in elements if e.get("error")]
         error_notice = ""
+        if ready_to_submit_notice:
+            error_notice += ready_to_submit_notice
+        if captcha_solved_this_step and enabled_submit_candidates and not unfilled_req_sorted and not error_items:
+            ready_btn = enabled_submit_candidates[0]
+            ready_lbl = (ready_btn.get("label") or ready_btn.get("text") or "Submit")[:45]
+            error_notice += (
+                f"✅ CAPTCHA CHECKBOX SOLVED ON THIS STEP & SUBMIT IS ENABLED: "
+                f"Click [{ready_btn['id']}] '{ready_lbl}' IMMEDIATELY with \"is_advancing\": true, \"is_final_submit\": true!\n"
+            )
         if error_items:
             err_descs = [f"- Element [{e['id']}] '{e.get('label')}': {e.get('error')}" for e in error_items[:5]]
-            error_notice = "🚨 CRITICAL FORM VALIDATION ERRORS THAT MUST BE RESOLVED:\n" + "\n".join(err_descs) + "\n"
-        if last_submit_rejected and active_page.url == last_url and has_form_inputs:
+            error_notice += "🚨 CRITICAL FORM VALIDATION ERRORS THAT MUST BE RESOLVED:\n" + "\n".join(err_descs) + "\n"
+        if last_submit_diff_texts and active_page.url == last_url and has_form_inputs:
+            diff_preview = "\n".join(f"  * {t[:220]}" for t in last_submit_diff_texts[:5])
             error_notice += (
-                "🚨 PREVIOUS SUBMIT WAS REJECTED BY THE SITE — DO NOT click Submit again until you fill or fix the missing/invalid fields! "
-                "Check Topmost Unfilled Required Fields, [RADIO GROUP] / [CHECKBOX GROUP] tags, and Vision Feedback below.\n"
+                "🔔 NEWLY APPEARED PAGE MESSAGE AFTER LAST SUBMIT (HIGHEST PRIORITY — READ THIS FIRST!):\n"
+                f"{diff_preview}\n"
             )
+        if last_submit_rejected and active_page.url == last_url and has_form_inputs:
+            if last_submit_had_validation_errors or unfilled_req_sorted or error_items:
+                error_notice += (
+                    "🚨 PREVIOUS SUBMIT WAS REJECTED BY THE SITE — DO NOT click Submit again until you fill or fix the missing/invalid fields! "
+                    "Check Topmost Unfilled Required Fields, [RADIO GROUP] / [CHECKBOX GROUP] tags, and Vision Feedback below.\n"
+                )
+            else:
+                error_notice += (
+                    "🔄 PREVIOUS SUBMIT CLICK DID NOT ADVANCE THE FORM (no missing required fields or DOM validation errors found). "
+                    "Click the Submit button again to automatically switch to an alternative submit strategy (JS click / mouse dispatch / form.requestSubmit).\n"
+                )
         if latest_vision_observation and (stagnation_streak >= 1 or last_submit_rejected or last_action == "submit"):
             error_notice += f"👁️ VISION FEEDBACK (ACT ON THIS NOW):\n{latest_vision_observation}\n"
         if last_action == "noop_scroll":
@@ -2616,7 +3244,8 @@ PAGE CONTEXT:
 - Scroll Position: {cur_y}px / {doc_h}px ({scroll_pct}% scrolled)
 - Scroll Guidance: {scroll_guidance}
 - Topmost Unfilled Required Fields (MUST FILL TOP-TO-BOTTOM BEFORE LOWER FIELDS): {topmost_req_str}
-- Current Element IDs in DOM: {valid_id_hint}
+- Submit / Primary Action Button Status: {submit_btn_status_str}
+{f"- Captcha Status: SOLVED on this step (checkbox verified — check if Submit is now ENABLED!){chr(10)}" if captcha_solved_this_step else ""}- Current Element IDs in DOM: {valid_id_hint}
 - Page Alerts / Notices: {alerts if alerts else 'None'}
 - Visible Page Text Excerpt: "{page_text_snippet or 'None'}"
 - Latest Vision Observation: {latest_vision_observation if latest_vision_observation else 'None'}
@@ -2639,19 +3268,19 @@ DECISION RULES:
    - NEVER register an account, create a password, fill a sign-up/login form, or click OAuth/SSO login buttons ("Sign in with Google", "Войти", "Зарегистрироваться", etc.).
    - If you clearly understand that applying on this website REQUIRES authentication, logging in, creating an account, or completing a registration procedure (either immediately on the landing page, in a modal, or after clicking "Apply" on a previous step — e.g. a login wall, "Sign in / Create account to apply", a registration form with password fields, or "Чтобы откликнуться, войдите/зарегистрируйтесь"):
      Set `"action": "skip_auth"`, `"requires_auth_or_registration": true`, and explain why in `"thought"`.
-   - IMPORTANT DISTINCTION: Do NOT return `"skip_auth"` merely because there is an optional "Sign In" / "Login" link in the site header/navigation bar or an optional "Apply with LinkedIn" button if a direct guest application form (Name, Email, Resume, Submit) OR a guest Apply button ("Apply now", "Apply without registration", "Откликнуться") is available without logging in!
+   - IMPORTANT DISTINCTION: Do NOT return `"skip_auth"` and do NOT set `"requires_auth_or_registration": true` merely because there is an optional "Sign In" / "Login" / "Sign in to apply" button/link in the page or header if a direct guest application form (Name, Email, Resume, Submit) OR a guest Apply button ("Apply now", "Apply without registration", "Откликнуться") is available without logging in!
 0.5. LEARNED SITE PLAYBOOK (IF PRESENT):
    - If LEARNED SITE PLAYBOOK above lists navigation, form-filling, or submit hints from previous runs, follow them directly to minimize wasted steps (unless the current DOM/page clearly differs from the playbook, or unless following it would lead to registration/login).
 1. TRAJECTORY & DEADLOCK REFLECTION:
    - Review the EXECUTION TRAJECTORY above carefully!
-   - If the page ALREADY shows a confirmation / "Thank You" / "We've received your application" screen (even if previous steps had errors), return `"action": "confirm_submitted"` immediately — NEVER return `"abort"` on a confirmation screen!
+   - If the page ALREADY shows a confirmation / "Thank You" / "We've received your application" screen, OR the vacancy page is ALREADY in an applied state (displays an active application status/badge, a link to view the submitted application/chat, or only secondary buttons to re-apply with a *different* resume while no primary Apply button exists — even if previous steps had errors), return `"action": "confirm_submitted"` immediately — NEVER click "apply with another resume" and NEVER return `"abort"` on an already-applied/confirmation screen!
    - If actions are repeatedly failing, form elements are missing, or the page is stuck on an error, WAF challenge, or CAPTCHA without active application form fields:
      Set action to "abort" and explain the deadlock in "thought" (or use "back" / "refresh" if navigation/page state broke).
    - If the vacancy is already closed or the page is broken: Set action to "abort".
 2. INITIAL NAVIGATION vs FORM FILLING (STRICT PRIORITY):
    - PRIORITY A — APPLICATION FORM PRESENT: If INTERACTIVE ELEMENTS already contain an application form (Name, Email, Phone, Resume, Consent, Submit) AND Main Heading (H1) / URL already corresponds to the target role (or there is no specific job-title link better matching "{vacancy_title}"), FILL THE FORM IMMEDIATELY using `batch_fill`! NEVER leave an active application form page by clicking header/footer/category links (e.g. "Fintech", "E-Com", "About", "Blog").
-   - PRIORITY B — MULTI-VACANCY CAREERS DIRECTORY: Only when you are on a general careers listing page (no specific vacancy H1) that displays multiple explicit JOB TITLE links (e.g. "Java Developer", "Frontend Developer", "QA Engineer") and one job-title link closely matches "{vacancy_title}", click that specific job link (`"is_advancing": true, "is_final_submit": false`). Otherwise, if the page has a general/custom application form, fill that form via `batch_fill`.
-   - PRIORITY C — SINGLE VACANCY PAGE WITHOUT FORM: If you are on a job description page with NO form inputs yet, first click the primary interactive Apply button/link for THIS vacancy (e.g. "Apply", "Apply Now", "Откликнуться", "Bewerben") that leads to an application form or portal (`"is_advancing": true, "is_final_submit": false`). ONLY if there is NO web application form and NO non-email Apply button, click a direct recruiter contact link (`mailto:...`, `https://t.me/...`, `https://telegram.me/...`, `tg://...`) in INTERACTIVE ELEMENTS.
+   - PRIORITY B — MULTI-VACANCY CAREERS DIRECTORY: Only when you are on a general careers listing page (no specific vacancy H1) that displays multiple explicit JOB TITLE links (e.g. "Java Developer", "Frontend Developer", "QA Engineer") and one job-title link closely matches "{vacancy_title}", click that specific job link (`"is_advancing": true, "is_final_submit": false`). When multiple locations/openings appear, prefer Remote / Visa-Sponsored / matching location & stack from Candidate Dossier. Otherwise, if the page has a general/custom application form, fill that form via `batch_fill`.
+   - PRIORITY C — SINGLE VACANCY PAGE WITHOUT FORM: If you are on a job description page with NO form inputs yet, first check if the vacancy is already in an applied state (if so, return `"confirm_submitted"` immediately — do NOT click secondary "apply with another resume" buttons). Otherwise, click the primary interactive Apply button/link for THIS vacancy (e.g. "Apply", "Apply Now", "Откликнуться", "Bewerben") that leads to an application form or portal (`"is_advancing": true, "is_final_submit": false`). ONLY if there is NO web application form and NO non-email Apply button, click a direct recruiter contact link (`mailto:...`, `https://t.me/...`, `https://telegram.me/...`, `tg://...`) in INTERACTIVE ELEMENTS.
 3. BATCH FILL & TOP-TO-BOTTOM ORDER (STRONGLY RECOMMENDED FOR FORM FIELDS):
    - Always fill the TOPMOST unfilled required fields first (check `Topmost Unfilled Required Fields` and smallest `[y=...px]` — NEVER skip over upper `*REQUIRED_EMPTY*` fields like privacy/consent dropdowns to jump further down!).
    - NEVER reuse old `element_id` numbers from `EXECUTION TRAJECTORY` — element IDs are freshly assigned on EVERY turn; ALWAYS read exact `[id]` directly from `INTERACTIVE ELEMENTS`!
@@ -2660,7 +3289,7 @@ DECISION RULES:
      For multi-checkbox groups (`[CHECKBOX GROUP ...]`), check ALL options matching candidate profile (up to {MAX_CHECKBOX_MICROBATCH} per step); continue until `[CHECKBOX GROUP]` reaches `[STATUS: COMPLETE]` (or Vision reports `missing_matching_options` is empty). Do NOT check unrelated skills/technologies the candidate does not have!
      Prefer uploading the CV first (it may auto-fill fields), then simple text inputs together, then dropdowns/checkboxes in small groups of 3-5 (or up to {MAX_CHECKBOX_MICROBATCH} checkboxes).
      ONLY include `"action": "upload"` when a file input (`[EXPECTS: RESUME_FILE]` or `type='file'`) or an explicit Upload/Attach CV button is actually listed in INTERACTIVE ELEMENTS. NEVER invent an upload action on navigation links or unrelated elements!
-     For long motivation / cover letter / "about me" fields, you MAY pass "{{{{COVER_LETTER}}}}" as the value — it will automatically expand to the full prepared cover letter verbatim (saving tokens and avoiding JSON truncation).
+     For long motivation / cover letter / "about me" fields, you MAY pass "{{{{COVER_LETTER}}}}" as the value — it will automatically expand to the full prepared cover letter verbatim (saving tokens and avoiding JSON truncation). IMPORTANT: If a field shows `[MAX_LEN: N]` or mentions a character limit (e.g. <= 255 chars) shorter than the full cover letter, do NOT pass "{{{{COVER_LETTER}}}}" verbatim — write a concise summary strictly within that character limit!
      Do NOT fill OPTIONAL (non-required) company-specific or open-ended fields (e.g. "Have you built anything in <Product>?", "Additional notes") with placeholder junk like "N/A", "None", or "-" — simply OMIT optional fields when the candidate has no genuine answer!
      Example (replace `<...>` with real `id`s from INTERACTIVE ELEMENTS):
      {{
@@ -2706,7 +3335,11 @@ DECISION RULES:
    - CRITICAL: Set `"is_final_submit": true` ONLY when `element_id` IS the final Submit button itself — NEVER set `"is_final_submit": true` when clicking a Yes/No option button, radio, checkbox, or field!
    - If the Submit button is marked `[DISABLED]`, do NOT click it — inspect which required field, autocomplete dropdown selection, file upload, or consent checkbox is still incomplete/unselected and fix it first!
 10. SCREENING QUESTIONS & FORM VALUES:
-   - ALWAYS consult the CANDIDATE DOSSIER & VERIFIED Q&A KNOWLEDGE BASE above (including rules on location, phone, salary, notice period, visa, and take-home tests).
+   - ALWAYS read the FULL `[RADIO GROUP '...']` / `[CHECKBOX GROUP '...']` question and consult CANDIDATE DOSSIER & VERIFIED Q&A KNOWLEDGE BASE above before selecting Yes/No!
+   - VISA & WORK AUTHORIZATION: Do NOT confuse "legally authorized to work in <country>" (usually `No` for US/EU local jobs unless candidate holds citizenship/permit there) with "require visa sponsorship" (`Yes` when candidate requires visa sponsorship for local/relocation employment — check `Visa Sponsorship Required` in Candidate Info!).
+   - RELATIVES / PRIOR EMPLOYMENT / CONFLICT OF INTEREST (e.g., "Do you have any relatives currently working for <Company>?", "Have you previously worked for <Company>?"): Answer `No` unless explicitly listed in the candidate's dossier/work history.
+   - APPLICATION / INTERVIEW POLICIES (e.g., agreeing not to use AI during live real-time interviews, code of conduct, data privacy acknowledgment): Answer `Yes` / confirm agreement so the application can proceed.
+   - For radio buttons (`type='radio'` / `role='radio'`), pass `"value": "true"` (or the option text) with `"action": "check"` on the EXACT chosen option's `element_id` (`... : Yes` OR `... : No`).
 
 Respond strictly in valid JSON:
 {{
@@ -2804,27 +3437,58 @@ Respond strictly in valid JSON:
                 outcome_meta["final_url"] = active_page.url
             return False, skip_reason
 
+        def _finish_applied_outcome(
+            act_label: str,
+            is_prior_applied: bool,
+            proof_quote: str,
+            audit_reason: str,
+            element_meta: Any = None,
+            opened_new_tab: bool = False,
+        ) -> Tuple[bool, str]:
+            if is_prior_applied:
+                if isinstance(outcome_meta, dict):
+                    outcome_meta["status"] = "already_applied"
+                    outcome_meta["reason"] = f"Отклик уже был отправлен ранее: {proof_quote}"
+                    outcome_meta["final_url"] = active_page.url
+                res_tag, msg_verb, ret_prefix = "ALREADY_APPLIED", "Already applied", "Вы уже откликались на эту вакансию ранее"
+                stream_msg = f"⏭️ Уже откликались ранее: {proof_quote[:60]}"
+                print(f"⏭️ [Universal Agent LIVE] Отклик уже был отправлен ранее: '{proof_quote}'")
+            else:
+                res_tag, msg_verb, ret_prefix = "CONFIRMED", "Confirmed", "Отправлено и подтверждено нейросетью"
+                stream_msg = f"🎉 Подтверждено: {proof_quote[:60]}"
+                print(f"✅ [Universal Agent] Отправка подтверждена: '{proof_quote}'")
+            record_step(
+                step, thought, act_label, res_tag,
+                f"{msg_verb}: {proof_quote} ({audit_reason[:120]})",
+                action_type="submit", url_before=step_url_before, url_after=active_page.url,
+                has_form_before=has_form_inputs, errors_before=cur_errors_count,
+                element_meta=element_meta, step_success=True, opened_new_tab=opened_new_tab,
+                confirmed_submission=True,
+            )
+            trajectory_history[-1]["is_progress"] = True
+            _finalize_playbook_learning(
+                client=client, model_name=model_name,
+                entry_url=entry_url, final_url=active_page.url,
+                trajectory_history=trajectory_history, used_playbooks=used_playbooks,
+                is_confirmed=True, dry_run=dry_run, steps_taken=step,
+            )
+            update_stream(action=stream_msg, url=active_page.url, page=active_page)
+            return True, f"{ret_prefix}: {proof_quote}"
+
         if action == "confirm_submitted":
             print(f"🔍 [CONFIRM_SUBMITTED] Проверка страницы подтверждения по решению нейросети...")
             audit_res = verify_submission_with_neural_proof(client, model_name, active_page, vision_model=vision_model)
             is_confirmed = audit_res.is_confirmed if hasattr(audit_res, "is_confirmed") else audit_res[0]
             proof_quote = audit_res.proof_quote if hasattr(audit_res, "proof_quote") else audit_res[1]
             audit_reason = audit_res.audit_reason if hasattr(audit_res, "audit_reason") else audit_res[2]
-            if is_confirmed and str(proof_quote or "").lower() != "none":
-                record_step(
-                    step, thought, "CONFIRM_SUBMITTED", f"Confirmed: {proof_quote}", audit_reason,
-                    action_type="submit", url_before=step_url_before, url_after=active_page.url,
-                    has_form_before=has_form_inputs, errors_before=cur_errors_count,
-                    step_success=True, confirmed_submission=True,
+            is_already_applied = bool(getattr(audit_res, "is_already_applied", False))
+            if (is_confirmed or is_already_applied) and str(proof_quote or "").lower() != "none":
+                return _finish_applied_outcome(
+                    "CONFIRM_SUBMITTED",
+                    is_prior_applied=(is_already_applied and not is_confirmed),
+                    proof_quote=proof_quote,
+                    audit_reason=audit_reason,
                 )
-                trajectory_history[-1]["is_progress"] = True
-                _finalize_playbook_learning(
-                    client=client, model_name=model_name,
-                    entry_url=entry_url, final_url=active_page.url,
-                    trajectory_history=trajectory_history, used_playbooks=used_playbooks,
-                    is_confirmed=True, dry_run=dry_run, steps_taken=step,
-                )
-                return True, f"Отклик подтверждён нейросетью: {proof_quote}"
             latest_vision_observation = f"confirm_submitted rejected: {audit_reason}"
             record_step(
                 step, thought, "CONFIRM_SUBMITTED", f"Not confirmed: {audit_reason}", latest_vision_observation,
@@ -3049,7 +3713,13 @@ Respond strictly in valid JSON:
                 already_vis_conf = vision_confirmed_fields.get(f_sig) or (
                     vision_confirmed_fields.get("__phone_prefix__") if f_el.get("isPhonePrefix") else None
                 )
-                if already_vis_conf and not f_el.get("error"):
+                f_val_for_vis = _expand_cover_letter_placeholder(f_val, cover_letter) if mod_name in ("TEXT_FILL", "DATE_PICK") else f_val
+                vis_conf_matches_intended = True
+                if already_vis_conf and mod_name in ("TEXT_FILL", "DATE_PICK"):
+                    vis_conf_matches_intended = _skill_values_match(
+                        f_el, mod_name, str(already_vis_conf), str(f_val_for_vis).strip()
+                    )
+                if already_vis_conf and not f_el.get("error") and f_sig not in vision_unconfirmed_sigs and vis_conf_matches_intended:
                     res = ActionResult(
                         status="SKIPPED",
                         action_name=mod_name,
@@ -3063,6 +3733,9 @@ Respond strictly in valid JSON:
                     batch_results.append(f"SKIP id={f_eid}: {res.detail}")
                     outcomes_by_eid[f_eid] = {"status": "skip", "value_hint": str(f_val)}
                     continue
+                if already_vis_conf and (not vis_conf_matches_intended or f_sig in vision_unconfirmed_sigs):
+                    vision_confirmed_fields.pop(f_sig, None)
+                    vision_confirmed_meta.pop(f_sig, None)
 
                 try:
                     f_loc.scroll_into_view_if_needed(timeout=1500)
@@ -3074,7 +3747,7 @@ Respond strictly in valid JSON:
                         upload_path = pdf_path if os.path.exists(pdf_path) else str(f_val)
                         res = execute_upload_cv(active_page, f_frame, f_loc, f_eid, f_el, upload_path)
                     elif mod_name == "TOGGLE_CHECK":
-                        want_checked = str(f_val).lower().strip() not in ("false", "off", "no", "uncheck", "0")
+                        want_checked = _resolve_want_checked(f_el, f_val)
                         res = execute_toggle_check(
                             active_page, f_frame, f_loc, f_eid, f_el,
                             want_checked=want_checked,
@@ -3232,6 +3905,10 @@ Respond strictly in valid JSON:
             )
             if filled_count > 0 or active_page.url != step_url_before:
                 last_submit_rejected = False
+                last_submit_had_validation_errors = False
+                last_submit_diff_texts = []
+            if filled_count > 0 and (cur_url_norm != entry_url_norm or filled_count >= 2 or has_file_upload):
+                any_form_filled = True
             last_action = "batch_fill"
             last_url = active_page.url
             latest_vision_observation = vision_checkpoint_summary
@@ -3295,6 +3972,12 @@ Respond strictly in valid JSON:
         is_advancing_button = is_final_submit or is_advancing_decision
         is_nav_link = (target_tag == "a" and bool(target_el.get("href")) and not is_final_submit)
 
+        target_sig = build_element_signature(target_el)
+        failed_submit_strats = session_failed_strategies.get((target_sig, "SUBMIT_CLICK"), set())
+        untried_submit_strats = [
+            s for s in STRATEGY_DEFAULTS.get("SUBMIT_CLICK", []) if s not in failed_submit_strats
+        ]
+
         if (
             is_final_submit
             and action == "click"
@@ -3302,7 +3985,12 @@ Respond strictly in valid JSON:
             and last_submit_rejected
             and active_page.url == last_url
             and has_form_inputs
-            and (unfilled_req_sorted or error_items or last_action == "submit")
+            and (
+                last_submit_had_validation_errors
+                or unfilled_req_sorted
+                or error_items
+                or (last_action == "submit" and not captcha_solved_this_step and not untried_submit_strats)
+            )
         ):
             missing_hint = topmost_req_str if unfilled_req_sorted else (
                 ", ".join(f"[{e['id']}] '{e.get('label')}'" for e in error_items[:4]) if error_items else "see Vision Feedback"
@@ -3323,22 +4011,58 @@ Respond strictly in valid JSON:
             continue
 
         if action == "click" and not is_nav_link and _is_element_disabled(target_frame, eid, target_el):
-            btn_name = target_el.get("label") or target_el.get("text") or str(eid)
-            err_dis = (
-                f"BLOCKED: Element [{eid}] '{btn_name}' is DISABLED (disabled=true) and cannot be clicked! "
-                f"Complete or fix all required fields first (e.g. select a real option from an autocomplete/location dropdown rather than plain text, attach resume file, or check consent) until the button becomes enabled."
-            )
-            print(f"⛔ [Universal Agent Pre-Verification] {err_dis}")
-            record_step(
-                step, thought, f"CLICK id={eid}", err_dis, latest_vision_observation,
-                action_type="submit" if is_final_submit else "click",
-                url_before=step_url_before, has_form_before=has_form_inputs,
-                errors_before=cur_errors_count, step_success=False,
-            )
-            latest_vision_observation = ""
-            last_action = action
-            last_url = active_page.url
-            continue
+            enabled_after_cap = False
+            try:
+                has_cap_dis, _ = is_any_captcha_on_page(active_page)
+                if has_cap_dis:
+                    print(f"🤖 [Universal Agent] Кнопка [{eid}] отключена, обнаружена активная капча — пробуем решить перед блокировкой...")
+                    if check_and_solve_captcha(active_page, f"Кнопка [{eid}] отключена — решение капчи"):
+                        active_page.wait_for_timeout(400)
+                        if not _is_element_disabled(target_frame, eid, target_el):
+                            enabled_after_cap = True
+                            print(f"✅ [Universal Agent] Кнопка [{eid}] стала активной после решения капчи — выполняем клик!")
+            except Exception:
+                pass
+            if not enabled_after_cap:
+                btn_name = target_el.get("label") or target_el.get("text") or str(eid)
+                err_dis = (
+                    f"BLOCKED: Element [{eid}] '{btn_name}' is DISABLED (disabled=true) and cannot be clicked! "
+                    f"Complete or fix all required fields first (e.g. check character limits [MAX_LEN], select a real option from an autocomplete/location dropdown rather than plain text, attach resume file, or check consent/CAPTCHA) until the button becomes enabled."
+                )
+                print(f"⛔ [Universal Agent Pre-Verification] {err_dis}")
+                record_step(
+                    step, thought, f"CLICK id={eid}", err_dis, latest_vision_observation,
+                    action_type="submit" if is_final_submit else "click",
+                    url_before=step_url_before, has_form_before=has_form_inputs,
+                    errors_before=cur_errors_count, step_success=False,
+                )
+                latest_vision_observation = ""
+                last_action = action
+                last_url = active_page.url
+                continue
+
+        if is_final_submit and action == "click" and not is_nav_link and not dry_run:
+            try:
+                has_cap_pre, _ = is_any_captcha_on_page(active_page)
+                if has_cap_pre:
+                    print(f"🔄 [Universal Agent] Обновляем/решаем капчу непосредственно перед отправкой формы [{eid}]...")
+                    if check_and_solve_captcha(active_page, f"Перед нажатием кнопки отправки [{eid}]"):
+                        active_page.wait_for_timeout(400)
+            except Exception:
+                pass
+            if _is_element_disabled(target_frame, eid, target_el):
+                btn_name = target_el.get("label") or target_el.get("text") or str(eid)
+                err_dis_post = f"BLOCKED: Element [{eid}] '{btn_name}' is DISABLED (disabled=true) even after CAPTCHA check!"
+                print(f"⛔ [Universal Agent Pre-Verification] {err_dis_post}")
+                record_step(
+                    step, thought, f"SUBMIT id={eid}", err_dis_post, latest_vision_observation,
+                    action_type="submit", url_before=step_url_before, has_form_before=has_form_inputs,
+                    errors_before=cur_errors_count, step_success=False,
+                )
+                latest_vision_observation = ""
+                last_action = "submit"
+                last_url = active_page.url
+                continue
 
         if is_advancing_button and action == "click" and not is_nav_link and is_final_submit and dry_run:
             ss_path = f"dry_run_form_ready_{int(time.time())}.png"
@@ -3362,7 +4086,8 @@ Respond strictly in valid JSON:
         pages_before_click = set(active_page.context.pages) if (action == "click" and active_page.context) else set()
 
         single_executed_for_vision: Optional[List[Dict[str, Any]]] = None
-        target_sig = build_element_signature(target_el)
+        used_submit_strategy = ""
+        submit_diff_before_ctx: Optional[Dict[str, Any]] = None
         is_single_form_action = (
             action in ("upload", "select", "fill", "check")
             or is_combobox
@@ -3393,7 +4118,7 @@ Respond strictly in valid JSON:
                         pass
 
                 if (target_tag == "input" and target_type in ("checkbox", "radio")) or target_role in ("checkbox", "radio", "switch") or (action == "check" and not is_combobox and target_tag != "select"):
-                    want_checked = str(val).lower().strip() not in ("false", "off", "no", "uncheck", "0")
+                    want_checked = _resolve_want_checked(target_el, val)
                     chk_res = execute_toggle_check(
                         active_page, target_frame, loc, eid, target_el,
                         want_checked=want_checked,
@@ -3413,13 +4138,23 @@ Respond strictly in valid JSON:
                         step_success = False
                         err_msg = chk_res.detail[:80]
                 else:
+                    click_action_name = (
+                        "OPTION_CLICK"
+                        if target_el.get("isOptionButton")
+                        else ("SUBMIT_CLICK" if (is_final_submit and not is_nav_link) else "NAV_CLICK")
+                    )
+                    if click_action_name == "SUBMIT_CLICK" and not dry_run:
+                        submit_diff_before_ctx = _prepare_submit_visual_diff_before(active_page, eid)
                     click_res = execute_option_or_nav_click(
                         active_page, target_frame, loc, eid, target_el, str(val),
                         find_el_js=_FIND_AGENT_EL_JS,
                         url=active_page.url,
-                        action_name="OPTION_CLICK" if target_el.get("isOptionButton") else "NAV_CLICK",
+                        action_name=click_action_name,
                         session_failed_strategies=session_failed_strategies,
+                        defer_telemetry=(click_action_name == "SUBMIT_CLICK"),
                     )
+                    if click_action_name == "SUBMIT_CLICK":
+                        used_submit_strategy = click_res.strategy_id or ""
                     print(click_res.format_log_line())
                     if not click_res.ok:
                         step_success = False
@@ -3427,37 +4162,18 @@ Respond strictly in valid JSON:
 
                 # Если клик (например, "Откликнуться" / "Apply") открыл форму в новой вкладке — переключаемся на нее!
                 if action == "click" and active_page.context:
-                    active_page.wait_for_timeout(1200)
-                    new_tabs = [p for p in active_page.context.pages if p not in pages_before_click and not p.is_closed()]
-                    if new_tabs:
-                        new_tab = new_tabs[-1]
-                        try:
-                            new_tab.wait_for_load_state("domcontentloaded", timeout=15000)
-                        except Exception:
-                            pass
-                        new_url = (new_tab.url or "").lower()
-                        if new_url and "about:blank" not in new_url:
-                            if "max.ru" in new_url:
-                                return False, "Новая вкладка требует мессенджер MAX, который недоступен у соискателя."
-                            print(f"📑 [Universal Agent] Клик открыл форму отклика в новой вкладке: {new_tab.url}. Переключаемся...")
-                            opened_new_tab_this_step = True
-                            caller_pages.add(active_page)
-                            active_page = new_tab
-                            if streamer:
-                                try:
-                                    streamer.attach(active_page, active_page.context)
-                                except Exception:
-                                    pass
-                            update_stream(action=f"📑 Переход на открытую вкладку формы: {active_page.url[:50]}", url=active_page.url, page=active_page)
-                            if on_known_platform_redirect is not None:
-                                try:
-                                    from platform_router import detect_platform
-                                    new_plat = detect_platform(active_page.url)
-                                    if new_plat in ("hh", "habr", "getmatch", "linkedin", "hirify", "telegram", "email", "max"):
-                                        print(f"🔀 [Universal Agent -> Router] Новая вкладка ведёт на известную площадку ({new_plat}): {active_page.url}. Передаём управление роутеру...")
-                                        return on_known_platform_redirect(active_page.url)
-                                except Exception as e_tab_redir:
-                                    print(f"⚠️ [Universal Agent] Ошибка передачи вкладки в роутер: {e_tab_redir}")
+                    tab_wait_ms = 2500 if (not is_final_submit and not has_form_inputs) else 1200
+                    res_ad = _adopt_new_tab_if_opened(pages_before_click, wait_appear_ms=tab_wait_ms)
+                    if res_ad == "max":
+                        return False, "Новая вкладка требует мессенджер MAX, который недоступен у соискателя."
+                    if res_ad == "adopted":
+                        opened_new_tab_this_step = True
+                        handoff_res = _check_and_handoff_url(
+                            active_page.url,
+                            allow_cross_domain=((not is_final_submit) or is_nav_link or (not has_form_inputs)),
+                        )
+                        if handoff_res is not None:
+                            return handoff_res
 
             # 2. Загрузка файла резюме
             elif action == "upload":
@@ -3608,29 +4324,43 @@ Respond strictly in valid JSON:
                     # Обычный переход по <a href="..."> — это навигация между страницами, а не отправка отклика
                     last_action = action
                     last_submit_rejected = False
+                    last_submit_had_validation_errors = False
+                    last_submit_diff_texts = []
                 else:
                     last_action = "advancing_click"
                     last_submit_rejected = False
+                    last_submit_had_validation_errors = False
+                    last_submit_diff_texts = []
             else:
                 last_action = action
                 last_submit_rejected = False
+                last_submit_had_validation_errors = False
+                last_submit_diff_texts = []
+            if step_success and action in ("fill", "select", "check", "upload") and cur_url_norm != entry_url_norm:
+                any_form_filled = True
 
-            if on_known_platform_redirect is not None:
-                try:
-                    from platform_router import detect_platform
-                    cur_plat = detect_platform(active_page.url)
-                    if cur_plat in ("hh", "habr", "getmatch", "linkedin", "hirify", "telegram", "email", "max"):
-                        print(f"🔀 [Universal Agent -> Router] Страница перешла на известную площадку ({cur_plat}): {active_page.url}. Передаём управление роутеру...")
-                        if is_final_submit and not dry_run:
-                            record_step(
-                                step, thought, f"SUBMIT id={eid}", "REDIRECTED", "",
-                                action_type="submit", url_before=step_url_before, url_after=active_page.url,
-                                has_form_before=has_form_inputs, errors_before=cur_errors_count,
-                                element_meta=target_meta, step_success=True, opened_new_tab=opened_new_tab_this_step,
-                            )
-                        return on_known_platform_redirect(active_page.url)
-                except Exception as e_redir:
-                    print(f"⚠️ [Universal Agent] Ошибка передачи редиректа в роутер: {e_redir}")
+            handoff_res = _check_and_handoff_url(
+                active_page.url,
+                allow_cross_domain=(
+                    action == "click" and ((not is_final_submit) or is_nav_link or (not has_form_inputs))
+                ),
+                record_submit_step=(
+                    {
+                        "step": step,
+                        "thought": thought,
+                        "eid": eid,
+                        "url_before": step_url_before,
+                        "has_form_before": has_form_inputs,
+                        "errors_before": cur_errors_count,
+                        "element_meta": target_meta,
+                        "opened_new_tab": opened_new_tab_this_step,
+                    }
+                    if (is_final_submit and not dry_run)
+                    else None
+                ),
+            )
+            if handoff_res is not None:
+                return handoff_res
 
             if is_final_submit and not dry_run:
                 print(f"📤 [Universal Agent] Клик по кнопке отправки [{eid}] выполнен. Ожидаем ответ сайта и запускаем Post-submit аудит...")
@@ -3638,36 +4368,57 @@ Respond strictly in valid JSON:
                 active_page.wait_for_timeout(2500)
                 wait_for_page_hydration(active_page, timeout_sec=6, min_text_len=20)
 
-                if on_known_platform_redirect is not None:
+                post_wait_handoff = _check_and_handoff_url(
+                    active_page.url,
+                    allow_cross_domain=False,
+                    record_submit_step={
+                        "step": step,
+                        "thought": thought,
+                        "eid": eid,
+                        "url_before": step_url_before,
+                        "has_form_before": has_form_inputs,
+                        "errors_before": cur_errors_count,
+                        "element_meta": target_meta,
+                        "opened_new_tab": opened_new_tab_this_step,
+                    },
+                )
+                if post_wait_handoff is not None:
+                    return post_wait_handoff
+
+                newly_appeared_texts, diff_zoomed_b64 = _collect_submit_visual_diff_after(
+                    active_page, submit_diff_before_ctx, step_url_before
+                )
+                if newly_appeared_texts:
+                    print(f"🆕 [Post-Submit Diff] Новый текст на странице после Submit: {newly_appeared_texts[:4]}")
+
+                def _run_proof_with_diff():
+                    diff_tok = set_post_submit_diff_context(newly_appeared_texts, diff_zoomed_b64)
                     try:
-                        from platform_router import detect_platform
-                        cur_plat = detect_platform(active_page.url)
-                        if cur_plat in ("hh", "habr", "getmatch", "linkedin", "hirify", "telegram", "email", "max"):
-                            print(f"🔀 [Universal Agent -> Router] После ожидания страница перешла на ({cur_plat}): {active_page.url}. Передаём управление роутеру...")
-                            record_step(
-                                step, thought, f"SUBMIT id={eid}", "REDIRECTED", "",
-                                action_type="submit", url_before=step_url_before, url_after=active_page.url,
-                                has_form_before=has_form_inputs, errors_before=cur_errors_count,
-                                element_meta=target_meta, step_success=True, opened_new_tab=opened_new_tab_this_step,
-                            )
-                            return on_known_platform_redirect(active_page.url)
-                    except Exception as e_redir:
-                        print(f"⚠️ [Universal Agent] Ошибка передачи редиректа в роутер: {e_redir}")
+                        return verify_submission_with_neural_proof(
+                            client, model_name, active_page, vision_model=vision_model
+                        )
+                    finally:
+                        reset_post_submit_diff_context(diff_tok)
 
                 print("🔍 [Universal Agent] Запуск Post-submit визуального и DOM-аудита отправки...")
-                audit_res = verify_submission_with_neural_proof(client, model_name, active_page, vision_model=vision_model)
+                audit_res = _run_proof_with_diff()
                 if getattr(audit_res, "is_captcha", False):
                     print(f"🛑 [Universal Agent] Нейросеть обнаружила капчу ({getattr(audit_res, 'captcha_type', 'none')}): {audit_res.audit_reason}")
                     if check_and_solve_captcha(active_page, "Нейросеть зафиксировала капчу"):
                         active_page.wait_for_timeout(2000)
-                        audit_res = verify_submission_with_neural_proof(client, model_name, active_page, vision_model=vision_model)
+                        newly_appeared_texts, diff_zoomed_b64 = _collect_submit_visual_diff_after(
+                            active_page, submit_diff_before_ctx, step_url_before
+                        )
+                        audit_res = _run_proof_with_diff()
 
                 is_confirmed = audit_res.is_confirmed if hasattr(audit_res, "is_confirmed") else audit_res[0]
                 proof_quote = audit_res.proof_quote if hasattr(audit_res, "proof_quote") else audit_res[1]
                 audit_reason = audit_res.audit_reason if hasattr(audit_res, "audit_reason") else audit_res[2]
+                is_already_applied = bool(getattr(audit_res, "is_already_applied", False))
 
                 if (
                     not is_confirmed
+                    and not is_already_applied
                     and not getattr(audit_res, "is_captcha", False)
                     and not getattr(audit_res, "has_validation_errors", False)
                     and getattr(audit_res, "is_pending", False)
@@ -3676,54 +4427,90 @@ Respond strictly in valid JSON:
                     update_stream(action="⏳ Ожидание завершения отправки формой...", url=active_page.url, page=active_page)
                     active_page.wait_for_timeout(4500)
                     wait_for_page_hydration(active_page, timeout_sec=6, min_text_len=20)
-                    if on_known_platform_redirect is not None:
-                        try:
-                            from platform_router import detect_platform
-                            cur_plat = detect_platform(active_page.url)
-                            if cur_plat in ("hh", "habr", "getmatch", "linkedin", "hirify", "telegram", "email", "max"):
-                                print(f"🔀 [Universal Agent -> Router] После ожидания страница перешла на ({cur_plat}): {active_page.url}. Передаём управление роутеру...")
-                                record_step(
-                                    step, thought, f"SUBMIT id={eid}", "REDIRECTED", "",
-                                    action_type="submit", url_before=step_url_before, url_after=active_page.url,
-                                    has_form_before=has_form_inputs, errors_before=cur_errors_count,
-                                    element_meta=target_meta, step_success=True, opened_new_tab=opened_new_tab_this_step,
-                                )
-                                return on_known_platform_redirect(active_page.url)
-                        except Exception as e_redir:
-                            print(f"⚠️ [Universal Agent] Ошибка передачи редиректа в роутер: {e_redir}")
-                    audit_res = verify_submission_with_neural_proof(client, model_name, active_page, vision_model=vision_model)
+                    pending_handoff = _check_and_handoff_url(
+                        active_page.url,
+                        allow_cross_domain=False,
+                        record_submit_step={
+                            "step": step,
+                            "thought": thought,
+                            "eid": eid,
+                            "url_before": step_url_before,
+                            "has_form_before": has_form_inputs,
+                            "errors_before": cur_errors_count,
+                            "element_meta": target_meta,
+                            "opened_new_tab": opened_new_tab_this_step,
+                        },
+                    )
+                    if pending_handoff is not None:
+                        return pending_handoff
+                    newly_appeared_texts, diff_zoomed_b64 = _collect_submit_visual_diff_after(
+                        active_page, submit_diff_before_ctx, step_url_before
+                    )
+                    audit_res = _run_proof_with_diff()
                     is_confirmed = audit_res.is_confirmed if hasattr(audit_res, "is_confirmed") else audit_res[0]
                     proof_quote = audit_res.proof_quote if hasattr(audit_res, "proof_quote") else audit_res[1]
                     audit_reason = audit_res.audit_reason if hasattr(audit_res, "audit_reason") else audit_res[2]
+                    is_already_applied = bool(getattr(audit_res, "is_already_applied", False))
+
+                if is_already_applied and str(proof_quote or "").lower() != "none":
+                    return _finish_applied_outcome(
+                        f"SUBMIT id={eid}",
+                        is_prior_applied=True,
+                        proof_quote=proof_quote,
+                        audit_reason=audit_reason,
+                        element_meta=target_meta,
+                        opened_new_tab=opened_new_tab_this_step,
+                    )
 
                 if is_confirmed and proof_quote.lower() != "none":
-                    record_step(
-                        step, thought, f"SUBMIT id={eid}", "CONFIRMED",
-                        f"Confirmed: {proof_quote} ({audit_reason[:120]})",
-                        action_type="submit", url_before=step_url_before, url_after=active_page.url,
-                        has_form_before=has_form_inputs, errors_before=cur_errors_count,
-                        element_meta=target_meta, step_success=True, opened_new_tab=opened_new_tab_this_step,
-                        confirmed_submission=True,
+                    if used_submit_strategy:
+                        try:
+                            db.record_action_strategy_outcome(
+                                active_page.url, "SUBMIT_CLICK", used_submit_strategy, success=True
+                            )
+                        except Exception:
+                            pass
+                    return _finish_applied_outcome(
+                        f"SUBMIT id={eid}",
+                        is_prior_applied=False,
+                        proof_quote=proof_quote,
+                        audit_reason=audit_reason,
+                        element_meta=target_meta,
+                        opened_new_tab=opened_new_tab_this_step,
                     )
-                    trajectory_history[-1]["is_progress"] = True
-                    _finalize_playbook_learning(
-                        client=client, model_name=model_name,
-                        entry_url=entry_url, final_url=active_page.url,
-                        trajectory_history=trajectory_history, used_playbooks=used_playbooks,
-                        is_confirmed=True, dry_run=dry_run, steps_taken=step,
-                    )
-                    update_stream(action=f"🎉 Подтверждено: {proof_quote[:60]}", url=active_page.url, page=active_page)
-                    print(f"🎉 [Universal Agent LIVE] Отправка подтверждена нейросетью!\n   Доказательство: '{proof_quote}'")
-                    return True, f"Отправлено и подтверждено нейросетью: {proof_quote}"
                 else:
                     if not getattr(audit_res, "is_pending", False) and not getattr(audit_res, "is_captcha", False):
                         if vision_confirmed_fields:
                             vision_confirmed_fields.clear()
+                            vision_confirmed_meta.clear()
+                        has_val_errs = bool(getattr(audit_res, "has_validation_errors", False))
+                        last_submit_had_validation_errors = bool(has_val_errs or unfilled_req_sorted or error_items)
                         if active_page.url == step_url_before and has_form_inputs:
                             last_submit_rejected = True
-                        if getattr(audit_res, "has_validation_errors", False):
+                        last_submit_diff_texts = list(newly_appeared_texts[:5])
+                        if not last_submit_had_validation_errors and used_submit_strategy:
+                            session_failed_strategies.setdefault(
+                                (target_sig, "SUBMIT_CLICK"), set()
+                            ).add(used_submit_strategy)
+                            try:
+                                db.record_action_strategy_outcome(
+                                    active_page.url,
+                                    "SUBMIT_CLICK",
+                                    used_submit_strategy,
+                                    success=False,
+                                    error_text="submit did not advance form",
+                                )
+                            except Exception:
+                                pass
+                        if has_val_errs:
                             print(f"⚠️ [Universal Agent] Сайт отклонил отправку (ошибки валидации) — передаём обратную связь агенту для исправления.")
-                    if audit_reason:
+                    if newly_appeared_texts:
+                        diff_inline = " | ".join(newly_appeared_texts[:4])
+                        latest_vision_observation = (
+                            f"NEWLY APPEARED ON PAGE: {diff_inline}"
+                            + (f" | {audit_reason}" if audit_reason else "")
+                        )
+                    elif audit_reason:
                         latest_vision_observation = audit_reason
                     record_step(
                         step, thought, f"SUBMIT id={eid}",

@@ -27,56 +27,96 @@ import db
 import llm
 
 
-HR_CHECKLIST_ITEMS: List[Dict[str, str]] = [
+HR_CHECKLIST_ITEMS: List[Dict[str, Any]] = [
     {
-        "topic": "Ожидаемая зарплата (RUB / на руки)",
-        "keywords": ["зарплата", "доход", "оплата", "salary", "compensation", "ожидания по зарплате"],
-        "hint": "Например: от 350 000 руб на руки",
+        "topic": "ФИО и обращение (RU и EN)",
+        "keywords": ["фио", "ваше имя", "full name", "first last name"],
+        "hint": "Например: Александр Линдеманн / Aleksandr Lindemann",
     },
     {
-        "topic": "Ожидаемая зарплата (USD / EUR / Gross)",
-        "keywords": ["salary usd", "salary eur", "expected salary", "rate", "compensation usd"],
-        "hint": "Например: from 4500 USD / month net or B2B",
+        "topic": "Контакты для связи (Telegram, email, телефон и код страны)",
+        "keywords": ["телеграм", "telegram", "номер телефона", "email", "contact phone"],
+        "hint": "Укажите Telegram, телефон и email из резюме или добавьте вручную",
     },
     {
-        "topic": "Город, часовой пояс и формат работы (удалёнка / офис / гибрид)",
-        "keywords": ["город", "локация", "удаленно", "офис", "гибрид", "часовой пояс", "location", "remote", "timezone"],
-        "hint": "Если формат не указан в резюме, уточните готовность к офису/гибриду/удалёнке",
+        "topic": "Ссылки на профиль (GitHub, портфолио, персональный сайт, LinkedIn)",
+        "keywords": ["github", "портфолио", "linkedin", "personal website", "portfolio link"],
+        "hint": "Ссылки на репозитории, сайт и LinkedIn",
     },
     {
-        "topic": "Готовность к релокации",
-        "keywords": ["релокация", "переезд", "relocation", "willing to relocate"],
-        "hint": "Например: рассматриваю только удалёнку / готов к релокации в ...",
+        "topic": "Образование, вуз и учёная степень (Bachelor / Master)",
+        "keywords": ["образование", "диплом", "университет", "bachelor degree", "education level"],
+        "hint": "Например: бакалавр / специалист, название вуза и год окончания",
+    },
+    {
+        "topic": "Ожидаемая зарплата в рублях (RUB / на руки)",
+        "keywords": ["зарплата в рублях", "желаемый доход", "зарплатная вилка", "ожидания по зарплате"],
+        "hint": "Например: от 250 000 руб на руки",
+    },
+    {
+        "topic": "Ожидаемая зарплата в валюте (USD / EUR / B2B Rate)",
+        "keywords": ["salary usd", "salary eur", "expected salary", "compensation rate"],
+        "hint": "Например: from 3500 USD net or B2B monthly/hourly rate",
+    },
+    {
+        "topic": "Город проживания, часовой пояс и формат работы (удалёнка / гибрид / офис)",
+        "keywords": ["город проживания", "локация", "часовой пояс", "формат работы", "remote hybrid"],
+        "hint": "Город, часовой пояс (например MSK) и предпочтительный формат (Full Remote / гибрид / офис)",
+    },
+    {
+        "topic": "Готовность к релокации и командировкам",
+        "keywords": ["релокация", "переезд", "командировки", "willing to relocate", "business trips"],
+        "hint": "Например: только удалёнка / готов к релокации при поддержке компании",
     },
     {
         "topic": "Срок выхода на работу (Notice Period)",
-        "keywords": ["срок выхода", "когда готовы выйти", "notice period", "availability", "start date"],
-        "hint": "Например: готов выйти сразу / 2 недели на отработку",
+        "keywords": ["срок выхода", "когда готовы выйти", "notice period", "start date"],
+        "hint": "Например: готов выйти в течение 1–2 недель / сразу",
     },
     {
-        "topic": "Гражданство и разрешение на работу / виза",
-        "keywords": ["гражданство", "виза", "разрешение на работу", "work authorization", "visa sponsorship", "citizenship"],
-        "hint": "Например: РФ / требуется или не требуется визовое спонсорство",
+        "topic": "Гражданство, разрешение на работу и визовое спонсорство (РФ / EU / US)",
+        "keywords": ["гражданство", "виза", "разрешение на работу", "visa sponsorship", "authorized to work"],
+        "hint": "Например: гражданство РФ; требуется ли визовое спонсорство для EU/US",
     },
     {
-        "topic": "Уровень английского языка",
-        "keywords": ["английский", "english", "уровень английского", "english level"],
-        "hint": "Например: B2 Upper-Intermediate (свободно читаю документацию, прохожу интервью)",
+        "topic": "Предпочитаемый формат оформления (ТК РФ / ИП / ГПХ / самозанятый / B2B)",
+        "keywords": ["оформление по тк", "тк рф", "гпх", "b2b contract", "employment type"],
+        "hint": "Например: ТК РФ, ИП, ГПХ, самозанятый или международный B2B-контракт",
     },
     {
-        "topic": "Отношение к тестовым заданиям",
-        "keywords": ["тестовое задание", "тестовое", "live coding", "test task", "coding challenge"],
-        "hint": "Например: готов к небольшому практическому заданию или лайвкодингу",
+        "topic": "Подтверждение опыта, СТД-Р, рекомендации руководителей и Background Check",
+        "keywords": ["подтверждение опыта", "трудовая книжка", "рекомендации", "background check", "references"],
+        "hint": "Готовность предоставить СТД-Р, контакты руководителей и пройти проверку СБ",
     },
     {
-        "topic": "Отношение к звонкам с ИИ-рекрутером / автоинтервью",
-        "keywords": ["ии-рекрутер", "бот", "автоинтервью", "ai interviewer", "голосовой бот"],
-        "hint": "Например: предпочитаю живое общение с HR/техническим специалистом",
+        "topic": "Воинский учёт и военный билет (для российских анкет)",
+        "keywords": ["воинский учет", "военный билет", "служба в армии", "military id"],
+        "hint": "Актуально для большинства анкет в РФ (наличие военного билета / статус учёта)",
     },
     {
-        "topic": "Контакты для быстрой связи (Telegram, телефон, email)",
-        "keywords": ["контакты", "телефон", "telegram", "почта", "email", "phone", "связь"],
-        "hint": "Укажите удобный способ связи",
+        "topic": "Согласие на NDA, защиту ИС и обработку персональных данных",
+        "keywords": ["согласие на nda", "неразглашение", "обработка персональных данных", "nda agreement"],
+        "hint": "Например: готов подписать NDA и согласен на обработку ПДн",
+    },
+    {
+        "topic": "Уровень английского языка (чтение, переписка, интервью)",
+        "keywords": ["уровень английского", "английский язык", "english proficiency", "english level"],
+        "hint": "Например: B2 Upper-Intermediate — чтение документации и рабочие созвоны",
+    },
+    {
+        "topic": "Отношение к тестовым заданиям и лайвкодингу",
+        "keywords": ["тестовое задание", "выполнить тестовое", "take-home assignment", "live coding"],
+        "hint": "Например: готов к практическому заданию / предпочитаю техническое интервью и лайвкодинг",
+    },
+    {
+        "topic": "Отношение к собеседованиям с ИИ-рекрутером или ботом",
+        "keywords": ["ии-рекрутер", "нейросетью", "автоинтервью", "ai interviewer", "собеседование с ботом"],
+        "hint": "Например: готов / предпочитаю живое общение с HR и техническим специалистом",
+    },
+    {
+        "topic": "Причины смены работы, совмещение и мотивация отклика",
+        "keywords": ["причины увольнения", "почему наша компания", "мотивация", "reason for leaving", "why this company"],
+        "hint": "Причины завершения прошлых проектов и ожидания от новой команды (заполняется лично)",
     },
 ]
 
@@ -95,13 +135,64 @@ def _save_json(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+_EXAMPLE_PLACEHOLDER_VALUES = {
+    "имя фамилия",
+    "first last",
+    "+0 (000) 000-00-00",
+    "+00 000 000 000",
+    "+0000000000",
+    "+00000000000",
+    "0000000000",
+    "000000000",
+    "000000",
+    "00000",
+    "@your_telegram",
+    "you@example.com",
+    "https://linkedin.com/in/your-profile",
+    "https://github.com/your-username",
+    "https://your-portfolio.example.com",
+    "from x usd / month",
+    "from x eur / month gross",
+    "x pln gross / month",
+    "от x руб на руки",
+    "от x, готов обсуждать условия",
+}
+
+
 def _is_placeholder(val: Any) -> bool:
     if not isinstance(val, str):
         return not bool(val)
     s = val.strip()
     if not s:
         return True
-    return s.startswith("<") and s.endswith(">") or "CHANGE_ME" in s
+    if (s.startswith("<") and s.endswith(">")) or "CHANGE_ME" in s:
+        return True
+    low = s.lower()
+    if low in _EXAMPLE_PLACEHOLDER_VALUES or low.startswith("/path/to/your/"):
+        return True
+    return False
+
+
+def _sanitize_cold_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Очищает шаблонные заглушки и привязки модели для чистого холодного старта."""
+    cfg["model_name"] = ""
+    cfg["vision_model"] = ""
+    cfg["target_query"] = ""
+    cfg["search_queries"] = []
+    cfg["city"] = ""
+    cfg["cv_files"] = {}
+    cfg["cover_letter_tone"] = ""
+    cfg["cover_letters"] = {}
+    cfg["resume_titles"] = {}
+    cfg["resume"] = ""
+    cfg["resume_structured_ru"] = ""
+    cfg["resume_structured_en"] = ""
+    cfg["vacancy_validation_prompt_ru"] = ""
+    cfg["vacancy_validation_prompt_en"] = ""
+    cfg["candidate"] = {}
+    if isinstance(cfg.get("linkedin"), dict):
+        cfg["linkedin"]["search_queries"] = []
+    return cfg
 
 
 def ensure_local_workspace_initialized(project_dir: Path, template_dir: Optional[Path] = None) -> Dict[str, Any]:
@@ -115,18 +206,15 @@ def ensure_local_workspace_initialized(project_dir: Path, template_dir: Optional
     example_cfg_path = tpl_root / "config.example.json"
     if not config_path.exists():
         if example_cfg_path.exists():
-            shutil.copyfile(example_cfg_path, config_path)
+            cfg = _load_json(example_cfg_path, {})
+            if not isinstance(cfg, dict):
+                cfg = {}
+            _save_json(config_path, _sanitize_cold_config(cfg))
         else:
-            _save_json(config_path, {
-                "target_query": "",
-                "search_queries": [],
+            _save_json(config_path, _sanitize_cold_config({
                 "min_fit_score": 7,
                 "lm_studio_url": "http://127.0.0.1:1235/v1",
-                "model_name": "",
-                "vision_model": "",
-                "cv_files": {},
-                "candidate": {},
-            })
+            }))
 
     qa_path = project_dir / "qa_answers.json"
     example_qa_path = tpl_root / "qa_answers.example.json"
@@ -159,15 +247,7 @@ def _initialize_sandbox_files(sandbox_dir: Path, project_root: Path) -> None:
     cfg = _load_json(example_cfg_path, {}) if example_cfg_path.exists() else {}
     if not isinstance(cfg, dict):
         cfg = {}
-    # Для чистого холодного старта сбрасываем привязку модели и поисковые запросы
-    cfg["model_name"] = ""
-    cfg["vision_model"] = ""
-    cfg["target_query"] = ""
-    cfg["search_queries"] = []
-    cfg["cv_files"] = {}
-    if isinstance(cfg.get("linkedin"), dict):
-        cfg["linkedin"]["search_queries"] = []
-    _save_json(sandbox_dir / "config.json", cfg)
+    _save_json(sandbox_dir / "config.json", _sanitize_cold_config(cfg))
     _save_json(sandbox_dir / "qa_answers.json", {"answers": []})
 
 
@@ -266,6 +346,148 @@ def reset_sandbox_profile(project_root: Path) -> Dict[str, Any]:
     }
 
 
+CANDIDATE_QA_SPECS: Dict[str, Dict[str, Any]] = {
+    "name": {
+        "keywords": ["фио", "ваше имя", "как вас зовут", "имя и фамилия", "full name"],
+        "source_questions": ["Укажите ваше ФИО"],
+    },
+    "name_en": {
+        "keywords": ["full name", "first and last name", "name in english"],
+        "source_questions": ["What is your full name?"],
+    },
+    "title": {
+        "keywords": ["должность", "желаемая должность", "специализация", "desired position"],
+        "source_questions": ["На какую должность претендуете?"],
+    },
+    "email": {
+        "keywords": ["электронная почта", "email", "e-mail", "ваша почта"],
+        "source_questions": ["Ваш email для связи?"],
+    },
+    "phone": {
+        "keywords": ["номер телефона", "phone number", "mobile phone number", "contact phone", "телефон"],
+        "source_questions": ["Укажите ваш номер телефона"],
+    },
+    "telegram": {
+        "keywords": ["телеграм", "telegram", "тг для связи", "логин в тг"],
+        "source_questions": ["Ваш Telegram для связи?"],
+    },
+    "city_ru": {
+        "keywords": ["город проживания", "город", "city_ru"],
+        "source_questions": ["В каком городе вы находитесь?"],
+    },
+    "city_en": {
+        "keywords": ["city", "current city", "city_en"],
+        "source_questions": ["What city are you based in?"],
+    },
+    "location": {
+        "keywords": ["локация", "где вы проживаете", "страна проживания", "location"],
+        "source_questions": ["Укажите вашу локацию"],
+    },
+    "english_level": {
+        "keywords": ["уровень английского", "английский язык", "english proficiency", "english level"],
+        "source_questions": ["Какой у вас уровень английского?"],
+    },
+    "github": {
+        "keywords": ["ссылка на github", "github профиль", "репозиторий github", "github"],
+        "source_questions": ["Ссылка на ваш GitHub?"],
+    },
+    "linkedin": {
+        "keywords": ["linkedin профиль", "linkedin url", "ссылка на linkedin", "linkedin"],
+        "source_questions": ["Ссылка на ваш LinkedIn?"],
+    },
+    "portfolio": {
+        "keywords": ["персональный сайт", "ссылка на портфолио", "портфолио", "personal website", "portfolio"],
+        "source_questions": ["Ссылка на портфолио или сайт?"],
+    },
+    "current_employer": {
+        "keywords": ["текущая компания", "текущее место работы", "current employer", "current company"],
+        "source_questions": ["Где вы сейчас работаете?"],
+    },
+    "current_title": {
+        "keywords": ["текущая роль", "текущая должность", "current title", "current role"],
+        "source_questions": ["Какая у вас текущая должность?"],
+    },
+    "salary_expectation_rub": {
+        "keywords": ["зарплата в рублях", "желаемый доход", "зарплатная вилка", "ожидания по зарплате"],
+        "source_questions": ["Какие у вас зарплатные ожидания (RUB)?"],
+    },
+    "salary_expectation_usd": {
+        "keywords": ["salary usd", "expected salary", "compensation rate", "зарплата в валюте"],
+        "source_questions": ["What are your salary expectations (USD)?"],
+    },
+}
+
+
+def _find_qa_index_for_candidate_field(answers: List[Dict[str, Any]], field_key: str) -> Optional[int]:
+    spec = CANDIDATE_QA_SPECS.get(field_key)
+    if not spec:
+        return None
+    for idx, item in enumerate(answers):
+        if isinstance(item, dict) and item.get("candidate_field") == field_key:
+            return idx
+    spec_kws = {k.strip().lower() for k in spec["keywords"] if k.strip()}
+    for idx, item in enumerate(answers):
+        if not isinstance(item, dict):
+            continue
+        item_kws = {str(k).strip().lower() for k in (item.get("keywords") or []) if str(k).strip()}
+        if item_kws & spec_kws:
+            return idx
+    return None
+
+
+def _sync_candidate_field_to_qa(qa_data: Dict[str, Any], field_key: str, value: str) -> bool:
+    spec = CANDIDATE_QA_SPECS.get(field_key)
+    if not spec:
+        return False
+    answers = qa_data.setdefault("answers", [])
+    if not isinstance(answers, list):
+        answers = []
+        qa_data["answers"] = answers
+
+    idx = _find_qa_index_for_candidate_field(answers, field_key)
+    cleaned_val = value.strip()
+
+    if idx is not None:
+        item = answers[idx]
+        item["answer"] = cleaned_val
+        item["needs_review"] = not bool(cleaned_val)
+        item["auto_learned"] = False
+        item["candidate_field"] = field_key
+        return True
+
+    if not cleaned_val:
+        return False
+
+    answers.append({
+        "keywords": list(spec["keywords"]),
+        "answer": cleaned_val,
+        "auto_learned": False,
+        "needs_review": False,
+        "source_questions": list(spec["source_questions"]),
+        "candidate_field": field_key,
+    })
+    return True
+
+
+def sync_qa_item_to_candidate(data_dir: Path, item: Dict[str, Any]) -> None:
+    """Если редактируемый ответ Q&A привязан к general-полю кандидата, синхронизирует его в config.json['candidate']."""
+    field_key = str(item.get("candidate_field") or "").strip()
+    if not field_key or field_key not in CANDIDATE_QA_SPECS:
+        return
+    cfg_path = data_dir / "config.json"
+    cfg = _load_json(cfg_path, {})
+    cand = cfg.setdefault("candidate", {})
+    if not isinstance(cand, dict):
+        cand = {}
+        cfg["candidate"] = cand
+    ans = str(item.get("answer") or "").strip()
+    if ans:
+        cand[field_key] = ans
+    else:
+        cand.pop(field_key, None)
+    _save_json(cfg_path, cfg)
+
+
 def get_resume_summary(data_dir: Path) -> Dict[str, Any]:
     """Возвращает лаконичную сводку извлечённых из резюме данных для модального окна проверки."""
     cfg = _load_json(data_dir / "config.json", {})
@@ -294,6 +516,24 @@ def get_resume_summary(data_dir: Path) -> Dict[str, Any]:
             continue
         clean_candidate[k] = v
 
+    # Если general-поле было задано в Q&A (или отсутствует в candidate), отражаем его и здесь
+    for item in answers:
+        if not isinstance(item, dict):
+            continue
+        f_key = str(item.get("candidate_field") or "").strip()
+        ans_val = str(item.get("answer") or "").strip()
+        if f_key in CANDIDATE_QA_SPECS and ans_val and not clean_candidate.get(f_key):
+            clean_candidate[f_key] = ans_val
+
+    for field_key in CANDIDATE_QA_SPECS:
+        if clean_candidate.get(field_key):
+            continue
+        q_idx = _find_qa_index_for_candidate_field(answers, field_key)
+        if q_idx is not None:
+            ans_val = str(answers[q_idx].get("answer") or "").strip()
+            if ans_val and len(ans_val) <= 140:
+                clean_candidate[field_key] = ans_val
+
     titles = cfg.get("resume_titles") if isinstance(cfg.get("resume_titles"), dict) else {}
     cover_letters = cfg.get("cover_letters") if isinstance(cfg.get("cover_letters"), dict) else {}
     clean_covers = {
@@ -303,6 +543,13 @@ def get_resume_summary(data_dir: Path) -> Dict[str, Any]:
     }
 
     linkedin_cfg = cfg.get("linkedin") if isinstance(cfg.get("linkedin"), dict) else {}
+
+    raw_val_ru = "" if _is_placeholder(cfg.get("vacancy_validation_prompt_ru")) else str(cfg.get("vacancy_validation_prompt_ru") or "").strip()
+    raw_val_en = "" if _is_placeholder(cfg.get("vacancy_validation_prompt_en")) else str(cfg.get("vacancy_validation_prompt_en") or "").strip()
+    if not raw_val_ru and has_ru:
+        raw_val_ru = llm.build_default_vacancy_validation_prompt("ru", cfg)
+    if not raw_val_en and has_en:
+        raw_val_en = llm.build_default_vacancy_validation_prompt("en", cfg)
 
     return {
         "has_ru": has_ru,
@@ -324,6 +571,8 @@ def get_resume_summary(data_dir: Path) -> Dict[str, Any]:
         "candidate": clean_candidate,
         "resume_structured_ru": ru_structured,
         "resume_structured_en": en_structured,
+        "vacancy_validation_prompt_ru": raw_val_ru,
+        "vacancy_validation_prompt_en": raw_val_en,
         "resume_short": resume_short,
         "cover_letters": clean_covers,
         "qa_total": len(answers),
@@ -815,8 +1064,26 @@ def extract_resume_text(filename: str = "", file_bytes: Optional[bytes] = None, 
             from pypdf import PdfReader
             reader = PdfReader(io.BytesIO(file_bytes))
             pages = [(p.extract_text() or "").strip() for p in reader.pages]
+            links: List[str] = []
+            seen_links = set()
+            for p in reader.pages:
+                annots = p.get("/Annots") or []
+                for annot_ref in annots:
+                    try:
+                        annot = annot_ref.get_object()
+                        action = annot.get("/A") if hasattr(annot, "get") else None
+                        uri = action.get("/URI") if action and hasattr(action, "get") else None
+                        if uri:
+                            u_str = str(uri).strip()
+                            if u_str and u_str not in seen_links:
+                                seen_links.add(u_str)
+                                links.append(u_str)
+                    except Exception:
+                        continue
             text = "\n\n".join(p for p in pages if p).strip()
             if text:
+                if links:
+                    text = f"{text}\n\nСсылки в документе:\n" + "\n".join(links[:30])
                 return text
         except Exception:
             pass
@@ -887,8 +1154,21 @@ def extract_resume_text(filename: str = "", file_bytes: Optional[bytes] = None, 
                     cells = [c.text.strip() for c in row.cells if c.text.strip()]
                     if cells:
                         parts.append(" | ".join(cells))
+            links: List[str] = []
+            seen_links = set()
+            try:
+                for rel in doc.part.rels.values():
+                    if "hyperlink" in str(getattr(rel, "reltype", "")).lower():
+                        target_ref = str(getattr(rel, "target_ref", "") or "").strip()
+                        if target_ref and target_ref not in seen_links:
+                            seen_links.add(target_ref)
+                            links.append(target_ref)
+            except Exception:
+                pass
             text = "\n".join(parts).strip()
             if text:
+                if links:
+                    text = f"{text}\n\nСсылки в документе:\n" + "\n".join(links[:30])
                 return text
         except Exception:
             pass
@@ -920,28 +1200,131 @@ def extract_resume_text(filename: str = "", file_bytes: Optional[bytes] = None, 
     raise ValueError("Неподдерживаемый формат файла резюме. Используйте PDF, DOCX или TXT.")
 
 
-def _call_onboarding_llm_json(cfg: Dict[str, Any], system_prompt: str, user_prompt: str, max_tokens: int = 2400) -> Dict[str, Any]:
+def _extract_partial_items_from_truncated_json(raw_text: str) -> Optional[Dict[str, Any]]:
+    """Пытается спасти завершённые элементы массива "items": [ {...}, ... ] при обрыве ответа LLM по max_tokens."""
+    if not raw_text:
+        return None
+    cleaned = re.sub(r'<think>.*?</think>', '', raw_text, flags=re.DOTALL).strip() or raw_text.strip()
+    m = re.search(r'"items"\s*:\s*\[', cleaned)
+    if not m:
+        return None
+    pos = m.end()
+    n = len(cleaned)
+    items: List[Dict[str, Any]] = []
+    while pos < n:
+        obj_start = cleaned.find("{", pos)
+        if obj_start == -1:
+            break
+        depth = 0
+        in_str = False
+        esc = False
+        obj_end = -1
+        for i in range(obj_start, n):
+            ch = cleaned[i]
+            if esc:
+                esc = False
+                continue
+            if ch == "\\" and in_str:
+                esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if not in_str:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        obj_end = i
+                        break
+        if obj_end == -1:
+            break
+        snippet = cleaned[obj_start:obj_end + 1]
+        snippet = re.sub(r',\s*([}\]])', r'\1', snippet)
+        try:
+            obj = json.loads(snippet)
+            if isinstance(obj, dict) and obj.get("keywords"):
+                items.append(obj)
+        except Exception:
+            pass
+        pos = obj_end + 1
+    if items:
+        return {"items": items}
+    return None
+
+
+def _validate_onboarding_payload(parsed: Dict[str, Any], required_keys: Optional[List[str]]) -> bool:
+    if not isinstance(parsed, dict) or not parsed:
+        return False
+    if not required_keys:
+        return True
+    for k in required_keys:
+        if k not in parsed:
+            return False
+        if k == "items":
+            val = parsed.get("items")
+            if not isinstance(val, list):
+                return False
+    return True
+
+
+def _call_onboarding_llm_json(
+    cfg: Dict[str, Any],
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: int = 2400,
+    required_keys: Optional[List[str]] = None,
+    max_attempts: int = 3,
+    allow_partial_items: bool = False,
+) -> Dict[str, Any]:
     lm_url = cfg.get("lm_studio_url", "http://127.0.0.1:1235/v1")
     model_name = cfg.get("model_name", "")
     client = llm.get_llm_client(base_url=lm_url)
-    print(f"🧠 [Onboarding LLM] Запрос к {model_name} ({lm_url})...")
-    # safe_chat_completion сам захватывает hardware_inference_lock (повторный захват вызвал бы deadlock)
-    resp = llm.safe_chat_completion(
-        client,
-        model=model_name,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        temperature=0.2,
-        max_tokens=max_tokens,
-        task_name="onboarding_setup",
-    )
-    raw = resp.choices[0].message.content or ""
-    parsed = llm.parse_general_json(raw)
-    if not isinstance(parsed, dict):
-        raise ValueError("Нейросеть вернула некорректный JSON-ответ.")
-    return parsed
+    last_error = "Нейросеть вернула некорректный JSON-ответ."
+
+    for attempt in range(1, max(1, max_attempts) + 1):
+        print(f"🧠 [Onboarding LLM] Запрос к {model_name} ({lm_url}) [попытка {attempt}/{max_attempts}]...")
+        eff_prompt = user_prompt
+        if attempt > 1:
+            eff_prompt = (
+                user_prompt
+                + "\n\nВАЖНО: предыдущий ответ не прошёл парсинг/валидацию JSON. "
+                "Верни ТОЛЬКО строго валидный, полностью закрытый JSON без markdown-пояснений и без лишнего текста, будь лаконичен в формулировках."
+            )
+        # safe_chat_completion сам захватывает hardware_inference_lock (повторный захват вызвал бы deadlock)
+        resp = llm.safe_chat_completion(
+            client,
+            model=model_name,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": eff_prompt},
+            ],
+            temperature=0.2 if attempt == 1 else 0.05,
+            max_tokens=max_tokens,
+            task_name="onboarding_setup",
+        )
+        msg = resp.choices[0].message
+        content = (msg.content or "").strip()
+        reasoning = (getattr(msg, "reasoning_content", "") or "").strip()
+        raw = content or reasoning
+
+        parsed = llm.parse_general_json(raw)
+        if not _validate_onboarding_payload(parsed, required_keys) and reasoning and content:
+            parsed = llm.parse_general_json(reasoning)
+
+        if not _validate_onboarding_payload(parsed, required_keys) and allow_partial_items:
+            partial = _extract_partial_items_from_truncated_json(raw)
+            if partial and _validate_onboarding_payload(partial, required_keys):
+                if attempt == max_attempts or len(partial.get("items", [])) >= 3:
+                    return partial
+
+        if _validate_onboarding_payload(parsed, required_keys):
+            return parsed
+
+        last_error = "Нейросеть вернула некорректный или неполный JSON-ответ."
+
+    raise ValueError(last_error)
 
 
 def _merge_candidate_fields(cfg: Dict[str, Any], extracted: Dict[str, Any], lang: str) -> None:
@@ -950,17 +1333,26 @@ def _merge_candidate_fields(cfg: Dict[str, Any], extracted: Dict[str, Any], lang
         cand = {}
         cfg["candidate"] = cand
 
+    ru_only_keys = {"name", "city_ru"}
+    en_only_keys = {"name_en", "city_en"}
+
     for key, val in extracted.items():
         if not val or _is_placeholder(val):
             continue
-        if key not in cand or _is_placeholder(cand.get(key)):
-            cand[key] = val
+        cleaned = str(val).strip()
+        if not cleaned:
+            continue
+        if lang == "en" and key in ru_only_keys and cand.get(key) and not _is_placeholder(cand.get(key)):
+            continue
+        if lang == "ru" and key in en_only_keys and cand.get(key) and not _is_placeholder(cand.get(key)):
+            continue
+        cand[key] = cleaned
 
     # Синхронизация базовых полей, если пришли языковые варианты
     if lang == "ru" and extracted.get("city_ru") and _is_placeholder(cfg.get("city")):
-        cfg["city"] = extracted["city_ru"]
-    if lang == "en" and extracted.get("name_en") and _is_placeholder(cand.get("name_en")):
-        cand["name_en"] = extracted["name_en"]
+        cfg["city"] = str(extracted["city_ru"]).strip()
+    if lang == "en" and extracted.get("name_en"):
+        cand["name_en"] = str(extracted["name_en"]).strip()
 
 
 def _merge_qa_items(existing_answers: List[Dict[str, Any]], new_items: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int, int]:
@@ -1067,22 +1459,29 @@ def process_uploaded_resume_stream(
 
     # 1. Профиль кандидата и структурированное резюме
     yield {"type": "stage", "stage": "profile", "label": "Формирование профиля кандидата и шаблона писем..."}
-    yield {"type": "log", "text": "[LLM 1/3] Отправляем запрос на извлечение профиля, контактов и шаблона писем..."}
+    yield {"type": "log", "text": "[LLM 1/5] Извлечение профиля, контактов и шаблона писем..."}
     profile_sys = (
         "Ты — карьерный ассистент. Извлеки структурированный профиль кандидата из текста резюме. "
         "Отвечай СТРОГО валидным JSON без пояснений и markdown."
     )
+    val_prompt_instruction = (
+        "готовый промпт критериев валидации вакансий ДЛЯ РОССИЙСКИХ КОМПАНИЙ (рынок РФ) строго по этому RU-резюме: целевой стек и роли (7-10), нецелевые стеки/роли (<=4), грейд. ОБЯЗАТЕЛЬНО: НЕ включать фильтр офис vs удалёнка (формат проверяется в Q&A) и НЕ включать проверки зарубежных виз/языкового барьера"
+        if lang_norm == "ru"
+        else "готовый промпт критериев валидации вакансий ДЛЯ ЗАРУБЕЖНЫХ КОМПАНИЙ И РЕЛОКАЦИИ (на русском языке, с 4 осями): 1) целевой стек/роли и дисквалификации строго по этому EN-резюме; 2) Global Remote/B2B/EOR (9-10) vs гео-залоченный Remote EU/US only / офис без спонсорства (<=4) vs релокация с визовой поддержкой в комфортные/дружественные хабы (7-9); 3) языковой барьер (уровень английского из резюме допустим, Native/C2 или обязательный локальный язык -> <=4); 4) бонус за русскоязычную команду/СНГ (+1..+2), но без отмены проверки разрешения на работу и релокации"
+    )
     profile_user = f"""Язык резюме: {lang_norm.upper()}
-ТЕКСТ РЕЗЮМЕ:
+ТЕКСТ РЕЗЮМЕ (включая извлечённые ссылки документа в конце):
 {resume_excerpt}
 
-Верни JSON строго следующей структуры (оставляй "" для полей, которых нет в резюме):
+Извлеки максимум реальных данных соискателя из текста и ссылок (телефон, email, Telegram, GitHub, LinkedIn, сайт/портфолио, город, уровень английского, текущая компания/должность, зарплатные ожидания, если указаны).
+Верни JSON строго следующей структуры (оставляй "" только для полей, которых действительно нет в резюме):
 {{
   "resume_title": "короткий заголовок позиции (например, Senior Java/Kotlin Backend Developer)",
   "resume_structured": "подробная структурированная выжимка опыта, стека, доменов и достижений кандидата для LLM-скоринга вакансий (на языке {lang_norm.upper()})",
+  "vacancy_validation_prompt": "{val_prompt_instruction}",
   "resume_short": "краткое 3-5 предложений резюме кандидата",
   "cover_letter_template": "универсальный лаконичный шаблон сопроводительного письма на языке {lang_norm.upper()}",
-  "cover_letter_tone": "описание сильных сторон и тона писем для этого кандидата",
+  "cover_letter_tone": "ТОЛЬКО тон, манера общения и характер акцента в письмах (1 короткое предложение БЕЗ перечисления технологий, стека, доменов и должностей — например: Уверенный, спокойный и лаконичный стиль от первого лица без штампов, с фокусом на практическую пользу для задач команды)",
   "candidate": {{
     "name": "",
     "name_en": "",
@@ -1095,9 +1494,12 @@ def process_uploaded_resume_stream(
     "portfolio": "",
     "city_ru": "",
     "city_en": "",
+    "location": "",
     "english_level": "",
     "current_employer": "",
-    "current_title": ""
+    "current_title": "",
+    "salary_expectation_rub": "",
+    "salary_expectation_usd": ""
   }}
 }}"""
     try:
@@ -1120,45 +1522,72 @@ def process_uploaded_resume_stream(
         cfg["cover_letter_tone"] = str(profile_json["cover_letter_tone"]).strip()
     if isinstance(profile_json.get("candidate"), dict):
         _merge_candidate_fields(cfg, profile_json["candidate"], lang_norm)
+    raw_val_prompt = str(profile_json.get("vacancy_validation_prompt") or "").strip()
+    if raw_val_prompt and not _is_placeholder(raw_val_prompt):
+        cfg[f"vacancy_validation_prompt_{lang_norm}"] = raw_val_prompt
+    else:
+        cfg[f"vacancy_validation_prompt_{lang_norm}"] = llm.build_default_vacancy_validation_prompt(lang_norm, cfg)
     _save_json(cfg_path, cfg)
-    yield {"type": "log", "text": f"[LLM 1/3] Профиль сохранён: {profile_json.get('resume_title') or 'OK'}"}
+    yield {"type": "log", "text": f"[LLM 1/5] Профиль сохранён: {profile_json.get('resume_title') or 'OK'}"}
 
-    # 2. База вопросов и ответов (HR чеклист + вопросы по стеку без дублей)
-    yield {"type": "stage", "stage": "qa", "label": "Генерация вопросов и ответов (без дублирования)..."}
-    yield {"type": "log", "text": "[LLM 2/3] Генерация базы Q&A и HR-чеклиста..."}
+    # 2. База вопросов и ответов: HR-чеклист (разбиваем на компактные пакеты)
+    yield {"type": "stage", "stage": "qa_hr", "label": "Генерация HR-вопросов и анкетного скрининга..."}
+    yield {"type": "log", "text": "[LLM 2/5] Формируем HR- и организационные вопросы..."}
     qa_data = _load_json(qa_path, {"answers": []})
     existing_answers = qa_data.get("answers", []) if isinstance(qa_data, dict) else []
-    existing_topics = [
-        ", ".join(str(k) for k in item.get("keywords", [])[:4])
+    existing_kw_sets = [
+        {str(k).strip().lower() for k in item.get("keywords", []) if str(k).strip()}
         for item in existing_answers
-        if isinstance(item, dict) and item.get("keywords")
+        if isinstance(item, dict)
     ]
 
-    checklist_text = "\n".join(
-        f"- {item['topic']} (ключи: {', '.join(item['keywords'][:5])}; подсказка: {item['hint']})"
-        for item in HR_CHECKLIST_ITEMS
-    )
-    existing_text = "\n".join(f"- {t}" for t in existing_topics) if existing_topics else "(пока пусто)"
+    missing_hr_items = []
+    for item in HR_CHECKLIST_ITEMS:
+        item_kws = {k.strip().lower() for k in item.get("keywords", []) if k.strip()}
+        if not any(item_kws & ex for ex in existing_kw_sets):
+            missing_hr_items.append(item)
 
     qa_sys = (
-        "Ты — опытный HR-специалист и карьерный агент. Формируй базу ответов для автооткликов. "
-        "НИКОГДА не выдумывай зарплату, визовый статус или срок выхода, если их нет в резюме — для отсутствующих личных фактов ставь answer=\"\" и needs_review=true. "
-        "Отвечай СТРОГО валидным JSON."
+        "Ты — карьерный агент. Формируешь компактную базу ответов Q&A для откликов на HH, Хабр, GetMatch, LinkedIn и зарубежных ATS. "
+        "НИКОГДА не выдумывай зарплату, визовый статус, причины увольнения, готовность к тестовому/ИИ-ботам или срок выхода, если их прямо нет в резюме — для отсутствующих фактов ставь answer=\"\" и needs_review=true. "
+        "Ответы формулируй кратко (1–2 предложения). Отвечай СТРОГО валидным JSON."
     )
-    qa_user = f"""Язык загруженного резюме: {lang_norm.upper()}.
-УЖЕ СУЩЕСТВУЮЩИЕ ТЕМЫ В БАЗЕ (НЕ ДУБЛИРУЙ ИХ, если ответ уже есть — добавляй только новые/международные или дополняй недостающие):
+
+    merged_answers = list(existing_answers)
+    added_hr = 0
+    needs_review_count = sum(1 for a in merged_answers if isinstance(a, dict) and a.get("needs_review"))
+
+    if missing_hr_items:
+        hr_chunk_size = 9
+        hr_chunks = [missing_hr_items[i:i + hr_chunk_size] for i in range(0, len(missing_hr_items), hr_chunk_size)]
+    else:
+        hr_chunks = [HR_CHECKLIST_ITEMS[:9]]
+
+    for chunk_idx, chunk in enumerate(hr_chunks, 1):
+        existing_topics = [
+            ", ".join(str(k) for k in item.get("keywords", [])[:4])
+            for item in merged_answers
+            if isinstance(item, dict) and item.get("keywords")
+        ]
+        existing_text = "\n".join(f"- {t}" for t in existing_topics) if existing_topics else "(пока пусто)"
+        checklist_text = "\n".join(
+            f"- {item['topic']} (ключи: {', '.join(item['keywords'][:5])}; ориентир: {item['hint']})"
+            for item in chunk
+        )
+        qa_hr_user = f"""Язык резюме: {lang_norm.upper()}. Пакет HR {chunk_idx}/{len(hr_chunks)}.
+УЖЕ ЕСТЬ В БАЗЕ (НЕ ДУБЛИРУЙ):
 {existing_text}
 
-ОБЯЗАТЕЛЬНЫЙ HR-ЧЕКЛИСТ:
+ЧЕКЛИСТ ЭТОГО ПАКЕТА:
 {checklist_text}
 
-РЕЗЮМЕ КАНДИДАТА:
-{resume_excerpt}
+РЕЗЮМЕ:
+{resume_excerpt[:9000]}
 
 Задача:
-1) Для каждого релевантного пункта HR-чеклиста (которого ещё нет в базе): если факт есть в резюме — заполни answer и поставь needs_review=false; если факта нет (например, зарплата, виза, срок выхода) — поставь answer="" и needs_review=true.
-2) Дополнительно сгенерируй 6–8 технических и проектных вопросов, которые работодатели задают именно по стеку и опыту из этого резюме (например, опыт в годах по ключевым технологиям, архитектура, highload, управление командой), с готовым точным answer по фактам из резюме и needs_review=false.
-3) Для каждого элемента укажи keywords (3–6 фраз на RU и EN для сопоставления) и source_questions (1–2 примера формулировки вопроса рекрутера).
+1) Для каждого пункта чеклиста выше (кроме уже имеющихся и кроме сугубо РФ-пунктов при EN-резюме поверх RU-базы) создай 1 элемент.
+2) Если факт точно есть в резюме — заполни краткий answer (1–2 предложения) и needs_review=false. Если нет — answer="" и needs_review=true.
+3) Укажи keywords (3–4 узкие фразы RU/EN) и source_questions (1–2 вопроса).
 
 Верни JSON:
 {{
@@ -1171,25 +1600,138 @@ def process_uploaded_resume_stream(
     }}
   ]
 }}"""
-    try:
-        qa_json = _call_onboarding_llm_json(cfg, qa_sys, qa_user, max_tokens=3000)
-        raw_items = qa_json.get("items") if isinstance(qa_json.get("items"), list) else []
-    except Exception as e:
-        yield {"type": "error", "message": f"Ошибка генерации Q&A: {e}"}
-        return
+        try:
+            qa_hr_json = _call_onboarding_llm_json(
+                cfg,
+                qa_sys,
+                qa_hr_user,
+                max_tokens=2200,
+                required_keys=["items"],
+                max_attempts=3,
+                allow_partial_items=True,
+            )
+            hr_items = qa_hr_json.get("items") if isinstance(qa_hr_json.get("items"), list) else []
+            merged_answers, chunk_added, needs_review_count = _merge_qa_items(merged_answers, hr_items)
+            added_hr += chunk_added
+            qa_data["answers"] = merged_answers
+            _save_json(qa_path, qa_data)
+        except Exception as e:
+            yield {"type": "log", "text": f"[Предупреждение HR {chunk_idx}/{len(hr_chunks)}] {e}"}
 
-    merged_answers, added_count, needs_review_count = _merge_qa_items(existing_answers, raw_items)
-    qa_data["answers"] = merged_answers
-    _save_json(qa_path, qa_data)
+    yield {"type": "log", "text": f"[LLM 2/5] HR/анкетный блок готов: +{added_hr} вопросов"}
+
+    # 3. Стаж в годах по ключевым технологиям и стеку (компактный пакет 4-5 вопросов)
+    yield {"type": "stage", "stage": "qa_exp", "label": "Генерация вопросов по стажу и стеку..."}
+    yield {"type": "log", "text": "[LLM 3/5] Формируем вопросы про стаж в годах и ключевой стек..."}
+    exp_target = "3–4" if (lang_norm == "en" and len(merged_answers) >= 15) else "4–5"
+    current_topics_text = "\n".join(
+        "- " + ", ".join(str(k) for k in item.get("keywords", [])[:4])
+        for item in merged_answers
+        if isinstance(item, dict) and item.get("keywords")
+    ) or "(пока пусто)"
+
+    qa_exp_user = f"""Язык резюме: {lang_norm.upper()}.
+УЖЕ СУЩЕСТВУЮЩИЕ ТЕМЫ В БАЗЕ (НЕ ДУБЛИРУЙ ИХ):
+{current_topics_text}
+
+РЕЗЮМЕ:
+{resume_excerpt[:9000]}
+
+Задача: сгенерируй ровно {exp_target} ОТДЕЛЬНЫХ вопроса про стаж в годах по ключевым языкам, фреймворкам и базам данных кандидата (например: "How many years of experience do you have with ...?", "Сколько лет коммерческого опыта с ...?").
+- Ответ краткий и точный строго по датам/опыту из резюме (1–2 предложения, needs_review=false).
+- Укажи keywords (3–4 узких термина без общих слов "опыт"/"работа") и 1–2 source_questions.
+
+Верни JSON:
+{{
+  "items": [
+    {{
+      "keywords": ["..."],
+      "answer": "...",
+      "needs_review": false,
+      "source_questions": ["..."]
+    }}
+  ]
+}}"""
+    added_exp = 0
+    try:
+        qa_exp_json = _call_onboarding_llm_json(
+            cfg,
+            qa_sys,
+            qa_exp_user,
+            max_tokens=1800,
+            required_keys=["items"],
+            max_attempts=3,
+            allow_partial_items=True,
+        )
+        exp_items = qa_exp_json.get("items") if isinstance(qa_exp_json.get("items"), list) else []
+        merged_answers, added_exp, needs_review_count = _merge_qa_items(merged_answers, exp_items)
+        qa_data["answers"] = merged_answers
+        _save_json(qa_path, qa_data)
+        yield {"type": "log", "text": f"[LLM 3/5] Вопросы по стажу готовы: +{added_exp}"}
+    except Exception as e:
+        yield {"type": "log", "text": f"[Предупреждение 3/5] {e}"}
+
+    # 4. Проектные, архитектурные и практические вопросы (компактный пакет 4-6 вопросов)
+    yield {"type": "stage", "stage": "qa_tech", "label": "Генерация проектных и технических вопросов..."}
+    yield {"type": "log", "text": "[LLM 4/5] Подбираем проектные, архитектурные и практические вопросы..."}
+    tech_target_range = "3–4" if (lang_norm == "en" and len(merged_answers) >= 15) else "4–6"
+    current_topics_text = "\n".join(
+        "- " + ", ".join(str(k) for k in item.get("keywords", [])[:4])
+        for item in merged_answers
+        if isinstance(item, dict) and item.get("keywords")
+    ) or "(пока пусто)"
+
+    qa_tech_user = f"""Язык резюме: {lang_norm.upper()}.
+УЖЕ СУЩЕСТВУЮЩИЕ ТЕМЫ В БАЗЕ (НЕ ДУБЛИРУЙ ИХ):
+{current_topics_text}
+
+РЕЗЮМЕ:
+{resume_excerpt[:9000]}
+
+Задача: сгенерируй ровно {tech_target_range} практических технических и проектных вопросов, которые задают на откликах по этому резюме:
+1) Архитектура, highload, базы данных, интеграции/брокеры, DevOps/CI-CD (2–3 вопроса с примерами из проектов кандидата).
+2) Достижения, роль в команде/менторство и границы стека (1–2 вопроса строго по фактам резюме).
+Ответ формулируй кратко (1–2 предложения, needs_review=false). Для каждого элемента укажи keywords (3–4 узкие фразы RU/EN) и 1–2 source_questions.
+
+Верни JSON:
+{{
+  "items": [
+    {{
+      "keywords": ["..."],
+      "answer": "...",
+      "needs_review": false,
+      "source_questions": ["..."]
+    }}
+  ]
+}}"""
+    added_tech = 0
+    try:
+        qa_tech_json = _call_onboarding_llm_json(
+            cfg,
+            qa_sys,
+            qa_tech_user,
+            max_tokens=2000,
+            required_keys=["items"],
+            max_attempts=3,
+            allow_partial_items=True,
+        )
+        tech_items = qa_tech_json.get("items") if isinstance(qa_tech_json.get("items"), list) else []
+        merged_answers, added_tech, needs_review_count = _merge_qa_items(merged_answers, tech_items)
+        qa_data["answers"] = merged_answers
+        _save_json(qa_path, qa_data)
+    except Exception as e:
+        yield {"type": "log", "text": f"[Предупреждение 4/5] {e}"}
+
+    added_count = added_hr + added_exp + added_tech
     try:
         llm.invalidate_runtime_caches()
     except Exception:
         pass
-    yield {"type": "log", "text": f"[LLM 2/3] База Q&A обновлена: добавлено {added_count}, всего {len(merged_answers)}, требуют ответа {needs_review_count}"}
+    yield {"type": "log", "text": f"[LLM 4/5] База Q&A обновлена: добавлено {added_count} (HR +{added_hr}, стаж +{added_exp}, проекты +{added_tech}), всего {len(merged_answers)}, требуют ответа {needs_review_count}"}
 
-    # 3. Батч генерации поисковых запросов
+    # 5. Батч генерации поисковых запросов
     yield {"type": "stage", "stage": "queries", "label": "Подбор ключевых поисковых запросов по вакансиям..."}
-    yield {"type": "log", "text": "[LLM 3/3] Подбор ключевых запросов для поиска вакансий..."}
+    yield {"type": "log", "text": "[LLM 5/5] Подбор ключевых запросов для поиска вакансий..."}
     queries_sys = (
         "Ты формируешь поисковые запросы для агрегаторов вакансий (HeadHunter, Хабр Карьера, GetMatch, LinkedIn). "
         "Отвечай СТРОГО валидным JSON."
@@ -1199,12 +1741,17 @@ def process_uploaded_resume_stream(
 Резюме:
 {resume_excerpt[:5000]}
 
-Сгенерируй оптимальный список коротких поисковых запросов (2-4 слова каждый) для поиска релевантных вакансий.
+Сгенерируй 4–6 НЕпересекающихся поисковых ключевых слов для агрегаторов (каждое слово/фраза запускает ОТДЕЛЬНЫЙ поиск).
+Правила:
+1) Предпочитай ОДНО ключевое слово (название языка или ключевой технологии: например, "Java", "Kotlin", "LLM"), чтобы не сужать выдачу.
+2) Используй 2 слова ТОЛЬКО если одно слово слишком общее и даёт мусор (например, "AI Backend", "LLM Engineer", "Spring AI" или "Java Developer" для LinkedIn).
+3) НЕ дублируй одно и то же базовое слово в разных фразах (НЕ пиши одновременно "Senior Java Backend", "Java Microservices", "Java Fintech" — один запрос "Java" уже находит их все!) и НЕ добавляй грейды ("Senior", "Middle") или общие слова ("Microservices", "Fintech").
+
 Верни JSON:
 {{
-  "target_query": "главный 1-2 словный запрос для HH (например, Java или Python Backend)",
-  "search_queries": ["запрос 1", "запрос 2", "запрос 3", "запрос 4", "запрос 5"],
-  "linkedin_queries": ["English Query 1", "English Query 2", "English Query 3", "English Query 4"],
+  "target_query": "главный 1-словный (или 2-словный при необходимости) запрос для HH (например, Java)",
+  "search_queries": ["Java", "Kotlin", "LLM", "AI Backend"],
+  "linkedin_queries": ["Java Developer", "Kotlin Developer", "LLM Engineer", "AI Backend"],
   "city": "город из резюме или Москва",
   "only_remote": false
 }}"""
@@ -1231,7 +1778,7 @@ def process_uploaded_resume_stream(
         cfg["only_remote"] = q_json["only_remote"]
 
     _save_json(cfg_path, cfg)
-    yield {"type": "log", "text": f"[LLM 3/3] Готово! Поисковые запросы: {', '.join(cfg.get('search_queries', [])[:6])}"}
+    yield {"type": "log", "text": f"[LLM 5/5] Готово! Поисковые запросы: {', '.join(cfg.get('search_queries', [])[:6])}"}
 
     yield {
         "type": "result",
@@ -1273,4 +1820,117 @@ def save_onboarding_search_settings(
     cfg["only_remote"] = bool(only_remote)
     cfg["min_salary"] = min_salary
     _save_json(cfg_path, cfg)
+    try:
+        llm.invalidate_runtime_caches()
+    except Exception:
+        pass
     return {"status": "ok", "search_queries": cleaned_queries, "target_query": cfg.get("target_query", "")}
+
+
+def save_resume_summary_edits(data_dir: Path, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Сохраняет ручные правки профиля резюме в config.json и синхронизирует общие поля с qa_answers.json."""
+    ensure_local_workspace_initialized(data_dir)
+    cfg_path = data_dir / "config.json"
+    qa_path = data_dir / "qa_answers.json"
+    cfg = _load_json(cfg_path, {})
+    qa_data = _load_json(qa_path, {"answers": []})
+    qa_changed = False
+
+    if "resume_title" in payload and payload["resume_title"] is not None:
+        new_title = str(payload["resume_title"]).strip()
+        titles = cfg.setdefault("resume_titles", {})
+        if not isinstance(titles, dict):
+            titles = {}
+            cfg["resume_titles"] = titles
+        if titles.get("ru") or not titles.get("en"):
+            titles["ru"] = new_title
+        else:
+            titles["en"] = new_title
+
+    if isinstance(payload.get("resume_titles"), dict):
+        titles = cfg.setdefault("resume_titles", {})
+        if not isinstance(titles, dict):
+            titles = {}
+            cfg["resume_titles"] = titles
+        for lang_k in ("ru", "en"):
+            if lang_k in payload["resume_titles"] and payload["resume_titles"][lang_k] is not None:
+                titles[lang_k] = str(payload["resume_titles"][lang_k]).strip()
+
+    if "target_query" in payload and payload["target_query"] is not None:
+        cfg["target_query"] = str(payload["target_query"]).strip()
+
+    if "search_queries" in payload and isinstance(payload["search_queries"], list):
+        cfg["search_queries"] = [str(q).strip() for q in payload["search_queries"] if str(q).strip()]
+
+    if "linkedin_queries" in payload and isinstance(payload["linkedin_queries"], list):
+        li_cfg = cfg.setdefault("linkedin", {})
+        if not isinstance(li_cfg, dict):
+            li_cfg = {}
+            cfg["linkedin"] = li_cfg
+        li_cfg["search_queries"] = [str(q).strip() for q in payload["linkedin_queries"] if str(q).strip()]
+
+    if "city" in payload and payload["city"] is not None:
+        cfg["city"] = str(payload["city"]).strip()
+
+    if "only_remote" in payload and payload["only_remote"] is not None:
+        cfg["only_remote"] = bool(payload["only_remote"])
+
+    if "min_fit_score" in payload and payload["min_fit_score"] is not None:
+        try:
+            score_val = int(payload["min_fit_score"])
+            cfg["min_fit_score"] = max(1, min(10, score_val))
+        except (TypeError, ValueError):
+            pass
+
+    if "cover_letter_tone" in payload and payload["cover_letter_tone"] is not None:
+        cfg["cover_letter_tone"] = str(payload["cover_letter_tone"]).strip()
+
+    if isinstance(payload.get("cover_letters"), dict):
+        letters = cfg.setdefault("cover_letters", {})
+        if not isinstance(letters, dict):
+            letters = {}
+            cfg["cover_letters"] = letters
+        for lang_k in ("ru", "en"):
+            if lang_k in payload["cover_letters"] and payload["cover_letters"][lang_k] is not None:
+                letters[lang_k] = str(payload["cover_letters"][lang_k]).strip()
+
+    if "resume_structured_ru" in payload and payload["resume_structured_ru"] is not None:
+        cfg["resume_structured_ru"] = str(payload["resume_structured_ru"]).strip()
+
+    if "resume_structured_en" in payload and payload["resume_structured_en"] is not None:
+        cfg["resume_structured_en"] = str(payload["resume_structured_en"]).strip()
+
+    if "vacancy_validation_prompt_ru" in payload and payload["vacancy_validation_prompt_ru"] is not None:
+        cfg["vacancy_validation_prompt_ru"] = str(payload["vacancy_validation_prompt_ru"]).strip()
+
+    if "vacancy_validation_prompt_en" in payload and payload["vacancy_validation_prompt_en"] is not None:
+        cfg["vacancy_validation_prompt_en"] = str(payload["vacancy_validation_prompt_en"]).strip()
+
+    if isinstance(payload.get("candidate"), dict):
+        cand = cfg.setdefault("candidate", {})
+        if not isinstance(cand, dict):
+            cand = {}
+            cfg["candidate"] = cand
+        for k, raw_val in payload["candidate"].items():
+            if raw_val is None:
+                continue
+            val = str(raw_val).strip()
+            if val:
+                cand[k] = val
+            else:
+                cand.pop(k, None)
+            if k == "city_ru" and val:
+                cfg["city"] = val
+            if _sync_candidate_field_to_qa(qa_data, k, val):
+                qa_changed = True
+
+    _save_json(cfg_path, cfg)
+    if qa_changed:
+        _save_json(qa_path, qa_data)
+
+    try:
+        llm.invalidate_runtime_caches()
+    except Exception:
+        pass
+
+    return get_resume_summary(data_dir)

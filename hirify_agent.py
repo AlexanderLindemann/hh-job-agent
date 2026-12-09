@@ -8,9 +8,11 @@ if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
 import re
+import html as _html
 import json
 import time
 import urllib.parse
+import urllib.request
 from datetime import datetime, date
 from typing import Optional
 from playwright.sync_api import sync_playwright
@@ -337,42 +339,400 @@ def normalize_tg_candidate(raw_val: str) -> str:
         return ""
     return f"@{u}"
 
+_SHORTENER_HOSTS = {
+    "lnkd.in", "bit.ly", "t.co", "tinyurl.com", "clck.ru", "vk.cc",
+    "goo.gl", "cutt.ly", "rb.gy", "rebrand.ly", "shorturl.at",
+    "ow.ly", "buff.ly", "is.gd", "v.gd",
+}
+_KNOWN_FINAL_HOSTS = (
+    "hh.ru", "hh.kz", "hh.by", "career.habr.com", "habr.com",
+    "getmatch.ru", "t.me", "telegram.me",
+)
+
+
+def is_hirify_redirect_url(url: str) -> bool:
+    low = (url or "").strip().lower()
+    return ("api.hirify.me" in low) or ("hirify.me" in low and "/go/" in low)
+
+
+def _is_bad_or_authwall_url(url: str) -> bool:
+    low = (url or "").strip().lower()
+    if not low or low == "about:blank":
+        return True
+    if low.startswith(("chrome-error://", "data:", "javascript:")):
+        return True
+    if any(marker in low for marker in (
+        "linkedin.com/authwall",
+        "linkedin.com/uas/login",
+        "accounts.google.com",
+        "/auth/login",
+    )):
+        return True
+    return False
+
+
+def _is_redirector_or_shortener_url(url: str) -> bool:
+    low = (url or "").strip().lower()
+    if not low:
+        return False
+    if is_hirify_redirect_url(low) or "linkedin.com/redir/" in low:
+        return True
+    try:
+        host = (urllib.parse.urlparse(low).hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        return host in _SHORTENER_HOSTS
+    except Exception:
+        return False
+
+
+def _is_known_final_platform_url(url: str) -> bool:
+    low = (url or "").strip().lower()
+    if low.startswith(("tg://", "mailto:")):
+        return True
+    if "linkedin.com/redir/" in low:
+        return False
+    try:
+        host = (urllib.parse.urlparse(low).hostname or "").lower()
+    except Exception:
+        return False
+    if host == "linkedin.com" or host.endswith(".linkedin.com"):
+        return not _is_bad_or_authwall_url(low)
+    return any(host == d or host.endswith("." + d) for d in _KNOWN_FINAL_HOSTS)
+
+
+def _unescape_extracted_url(raw: str) -> str:
+    val = (raw or "").strip().strip("'\"")
+    if not val:
+        return ""
+    val = val.replace("\\/", "/")
+    val = re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda m: chr(int(m.group(1), 16)),
+        val,
+    )
+    val = re.sub(
+        r"\\x([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)),
+        val,
+    )
+    return _html.unescape(val).strip()
+
+
+def _normalize_candidate_redirect(candidate: str, base_url: str) -> str:
+    cand = _unescape_extracted_url(candidate)
+    if not cand:
+        return ""
+    low = cand.lower()
+    if low.startswith(("tg://", "mailto:")):
+        return cand
+    if not low.startswith(("http://", "https://")):
+        cand = urllib.parse.urljoin(base_url, cand)
+    if not cand.lower().startswith(("http://", "https://", "tg://", "mailto:")):
+        return ""
+    if _is_bad_or_authwall_url(cand):
+        return ""
+    return cand
+
+
+def _extract_redirect_target_from_html(html_text: str, base_url: str) -> str:
+    """Извлекает URL перенаправления из meta-refresh, JS location или кнопки Continue на прокладке."""
+    if not html_text:
+        return ""
+
+    # 1. <meta http-equiv="refresh" content="2;url=https://...">
+    for meta_m in re.finditer(r"<meta\b[^>]*>", html_text, flags=re.IGNORECASE):
+        tag = meta_m.group(0)
+        if not re.search(r'http-equiv\s*=\s*["\']?refresh["\']?', tag, flags=re.IGNORECASE):
+            continue
+        content_m = re.search(r'content\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))', tag, flags=re.IGNORECASE)
+        if not content_m:
+            continue
+        content_val = next((g for g in content_m.groups() if g is not None), "")
+        url_m = re.search(r"url\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s;\"']+))", content_val, flags=re.IGNORECASE)
+        if url_m:
+            raw_u = next((g for g in url_m.groups() if g is not None), "")
+            norm = _normalize_candidate_redirect(raw_u, base_url)
+            if norm and norm != base_url and "hirify.me/" not in norm.lower():
+                return norm
+
+    # 2. JS window.location.href / location.replace / location.assign в <script>
+    for script_m in re.finditer(r"<script\b[^>]*>(.*?)</script>", html_text, flags=re.IGNORECASE | re.DOTALL):
+        script_body = script_m.group(1) or ""
+        for pat in (
+            r'(?:window\.)?location(?:\.href)?\s*=\s*(?:"([^"]+)"|\'([^\']+)\')',
+            r'(?:window\.)?location\.(?:replace|assign)\s*\(\s*(?:"([^"]+)"|\'([^\']+)\')\s*\)',
+        ):
+            jm = re.search(pat, script_body, flags=re.IGNORECASE)
+            if jm:
+                raw_u = next((g for g in jm.groups() if g is not None), "")
+                norm = _normalize_candidate_redirect(raw_u, base_url)
+                if norm and norm != base_url and "hirify.me/" not in norm.lower():
+                    return norm
+
+    # 3. Fallback <a href="..."> для страниц-прокладок редиректа
+    head_low = html_text[:2500].lower()
+    if is_hirify_redirect_url(base_url) or "redirecting" in head_low or "redirect didn't work" in head_low:
+        for am in re.finditer(r'<a\b[^>]*href\s*=\s*(?:"([^"]+)"|\'([^\']+)\')', html_text, flags=re.IGNORECASE):
+            raw_u = next((g for g in am.groups() if g is not None), "")
+            norm = _normalize_candidate_redirect(raw_u, base_url)
+            if norm and "hirify.me" not in norm.lower():
+                return norm
+
+    return ""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _http_fetch_single_hop(context, url: str, timeout_ms: int = 8000):
+    """Выполняет одиночный HTTP GET без авто-редиректов через context.request или urllib."""
+    req_ctx = getattr(context, "request", None) if context is not None else None
+    if req_ctx is not None and callable(getattr(req_ctx, "get", None)):
+        resp = req_ctx.get(url, max_redirects=0, timeout=timeout_ms)
+        status = getattr(resp, "status", None)
+        if isinstance(status, int):
+            headers = {str(k).lower(): str(v) for k, v in (getattr(resp, "headers", None) or {}).items()}
+            body = ""
+            if 200 <= status < 300:
+                ctype = headers.get("content-type", "").lower()
+                if not ctype or "html" in ctype or "text/" in ctype:
+                    try:
+                        body = resp.text()
+                    except Exception:
+                        body = ""
+            return status, headers, body
+
+    # Fallback на urllib (когда context=None или context — мок без реального APIRequestContext)
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+    )
+    try:
+        with opener.open(req, timeout=max(2.0, timeout_ms / 1000.0)) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+            ctype = headers.get("content-type", "").lower()
+            body = ""
+            if 200 <= status < 300 and (not ctype or "html" in ctype or "text/" in ctype):
+                raw_bytes = resp.read(262144)
+                body = raw_bytes.decode("utf-8", errors="replace")
+            return status, headers, body
+    except urllib.error.HTTPError as e:
+        headers = {str(k).lower(): str(v) for k, v in (e.headers.items() if e.headers else [])}
+        return int(e.code), headers, ""
+
+
+def _resolve_redirect_via_http(context, start_url: str, max_hops: int = 6) -> Optional[str]:
+    """
+    Быстро раскрывает 3xx / meta-refresh / JS-location прокладки без ожидания
+    domcontentloaded тяжелой целевой страницы (например, LinkedIn).
+    """
+    cur_url = start_url
+    visited = {start_url}
+
+    for hop in range(max_hops):
+        if cur_url != start_url and _is_known_final_platform_url(cur_url):
+            return cur_url
+
+        hop_timeout = 8000 if _is_redirector_or_shortener_url(cur_url) else 5000
+        try:
+            status, headers, body = _http_fetch_single_hop(context, cur_url, timeout_ms=hop_timeout)
+        except Exception:
+            break
+
+        if status in (301, 302, 303, 307, 308):
+            loc = (headers.get("location") or "").strip()
+            if not loc:
+                break
+            next_url = _normalize_candidate_redirect(loc, cur_url)
+            if not next_url or next_url in visited:
+                break
+            cur_url = next_url
+            visited.add(cur_url)
+            if cur_url.lower().startswith(("tg://", "mailto:")):
+                return cur_url
+            continue
+
+        if 200 <= status < 300:
+            next_url = _extract_redirect_target_from_html(body, cur_url)
+            if next_url and next_url not in visited:
+                cur_url = next_url
+                visited.add(cur_url)
+                if cur_url.lower().startswith(("tg://", "mailto:")):
+                    return cur_url
+                continue
+            break
+
+        break
+
+    if cur_url != start_url and not _is_bad_or_authwall_url(cur_url) and not is_hirify_redirect_url(cur_url):
+        return cur_url
+    return None
+
+
 def resolve_hirify_redirect_url(context, raw_url: str) -> str:
     """
     Раскрывает промежуточные ссылки-редиректы вида https://api.hirify.me/go/...
-    внутри активного браузерного контекста Hirify, возвращая конечный URL.
+    до конечного валидного URL.
+    Сначала быстро проходит цепочку 3xx / meta-refresh / JS-location по HTTP (не зависая на
+    domcontentloaded медленных внешних сайтов вроде LinkedIn), при необходимости дожидается
+    завершения динамических редиректов в фоновой вкладке Playwright.
     """
-    if not raw_url or not context:
+    if not raw_url:
         return raw_url
+    raw_url = raw_url.strip()
     url_low = raw_url.lower()
     if "/go/" not in url_low and "api.hirify.me" not in url_low:
         return raw_url
 
+    # 1. Быстрое HTTP/HTML-раскрытие (не ждёт загрузки тяжелых целевых страниц и не падает на их таймауте)
+    http_resolved = _resolve_redirect_via_http(context, raw_url)
+    if http_resolved and not _is_redirector_or_shortener_url(http_resolved):
+        return http_resolved
+
+    start_for_browser = http_resolved or raw_url
+    if not context or not callable(getattr(context, "new_page", None)):
+        return http_resolved or raw_url
+
+    # 2. Фоновая вкладка Playwright для динамических JS-редиректов / Cloudflare / коротких ссылок
     r_page = None
+    captured_urls = []
+    html_extracted_urls = []
+    goto_err = None
+
+    def _record_url(candidate: str, bucket: list):
+        u = (candidate or "").strip()
+        if not u or _is_bad_or_authwall_url(u):
+            return
+        if u.lower().startswith(("http://", "https://", "tg://", "mailto:")):
+            if not bucket or bucket[-1] != u:
+                bucket.append(u)
+
     try:
         r_page = context.new_page()
         try:
             Stealth().apply_stealth_sync(r_page)
         except Exception:
             pass
-        r_page.goto(raw_url, wait_until="domcontentloaded", timeout=15000)
-        # Ждем JS/meta-редирект, если страница-прокладка сразу уводит на целевой ресурс
-        for _ in range(6):
-            cur = (r_page.url or "").strip()
-            if cur and "/go/" not in cur.lower() and cur != "about:blank":
-                return cur
-            r_page.wait_for_timeout(500)
-        # Проверяем, нет ли прямой ссылки-кнопки перехода на прокладке
-        fallback_link = r_page.evaluate("""() => {
-            const a = document.querySelector('a[href^="http"]:not([href*="hirify.me"]), a[href^="tg://"], a[href^="mailto:"]');
-            return a ? a.href : '';
-        }""")
-        if fallback_link:
-            return fallback_link.strip()
-        return (r_page.url or raw_url).strip()
+
+        def _on_request(req):
+            try:
+                if req.is_navigation_request() and req.frame == r_page.main_frame:
+                    _record_url(req.url, captured_urls)
+            except Exception:
+                pass
+
+        def _on_framenavigated(frame):
+            try:
+                if frame == r_page.main_frame:
+                    _record_url(frame.url, captured_urls)
+            except Exception:
+                pass
+
+        def _on_response(resp):
+            try:
+                if resp.request.is_navigation_request() and resp.request.frame == r_page.main_frame:
+                    ru = (resp.url or "").strip()
+                    if is_hirify_redirect_url(ru) and 200 <= resp.status < 300:
+                        ext = _extract_redirect_target_from_html(resp.text(), ru)
+                        if ext:
+                            _record_url(ext, html_extracted_urls)
+            except Exception:
+                pass
+
+        if callable(getattr(r_page, "on", None)):
+            try:
+                r_page.on("request", _on_request)
+                r_page.on("framenavigated", _on_framenavigated)
+                r_page.on("response", _on_response)
+            except Exception:
+                pass
+
+        try:
+            r_page.goto(start_for_browser, wait_until="commit", timeout=15000)
+        except Exception as e_goto:
+            goto_err = e_goto
+
+        # В фоне ждём завершения JS/meta-редиректов (до ~10с), не отбрасывая перехваченные URL при сбое цели
+        settled_once = False
+        for _ in range(20):
+            try:
+                if r_page.is_closed():
+                    break
+            except Exception:
+                break
+
+            cur = (getattr(r_page, "url", "") or "").strip()
+            if cur and not _is_bad_or_authwall_url(cur):
+                _record_url(cur, captured_urls)
+                if not _is_redirector_or_shortener_url(cur) and "hirify.me/" not in cur.lower():
+                    if settled_once:
+                        return cur
+                    settled_once = True
+                    try:
+                        r_page.wait_for_timeout(500)
+                    except Exception:
+                        return cur
+                    continue
+
+            # Проверяем <meta refresh> и fallback-ссылку прямо в DOM прокладки
+            try:
+                dom_link = r_page.evaluate("""() => {
+                    const meta = document.querySelector('meta[http-equiv="refresh" i]');
+                    if (meta) {
+                        const c = meta.getAttribute('content') || '';
+                        const m = c.match(/url\\s*=\\s*([^;\\s"']+)/i);
+                        if (m && m[1]) return m[1];
+                    }
+                    const a = document.querySelector('a[href^="http"]:not([href*="hirify.me"]), a[href^="tg://"], a[href^="mailto:"]');
+                    return a ? a.href : '';
+                }""")
+                if dom_link:
+                    norm_dom = _normalize_candidate_redirect(str(dom_link), cur or start_for_browser)
+                    if norm_dom:
+                        _record_url(norm_dom, html_extracted_urls)
+                        if not _is_redirector_or_shortener_url(norm_dom) and "hirify.me/" not in norm_dom.lower():
+                            return norm_dom
+            except Exception:
+                pass
+
+            # Если целевая ссылка уже перехвачена (например, до таймаута соединения с LinkedIn)
+            for cand in reversed(captured_urls):
+                if cand != raw_url and not _is_redirector_or_shortener_url(cand) and "hirify.me/" not in cand.lower():
+                    if goto_err is not None:
+                        return cand
+
+            try:
+                r_page.wait_for_timeout(500)
+            except Exception:
+                break
+
+        for cand in reversed(captured_urls):
+            if cand != raw_url and not _is_redirector_or_shortener_url(cand) and "hirify.me/" not in cand.lower():
+                return cand
+        for cand in reversed(html_extracted_urls):
+            if cand != raw_url and not _is_redirector_or_shortener_url(cand) and "hirify.me/" not in cand.lower():
+                return cand
+        for cand in reversed(captured_urls):
+            if cand != raw_url and not is_hirify_redirect_url(cand):
+                return cand
+        for cand in reversed(html_extracted_urls):
+            if cand != raw_url and not is_hirify_redirect_url(cand):
+                return cand
+
+        if goto_err is not None:
+            print(f"ℹ️ [Redirect Resolver] Не удалось раскрыть {raw_url}: {goto_err}")
+        return http_resolved or raw_url
     except Exception as e:
         print(f"ℹ️ [Redirect Resolver] Не удалось раскрыть {raw_url}: {e}")
-        return raw_url
+        return http_resolved or raw_url
     finally:
         if r_page:
             try:
@@ -423,8 +783,10 @@ def route_and_dedupe_contacts(context, tg_list: list, email_list: list, url_list
         clean_emails.append(em)
 
     for tg in (tg_list or []):
-        if isinstance(tg, str) and tg.lower().startswith("http") and "/go/" in tg.lower():
+        if isinstance(tg, str) and tg.lower().startswith("http") and ("/go/" in tg.lower() or "api.hirify.me" in tg.lower()):
             resolved = resolve_hirify_redirect_url(context, tg)
+            if resolved and resolved != tg:
+                print(f"🔀 [Redirect Resolver] {tg} -> {resolved}")
             url_list = list(url_list or []) + [resolved]
         else:
             add_tg(tg)
@@ -1075,7 +1437,7 @@ def run_hirify_agent():
                             if is_sub:
                                 applied_successfully = True
                                 apply_details = f"Подтверждено нейросетью: {proof_quote}"
-                                print(f"🎉 [Нейросеть подтвердила] Отклик на Hirify успешно подтвержден! Доказательство: '{proof_quote}'")
+                                print(f"✅ Отклик на Hirify подтверждён: '{proof_quote}'")
                             else:
                                 print(f"⚠️ [Нейропроверка] Отклик на Hirify не подтвержден нейросетью: {audit_reason}")
                                 err_el = page.query_selector('.error, [class*="error"], [role="alert"]')

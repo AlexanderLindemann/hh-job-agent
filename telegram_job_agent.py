@@ -1730,9 +1730,10 @@ def run_telegram_job_agent():
                         break
 
             if not chats:
-                print("⚠️ Чаты не обнаружены. Проверьте авторизацию в Telegram Web!")
+                print("[AUTH_REQUIRED] telegram")
+                print("⚠️ Чаты не обнаружены. Требуется авторизация в Telegram Web — нажмите «Логин» рядом с этапом!")
                 context.close()
-                return
+                sys.exit(3)
 
         print("✅ Telegram Web успешно подключен!")
 

@@ -2291,6 +2291,1217 @@ def test_rejected_submit_blocks_redundant_resubmit_and_surfaces_vision_feedback(
     print("✓ test_rejected_submit_blocks_redundant_resubmit_and_surfaces_vision_feedback")
 
 
+def test_vision_confirmed_allows_updating_text_and_captcha_enables_submit():
+    """
+    Проверяет сквозную цепочку бага careers.my.games:
+    1) Если текстовое поле подтверждено Vision на шаге 1 (с текстом 320 символов > 255),
+       попытка в batch_fill записать ДРУГОЙ, укороченный текст (110 символов) НЕ блокируется S0_vision_confirmed;
+    2) Если смена текста временно меняла label поля, а Vision вернул unconfirmed, старая запись также сбрасывается;
+    3) Если кнопка 'Отправить' [DISABLED] только потому, что не решена/истекла капча,
+       попытка клика по ней решает капчу, кнопка активируется и сразу нажимается, а в промпте виден статус Submit/Captcha.
+    """
+    from vision_inspector import SubmissionAuditResult
+
+    html_form = """
+    <html><body>
+      <form id="mygames-form">
+        <div class="field">
+          <label for="fname">Имя *</label>
+          <input id="fname" type="text" required />
+        </div>
+        <div class="field">
+          <label for="femail">Email *</label>
+          <input id="femail" type="email" required />
+        </div>
+        <div class="field">
+          <label id="mot-lbl" for="fmot">Расскажите немного о себе (Текст не должен превышать 255 символов) *</label>
+          <textarea id="fmot" required></textarea>
+        </div>
+        <div class="field">
+          <input id="fconsent" type="checkbox" required />
+          <label for="fconsent">Согласие на обработку данных</label>
+        </div>
+        <button id="sub-btn" type="submit" disabled>Отправить</button>
+      </form>
+      <div id="done" style="display:none;">Отклик отправлен</div>
+      <script>
+        window.__captchaSolved = false;
+        function recomputeBtn() {
+          const n = document.getElementById('fname').value.trim();
+          const em = document.getElementById('femail').value.trim();
+          const mot = document.getElementById('fmot').value.trim();
+          const cb = document.getElementById('fconsent').checked;
+          const okLen = mot.length > 0 && mot.length <= 255;
+          document.getElementById('sub-btn').disabled = !(n && em && cb && okLen && window.__captchaSolved);
+        }
+        ['fname', 'femail', 'fmot', 'fconsent'].forEach(id => {
+          const el = document.getElementById(id);
+          el.addEventListener('input', recomputeBtn);
+          el.addEventListener('change', recomputeBtn);
+        });
+        document.getElementById('mygames-form').addEventListener('submit', (e) => {
+          e.preventDefault();
+          if (!document.getElementById('sub-btn').disabled) {
+            document.getElementById('mygames-form').style.display = 'none';
+            document.getElementById('done').style.display = 'block';
+          }
+        });
+      </script>
+    </body></html>
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1080, "height": 1920})
+                page.set_content(html_form)
+
+                long_cover = "Добрый день! " + ("A" * 310)
+                short_cover = "Experienced Senior Java/LLM Engineer ready to contribute."
+                step_n = {"n": 0}
+                prompts_seen = []
+
+                def fake_llm(client, model, messages, **kwargs):
+                    prompts_seen.append(messages[0]["content"])
+                    step_n["n"] += 1
+                    cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
+                    el_n = next(e for e in cur_els if "имя" in (e.get("label") or "").lower())
+                    el_em = next(e for e in cur_els if "email" in (e.get("label") or "").lower())
+                    el_mot = next(e for e in cur_els if e.get("tag") == "textarea")
+                    el_cb = next(e for e in cur_els if e.get("type") == "checkbox")
+                    el_sub = next(e for e in cur_els if e.get("tag") == "button")
+
+                    if step_n["n"] == 1:
+                        return _make_llm_response({
+                            "thought": "Fill all fields",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": el_n["id"], "value": "Александр", "action": "fill"},
+                                {"element_id": el_em["id"], "value": "contact.lindemann@gmail.com", "action": "fill"},
+                                {"element_id": el_mot["id"], "value": "{{COVER_LETTER}}", "action": "fill"},
+                                {"element_id": el_cb["id"], "value": "true", "action": "check"},
+                            ],
+                        })
+                    if step_n["n"] == 2:
+                        # Shorten motivation text — must NOT be blocked by S0_vision_confirmed!
+                        return _make_llm_response({
+                            "thought": "Shorten motivation text to <= 255 chars",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": el_mot["id"], "value": short_cover, "action": "fill"},
+                            ],
+                        })
+                    return _make_llm_response({
+                        "thought": "Click Submit (captcha will enable it)",
+                        "action": "click",
+                        "element_id": el_sub["id"],
+                        "value": "",
+                        "is_advancing": True,
+                        "is_final_submit": True,
+                    })
+
+                def fake_microbatch_vis(pg, exec_items, *args, **kwargs):
+                    return {
+                        "page_state": "form",
+                        "items": [
+                            {
+                                "element_id": it.get("element_id"),
+                                "action": it.get("action_name"),
+                                "field": it.get("field_label"),
+                                "status": "confirmed",
+                                "note": "Подтверждено",
+                            }
+                            for it in exec_items
+                        ],
+                    }
+
+                def fake_has_captcha(pg):
+                    solved = pg.evaluate("() => Boolean(window.__captchaSolved)")
+                    return (not solved, "" if solved else "Активный фрейм капчи (fake)")
+
+                def fake_solve_captcha(pg, ctx=""):
+                    pg.evaluate("() => { window.__captchaSolved = true; recomputeBtn(); }")
+                    return True
+
+                def fake_proof(client, model_name, pg, vision_model="mock"):
+                    done = pg.evaluate("() => document.getElementById('done').style.display === 'block'")
+                    return SubmissionAuditResult(
+                        is_confirmed=bool(done),
+                        proof_quote="Отклик отправлен" if done else "None",
+                        audit_reason="Submitted" if done else "Not submitted",
+                    )
+
+                call_idx = {"i": 0}
+                def fake_has_captcha_gated(pg):
+                    call_idx["i"] += 1
+                    # Keep captcha unsolved until step 3 click attempt!
+                    if step_n["n"] < 3:
+                        return (False, "")
+                    return fake_has_captcha(pg)
+
+                with patch("universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("universal_agent.get_llm_client", return_value=object()), \
+                     patch("universal_agent.safe_chat_completion", side_effect=fake_llm), \
+                     patch("universal_agent.verify_microbatch_visually", side_effect=fake_microbatch_vis), \
+                     patch("universal_agent.wait_for_page_hydration"), \
+                     patch("universal_agent.is_any_captcha_on_page", side_effect=fake_has_captcha_gated), \
+                     patch("universal_agent.check_and_solve_captcha", side_effect=fake_solve_captcha), \
+                     patch("universal_agent.verify_submission_with_neural_proof", side_effect=fake_proof), \
+                     patch("universal_agent._finalize_playbook_learning"), \
+                     patch("db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "contact.lindemann@gmail.com", "name": "Александр Линдеманн"},
+                        cover_letter=long_cover,
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="AI Engineer",
+                        company="MY.GAMES",
+                        max_steps=5,
+                        dry_run=False,
+                        lang="ru",
+                    )
+                assert ok is True, reason
+                assert "Отклик отправлен" in reason, reason
+                assert page.locator("#fmot").input_value() == short_cover
+                assert "Submit / Primary Action Button Status:" in prompts_seen[2]
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_vision_confirmed_allows_updating_text_and_captcha_enables_submit")
+
+
+def test_submit_click_rotates_strategies_when_first_click_does_not_advance():
+    """
+    Проверяет ротацию стратегий SUBMIT_CLICK:
+    Если все поля заполнены (ошибок валидации нет) и S1_playwright_click по кнопке Submit
+    выполнился без исключения, но не перевёл форму (post-submit аудит вернул False без validation errors),
+    повторная попытка Submit НЕ блокируется BLOCKED_REDUNDANT_SUBMIT, а переключается на S2_js_click и отправляет форму.
+    """
+    from vision_inspector import SubmissionAuditResult
+
+    html_form = """
+    <html><body>
+      <form id="app">
+        <label for="nm">Name *</label>
+        <input id="nm" type="text" value="Aleksandr" required />
+        <button id="sub-btn" type="submit">Submit</button>
+      </form>
+      <div id="done" style="display:none;">Application submitted</div>
+      <script>
+        window.__subClicks = [];
+        document.getElementById('sub-btn').addEventListener('click', (e) => {
+          e.preventDefault();
+          window.__subClicks.push(Boolean(e.isTrusted));
+          // First click (trusted Playwright click S1) does not advance; second click (JS click S2, isTrusted=false) submits!
+          if (!e.isTrusted) {
+            document.getElementById('app').style.display = 'none';
+            document.getElementById('done').style.display = 'block';
+          }
+        });
+      </script>
+    </body></html>
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+                page.set_content(html_form)
+                prompts_seen = []
+
+                def fake_llm(client, model, messages, **kwargs):
+                    prompts_seen.append(messages[0]["content"])
+                    cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
+                    sub = next(e for e in cur_els if e.get("tag") == "button")
+                    return _make_llm_response({
+                        "thought": "Click Submit",
+                        "action": "click",
+                        "element_id": sub["id"],
+                        "value": "",
+                        "is_advancing": True,
+                        "is_final_submit": True,
+                    })
+
+                def fake_proof(client, model_name, pg, vision_model="mock"):
+                    done = pg.evaluate("() => document.getElementById('done').style.display === 'block'")
+                    return SubmissionAuditResult(
+                        is_confirmed=bool(done),
+                        proof_quote="Application submitted" if done else "None",
+                        audit_reason="Submitted" if done else "Form still open",
+                        has_validation_errors=False,
+                    )
+
+                with patch("universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("universal_agent.get_llm_client", return_value=object()), \
+                     patch("universal_agent.safe_chat_completion", side_effect=fake_llm), \
+                     patch("universal_agent.wait_for_page_hydration"), \
+                     patch("universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("universal_agent.verify_submission_with_neural_proof", side_effect=fake_proof) as mock_proof, \
+                     patch("universal_agent._finalize_playbook_learning"), \
+                     patch("db.get_preferred_strategies_for_domain", return_value=["S1_playwright_click", "S2_js_click", "S3_pointer_mouse_click", "S4_form_request_submit", "S5_force_click"]), \
+                     patch("db.record_action_strategy_outcome"), \
+                     patch("db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "a@b.c", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="Backend",
+                        company="TestCo",
+                        max_steps=4,
+                        dry_run=False,
+                        lang="en",
+                    )
+                assert ok is True, reason
+                assert "Application submitted" in reason, reason
+                assert mock_proof.call_count == 2, mock_proof.call_count
+                assert "alternative submit strategy" in prompts_seen[1]
+                clicks_seq = page.evaluate("() => window.__subClicks")
+                assert clicks_seq == [True, False], clicks_seq
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_submit_click_rotates_strategies_when_first_click_does_not_advance")
+
+
+def test_advise_stuck_agent_visually_uses_viewport_for_tall_pages_and_dom_truth():
+    """
+    Проверяет, что на длинных формах (>1800px) Vision Advisor не делает full_page скриншот (где поля нечитаемы),
+    и получает DOM GROUND TRUTH в промпте.
+    """
+    import vision_inspector
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1080, "height": 1920})
+            page.set_content("<html><body style='height:4500px;'><button type='submit'>Отправить</button></body></html>")
+
+            captured_msgs = []
+            def fake_vision_llm(client, model, messages, **kwargs):
+                captured_msgs.append(messages)
+                return _make_llm_response("Click Submit now")
+
+            with patch("browser_streamer.capture_page_screenshot", return_value=b"fake-png") as mock_ss, \
+                 patch.object(vision_inspector, "prepare_high_quality_screenshot_b64", return_value="ZmFrZQ=="), \
+                 patch.object(vision_inspector, "safe_chat_completion", side_effect=fake_vision_llm):
+                adv = vision_inspector.advise_stuck_agent_visually(
+                    page,
+                    client=object(),
+                    vision_model="mock-vision",
+                    failed_context="Step 1 failed",
+                    dom_state_summary="Filled/checked elements in DOM: 7/10 | Submit buttons: [22] 'Отправить' -> ENABLED",
+                )
+            assert adv, adv
+            assert mock_ss.call_args.kwargs.get("full_page") is not True, mock_ss.call_args
+            prompt_text = captured_msgs[0][1]["content"][0]["text"]
+            assert "DOM GROUND TRUTH" in prompt_text
+            assert "Filled/checked elements in DOM: 7/10" in prompt_text
+        finally:
+            browser.close()
+    print("✓ test_advise_stuck_agent_visually_uses_viewport_for_tall_pages_and_dom_truth")
+
+
+def test_post_submit_dom_diff_and_before_after_crop_detects_already_applied():
+    """
+    Проверяет сквозную цепочку кейса dsml.kz:
+    1) После клика 'Send application' без смены URL и без закрытия формы над кнопкой
+       появляется небольшое текстовое уведомление 'You have already applied to this job' (без role='alert');
+    2) _prepare_submit_visual_diff_before + _collect_submit_visual_diff_after вычисляют DOM-diff текста
+       и строят 2.5x BEFORE/AFTER PNG-кроп вокруг кнопки отправки;
+    3) audit_submission_visual_proof получает NEWLY APPEARED TEXT + PNG-сравнение и возвращает is_already_applied=True;
+    4) run_universal_react_agent выставляет outcome_meta['status'] = 'already_applied' и завершается с True.
+    """
+    import vision_inspector
+
+    html_dsml_like = """
+    <html><body style="font-family:sans-serif;">
+      <div style="height:1100px;">
+        <h1>Strong Middle / Senior NLP Engineer</h1>
+        <button id="signin-btn" type="button">Sign in to apply</button>
+      </div>
+      <form id="apply-form">
+        <label for="em">Email *</label>
+        <input id="em" type="email" value="contact.lindemann@gmail.com" required />
+        <div id="status-slot"></div>
+        <button id="send-btn" type="submit">Send application</button>
+      </form>
+      <script>
+        document.getElementById('apply-form').addEventListener('submit', (e) => {
+          e.preventDefault();
+          document.getElementById('status-slot').innerHTML =
+            '<p style="color:#666;font-size:13px;margin:6px 0;">You have already applied to this job</p>';
+        });
+      </script>
+    </body></html>
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1080, "height": 1920})
+                page.set_content(html_dsml_like)
+
+                def fake_react_llm(client, model, messages, **kwargs):
+                    cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
+                    send_el = next(e for e in cur_els if "send application" in (e.get("text") or "").lower())
+                    return _make_llm_response({
+                        "thought": "Email is already filled, click Send application",
+                        "action": "click",
+                        "element_id": send_el["id"],
+                        "value": "",
+                        "is_advancing": True,
+                        "is_final_submit": True,
+                    })
+
+                vlm_calls = []
+
+                def fake_proof_vlm(client, model, messages, **kwargs):
+                    vlm_calls.append(messages)
+                    return _make_llm_response({
+                        "is_genuinely_submitted": False,
+                        "is_already_applied": True,
+                        "is_submission_pending": False,
+                        "is_captcha_active": False,
+                        "captcha_type": "none",
+                        "confidence": 10,
+                        "proof_evidence": "You have already applied to this job",
+                        "has_validation_errors": False,
+                        "error_details": "None",
+                        "reason": "Над кнопкой отправки появилось уведомление You have already applied to this job",
+                    })
+
+                out_meta = {}
+                with patch("universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("universal_agent.get_llm_client", return_value=object()), \
+                     patch("universal_agent.safe_chat_completion", side_effect=fake_react_llm), \
+                     patch.object(vision_inspector, "safe_chat_completion", side_effect=fake_proof_vlm), \
+                     patch("universal_agent.wait_for_page_hydration"), \
+                     patch("universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("universal_agent._finalize_playbook_learning"), \
+                     patch("db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "contact.lindemann@gmail.com", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="NLP Engineer",
+                        company="Haas",
+                        max_steps=3,
+                        dry_run=False,
+                        lang="en",
+                        outcome_meta=out_meta,
+                    )
+                assert ok is True, reason
+                assert out_meta.get("status") == "already_applied", out_meta
+                assert "You have already applied to this job" in reason, reason
+                assert len(vlm_calls) == 1
+                user_parts = vlm_calls[0][1]["content"]
+                prompt_txt = user_parts[0]["text"]
+                assert "NEWLY APPEARED TEXT AFTER CLICKING SUBMIT" in prompt_txt, prompt_txt
+                assert "You have already applied to this job" in prompt_txt, prompt_txt
+                png_parts = [
+                    c for c in user_parts
+                    if c.get("type") == "image_url" and "data:image/png;base64," in (c.get("image_url", {}).get("url") or "")
+                ]
+                assert len(png_parts) == 1, f"Expected 1 zoomed BEFORE/AFTER PNG crop, got {len(png_parts)}"
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_post_submit_dom_diff_and_before_after_crop_detects_already_applied")
+
+
+def test_post_submit_diff_surfaces_newly_appeared_error_to_next_react_step():
+    """
+    Проверяет, что если после нажатия Submit появилось новое неразмеченное (без role='alert')
+    уведомление об ошибке, его текст автоматически попадает в NEWLY APPEARED PAGE MESSAGE AFTER LAST SUBMIT
+    следующего шага ReAct-агента, позволяя сразу исправить поле и отправить форму.
+    """
+    from vision_inspector import SubmissionAuditResult
+
+    html_form = """
+    <html><body>
+      <form id="app">
+        <label for="tg">Telegram *</label>
+        <input id="tg" type="text" value="https://t.me/A_lindemann" required />
+        <div id="msg-slot"></div>
+        <button id="sub-btn" type="submit">Send application</button>
+      </form>
+      <div id="done" style="display:none;">Thank you for applying!</div>
+      <script>
+        document.getElementById('app').addEventListener('submit', (e) => {
+          e.preventDefault();
+          const v = document.getElementById('tg').value.trim();
+          if (!v.startsWith('@')) {
+            document.getElementById('msg-slot').innerHTML =
+              '<p>Please enter Telegram handle starting with @username</p>';
+            return;
+          }
+          document.getElementById('app').style.display = 'none';
+          document.getElementById('done').style.display = 'block';
+        });
+      </script>
+    </body></html>
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+                page.set_content(html_form)
+                step_n = {"n": 0}
+                prompts_seen = []
+
+                def fake_llm(client, model, messages, **kwargs):
+                    prompts_seen.append(messages[0]["content"])
+                    step_n["n"] += 1
+                    cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
+                    el_tg = next(e for e in cur_els if "telegram" in (e.get("label") or "").lower())
+                    el_sub = next(e for e in cur_els if e.get("tag") == "button")
+                    if step_n["n"] == 1:
+                        return _make_llm_response({
+                            "thought": "Submit application",
+                            "action": "click",
+                            "element_id": el_sub["id"],
+                            "value": "",
+                            "is_advancing": True,
+                            "is_final_submit": True,
+                        })
+                    if step_n["n"] == 2:
+                        return _make_llm_response({
+                            "thought": "Fix Telegram handle per newly appeared message",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": el_tg["id"], "value": "@A_lindemann", "action": "fill"},
+                            ],
+                        })
+                    return _make_llm_response({
+                        "thought": "Resubmit",
+                        "action": "click",
+                        "element_id": el_sub["id"],
+                        "value": "",
+                        "is_advancing": True,
+                        "is_final_submit": True,
+                    })
+
+                def fake_proof(client, model_name, pg, vision_model="mock"):
+                    done = pg.evaluate("() => document.getElementById('done').style.display === 'block'")
+                    return SubmissionAuditResult(
+                        is_confirmed=bool(done),
+                        proof_quote="Thank you for applying!" if done else "None",
+                        audit_reason="Submitted" if done else "Form still visible",
+                        has_validation_errors=False,
+                    )
+
+                with patch("universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("universal_agent.get_llm_client", return_value=object()), \
+                     patch("universal_agent.safe_chat_completion", side_effect=fake_llm), \
+                     patch("universal_agent.verify_microbatch_visually", return_value=None), \
+                     patch("universal_agent.wait_for_page_hydration"), \
+                     patch("universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("universal_agent.verify_submission_with_neural_proof", side_effect=fake_proof), \
+                     patch("universal_agent._finalize_playbook_learning"), \
+                     patch("db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "a@b.c", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="NLP",
+                        company="Haas",
+                        max_steps=4,
+                        dry_run=False,
+                        lang="en",
+                    )
+                assert ok is True, reason
+                assert "NEWLY APPEARED PAGE MESSAGE AFTER LAST SUBMIT" in prompts_seen[1], prompts_seen[1]
+                assert "Please enter Telegram handle starting with @username" in prompts_seen[1], prompts_seen[1]
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_post_submit_diff_surfaces_newly_appeared_error_to_next_react_step")
+
+
+def test_codingjobboard_delayed_new_tab_and_non_form_apply_button_not_closed():
+    """
+    Проверяет сквозную цепочку бага codingjobboard.com:
+    1) Кнопка 'APPLY' рядом с 'MORE' в карточке вакансии (вне <form>) НЕ помечается isOptionButton=True;
+    2) Клик по 'APPLY' открывает внешнюю вкладку формы с задержкой (~1.6с после клика и через about:blank);
+    3) Агент дожидается/подхватывает новую вкладку (и НЕ закрывает её на следующем шаге как popup),
+       переключается на форму и успешно отправляет отклик.
+    """
+    import http.server
+    import threading
+    from vision_inspector import SubmissionAuditResult
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/apply"):
+                import time as _t
+                _t.sleep(0.35)
+                body = b"""
+                <html><body>
+                  <form id="ext-form">
+                    <label for="em">Email *</label>
+                    <input id="em" type="email" required />
+                    <button id="sub-btn" type="submit">Submit Application</button>
+                  </form>
+                  <div id="done" style="display:none;">Application received!</div>
+                  <script>
+                    document.getElementById('ext-form').addEventListener('submit', (e) => {
+                      e.preventDefault();
+                      document.getElementById('ext-form').style.display = 'none';
+                      document.getElementById('done').style.display = 'block';
+                    });
+                  </script>
+                </body></html>
+                """
+            else:
+                body = b"""
+                <html><body>
+                  <header><a href="#signin">Sign in</a> <a href="#signup">Sign up</a></header>
+                  <div class="job-card">
+                    <h3>AI Engineer in Remote</h3>
+                    <button id="apply-btn" type="button">APPLY</button>
+                    <button id="more-btn" type="button">MORE</button>
+                  </div>
+                  <script>
+                    document.getElementById('apply-btn').addEventListener('click', () => {
+                      setTimeout(() => {
+                        window.open('/apply', '_blank');
+                      }, 1500);
+                    });
+                  </script>
+                </body></html>
+                """
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1080, "height": 1920})
+            try:
+                page = context.new_page()
+                page.goto(f"http://127.0.0.1:{port}/job", wait_until="domcontentloaded")
+
+                els_init, _, _, _ = universal_agent.extract_semantic_state(page)
+                apply_init = next(e for e in els_init if (e.get("text") or "").upper() == "APPLY")
+                assert apply_init.get("isOptionButton") is False, apply_init
+
+                step_n = {"n": 0}
+                urls_seen = []
+
+                def fake_llm(client, model, messages, **kwargs):
+                    prompt_txt = messages[0]["content"]
+                    for line in prompt_txt.splitlines():
+                        if line.startswith("- URL: "):
+                            urls_seen.append(line)
+                            break
+                    step_n["n"] += 1
+                    active_p = context.pages[-1]
+                    cur_els, _, _, _ = universal_agent.extract_semantic_state(active_p)
+                    if step_n["n"] == 1:
+                        el_apply = next(e for e in cur_els if (e.get("text") or "").upper() == "APPLY")
+                        return _make_llm_response({
+                            "thought": "Click APPLY to open external form",
+                            "action": "click",
+                            "element_id": el_apply["id"],
+                            "value": "",
+                            "is_advancing": True,
+                            "is_final_submit": False,
+                        })
+                    if step_n["n"] == 2:
+                        el_em = next(e for e in cur_els if "email" in (e.get("label") or "").lower())
+                        return _make_llm_response({
+                            "thought": "Fill email on opened form tab",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": el_em["id"], "value": "contact.lindemann@gmail.com", "action": "fill"},
+                            ],
+                        })
+                    el_sub = next(e for e in cur_els if e.get("tag") == "button")
+                    return _make_llm_response({
+                        "thought": "Submit application",
+                        "action": "click",
+                        "element_id": el_sub["id"],
+                        "value": "",
+                        "is_advancing": True,
+                        "is_final_submit": True,
+                    })
+
+                def fake_proof(client, model_name, pg, vision_model="mock"):
+                    done = pg.evaluate("() => Boolean(document.getElementById('done') && document.getElementById('done').style.display === 'block')")
+                    return SubmissionAuditResult(
+                        is_confirmed=bool(done),
+                        proof_quote="Application received!" if done else "None",
+                        audit_reason="Submitted" if done else "Form open",
+                    )
+
+                with patch("universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("universal_agent.get_llm_client", return_value=object()), \
+                     patch("universal_agent.safe_chat_completion", side_effect=fake_llm), \
+                     patch("universal_agent.verify_microbatch_visually", return_value=None), \
+                     patch("universal_agent.wait_for_page_hydration"), \
+                     patch("universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("universal_agent.verify_submission_with_neural_proof", side_effect=fake_proof), \
+                     patch("universal_agent._finalize_playbook_learning"), \
+                     patch("db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "contact.lindemann@gmail.com", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="AI Engineer",
+                        company="WRS Health",
+                        max_steps=5,
+                        dry_run=False,
+                        lang="en",
+                    )
+                assert ok is True, reason
+                assert "Application received!" in reason, reason
+                assert len(urls_seen) >= 2 and "/apply" in urls_seen[1], urls_seen
+            finally:
+                browser.close()
+    finally:
+        srv.shutdown()
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_codingjobboard_delayed_new_tab_and_non_form_apply_button_not_closed")
+
+
+def test_cross_domain_apply_button_triggers_external_site_handoff():
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    # 1. Юнит-проверки сравнения сайтов по корневому домену
+    assert universal_agent._extract_site_root_domain("https://www.codingjobboard.com/job/123") == "codingjobboard.com"
+    assert universal_agent._extract_site_root_domain("https://wrshealth.applytojob.com/apply/abc") == "applytojob.com"
+    assert universal_agent._extract_site_root_domain("https://auth.my.games/login") == "my.games"
+    assert universal_agent._extract_site_root_domain("https://careers.company.co.uk/job") == "company.co.uk"
+    assert universal_agent._is_different_website("https://www.codingjobboard.com/job/1", "https://wrshealth.applytojob.com/apply/2") is True
+    assert universal_agent._is_different_website("https://careers.my.games/ru/1", "https://auth.my.games/login") is False
+    assert universal_agent._is_different_website("about:blank", "about:blank") is False
+
+    ats_holder = {"url": ""}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/job"):
+                target_ats = ats_holder["url"]
+                html = f"""
+                <html><body>
+                  <h1>AI Engineer</h1>
+                  <button id="apply-btn" type="button"
+                    onclick="setTimeout(function() {{ window.open('{target_ats}', '_blank'); }}, 150);">
+                    APPLY
+                  </button>
+                </body></html>
+                """.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(html)
+                return
+            html = b"<html><body><h1>External ATS Form</h1><input type='email' placeholder='Email'></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv_board = HTTPServer(("127.0.0.1", 0), _Handler)
+    srv_ats = HTTPServer(("127.0.0.1", 0), _Handler)
+    board_port = srv_board.server_address[1]
+    ats_port = srv_ats.server_address[1]
+    ats_holder["url"] = f"http://127.0.0.1:{ats_port}/apply/job-123"
+    threading.Thread(target=srv_board.serve_forever, daemon=True).start()
+    threading.Thread(target=srv_ats.serve_forever, daemon=True).start()
+
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    handed_off_urls = []
+    llm_calls = {"n": 0}
+    open_pages_after = []
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                context = browser.new_context()
+                page = context.new_page()
+                page.goto(f"http://127.0.0.1:{board_port}/job/123", wait_until="domcontentloaded")
+
+                def fake_llm(client, model, messages, **kwargs):
+                    llm_calls["n"] += 1
+                    cur_els, _, _, _ = universal_agent.extract_semantic_state(context.pages[-1])
+                    el_apply = next(e for e in cur_els if (e.get("text") or "").upper() == "APPLY")
+                    return _make_llm_response({
+                        "thought": "Click APPLY button on job board",
+                        "action": "click",
+                        "element_id": el_apply["id"],
+                        "value": "",
+                        "is_advancing": True,
+                        "is_final_submit": False,
+                    })
+
+                def fake_external_handoff(url: str):
+                    handed_off_urls.append(url)
+                    return True, f"Сохранено в Отложенные: {url}"
+
+                with patch("universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("universal_agent.get_llm_client", return_value=object()), \
+                     patch("universal_agent.safe_chat_completion", side_effect=fake_llm), \
+                     patch("universal_agent.wait_for_page_hydration"), \
+                     patch("universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "contact.lindemann@gmail.com", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="AI Engineer",
+                        company="WRS Health",
+                        max_steps=4,
+                        dry_run=False,
+                        lang="en",
+                        on_external_site_handoff=fake_external_handoff,
+                    )
+                open_pages_after = [pg.url for pg in context.pages if not pg.is_closed()]
+                assert ok is True, reason
+                assert len(handed_off_urls) == 1, handed_off_urls
+                assert handed_off_urls[0] == ats_holder["url"], handed_off_urls
+                assert llm_calls["n"] == 1, f"Expected immediate handoff without Step 2 LLM, got {llm_calls['n']}"
+                assert len(open_pages_after) == 1 and f":{board_port}" in open_pages_after[0], open_pages_after
+            finally:
+                browser.close()
+    finally:
+        srv_board.shutdown()
+        srv_ats.shutdown()
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_cross_domain_apply_button_triggers_external_site_handoff")
+
+
+def test_confirm_submitted_accepts_already_applied_state_and_prompt_warns_against_second_resume():
+    """
+    Проверяет, что ReAct-агент на странице в уже откликнутом состоянии ('Вы откликнулись' +
+    'Отклик другим резюме'):
+    1) получает в промпте правило не нажимать повторный отклик другим резюме, а вызывать confirm_submitted;
+    2) при вызове action='confirm_submitted' принимает is_already_applied=True, выставляет
+       outcome_meta['status'] = 'already_applied' и завершается с True без клика по кнопке.
+    """
+    import vision_inspector
+
+    html = """
+    <html><body>
+      <h1>Product Builder (AI)</h1>
+      <div data-qa="vacancy-response-already-applied">Вы откликнулись</div>
+      <button id="second-resume" onclick="window.__clickedSecond = true;">Отклик другим резюме</button>
+    </body></html>
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    captured_prompts = []
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1080, "height": 1920})
+                page.set_content(html)
+
+                def fake_react_llm(client, model, messages, **kwargs):
+                    captured_prompts.append(messages[-1]["content"])
+                    return _make_llm_response({
+                        "thought": "Page is already in applied state, confirm instead of clicking second resume.",
+                        "action": "confirm_submitted",
+                        "element_id": None,
+                        "value": "",
+                    })
+
+                def fake_proof_vlm(client, model, messages, **kwargs):
+                    return _make_llm_response({
+                        "is_genuinely_submitted": False,
+                        "is_already_applied": True,
+                        "is_submission_pending": False,
+                        "is_captcha_active": False,
+                        "captcha_type": "none",
+                        "confidence": 10,
+                        "proof_evidence": "Вы откликнулись",
+                        "has_validation_errors": False,
+                        "error_details": "None",
+                        "reason": "На странице указано Вы откликнулись",
+                    })
+
+                out_meta = {}
+                with patch("universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("universal_agent.get_llm_client", return_value=object()), \
+                     patch("universal_agent.safe_chat_completion", side_effect=fake_react_llm), \
+                     patch.object(vision_inspector, "safe_chat_completion", side_effect=fake_proof_vlm), \
+                     patch("universal_agent.wait_for_page_hydration"), \
+                     patch("universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("universal_agent._finalize_playbook_learning"), \
+                     patch("db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "contact.lindemann@gmail.com", "name": "Александр Линдеманн"},
+                        cover_letter="Здравствуйте!",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="Product Builder",
+                        company="ЗАО ТГТ",
+                        max_steps=3,
+                        dry_run=False,
+                        lang="ru",
+                        outcome_meta=out_meta,
+                    )
+                clicked_second = page.evaluate("() => Boolean(window.__clickedSecond)")
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+
+    assert ok is True, reason
+    assert out_meta.get("status") == "already_applied", out_meta
+    assert clicked_second is False, "Agent must not click 'Отклик другим резюме' on already-applied page"
+    assert len(captured_prompts) == 1
+    assert "already in an applied state" in captured_prompts[0]
+    print("✓ test_confirm_submitted_accepts_already_applied_state_and_prompt_warns_against_second_resume")
+
+
+def test_ashby_radio_questions_unique_signatures_and_portal_vacancy_relevance():
+    """
+    Проверяет:
+    1) Вложенную вёрстку .ashby-job__question > label + .ashby-job__field > input[type=radio]:
+       извлечение текста вопросов (включая длинный AI Policy > 500 символов), уникальные groupKey и build_element_signature,
+       _resolve_want_checked(..., "No") == True и отсутствие ложного пропуска S0_vision_confirmed на соседних Yes/No группах;
+    2) При переходе с карьерного портала (/) на найденную вакансию (/job/sf-backend) с описанием >= 400 символов
+       срабатывает проверка соответствия check_discovered_vacancy_fit -> skipped_low_score.
+    """
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import llm
+    from form_auditor import verify_microbatch_visually
+    from vision_inspector import SubmissionAuditResult
+
+    ai_policy_text = (
+        "We encourage you to use AI tools to help research, prepare, or refine your application materials. "
+        "However, we ask that you do not use AI tools during live, real-time interviews unless you've been explicitly told otherwise. "
+        "Our goal during live conversations is to get a true sense of how you think on your feet, solve problems, and express yourself authentically in the moment. "
+        "Please indicate your understanding and agreement to refrain from using AI during live interviews by selecting 'Yes' below. "
+        "Please indicate \"Yes\" if you have read and agree to this policy."
+    )
+    job_html = f"""
+    <html><head><title>Senior Software Engineer - Airwallex</title></head><body>
+      <h1>Senior Software Engineer, Spend</h1>
+      <div id="desc">
+        <p>Airwallex is building global financial infrastructure across North America, Europe, and APAC.
+        You will design and build scalable backend services for corporate cards, expenses, bills, and procurement.
+        Requirements: 5+ years backend engineering experience with Java, Kotlin, Spring Boot, AWS, and Kubernetes.
+        Location requirement: You will work from our San Francisco office three days a week on Monday, Wednesday, and Thursday.
+        Candidates must be legally authorized to work in the United States without employer visa sponsorship.</p>
+      </div>
+      <form id="ashby-form">
+        <div class="ashby-job__question">
+          <label><p class="asterisk">Do you have any relatives currently working for Airwallex?</p><small>Relatives include spouse or siblings.</small></label>
+          <div class="ashby-job__field"><p class="ashby-job__field-checkbox">
+            <input type="radio" id="rel_yes" name="q_rel" value="true">
+            <label for="rel_yes">Yes</label>
+            <input type="radio" id="rel_no" name="q_rel" value="false" required>
+            <label for="rel_no">No</label>
+          </p></div>
+        </div>
+        <div class="ashby-job__question">
+          <label><p class="asterisk">Will you now or in the future require sponsorship for employment visa status?</p></label>
+          <div class="ashby-job__field"><p class="ashby-job__field-checkbox">
+            <input type="radio" id="spon_yes" name="q_spon" value="true">
+            <label for="spon_yes">Yes</label>
+            <input type="radio" id="spon_no" name="q_spon" value="false" required>
+            <label for="spon_no">No</label>
+          </p></div>
+        </div>
+        <div class="ashby-job__question">
+          <label><p class="asterisk">{ai_policy_text}</p></label>
+          <div class="ashby-job__field"><p class="ashby-job__field-checkbox">
+            <input type="radio" id="ai_yes" name="q_ai" value="true">
+            <label for="ai_yes">Yes</label>
+            <input type="radio" id="ai_no" name="q_ai" value="false" required>
+            <label for="ai_no">No</label>
+          </p></div>
+        </div>
+        <button type="submit" id="sub-btn">Submit application</button>
+      </form>
+      <div id="done" style="display:none;">Application submitted</div>
+      <script>
+        document.getElementById('ashby-form').addEventListener('submit', function(e) {{
+          e.preventDefault();
+          const ok = document.getElementById('rel_no').checked
+            && document.getElementById('spon_yes').checked
+            && document.getElementById('ai_yes').checked;
+          if (ok) {{
+            document.getElementById('ashby-form').style.display = 'none';
+            document.getElementById('done').style.display = 'block';
+          }}
+        }});
+      </script>
+    </body></html>
+    """
+    portal_html = """
+    <html><head><title>Careers Portal</title></head><body>
+      <h1>Open Roles</h1>
+      <a href="/job/sf-backend">Senior Software Engineer, Spend (San Francisco)</a>
+    </body></html>
+    """
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = job_html if self.path.startswith("/job/sf-backend") else portal_html
+            raw = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 900})
+                page.goto(f"http://127.0.0.1:{port}/job/sf-backend", wait_until="domcontentloaded")
+                elems, _, _, _ = universal_agent.extract_semantic_state(page)
+                radios = [e for e in elems if e.get("type") == "radio"]
+                assert len(radios) == 6, radios
+                sigs = [universal_agent.build_element_signature(r) for r in radios]
+                assert len(set(sigs)) == 6, sigs
+                assert all(r.get("groupRequired") is True for r in radios), radios
+                formatted = universal_agent.format_elements_for_llm(elems)
+                assert "[RADIO GROUP 'Do you have any relatives currently working for Airwallex?" in formatted, formatted
+                assert "[RADIO GROUP 'Will you now or in the future require sponsorship" in formatted, formatted
+                assert "Please indicate \"Yes\" if you have read and agree to this policy" in formatted, formatted
+
+                no_rel = next(r for r in radios if "relatives" in r["label"].lower() and r["label"].endswith(": No"))
+                assert universal_agent._resolve_want_checked(no_rel, "No") is True
+
+                # Part B: Portal navigation (/ -> /job/sf-backend) detects low-score vacancy before filling form
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                out_portal = {}
+                portal_llm_calls = {"n": 0}
+
+                def fake_portal_react(client, model, messages, **kwargs):
+                    portal_llm_calls["n"] += 1
+                    cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
+                    link = next(e for e in cur_els if e.get("tag") == "a")
+                    return _make_llm_response({
+                        "thought": "Open the matching job link on portal",
+                        "action": "click",
+                        "element_id": link["id"],
+                        "value": "",
+                        "is_advancing": True,
+                        "is_final_submit": False,
+                    })
+
+                def fake_fit_llm(client, model, messages, **kwargs):
+                    prompt_txt = messages[-1]["content"]
+                    if "page_kind" in prompt_txt:
+                        return _make_llm_response({
+                            "page_kind": "vacancy_with_description",
+                            "vacancy_title": "Senior Software Engineer, Spend",
+                            "company": "Airwallex",
+                        })
+                    if "market_scope" in prompt_txt and "fit_score" not in prompt_txt:
+                        return _make_llm_response({
+                            "market_scope": "international_or_relocation",
+                            "language": "en",
+                            "reason": "San Francisco office",
+                        })
+                    return _make_llm_response({
+                        "is_target_stack": True,
+                        "is_primary_stack": True,
+                        "work_format": "office_no_sponsor",
+                        "has_visa_or_citizenship_barrier": True,
+                        "english_and_local_lang_ok": True,
+                        "fit_score": 4,
+                        "language": "en",
+                        "verdict": "Офис в Сан-Франциско без визового спонсорства",
+                        "cover_letter": "",
+                    })
+
+                with patch("universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1", "min_fit_score": 7}), \
+                     patch("universal_agent.get_llm_client", return_value=object()), \
+                     patch("universal_agent.safe_chat_completion", side_effect=fake_portal_react), \
+                     patch("llm.safe_chat_completion", side_effect=fake_fit_llm), \
+                     patch("universal_agent.wait_for_page_hydration"), \
+                     patch("universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("universal_agent._finalize_playbook_learning"), \
+                     patch("db.get_ats_playbook", return_value=None):
+                    ok_p, rsn_p = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "a@b.c", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hello!",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="Senior Software Engineer, Spend",
+                        company="Airwallex",
+                        max_steps=5,
+                        dry_run=False,
+                        lang="en",
+                        outcome_meta=out_portal,
+                    )
+                assert ok_p is False, rsn_p
+                assert out_portal.get("status") == "skipped_low_score", out_portal
+                assert out_portal.get("score") == 4, out_portal
+                assert portal_llm_calls["n"] == 1, "Form ReAct LLM must not run after low-score check"
+
+                # Part C: Direct form fill confirms 'No' on Q1 does NOT block 'Yes' or 'Yes' on Q2/Q3 via S0_vision_confirmed
+                page.goto(f"http://127.0.0.1:{port}/job/sf-backend", wait_until="domcontentloaded")
+                step_c = {"n": 0}
+
+                def fake_form_react(client, model, messages, **kwargs):
+                    step_c["n"] += 1
+                    cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
+                    if step_c["n"] == 1:
+                        r_rel_no = next(e for e in cur_els if "relatives" in (e.get("label") or "").lower() and e["label"].endswith(": No"))
+                        return _make_llm_response({
+                            "thought": "Answer No to relatives",
+                            "action": "batch_fill",
+                            "fields": [{"element_id": r_rel_no["id"], "action": "check", "value": "No"}],
+                        })
+                    if step_c["n"] == 2:
+                        r_spon_yes = next(e for e in cur_els if "sponsorship" in (e.get("label") or "").lower() and e["label"].endswith(": Yes"))
+                        r_ai_yes = next(e for e in cur_els if "ai tools" in (e.get("label") or "").lower() and e["label"].endswith(": Yes"))
+                        return _make_llm_response({
+                            "thought": "Answer Yes to sponsorship and Yes to AI policy",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": r_spon_yes["id"], "action": "check", "value": "Yes"},
+                                {"element_id": r_ai_yes["id"], "action": "check", "value": "Yes"},
+                            ],
+                        })
+                    sub = next(e for e in cur_els if e.get("tag") == "button")
+                    return _make_llm_response({
+                        "thought": "Submit application",
+                        "action": "click",
+                        "element_id": sub["id"],
+                        "value": "",
+                        "is_advancing": True,
+                        "is_final_submit": True,
+                    })
+
+                def fake_vis(page, exec_items, *args, **kwargs):
+                    return {
+                        "page_state": "form",
+                        "items": [
+                            {"element_id": it["element_id"], "action": it["action_name"], "status": "confirmed", "note": "checked"}
+                            for it in exec_items
+                        ],
+                    }
+
+                def fake_proof(client, model_name, pg, vision_model="mock"):
+                    done = pg.evaluate("() => document.getElementById('done').style.display === 'block'")
+                    return SubmissionAuditResult(
+                        is_confirmed=bool(done),
+                        proof_quote="Application submitted" if done else "None",
+                        audit_reason="Submitted" if done else "Open",
+                        has_validation_errors=False,
+                    )
+
+                with patch("universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("universal_agent.get_llm_client", return_value=object()), \
+                     patch("universal_agent.safe_chat_completion", side_effect=fake_form_react), \
+                     patch("universal_agent.verify_microbatch_visually", side_effect=fake_vis), \
+                     patch("universal_agent.verify_submission_with_neural_proof", side_effect=fake_proof), \
+                     patch("universal_agent.wait_for_page_hydration"), \
+                     patch("universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("universal_agent._finalize_playbook_learning"), \
+                     patch("db.get_ats_playbook", return_value=None):
+                    ok_f, rsn_f = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "a@b.c", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hello!",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="Senior Software Engineer, Spend",
+                        company="Airwallex",
+                        max_steps=5,
+                        dry_run=False,
+                        lang="en",
+                    )
+                assert ok_f is True, rsn_f
+            finally:
+                browser.close()
+    finally:
+        srv.shutdown()
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+
+    print("✓ test_ashby_radio_questions_unique_signatures_and_portal_vacancy_relevance")
+
+
 if __name__ == "__main__":
     test_dom_extraction_floating_placeholders_and_overlay_cards()
     test_perform_file_upload_guards_and_success()
@@ -2313,4 +3524,13 @@ if __name__ == "__main__":
     test_submit_bypasses_preflight_vision_and_resets_cache_on_site_validation_error()
     test_google_forms_aria_radiogroup_scale_checkbox_and_alerts()
     test_rejected_submit_blocks_redundant_resubmit_and_surfaces_vision_feedback()
+    test_vision_confirmed_allows_updating_text_and_captcha_enables_submit()
+    test_submit_click_rotates_strategies_when_first_click_does_not_advance()
+    test_advise_stuck_agent_visually_uses_viewport_for_tall_pages_and_dom_truth()
+    test_post_submit_dom_diff_and_before_after_crop_detects_already_applied()
+    test_post_submit_diff_surfaces_newly_appeared_error_to_next_react_step()
+    test_codingjobboard_delayed_new_tab_and_non_form_apply_button_not_closed()
+    test_cross_domain_apply_button_triggers_external_site_handoff()
+    test_confirm_submitted_accepts_already_applied_state_and_prompt_warns_against_second_resume()
+    test_ashby_radio_questions_unique_signatures_and_portal_vacancy_relevance()
     print("\n🎉 ALL UNIVERSAL AGENT TESTS PASSED!")

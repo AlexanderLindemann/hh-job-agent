@@ -548,10 +548,11 @@ def main():
     qa_cfg = load_json(QA_PATH)
     history = db.get_all_vacancies()
     settled, failed = db.get_settled_and_failed_urls()
+    queued_gm = db.get_queued_vac_urls(source="getmatch")
     if "--retry-failed" in sys.argv:
-        applied_urls = set(settled)
+        applied_urls = set(settled) | queued_gm
     else:
-        applied_urls = set(settled) | set(failed)
+        applied_urls = set(settled) | set(failed) | queued_gm
 
     min_fit_score = cfg.get("min_fit_score", 7)
     cover_letters = cfg.get("cover_letters", {})
@@ -641,13 +642,14 @@ def main():
             page.wait_for_timeout(2000)
             auth_res = check_getmatch_structure(page)
             if auth_res and auth_res.status == AuthState.LOGIN_REQUIRED:
+                print("[AUTH_REQUIRED] getmatch")
                 print("\n" + "🛑 " * 25)
                 print("⚠️ [GetMatch] ТРЕБУЕТСЯ АВТОРИЗАЦИЯ!")
                 print("👉 Сессия в getmatch_browser_data не авторизована.")
-                print("👉 Выполните вход: ./.venv/bin/python getmatch_login.py или ./run_getmatch_login.sh")
+                print("👉 Нажмите кнопку «Логин» рядом с этапом GetMatch или выполните: ./.venv/bin/python getmatch_login.py")
                 print("🛑 " * 25 + "\n")
                 context.close()
-                return
+                sys.exit(3)
             elif auth_res and auth_res.status == AuthState.LOGGED_IN:
                 print("✅ Авторизация на GetMatch подтверждена.")
         except Exception as e_auth:
@@ -805,6 +807,20 @@ def main():
                                 chosen_letter = ai_letter
                                 print(f"📝 [Нейро-письмо] Сгенерировано персональное письмо под вакансию")
 
+                            def _defer_getmatch_external(ext_target_url: str):
+                                import platform_router
+                                return platform_router._enqueue_external_target_to_queue(
+                                    target_url=ext_target_url,
+                                    vac_url=item["url"],
+                                    source="getmatch",
+                                    title=item.get("title", ""),
+                                    company=company,
+                                    cover_letter=chosen_letter,
+                                    pdf_path=pdf_path,
+                                    score=score,
+                                    lang=lang,
+                                )
+
                             ok, gm_reason, gm_platform = submit_getmatch_application_on_page(
                                 page=page,
                                 vacancy_title=item.get("title", ""),
@@ -817,7 +833,8 @@ def main():
                                 cfg=cfg,
                                 llm_client=llm_client,
                                 playwright_instance=p,
-                                apply_btn=apply_btn
+                                apply_btn=apply_btn,
+                                defer_external_fn=_defer_getmatch_external,
                             )
                             if not ok and gm_platform == "GetMatch":
                                 try:
@@ -838,7 +855,10 @@ def main():
                                     )
                                 except Exception:
                                     pass
-                            if ok:
+                            if gm_platform == "deferred_external" and ok:
+                                print(f"🔀 [GetMatch -> Отложенные] {gm_reason}")
+                                _mark_url_seen(item["url"], applied_urls)
+                            elif ok:
                                 print(f"🎉 ОТКЛИК НА {gm_platform.upper()} УСПЕШНО ОТПРАВЛЕН! ({gm_reason})")
                                 log_application(gm_platform, item["title"], company, item["url"], score, lang, "УСПЕШНО ОТПРАВЛЕНО", gm_reason, verdict=verdict)
                                 _mark_url_seen(item["url"], applied_urls)

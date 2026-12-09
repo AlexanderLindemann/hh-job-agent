@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react'
+import React, { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback } from 'react'
 import { Copy, Trash2, Check, CornerDownLeft, ArrowDown, ArrowDownToLine } from 'lucide-react'
 
 export interface LogEntry {
@@ -174,6 +174,9 @@ function getLlmModuleName(rawText: string, _stageNum: number | null, stageStr?: 
   const task = (taskMatch ? taskMatch[1] : '').toLowerCase()
 
   // 1. Explicit task= mappings (always evaluated BEFORE any text/stage fallbacks)
+  if (task === 'vacancy_market_classification') {
+    return '[Классификатор рынка]'
+  }
   if (task === 'vacancy_matching' || task === 'analyze_vacancy') {
     return '[Модуль соответствия]'
   }
@@ -186,7 +189,8 @@ function getLlmModuleName(rawText: string, _stageNum: number | null, stageStr?: 
     task === 'web_next_step_analysis' ||
     task === 'ats_failure_diagnosis' ||
     task === 'select_modal_button' ||
-    task === 'select_job_apply_button'
+    task === 'select_job_apply_button' ||
+    task === 'linkedin_expand_description'
   ) {
     return '[Веб-навигация]'
   }
@@ -556,6 +560,7 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
   onSendInput
 }) => {
   const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const toolbarRef = useRef<HTMLDivElement>(null)
   const [autoScroll, setAutoScroll] = useState(true)
@@ -571,8 +576,11 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
   // Expandable reason state for evaluation logs
   const [expandedLogKeys, setExpandedLogKeys] = useState<Record<string, boolean>>({})
 
-  // Flag to avoid race conditions between programmatic scroll and user scroll
+  // Flag and refs to distinguish programmatic pin-to-bottom from deliberate user scroll up
   const isProgrammaticScrollRef = useRef<boolean>(false)
+  const lastScrollTopRef = useRef<number>(0)
+  const autoScrollEnabledRef = useRef<boolean>(true)
+  const userScrolledUpRef = useRef<boolean>(false)
 
   // Smooth appearance streaming buffer
   const [displayedLogs, setDisplayedLogs] = useState<LogEntry[]>([])
@@ -587,6 +595,9 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
       setDisplayedLogs([])
       pendingLogsRef.current = []
       prevLogsLengthRef.current = 0
+      lastScrollTopRef.current = 0
+      setIsUserScrolledUp(false)
+      setAutoScroll(true)
       return
     }
 
@@ -807,47 +818,68 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
     })
   }, [processedLogs, filterLevel, searchQuery])
 
-  // Detect user manual scroll to prevent fighting with reading
+  useEffect(() => {
+    autoScrollEnabledRef.current = autoScroll
+    userScrolledUpRef.current = isUserScrolledUp
+  }, [autoScroll, isUserScrolledUp])
+
+  // Detect deliberate user upward scroll; ignore scrollHeight growth when logs arrive in bursts
   const handleScroll = useCallback(() => {
-    if (isProgrammaticScrollRef.current) return
     const el = scrollContainerRef.current
     if (!el) return
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
-    // If user is within 80px from bottom, they are at the bottom: auto-scroll stays ON!
+    const prevTop = lastScrollTopRef.current
+    const curTop = el.scrollTop
+    lastScrollTopRef.current = curTop
+    if (isProgrammaticScrollRef.current) return
+
+    const distanceFromBottom = el.scrollHeight - curTop - el.clientHeight
+    // Within 80px of bottom: pinned at bottom, keep auto-scroll ON
     if (distanceFromBottom <= 80) {
       setIsUserScrolledUp(false)
       setAutoScroll(true)
-    } else if (distanceFromBottom > 160) {
+    } else if (curTop < prevTop - 2 && distanceFromBottom > 120) {
+      // Pause auto-scroll only when the user actively scrolled UP
       setIsUserScrolledUp(true)
     }
   }, [])
 
-  // Smooth scroll handler
-  const scrollToBottom = useCallback((smooth = false) => {
+  // Snap terminal scroll cleanly to the latest log line
+  const scrollToBottom = useCallback(() => {
     const el = scrollContainerRef.current
     if (!el) return
     isProgrammaticScrollRef.current = true
-    if (smooth) {
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
-    } else {
-      el.scrollTop = el.scrollHeight
-    }
+    el.scrollTop = el.scrollHeight
+    lastScrollTopRef.current = el.scrollTop
     setIsUserScrolledUp(false)
     requestAnimationFrame(() => {
+      if (scrollContainerRef.current) {
+        lastScrollTopRef.current = scrollContainerRef.current.scrollTop
+      }
       isProgrammaticScrollRef.current = false
     })
   }, [])
 
-  // Auto-scroll when new items arrive and user is at bottom
+  // Pin to bottom synchronously on any log update while auto-scroll is active
+  useLayoutEffect(() => {
+    if (!autoScroll || isUserScrolledUp) return
+    scrollToBottom()
+  }, [filteredLogs, autoScroll, isUserScrolledUp, scrollToBottom])
+
+  // Keep pinned to bottom when inner content height or container size changes (bursts, wrapping, resize)
   useEffect(() => {
-    if (!autoScroll || isUserScrolledUp || !scrollContainerRef.current) return
-    const el = scrollContainerRef.current
-    isProgrammaticScrollRef.current = true
-    el.scrollTop = el.scrollHeight
-    requestAnimationFrame(() => {
-      isProgrammaticScrollRef.current = false
+    const container = scrollContainerRef.current
+    const content = contentRef.current
+    if (!container || typeof ResizeObserver === 'undefined') return
+
+    const ro = new ResizeObserver(() => {
+      if (autoScrollEnabledRef.current && !userScrolledUpRef.current) {
+        scrollToBottom()
+      }
     })
-  }, [filteredLogs.length, autoScroll, isUserScrolledUp])
+    ro.observe(container)
+    if (content) ro.observe(content)
+    return () => ro.disconnect()
+  }, [scrollToBottom])
 
   // Focus input automatically when stage starts running
   useEffect(() => {
@@ -946,7 +978,7 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
 
     if (autoScroll && scrollContainerRef.current) {
       setTimeout(() => {
-        scrollToBottom(false)
+        scrollToBottom()
       }, 40)
     }
   }
@@ -1059,7 +1091,7 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
                 onClick={() => {
                   const nextState = !autoScroll
                   setAutoScroll(nextState)
-                  if (nextState) scrollToBottom(false)
+                  if (nextState) scrollToBottom()
                 }}
                 aria-pressed={autoScroll}
                 aria-label="Автопрокрутка к новым логам"
@@ -1102,15 +1134,16 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
         </div>
       </div>
 
-      {/* Terminal Output Container with smooth scroll & non-jumping flow */}
+      {/* Terminal Output Container with instant bottom-pinning & non-jumping flow */}
       <div className="relative flex-1 min-h-0 w-full overflow-hidden">
         <div
           id="logs-output"
           ref={scrollContainerRef}
           onScroll={handleScroll}
           onClick={() => inputRef.current?.focus()}
-          className="w-full h-full overflow-y-auto overflow-x-hidden p-2.5 space-y-0.5 bg-black/60 select-text overscroll-y-contain cursor-text scroll-smooth"
+          className="w-full h-full overflow-y-auto overflow-x-hidden p-2.5 bg-black/60 select-text overscroll-y-contain cursor-text [overflow-anchor:none]"
         >
+          <div ref={contentRef} className="space-y-0.5">
           {filteredLogs.length === 0 ? (
             <div className="w-full text-neutral-600 text-center py-20 font-sans">
               {searchQuery || filterLevel !== 'all'
@@ -1344,6 +1377,7 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
               )
             })
           )}
+          </div>
         </div>
 
         {/* Floating pill when user scrolled up: only appears if user scrolled far up */}
@@ -1351,7 +1385,11 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
           <div className="absolute bottom-2.5 right-3 z-10">
             <button
               type="button"
-              onClick={() => scrollToBottom(false)}
+              onClick={() => {
+                setAutoScroll(true)
+                scrollToBottom()
+                inputRef.current?.focus()
+              }}
               className="flex items-center gap-1.5 px-2.5 py-1 bg-neutral-850 hover:bg-neutral-800 text-neutral-200 text-xs shadow-lg transition-all cursor-pointer font-sans"
               title="Перейти к свежим логам"
             >

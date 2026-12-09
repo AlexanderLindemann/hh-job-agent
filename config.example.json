@@ -1,14 +1,7 @@
 {
-  "target_query": "Java",
-  "search_queries": [
-    "Java",
-    "Kotlin",
-    "LLM",
-    "LLM Engineer",
-    "AI Backend",
-    "Spring AI"
-  ],
-  "city": "Москва",
+  "target_query": "",
+  "search_queries": [],
+  "city": "",
   "only_remote": false,
   "min_salary": null,
   "auto_apply": true,
@@ -20,12 +13,12 @@
   "model_name": "qwen4-35b-a3b-oq3e-mtp",
   "vision_model": "qwen4-35b-a3b-oq3e-mtp",
   "cover_letters": {
-    "ru": "Добрый день!\nПрошу рассмотреть мое резюме: <ССЫЛКА_НА_РЕЗЮМЕ>\n\nemail: <ВАШ_EMAIL>",
-    "en": "Hello!\nMy resume is available for your review at: <RESUME_LINK>\n\nBest regards,\n<YOUR_NAME>\nEmail: <YOUR_EMAIL>"
+    "ru": "",
+    "en": ""
   },
   "resume_titles": {
-    "ru": "Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Разработчик",
-    "en": "Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Engineer"
+    "ru": "",
+    "en": ""
   },
   "cv_files": {
     "ru": "/path/to/your/CV_ru.pdf",
@@ -94,17 +87,11 @@
     "salary_expectation_text": "От X, готов обсуждать условия"
   },
   "resume": "<КРАТКОЕ_РЕЗЮМЕ_НА_РУССКОМ_ДЛЯ_LLM: опыт, стек, достижения>",
-  "cover_letter_tone": "Уверенный, профессиональный, лаконичный, подчеркивающий сильный опыт в Senior Java, Kotlin, Spring Boot, Highload, FinTech, Kafka и прикладной LLM/AI инженерии.",
+  "cover_letter_tone": "",
   "linkedin": {
     "login": "CHANGE_ME",
     "password": "CHANGE_ME",
-    "search_queries": [
-      "Java Developer",
-      "Kotlin Developer",
-      "Senior Java Backend",
-      "LLM Engineer",
-      "AI Backend Engineer"
-    ],
+    "search_queries": [],
     "locations": [
       "Worldwide",
       "Cyprus",
