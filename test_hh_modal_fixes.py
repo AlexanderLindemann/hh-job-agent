@@ -953,6 +953,167 @@ def test_post_submit_applied_state_tagged_already_applied_succeeds_without_rescu
     assert events_fallback["reported_errors"] == []
 
 
+def test_magritte_task_radio_group_extracted_and_handled_end_to_end():
+    """
+    Регрессионный тест опросника HH Magritte:
+    1) extract_modal_choice_groups находит [data-qa="task-body"] без .bloko-form-item даже при наличии fieldset.
+    2) handle_modal_choices_neural корректно парсит JSON с индексом/списком и кликает radio-вариант.
+    3) apply_with_letter_in_modal проходит опросник с radio, где на 1-м вызове LLM скопировала текст Q&A,
+       за счёт LLM-ремапа на 1-м шаге без цикла и дубля Self-Healing.
+    """
+    html = """
+    <html><body>
+      <h1>Senior Java Developer</h1>
+      <button data-qa="vacancy-response-link-top" onclick="
+        document.getElementById('resp_dialog').style.display='block';
+      ">Откликнуться</button>
+      <div id="resp_dialog" role="dialog" style="display:none;">
+        <div data-qa="vacancy-response-popup">
+          <fieldset>
+            <legend>Выберите резюме</legend>
+          </fieldset>
+          <div data-qa="task-body">
+            <div data-qa="task-question">Рассматриваете ли вы очный формат работы на время испытательного срока?</div>
+            <label><input type="radio" name="task_format" value="yes"> Да, полностью готов(а) к такому формату</label>
+            <label><input type="radio" name="task_format" value="discuss"> Готов(а) обсудить детали на собеседовании</label>
+            <label><input type="radio" name="task_format" value="remote"> Нет, рассматриваю только полностью удаленную работу</label>
+          </div>
+          <textarea data-qa="vacancy-response-popup-form-letter-input"></textarea>
+          <button type="submit" data-qa="vacancy-response-submit-popup" onclick="
+            const checked = document.querySelector('input[name=task_format]:checked');
+            if (!checked) return;
+            window.__submittedFormat = checked.value;
+            document.getElementById('resp_dialog').style.display='none';
+            document.getElementById('applied_badge').style.display='block';
+          ">Откликнуться</button>
+        </div>
+      </div>
+      <div id="applied_badge" data-qa="vacancy-response-already-applied" style="display:none">Вы откликнулись</div>
+    </body></html>
+    """
+    llm_calls = {"option_calls": 0, "button_calls": 0}
+
+    def fake_llm_chat(*args, **kwargs):
+        prompt = kwargs["messages"][-1]["content"]
+        task_name = str(kwargs.get("task_name", ""))
+        if task_name in ("answer_screening_option", "Нейровыбор опций модалки") or "Доступные варианты" in prompt or "Варианты ответов" in prompt or "Позиция соискателя" in prompt:
+            llm_calls["option_calls"] += 1
+            if llm_calls["option_calls"] == 1:
+                # Имитируем баг Gemma: копирует длинный ответ из Q&A вместо пункта списка
+                return _make_llm_response(
+                    "Рассматриваю только удаленный формат работы (Full Remote). "
+                    "Если не российская компания то удаленный формат и релокация рассматриваются"
+                )
+            return _make_llm_response(json.dumps({
+                "selected_index": 2,
+                "selected_option": "Нет, рассматриваю только полностью удаленную работу",
+            }, ensure_ascii=False))
+        llm_calls["button_calls"] += 1
+        return _make_llm_response(json.dumps({
+            "button_id": "__modal_act_btn_1",
+            "button_text": "Откликнуться",
+            "action_type": "submit",
+        }))
+
+    def fake_audit(**kwargs):
+        return SimpleNamespace(
+            is_captcha=False,
+            captcha_type="",
+            is_confirmed=True,
+            proof_quote="Вы откликнулись",
+            audit_reason="Вы откликнулись",
+        )
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(html)
+
+        # Проверяем extract_modal_choice_groups напрямую до отклика
+        modal = page.query_selector('[data-qa="vacancy-response-popup"]')
+        page.evaluate("document.getElementById('resp_dialog').style.display='block'")
+        groups = search_and_apply.extract_modal_choice_groups(modal)
+        assert len(groups) == 1, f"Expected 1 Magritte task group, got {groups}"
+        assert len(groups[0]["options"]) == 3
+
+        page.evaluate("document.getElementById('resp_dialog').style.display='none'")
+        with patch("search_and_apply.check_and_solve_captcha", return_value=True), \
+             patch("search_and_apply.update_stream"), \
+             patch("search_and_apply.dismiss_hh_promo_or_survey_modal", return_value=False), \
+             patch("llm.safe_chat_completion", side_effect=fake_llm_chat), \
+             patch("llm.auto_learn_and_save_qa_answer", return_value=False), \
+             patch("llm.log_question_to_queue"), \
+             patch("search_and_apply.safe_chat_completion", side_effect=fake_llm_chat), \
+             patch("search_and_apply.audit_submission_visual_proof", side_effect=fake_audit):
+            ok, reason = search_and_apply.apply_with_letter_in_modal(
+                page=page,
+                letter="Сопроводительное письмо кандидата для отклика на вакансию",
+                llm_client=object(),
+                model_name="test-model",
+                resume_text="Senior Java Developer",
+                qa_cfg={},
+                lang="ru",
+                vision_model="test-vision",
+            )
+        chosen_val = page.evaluate("() => window.__submittedFormat || ''")
+        browser.close()
+
+    assert ok is True, f"Expected modal submit to succeed, got: {ok}, {reason}"
+    assert chosen_val == "remote", f"Expected remote radio option to be selected and submitted, got: {chosen_val!r}"
+    assert llm_calls["option_calls"] == 2, f"Expected 1 initial + 1 remap call, got {llm_calls}"
+
+
+def test_handle_modal_choices_neural_parses_json_and_remaps_qa_text():
+    html = """
+    <html><body>
+      <div data-qa="modal-container">
+        <div data-qa="task-body">
+          <div data-qa="task-question">Рассматриваете ли вы очный формат работы на время испытательного срока?</div>
+          <div role="radiogroup">
+            <div role="radio" aria-checked="false" onclick="this.setAttribute('aria-checked','true'); window.__picked='yes';">Да, полностью готов</div>
+            <div role="radio" aria-checked="false" onclick="this.setAttribute('aria-checked','true'); window.__picked='remote';">Нет, только удаленно</div>
+          </div>
+        </div>
+      </div>
+    </body></html>
+    """
+    calls = {"n": 0}
+
+    def fake_modal_llm(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _make_llm_response(json.dumps({
+                "selected_indices": [],
+                "selected_options": ["Рассматриваю только удаленный формат работы (Full Remote)"],
+            }, ensure_ascii=False))
+        return _make_llm_response(json.dumps({
+            "selected_index": 1,
+            "selected_option": "Нет, только удаленно",
+        }, ensure_ascii=False))
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(html)
+        modal = page.query_selector('[data-qa="modal-container"]')
+        with patch("search_and_apply.safe_chat_completion", side_effect=fake_modal_llm), \
+             patch("llm.safe_chat_completion", side_effect=fake_modal_llm), \
+             patch("search_and_apply.auto_learn_and_save_qa_answer", return_value=False):
+            ok = search_and_apply.handle_modal_choices_neural(
+                page=page,
+                modal_el=modal,
+                client=object(),
+                model_name="test-model",
+                lang="ru",
+            )
+        picked = page.evaluate("() => window.__picked || ''")
+        browser.close()
+
+    assert ok is True
+    assert picked == "remote"
+    assert calls["n"] == 2
+
+
 if __name__ == "__main__":
     test_extract_modal_choice_groups_ignores_textarea_labels()
     test_resolve_modal_action_button_includes_form_context()
@@ -966,4 +1127,6 @@ if __name__ == "__main__":
     test_magritte_split_footer_excludes_generate_cover_letter_and_submits()
     test_post_submit_promo_modal_dismissed_before_visual_audit()
     test_post_submit_applied_state_tagged_already_applied_succeeds_without_rescue()
+    test_magritte_task_radio_group_extracted_and_handled_end_to_end()
+    test_handle_modal_choices_neural_parses_json_and_remaps_qa_text()
     print("✅ All HH modal fix tests passed!")

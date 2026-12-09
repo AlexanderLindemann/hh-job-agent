@@ -235,6 +235,111 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
         self.assertIn("Requires visa sponsorship", ctx_en)
         self.assertIn("Visa Sponsorship Required: YES", ctx_en)
 
+    def test_answer_screening_question_option_json_and_qa_verbatim_remap(self):
+        options = [
+            "Да, полностью готов(а) к такому формату",
+            "Готов(а) обсудить детали на собеседовании",
+            "Нет, рассматриваю только полностью удаленную работу",
+        ]
+        # 1) Модель возвращает JSON с индексом
+        with patch("llm.safe_chat_completion", return_value=_make_resp(json.dumps({
+            "selected_index": 2,
+            "selected_option": "Нет, рассматриваю только полностью удаленную работу",
+        }, ensure_ascii=False))), \
+             patch("llm.auto_learn_and_save_qa_answer", return_value=False), \
+             patch("llm.log_question_to_queue"):
+            ans_json = llm.answer_screening_question(
+                client=MagicMock(),
+                model_name="test-model",
+                question_text="Рассматриваете ли вы очный формат работы на время испытательного срока?",
+                options=options,
+                lang="ru",
+            )
+        self.assertEqual(ans_json, options[2])
+
+        # 2) Модель скопировала длинный ответ из Q&A -> срабатывает LLM-ремап по индексам
+        call_prompts = []
+
+        def fake_remap_flow(client, **kwargs):
+            prompt = kwargs["messages"][1]["content"]
+            call_prompts.append(prompt)
+            if len(call_prompts) == 1:
+                return _make_resp(
+                    "Рассматриваю только удаленный формат работы (Full Remote). "
+                    "Если не российская компания то удаленный формат и релокация рассматриваются"
+                )
+            return _make_resp(json.dumps({"selected_index": 2, "selected_option": options[2]}, ensure_ascii=False))
+
+        with patch("llm.safe_chat_completion", side_effect=fake_remap_flow), \
+             patch("llm.auto_learn_and_save_qa_answer", return_value=False), \
+             patch("llm.log_question_to_queue"):
+            ans_remapped = llm.answer_screening_question(
+                client=MagicMock(),
+                model_name="test-model",
+                question_text="Рассматриваете ли вы очный формат работы на время испытательного срока?",
+                options=options,
+                lang="ru",
+            )
+        self.assertEqual(ans_remapped, options[2])
+        self.assertEqual(len(call_prompts), 2)
+        self.assertIn("Позиция соискателя:", call_prompts[1])
+
+        # 3) Явный null в JSON -> пустая строка без гадания и без ремапа
+        with patch("llm.safe_chat_completion", return_value=_make_resp(json.dumps({
+            "selected_index": None,
+            "selected_option": None,
+        }))) as mock_llm, \
+             patch("llm.log_question_to_queue"):
+            ans_null = llm.answer_screening_question(
+                client=MagicMock(),
+                model_name="test-model",
+                question_text="Укажите редкий допуск",
+                options=["Да", "Нет"],
+                lang="ru",
+            )
+        self.assertEqual(ans_null, "")
+        self.assertEqual(mock_llm.call_count, 1)
+
+    def test_pick_checkbox_options_parses_json_object_and_json_array(self):
+        options = ["Java", "Go", "Kotlin"]
+        with patch("llm.safe_chat_completion", return_value=_make_resp(json.dumps({
+            "selected_indices": [0, 2],
+            "selected_options": ["Java", "Kotlin"],
+        }))), \
+             patch("llm.log_question_to_queue"):
+            picks_obj = llm.pick_checkbox_options(
+                client=MagicMock(),
+                model_name="test-model",
+                question_text="Какими языками вы владеете?",
+                options=options,
+                lang="ru",
+            )
+        self.assertEqual(picks_obj, ["Java", "Kotlin"])
+
+        with patch("llm.safe_chat_completion", return_value=_make_resp('["Kotlin"]')), \
+             patch("llm.log_question_to_queue"):
+            picks_arr = llm.pick_checkbox_options(
+                client=MagicMock(),
+                model_name="test-model",
+                question_text="Каким языком вы владеете?",
+                options=options,
+                lang="ru",
+            )
+        self.assertEqual(picks_arr, ["Kotlin"])
+
+    def test_match_option_text_avoids_substring_false_positive_inside_words(self):
+        # "да" содержится внутри "удаленный", но не должно ложно выбирать "Да" вместо LLM-ремапа
+        self.assertIsNone(
+            llm._match_option_text(
+                "Рассматриваю только удаленный формат работы",
+                ["Да", "Нет"],
+            )
+        )
+        self.assertEqual(
+            llm._match_option_text("Option: Нет", ["Да", "Нет"]),
+            "Нет",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

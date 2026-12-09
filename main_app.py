@@ -32,7 +32,7 @@ def find_free_port(preferred_port=8000):
 def run_uvicorn(port):
     config = uvicorn.Config(
         app=app,
-        host="127.0.0.1",
+        host="0.0.0.0",
         port=port,
         log_level="warning",
         access_log=False
@@ -42,6 +42,7 @@ def run_uvicorn(port):
 
 def main():
     port = find_free_port(8000)
+    os.environ["PORT"] = str(port)
     server_thread = threading.Thread(target=run_uvicorn, args=(port,), daemon=True)
     server_thread.start()
 

@@ -358,7 +358,7 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
 
   return (
     <div
-      className={`relative w-[210px] shrink-0 ${isOpen ? 'shadow-2xl z-50' : ''}`}
+      className={`relative w-[calc(50%-0.25rem)] min-w-[140px] lg:w-[210px] shrink-0 ${isOpen ? 'shadow-2xl z-50' : ''}`}
       ref={containerRef}
     >
       {/* Плашка нейросети: иконка + название + кол-во операций */}
@@ -696,7 +696,7 @@ export const LlmStatusWidget: React.FC<LlmStatusWidgetProps> = ({
     activity?.models_stats?.vision?.requests ?? 0
 
   return (
-    <div className="flex items-center gap-2 flex-nowrap shrink-0">
+    <div className="flex items-center gap-2 flex-wrap lg:flex-nowrap w-full lg:w-auto shrink-0">
       {/* Плашка Текстовой модели (Text LLM) */}
       <SingleModelCard
         type="text"

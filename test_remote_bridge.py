@@ -128,6 +128,39 @@ class TestRemoteBridgeAndCrossPlatform(unittest.TestCase):
                 resolved = app_server._resolve_python_executable(root)
                 self.assertEqual(Path(resolved), win_py)
 
+    def test_lan_access_endpoint_and_non_loopback_client_auth(self):
+        with patch("app_server._get_lan_ip", return_value="192.168.1.42"):
+            client = TestClient(app_server.app)
+            lan_res = client.get("/api/lan_access")
+            self.assertEqual(lan_res.status_code, 200)
+            payload = lan_res.json()
+            self.assertEqual(payload["ip"], "192.168.1.42")
+            self.assertEqual(payload["base_url"], "http://192.168.1.42:8000")
+            self.assertEqual(
+                payload["url"],
+                f"http://192.168.1.42:8000/#token={app_server.BRIDGE_TOKEN}",
+            )
+            self.assertTrue(payload["is_lan_available"])
+
+        # Не-loopback клиент без Origin (например, GET с телефона в Wi-Fi) обязан передавать токен
+        lan_client = TestClient(app_server.app, client=("192.168.1.77", 54321))
+        denied = lan_client.get("/api/status")
+        self.assertEqual(denied.status_code, 401)
+
+        allowed = lan_client.get(
+            "/api/status",
+            headers={"X-Bridge-Token": app_server.BRIDGE_TOKEN},
+        )
+        self.assertEqual(allowed.status_code, 200)
+
+        with self.assertRaises(Exception):
+            with lan_client.websocket_connect("/ws") as ws:
+                ws.receive_json()
+
+        with lan_client.websocket_connect(f"/ws?token={app_server.BRIDGE_TOKEN}") as ws:
+            msg = ws.receive_json()
+            self.assertEqual(msg.get("type"), "init")
+
 
 if __name__ == "__main__":
     unittest.main()

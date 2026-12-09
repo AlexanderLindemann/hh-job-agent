@@ -22,12 +22,13 @@ import tempfile
 import secrets
 import argparse
 import inspect
+import socket
 from urllib.parse import urlparse, parse_qs
 from typing import List, Optional, Dict, Any
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
@@ -90,6 +91,40 @@ def _is_local_origin(origin: str) -> bool:
         return host in ("localhost", "127.0.0.1", "::1")
     except Exception:
         return False
+
+def _is_loopback_client(client_host: str) -> bool:
+    host = (client_host or "").strip().lower()
+    if host.startswith("::ffff:"):
+        host = host[7:]
+    return host in ("", "127.0.0.1", "::1", "localhost", "testclient")
+
+def _requires_bridge_token(origin: str, client_host: str) -> bool:
+    if os.environ.get("JOB_AGENT_REQUIRE_TOKEN") == "1":
+        return True
+    if origin and not _is_local_origin(origin):
+        return True
+    if not _is_loopback_client(client_host):
+        return True
+    return False
+
+def _get_lan_ip() -> str:
+    """Определяет локальный IP-адрес компьютера в Wi-Fi / LAN без отправки трафика."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
+                return ip
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
+                return ip
+    except Exception:
+        pass
+    return "127.0.0.1"
 
 def _get_configured_allowed_origins() -> List[str]:
     origins = [
@@ -1427,9 +1462,9 @@ class BridgeAuthMiddleware:
 
         headers = {k.lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
         origin = headers.get(b"origin", "")
-        require_token = os.environ.get("JOB_AGENT_REQUIRE_TOKEN") == "1" or (
-            bool(origin) and not _is_local_origin(origin)
-        )
+        client = scope.get("client")
+        client_host = client[0] if isinstance(client, (tuple, list)) and client else ""
+        require_token = _requires_bridge_token(origin, client_host)
 
         if require_token:
             provided = headers.get(b"x-bridge-token", "").strip()
@@ -1492,6 +1527,35 @@ def bridge_health():
         "app": "hh-job-agent",
         "platform": sys.platform,
         "requires_token": True,
+    }
+
+@app.get("/api/lan_access")
+def get_lan_access(request: Request):
+    """Возвращает LAN-адрес и URL с токеном для открытия интерфейса с телефона в той же Wi-Fi сети."""
+    ip = _get_lan_ip()
+    server = request.scope.get("server")
+    port = None
+    if (
+        isinstance(server, (tuple, list))
+        and len(server) >= 2
+        and server[0] != "testserver"
+        and isinstance(server[1], int)
+        and server[1] > 0
+    ):
+        port = server[1]
+    if not port:
+        try:
+            port = int(os.environ.get("PORT", 8000))
+        except Exception:
+            port = 8000
+    is_lan_available = ip not in ("", "127.0.0.1", "0.0.0.0")
+    base_url = f"http://{ip}:{port}"
+    return {
+        "ip": ip,
+        "port": port,
+        "base_url": base_url,
+        "url": f"{base_url}/#token={BRIDGE_TOKEN}",
+        "is_lan_available": is_lan_available,
     }
 
 class RunRequest(BaseModel):
@@ -2997,9 +3061,8 @@ async def get_latest_screenshot():
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     origin = websocket.headers.get("origin", "")
-    require_token = os.environ.get("JOB_AGENT_REQUIRE_TOKEN") == "1" or (
-        bool(origin) and not _is_local_origin(origin)
-    )
+    client_host = websocket.client.host if websocket.client else ""
+    require_token = _requires_bridge_token(origin, client_host)
     if require_token:
         provided = (websocket.query_params.get("token") or "").strip()
         if not provided or not secrets.compare_digest(provided, BRIDGE_TOKEN):
@@ -3139,15 +3202,16 @@ if __name__ == "__main__":
     import uvicorn
     parser = argparse.ArgumentParser(description="HH Job Agent Studio Backend")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8000)))
-    parser.add_argument("--host", type=str, default=os.environ.get("HOST", "127.0.0.1"))
+    parser.add_argument("--host", type=str, default=os.environ.get("HOST", "0.0.0.0"))
     parser.add_argument(
         "--bridge",
         action="store_true",
         help="Режим локального моста для внешнего фронтенда (отключает автозавершение при простое)",
     )
     args, _ = parser.parse_known_args()
+    os.environ["PORT"] = str(args.port)
     if args.bridge:
         os.environ["JOB_AGENT_KEEP_ALIVE"] = "1"
     print(f"🚀 Запуск HH Job Agent Studio на http://{args.host}:{args.port}")
-    print(f"🔑 Bridge Token (для подключения с Vercel): {BRIDGE_TOKEN}")
+    print(f"🔑 Bridge Token (для подключения с Vercel и по Wi-Fi): {BRIDGE_TOKEN}")
     uvicorn.run("app_server:app", host=args.host, port=args.port, reload=False)

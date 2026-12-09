@@ -19,8 +19,18 @@ function normalizeBaseUrl(raw: string): string {
 
 export function isLocalOrigin(): boolean {
   if (typeof window === 'undefined') return true
-  const host = window.location.hostname
-  return host === 'localhost' || host === '127.0.0.1' || host === '::1'
+  const host = window.location.hostname.toLowerCase()
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.local')) {
+    return true
+  }
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host) || /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) {
+    return true
+  }
+  const m172 = host.match(/^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/)
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) {
+    return true
+  }
+  return false
 }
 
 export function bootstrapBridgeFromUrl(): void {

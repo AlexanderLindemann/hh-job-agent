@@ -1767,10 +1767,17 @@ def _match_option_text(candidate_val: Any, options: List[str]) -> Optional[str]:
         if 0 <= idx < len(options):
             return options[idx]
 
+    sub_matches = []
     for opt in options:
         o_norm = _normalize_option_str(opt)
-        if o_norm and (c_norm in o_norm or o_norm in c_norm):
-            return opt
+        if not o_norm:
+            continue
+        if len(c_norm) >= 3 and c_norm in o_norm:
+            sub_matches.append(opt)
+        elif re.search(r'(?<!\w)' + re.escape(o_norm) + r'(?!\w)', c_norm):
+            sub_matches.append(opt)
+    if len(sub_matches) == 1:
+        return sub_matches[0]
     return None
 
 

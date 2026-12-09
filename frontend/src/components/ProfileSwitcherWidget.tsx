@@ -143,7 +143,7 @@ export const ProfileSwitcherWidget: React.FC<ProfileSwitcherWidgetProps> = ({
       </button>
 
       <div
-        className={`absolute top-full right-0 w-[290px] mt-0 bg-white text-neutral-950 p-3 pt-2.5 z-50 text-xs font-mono rounded-none shadow-2xl border border-neutral-200 transition-[opacity,transform] duration-150 ease-out ${
+        className={`absolute top-full right-0 w-[290px] max-w-[calc(100vw-1.25rem)] mt-0 bg-white text-neutral-950 p-3 pt-2.5 z-50 text-xs font-mono rounded-none shadow-2xl border border-neutral-200 transition-[opacity,transform] duration-150 ease-out ${
           isOpen
             ? 'opacity-100 translate-y-0 pointer-events-auto'
             : 'opacity-0 -translate-y-1 pointer-events-none'

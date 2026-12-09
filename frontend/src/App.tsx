@@ -13,6 +13,7 @@ import { ConnectionStatusWidget } from '@/components/ConnectionStatusWidget'
 import { RecurringErrorsWidget } from '@/components/RecurringErrorsWidget'
 import { ResumeSummaryWidget } from '@/components/ResumeSummaryWidget'
 import { ProfileSwitcherWidget } from '@/components/ProfileSwitcherWidget'
+import { LanQrWidget } from '@/components/LanQrWidget'
 import { OnboardingWizard, type OnboardingStatusPayload } from '@/components/OnboardingWizard'
 import {
   AUTH_REQUIRED_EVENT,
@@ -691,6 +692,7 @@ export default function App() {
       stage: platform
     }
     setLogs((prev) => [...prev, logEntry])
+    layoutRef.current?.scrollToLogs?.()
   }
 
   const isDeferredRunning =
@@ -707,16 +709,16 @@ export default function App() {
     !isWizardManuallyOpen
 
   return (
-    <div className="h-screen w-screen bg-[#09090b] text-neutral-100 font-sans p-4 lg:p-6 flex flex-col overflow-hidden">
+    <div className="h-[100dvh] w-screen bg-[#09090b] text-neutral-100 font-sans p-2.5 sm:p-4 lg:p-6 flex flex-col overflow-hidden">
       {showMainApp && (
         <Fragment key={bridgeGeneration}>
       {/* Header Bar (Sharp, Grayscale, No Borders, No Icons) */}
-      <header className="relative z-40 flex items-center justify-between gap-3 pb-4 border-b border-neutral-900 shrink-0 min-w-0 flex-nowrap">
-        <div className="flex items-center gap-3 min-w-0 overflow-x-clip flex-nowrap">
-          <h1 className="font-bold text-lg tracking-tight text-white uppercase shrink-0 whitespace-nowrap">
-            JOB AGENT
-          </h1>
+      <header className="relative z-40 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 lg:gap-3 pb-3 lg:pb-4 border-b border-neutral-900 shrink-0 min-w-0">
+        <h1 className="order-1 font-bold text-base lg:text-lg tracking-tight text-white uppercase shrink-0 whitespace-nowrap">
+          JOB AGENT
+        </h1>
 
+        <div className="order-3 lg:order-2 flex flex-wrap lg:flex-nowrap items-center gap-2 lg:gap-3 min-w-0 lg:overflow-x-clip w-full lg:w-auto lg:flex-1">
           {/* Connection Status Dropdown Widget */}
           <ConnectionStatusWidget
             isConnected={isConnected}
@@ -738,8 +740,9 @@ export default function App() {
           />
         </div>
 
-        {/* Правая группа: Резюме -> Инциденты -> Профиль -> Завершить */}
-        <div className="flex items-center gap-2 shrink-0 ml-2">
+        {/* Правая группа: QR -> Резюме -> Инциденты -> Профиль -> Завершить */}
+        <div className="order-2 lg:order-3 flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 shrink-0 ml-auto lg:ml-2">
+          <LanQrWidget />
           <ResumeSummaryWidget
             refreshTrigger={bridgeGeneration + resumeRefreshTick}
             onOpenResumeSetup={() => {
@@ -777,7 +780,7 @@ export default function App() {
           <button
             type="button"
             onClick={handleOpenShutdownDialog}
-            className="h-[30px] px-3.5 text-xs font-bold uppercase tracking-wider text-neutral-300 hover:text-white bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 hover:border-neutral-700 transition-colors cursor-pointer whitespace-nowrap"
+            className="h-[30px] px-2.5 lg:px-3.5 text-[11px] lg:text-xs font-bold uppercase tracking-wider text-neutral-300 hover:text-white bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 hover:border-neutral-700 transition-colors cursor-pointer whitespace-nowrap"
           >
             Завершить
           </button>
@@ -785,7 +788,7 @@ export default function App() {
       </header>
 
       {/* Main Sharp Single-Plane Workspace with Dynamic Resizer */}
-      <main className="w-full flex-1 min-h-0 pt-4 overflow-hidden">
+      <main className="w-full flex-1 min-h-0 pt-2.5 lg:pt-4 overflow-hidden">
         <HorizontalWorkspaceLayout
           ref={layoutRef}
           activeView={activeWorkspaceView}
