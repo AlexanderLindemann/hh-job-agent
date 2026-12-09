@@ -14,7 +14,7 @@ import urllib.parse
 from datetime import datetime
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
-from llm import get_llm_client, analyze_vacancy, answer_screening_question, validate_questionnaire_answers, pick_checkbox_options, format_custom_cover_letter, safe_chat_completion, load_qa_answers, parse_general_json, auto_learn_and_save_qa_answer
+from llm import get_llm_client, analyze_vacancy, answer_screening_question, validate_questionnaire_answers, pick_checkbox_options, format_custom_cover_letter, safe_chat_completion, load_qa_answers, parse_general_json, auto_learn_and_save_qa_answer, _extract_multi_options_from_llm_output, _remap_answer_to_option_with_llm
 from logger import log_application, update_application_log
 from ats_handler import apply_to_external_site
 from hh_chats_processor import process_all_unread_chats
@@ -490,7 +490,7 @@ def _wait_for_hh_apply_outcome(page, before_pages, timeout_ms: int = 5500):
         page.wait_for_timeout(250)
 
 
-def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg, lang="ru"):
+def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg, lang="ru") -> bool:
     """
     Автоматически находит и заполняет опросники работодателя (100% LLM + полная база qa_answers.json):
     - Текстовые поля (textarea, input[type=text])
@@ -499,6 +499,7 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
     - Выпадающие списки (select)
     - Чекбоксы
     """
+    any_filled = False
     try:
         qa_cfg = load_qa_answers()
         # Если открыто модальное окно на странице вакансии — ищем строго внутри модалки!
@@ -568,6 +569,7 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
                     el.dispatchEvent(new Event('input', {bubbles: true}));
                     el.dispatchEvent(new Event('change', {bubbles: true}));
                 }""", str(answer))
+                any_filled = True
                 page.wait_for_timeout(300)
             except Exception as e_inp:
                 print(f"⚠️ Ошибка заполнения поля: {e_inp}")
@@ -651,6 +653,7 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
                                 target_r.click(timeout=3000)
                             except Exception:
                                 target_r.check(force=True, timeout=3000)
+                            any_filled = True
                             page.wait_for_timeout(300)
                 except Exception as e_rg:
                     print(f"⚠️ Ошибка обработки группы radio: {e_rg}")
@@ -687,6 +690,7 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
                     )
                     if best_opt:
                         sel.select_option(label=best_opt)
+                        any_filled = True
                         page.wait_for_timeout(300)
             except Exception as e_sel:
                 print(f"⚠️ Ошибка обработки select: {e_sel}")
@@ -793,12 +797,14 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
                             target_cb = options_map.get(opt)
                             if target_cb:
                                 click_cb(target_cb)
+                                any_filled = True
                                 page.wait_for_timeout(200)
                 except Exception as e_cbg:
                     print(f"⚠️ Ошибка обработки группы чекбоксов: {e_cbg}")
 
     except Exception as e:
         print(f"⚠️ Ошибка автозаполнения вопросов: {e}")
+    return any_filled
 
 def detect_and_heal_form_errors(page, llm_client, model_name, resume_text, qa_cfg, lang="ru") -> bool:
     """
@@ -1335,9 +1341,10 @@ def extract_modal_choice_groups(modal_el) -> list[dict]:
             }
             const groups = [];
             const containers = Array.from(root.querySelectorAll(
-                '[class*="segments-container"], [role="radiogroup"], [role="group"], fieldset, .bloko-form-item'
+                '[data-qa*="task"], [class*="segments-container"], [role="radiogroup"], [role="group"], fieldset, .bloko-form-item'
             ));
             const targetContainers = containers.length > 0 ? containers : [root];
+            const seenOptEls = new Set();
 
             function isTextOrFieldLabel(el) {
                 if (!el) return true;
@@ -1388,8 +1395,10 @@ def extract_modal_choice_groups(modal_el) -> list[dict]:
 
                 const groupOptions = [];
                 let optIdx = 0;
+                let hasCheckbox = false;
                 const nextGrpIdx = grpIdx + 1;
                 for (const el of optElements) {
+                    if (seenOptEls.has(el)) continue;
                     const style = window.getComputedStyle(el);
                     if (style.display === 'none' || style.visibility === 'hidden') continue;
                     const rect = el.getBoundingClientRect();
@@ -1398,10 +1407,14 @@ def extract_modal_choice_groups(modal_el) -> list[dict]:
 
                     const txt = (el.innerText || '').trim().replace(/\\s+/g, ' ');
                     if (!txt || txt.length > 100) continue;
+                    seenOptEls.add(el);
                     optIdx++;
                     const optId = `__neural_opt_${nextGrpIdx}_${optIdx}`;
                     el.setAttribute('data-neural-opt-id', optId);
                     const inp = el.querySelector('input');
+                    if ((inp && inp.type === 'checkbox') || el.getAttribute('role') === 'checkbox') {
+                        hasCheckbox = true;
+                    }
                     const isChecked = inp ? inp.checked : (el.getAttribute('aria-checked') === 'true' || el.classList.contains('checked') || el.classList.contains('active'));
                     groupOptions.push({
                         id: optId,
@@ -1415,6 +1428,7 @@ def extract_modal_choice_groups(modal_el) -> list[dict]:
                     groups.push({
                         groupId: `group_${grpIdx}`,
                         question: question,
+                        isMulti: hasCheckbox,
                         options: groupOptions
                     });
                 }
@@ -1463,13 +1477,14 @@ def handle_modal_choices_neural(
             print(f"   Варианты: {opt_texts}")
 
             qa_ctx = build_qa_knowledge_context(qa_cfg, lang=lang, target_query=g["question"], max_items=None)
+            numbered_opts = "\n".join(f"[{idx}] {opt}" for idx, opt in enumerate(opt_texts))
 
             prompt = f"""Ты представляешь соискателя Александра Линдеманна.
 В форме отклика работодателя задан вопрос:
 "{g['question']}"
 
-Варианты ответов:
-{json.dumps(opt_texts, ensure_ascii=False, indent=2)}
+Варианты ответов (выбирай строго по индексам 0..{len(opt_texts) - 1}):
+{numbered_opts}
 
 {dossier}
 
@@ -1478,21 +1493,39 @@ def handle_modal_choices_neural(
 ИНСТРУКЦИЯ:
 1. Сверь вопрос со ВСЕЙ базой проверенных ответов (Q&A) и Структурированным резюме.
 2. Даже если вариантов два («Да»/«Нет»), выбери вариант строго по фактам Q&A и резюме (например, «Нет» при отказе от тестового задания или отсутствии опыта в конкретной системе).
-3. Ответь строго в формате JSON списка строк, например:
-["выбранный вариант"]
+3. НЕ копируй длинный текст ответа из Q&A вместо вариантов из списка! Сопоставь позицию соискателя с индексами [0..{len(opt_texts) - 1}].
+4. Ответь строго валидным JSON-объектом:
+{{
+  "selected_indices": [0],
+  "selected_options": ["точный текст выбранного варианта"]
+}}
 """
             resp = safe_chat_completion(
                 client=client,
                 model=model_name,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.0,
-                max_tokens=200,
+                max_tokens=250,
                 task_name="Нейровыбор опций модалки"
             )
-            raw = (resp.choices[0].message.content or "").strip()
-            chosen = parse_general_json(raw)
-            if not isinstance(chosen, list):
-                chosen = []
+            msg = resp.choices[0].message
+            raw = (msg.content or "").strip()
+            reasoning = getattr(msg, "reasoning_content", "") or ""
+            chosen, unmatched_items = _extract_multi_options_from_llm_output(raw, reasoning, opt_texts)
+            if not chosen and unmatched_items:
+                for item in unmatched_items:
+                    remapped = _remap_answer_to_option_with_llm(
+                        client=client,
+                        model_name=model_name,
+                        question_text=g["question"],
+                        candidate_position=item,
+                        options=opt_texts,
+                        is_non_ru=(lang == "en"),
+                    )
+                    if remapped and remapped not in chosen:
+                        chosen.append(remapped)
+            if chosen and not g.get("isMulti"):
+                chosen = [chosen[0]]
 
             if chosen:
                 print(f"👉 [Neural Choices LLM] Выбрано: {chosen}")
@@ -2315,8 +2348,10 @@ def apply_with_letter_in_modal(
 
             # 5. Нейросетевое распознавание и заполнение любых групп выбора в модалке (100% LLM, без ключевых слов)
             modal = _find_visible_hh_modal(page)
+            modal_choices_filled = False
             if modal:
                 if handle_modal_choices_neural(page, modal, llm_client, model_name, candidate_cfg, resume_text, qa_cfg, lang=lang):
+                    modal_choices_filled = True
                     page.wait_for_timeout(500)
                     update_stream(action="Параметры анкеты заполнены нейросетью", page=page)
 
@@ -2330,8 +2365,9 @@ def apply_with_letter_in_modal(
                 excluded_button_keys=excluded_button_keys,
             )
 
-            # Pre-flight проверка готовности формы перед отправкой
-            detect_and_heal_form_errors(page, llm_client, model_name, resume_text, qa_cfg, lang=lang)
+            # Pre-flight проверка готовности формы, только если после handle_employer_questions появились новые условные поля
+            if modal_choices_filled:
+                detect_and_heal_form_errors(page, llm_client, model_name, resume_text, qa_cfg, lang=lang)
 
             if submit_btn and submit_btn.is_visible() and not submit_btn.is_disabled():
                 # Проверяем наличие капчи ПЕРЕД нажатием кнопки формы

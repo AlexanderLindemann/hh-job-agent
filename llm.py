@@ -400,71 +400,66 @@ def extract_json_safely(raw_text):
         
     return None
 
-def parse_general_json(raw_text):
+def _try_load_json(candidate: str, expected_types):
+    if not candidate:
+        return None
+    for raw_cand in (candidate, re.sub(r',\s*([}\]])', r'\1', candidate)):
+        try:
+            data = json.loads(raw_cand)
+            if isinstance(data, expected_types) and not isinstance(data, bool):
+                return data
+        except Exception:
+            pass
+    return None
+
+
+def _parse_json_value(raw_text, expected_types=(dict, list)):
     """
-    Универсальное извлечение любого валидного JSON словаря из ответа LLM.
-    Корректно обрабатывает:
-    - Размышления (<think>...</think>) reasoning-моделей
-    - Markdown-блоки ```json ... ```
-    - Вложенные словари любой глубины (без обрезки по regex { [^{}]* })
-    - Опечатки с висячими запятыми перед } и ]
+    Универсальное извлечение валидного JSON (dict и/или list) из ответа LLM.
+    Корректно обрабатывает <think>, markdown-блоки ```json и висячие запятые.
     """
     if not raw_text:
         return None
 
-    # 1. Удаляем скрытый блок размышлений моделей класса reasoning (DeepSeek, Qwen 3.x)
     raw_cleaned = re.sub(r'<think>.*?</think>', '', raw_text, flags=re.DOTALL).strip()
     if not raw_cleaned:
         raw_cleaned = raw_text.strip()
 
-    # 2. Проверяем блоки ```json ... ``` или ``` ... ```
-    if "```json" in raw_cleaned:
-        blocks = raw_cleaned.split("```json")
-        for b in blocks[1:]:
-            cand = b.split("```")[0].strip()
-            try:
-                data = json.loads(cand)
-                if isinstance(data, dict):
+    for fence in ("```json", "```"):
+        if fence in raw_cleaned:
+            for b in raw_cleaned.split(fence)[1:]:
+                cand = b.split("```")[0].strip()
+                data = _try_load_json(cand, expected_types)
+                if data is not None:
                     return data
-            except Exception:
-                pass
-    elif "```" in raw_cleaned:
-        blocks = raw_cleaned.split("```")
-        for b in blocks[1:]:
-            cand = b.split("```")[0].strip()
-            try:
-                data = json.loads(cand)
-                if isinstance(data, dict):
-                    return data
-            except Exception:
-                pass
 
-    # 3. Поиск крайних внешних фигурных скобок { ... } для верхнеуровневого словаря
-    start = raw_cleaned.find('{')
-    end = raw_cleaned.rfind('}')
-    if start != -1 and end != -1 and end > start:
-        cand = raw_cleaned[start:end+1]
-        try:
-            data = json.loads(cand)
-            if isinstance(data, dict):
+    pairs = []
+    if dict in expected_types:
+        pairs.append(('{', '}'))
+    if list in expected_types:
+        pairs.append(('[', ']'))
+
+    for open_ch, close_ch in pairs:
+        start = raw_cleaned.find(open_ch)
+        end = raw_cleaned.rfind(close_ch)
+        if start != -1 and end > start:
+            data = _try_load_json(raw_cleaned[start:end + 1], expected_types)
+            if data is not None:
                 return data
-        except Exception:
-            # Устраняем висячие запятые
-            fixed = re.sub(r',\s*([}\]])', r'\1', cand)
-            try:
-                data = json.loads(fixed)
-                if isinstance(data, dict):
-                    return data
-            except Exception:
-                pass
 
-    # 4. Поиск первого сбалансированного верхнеуровневого JSON-объекта (подсчет скобок)
-    first_brace = raw_cleaned.find('{')
-    if first_brace != -1:
+    # Поиск первого сбалансированного верхнеуровневого объекта/массива
+    candidates = []
+    for open_ch, close_ch in pairs:
+        pos = raw_cleaned.find(open_ch)
+        if pos != -1:
+            candidates.append((pos, open_ch, close_ch))
+    candidates.sort(key=lambda item: item[0])
+
+    for first_pos, open_ch, close_ch in candidates:
         depth = 0
         in_string = False
         escape = False
-        for i in range(first_brace, len(raw_cleaned)):
+        for i in range(first_pos, len(raw_cleaned)):
             ch = raw_cleaned[i]
             if escape:
                 escape = False
@@ -476,27 +471,29 @@ def parse_general_json(raw_text):
                 in_string = not in_string
                 continue
             if not in_string:
-                if ch == '{':
+                if ch == open_ch:
                     depth += 1
-                elif ch == '}':
+                elif ch == close_ch:
                     depth -= 1
                     if depth == 0:
-                        cand = raw_cleaned[first_brace:i+1]
-                        try:
-                            data = json.loads(cand)
-                            if isinstance(data, dict):
-                                return data
-                        except Exception:
-                            fixed = re.sub(r',\s*([}\]])', r'\1', cand)
-                            try:
-                                data = json.loads(fixed)
-                                if isinstance(data, dict):
-                                    return data
-                            except Exception:
-                                pass
+                        data = _try_load_json(raw_cleaned[first_pos:i + 1], expected_types)
+                        if data is not None:
+                            return data
                         break
 
     return None
+
+
+def parse_general_json(raw_text):
+    """
+    Универсальное извлечение любого валидного JSON словаря из ответа LLM.
+    Корректно обрабатывает:
+    - Размышления (<think>...</think>) reasoning-моделей
+    - Markdown-блоки ```json ... ```
+    - Вложенные словари любой глубины (без обрезки по regex { [^{}]* })
+    - Опечатки с висячими запятыми перед } и ]
+    """
+    return _parse_json_value(raw_text, expected_types=(dict,))
 
 def llm_analyze_ats_page(client, model_name, page_url, page_title, page_snippet, interactive_elements):
     """
@@ -1745,6 +1742,224 @@ def build_candidate_knowledge_context(cand=None, lang="ru", resume_text: str = "
         return "\n\n".join(parts)
 
 
+def _normalize_option_str(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+
+
+def _match_option_text(candidate_val: Any, options: List[str]) -> Optional[str]:
+    """Сопоставляет строку/индекс с реальным вариантом из options без гадания."""
+    if candidate_val is None or isinstance(candidate_val, bool):
+        return None
+    if isinstance(candidate_val, int):
+        return options[candidate_val] if 0 <= candidate_val < len(options) else None
+
+    c_norm = _normalize_option_str(str(candidate_val).strip().strip('"\x27'))
+    if not c_norm:
+        return None
+
+    for opt in options:
+        if _normalize_option_str(opt) == c_norm:
+            return opt
+
+    bracket_m = re.match(r'^\[(\d+)\]$', c_norm)
+    if bracket_m:
+        idx = int(bracket_m.group(1))
+        if 0 <= idx < len(options):
+            return options[idx]
+
+    for opt in options:
+        o_norm = _normalize_option_str(opt)
+        if o_norm and (c_norm in o_norm or o_norm in c_norm):
+            return opt
+    return None
+
+
+def _extract_option_from_llm_output(content: str, reasoning: str, options: List[str]) -> Tuple[Optional[str], str, bool]:
+    """
+    Извлекает выбранный вариант из ответа LLM (JSON с индексом/опцией или чистый текст).
+    Возвращает (matched_opt, raw_picked_str, explicit_null).
+    """
+    clean_content = re.sub(r'<think>.*?</think>', '', (content or ""), flags=re.DOTALL)
+    clean_content = re.sub(r'<think>.*', '', clean_content, flags=re.DOTALL).strip().strip('"\x27')
+
+    parsed = _parse_json_value(content, expected_types=(dict, list))
+    if parsed is None and reasoning:
+        parsed = _parse_json_value(reasoning, expected_types=(dict, list))
+
+    if isinstance(parsed, dict):
+        has_idx_key = any(k in parsed for k in ("selected_index", "matched_index", "option_index", "index"))
+        raw_idx = None
+        for k in ("selected_index", "matched_index", "option_index", "index"):
+            if k in parsed:
+                raw_idx = parsed.get(k)
+                break
+        if isinstance(raw_idx, str) and raw_idx.strip().isdigit():
+            raw_idx = int(raw_idx.strip())
+        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and 0 <= raw_idx < len(options):
+            return options[raw_idx], options[raw_idx], False
+
+        raw_opt = None
+        for k in ("selected_option", "matched_option", "option", "answer"):
+            if parsed.get(k) not in (None, ""):
+                raw_opt = str(parsed.get(k)).strip()
+                break
+        if raw_opt:
+            matched = _match_option_text(raw_opt, options)
+            return matched, raw_opt, False
+        if has_idx_key and raw_idx is None:
+            return None, "", True
+
+    if isinstance(parsed, list) and parsed:
+        first_item = parsed[0]
+        matched = _match_option_text(first_item, options)
+        return matched, str(first_item), False
+
+    picked = clean_content
+    if not picked and reasoning:
+        for opt in options:
+            if opt.lower() in reasoning.lower():
+                picked = opt
+                break
+
+    if picked:
+        matched = _match_option_text(picked, options)
+        if not matched and picked.isdigit():
+            idx = int(picked)
+            if 0 <= idx < len(options):
+                matched = options[idx]
+        return matched, picked, False
+
+    return None, "", False
+
+
+def _extract_multi_options_from_llm_output(content: str, reasoning: str, options: List[str]) -> Tuple[List[str], List[str]]:
+    """
+    Извлекает список выбранных вариантов из ответа LLM (JSON dict/list или текст).
+    Возвращает (matched_options, raw_unmatched_items).
+    """
+    parsed = _parse_json_value(content, expected_types=(dict, list))
+    if parsed is None and reasoning:
+        parsed = _parse_json_value(reasoning, expected_types=(dict, list))
+
+    matched_set = []
+    unmatched = []
+
+    def _add_matched(opt_val: Optional[str], raw_val: Any):
+        if opt_val:
+            if opt_val not in matched_set:
+                matched_set.append(opt_val)
+        elif raw_val not in (None, "") and not isinstance(raw_val, (int, bool)):
+            unmatched.append(str(raw_val).strip())
+
+    if isinstance(parsed, dict):
+        indices = parsed.get("selected_indices")
+        if indices is None:
+            indices = parsed.get("matched_indices")
+        if isinstance(indices, list):
+            for idx in indices:
+                if isinstance(idx, str) and idx.strip().isdigit():
+                    idx = int(idx.strip())
+                if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(options):
+                    _add_matched(options[idx], idx)
+        single_idx = parsed.get("selected_index")
+        if isinstance(single_idx, int) and not isinstance(single_idx, bool) and 0 <= single_idx < len(options):
+            _add_matched(options[single_idx], single_idx)
+
+        opts_list = parsed.get("selected_options")
+        if opts_list is None:
+            opts_list = parsed.get("matched_options")
+        if isinstance(opts_list, list):
+            for item in opts_list:
+                _add_matched(_match_option_text(item, options), item)
+        single_opt = parsed.get("selected_option")
+        if single_opt not in (None, ""):
+            _add_matched(_match_option_text(single_opt, options), single_opt)
+    elif isinstance(parsed, list):
+        for item in parsed:
+            _add_matched(_match_option_text(item, options), item)
+
+    ordered = [opt for opt in options if opt in matched_set]
+    if ordered:
+        return ordered, unmatched
+
+    clean_content = re.sub(r'<think>.*?</think>', '', (content or ""), flags=re.DOTALL).strip()
+    text_picks = []
+    for opt in options:
+        opt_clean = opt.strip()
+        if opt_clean and re.search(r'(?<!\w)' + re.escape(opt_clean.lower()) + r'(?!\w)', clean_content.lower()):
+            text_picks.append(opt)
+    return text_picks, unmatched
+
+
+def _remap_answer_to_option_with_llm(
+    client,
+    model_name: str,
+    question_text: str,
+    candidate_position: str,
+    options: List[str],
+    is_non_ru: bool = False,
+) -> Optional[str]:
+    """
+    Второй сфокусированный LLM-проход: если модель вернула свободный ответ из Q&A вместо пункта списка,
+    семантически сопоставляет сформулированную позицию кандидата с одним из нумерованных вариантов.
+    """
+    if not client or not model_name or not candidate_position or not options:
+        return None
+    numbered = "\n".join(f"[{idx}] {opt}" for idx, opt in enumerate(options))
+    if is_non_ru:
+        prompt = f"""Map the candidate's stated position to ONE exact option index from the numbered list below.
+
+Question: "{question_text}"
+Candidate's position: "{candidate_position}"
+
+Available options:
+{numbered}
+
+Respond strictly in valid JSON:
+{{
+  "selected_index": <int 0..{len(options) - 1} or null>,
+  "selected_option": "<exact option text or null>"
+}}"""
+        sys_p = "You map a candidate's stated position to the single semantically matching option index. Output valid JSON only."
+    else:
+        prompt = f"""Сопоставь уже сформулированную позицию соискателя с ОДНИМ вариантом из нумерованного списка ниже.
+
+Вопрос: "{question_text}"
+Позиция соискателя: "{candidate_position}"
+
+Доступные варианты:
+{numbered}
+
+Верни строго валидный JSON:
+{{
+  "selected_index": <целое число 0..{len(options) - 1} или null>,
+  "selected_option": "<точный текст варианта или null>"
+}}"""
+        sys_p = "Ты сопоставляешь позицию соискателя с одним подходящим по смыслу индексом из списка. Отвечай строго валидным JSON."
+
+    try:
+        resp = safe_chat_completion(
+            client,
+            model=model_name,
+            messages=[
+                {"role": "system", "content": sys_p},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.0,
+            max_tokens=200,
+            task_name="answer_screening_option",
+        )
+        msg = resp.choices[0].message
+        matched, _, _ = _extract_option_from_llm_output(
+            msg.content or "",
+            getattr(msg, "reasoning_content", "") or "",
+            options,
+        )
+        return matched
+    except Exception:
+        return None
+
+
 def answer_screening_question(
     client,
     model_name,
@@ -1862,10 +2077,11 @@ INSTRUCTIONS:
     # 2. Выбор одного варианта из списка (Radio / Select / Dropdown — в т.ч. 'Да'/'Нет') строго через LLM
     if options and len(options) > 0:
         try:
+            numbered_options = "\n".join(f"[{idx}] {opt}" for idx, opt in enumerate(options))
             if is_non_ru:
                 opt_prompt = f"""Employer question / form field: "{question_text}"
-{job_context_en}Available options:
-{json.dumps(options, ensure_ascii=False, indent=2)}
+{job_context_en}Available options (choose strictly by index 0..{len(options) - 1}):
+{numbered_options}
 
 {dossier}
 
@@ -1874,12 +2090,17 @@ INSTRUCTIONS:
 INSTRUCTIONS:
 1. Carefully compare the question against ALL entries in the VERIFIED CANDIDATE Q&A KNOWLEDGE BASE and Structured Resume.
 2. Even for simple binary options like 'Yes'/'No' or 'Да'/'Нет', deduce the truthful answer strictly from the Q&A base and resume (e.g. choose 'No' if Q&A states the candidate declines test tasks or AI interviews, or lacks a skill/permit; choose 'Yes' if Q&A/resume confirms it).
-3. Output ONLY the exact text of the single best matching option from the list above (character-for-character), without quotes or extra explanation."""
-                sys_prompt = "You represent candidate Aleksandr Lindemann. Output strictly one exact option string from the options list based on Q&A and resume."
+3. CRITICAL: Do NOT copy free-form answer sentences from Q&A if they are not in the numbered options list. Map the candidate's Q&A/resume position to the SINGLE best matching option [0..{len(options) - 1}] by semantic meaning.
+4. Output strictly valid JSON:
+{{
+  "selected_index": <int 0..{len(options) - 1} or null>,
+  "selected_option": "<exact text of the chosen option or null>"
+}}"""
+                sys_prompt = "You represent candidate Aleksandr Lindemann. Select strictly one option index from the numbered list as valid JSON based on Q&A and resume."
             else:
                 opt_prompt = f"""Вопрос работодателя / поле анкеты: "{question_text}"
-{job_context_ru}Доступные варианты ответа:
-{json.dumps(options, ensure_ascii=False, indent=2)}
+{job_context_ru}Доступные варианты ответа (выбирай строго по индексу 0..{len(options) - 1}):
+{numbered_options}
 
 {dossier}
 
@@ -1888,8 +2109,13 @@ INSTRUCTIONS:
 ИНСТРУКЦИЯ:
 1. Внимательно сверь суть вопроса со ВСЕМИ записями БАЗЫ ПРОВЕРЕННЫХ ОТВЕТОВ (Q&A) и Структурированным резюме.
 2. Даже если вариантов всего два («Да» / «Нет»), выведи решение строго из фактов базы Q&A и резюме (например: если в Q&A указано, что кандидат НЕ делает тестовые задания, НЕ проходит ИИ-интервью или не имеет прямого техлид-опыта в ERP — выбирай «Нет» / отрицательный вариант; если технология/формат подтверждены — выбирай «Да» / подходящий вариант).
-3. Выведи ТОЛЬКО ТОЧНЫЙ ТЕКСТ одного выбранного варианта из списка выше (без кавычек, без пояснений и мыслей)."""
-                sys_prompt = "Ты представляешь соискателя Александра Линдеманна. Выведи строго точный текст одного варианта из списка на основе базы Q&A и резюме."
+3. КРИТИЧЕСКИ ВАЖНО: НЕ копируй длинный свободный текст из базы Q&A! Сопоставь смысл позиции соискателя из Q&A с нумерованным списком и выбери ОДИН наиболее подходящий индекс [0..{len(options) - 1}] (например, если в Q&A указан только удаленный формат, а вариант [2] — «Нет, рассматриваю только полностью удаленную работу», выбирай индекс 2). Верни null только если ни один вариант не подходит по фактам.
+4. Ответь строго валидным JSON:
+{{
+  "selected_index": <целое число 0..{len(options) - 1} или null>,
+  "selected_option": "<точный текст выбранного варианта или null>"
+}}"""
+                sys_prompt = "Ты представляешь соискателя Александра Линдеманна. Выбирай строго один индекс и точный вариант из нумерованного списка в формате JSON на основе базы Q&A и резюме."
 
             resp = safe_chat_completion(
                 client,
@@ -1903,30 +2129,19 @@ INSTRUCTIONS:
                 task_name="answer_screening_option",
             )
             choice = resp.choices[0]
-            content = (choice.message.content or "").strip().strip('"\x27')
+            content = choice.message.content or ""
             reasoning = getattr(choice.message, "reasoning_content", "") or ""
-            content = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL).strip()
-            content = re.sub(r'<think>.*', '', content, flags=re.DOTALL).strip()
+            matched_opt, picked, explicit_null = _extract_option_from_llm_output(content, reasoning, options)
 
-            picked = content
-            if not picked and reasoning:
-                for opt in options:
-                    if opt.lower() in reasoning.lower():
-                        picked = opt
-                        break
-
-            matched_opt = None
-            if picked:
-                p_low = picked.lower().strip()
-                for opt in options:
-                    if opt.lower().strip() == p_low:
-                        matched_opt = opt
-                        break
-                if not matched_opt:
-                    for opt in options:
-                        if p_low in opt.lower() or opt.lower() in p_low:
-                            matched_opt = opt
-                            break
+            if not matched_opt and picked and not explicit_null:
+                matched_opt = _remap_answer_to_option_with_llm(
+                    client=client,
+                    model_name=model_name,
+                    question_text=question_text,
+                    candidate_position=picked,
+                    options=options,
+                    is_non_ru=is_non_ru,
+                )
 
             if matched_opt:
                 log_question_to_queue(question_text, matched_opt, source="llm_semantic_option_pick")
@@ -2059,14 +2274,15 @@ def pick_checkbox_options(client, model_name, question_text, options, resume_tex
     dossier = build_candidate_knowledge_context(cand, lang=eff_lang, resume_text=resume_text)
     qa_context = build_qa_knowledge_context(qa_cfg, lang=eff_lang, target_query=question_text, max_items=None)
 
+    numbered_options = "\n".join(f"[{idx}] {opt}" for idx, opt in enumerate(options))
     prompt = f"""Ты представляешь соискателя Александра Линдеманна.
 В анкете работодателя задан вопрос с вариантами выбора (чекбоксы).
 
 Вопрос:
 "{question_text}"
 
-Варианты ответов:
-{json.dumps(options, ensure_ascii=False, indent=2)}
+Варианты ответов (выбирай строго по индексам 0..{len(options) - 1}):
+{numbered_options}
 
 {dossier}
 
@@ -2079,15 +2295,19 @@ def pick_checkbox_options(client, model_name, question_text, options, resume_tex
    - Если это вопрос о готовности/условиях (включая тестовые задания, ИИ-интервью, локацию, формат работы, документы, ТК РФ/ИП/B2B, релокацию) -> выбери варианты строго в соответствии с позицией в Q&A (включая отказ от тестовых заданий и ИИ-рекрутеров).
    - Если это техническая задача по коду/SQL -> выбери правильный вариант ответа.
    - Если это согласие на обработку персональных данных / условия отклика -> отметь согласие, если не противоречит условиям.
-3. Выведи СТРОГО валидный JSON-список выбранных строк из списка вариантов (символ в символ):
-["вариант1", "вариант2"]"""
+3. НЕ копируй длинный текст ответа из Q&A вместо вариантов из списка! Сопоставь смысл позиции соискателя с индексами [0..{len(options) - 1}].
+4. Выведи СТРОГО валидный JSON-объект:
+{{
+  "selected_indices": [0],
+  "selected_options": ["точный текст выбранного варианта"]
+}}"""
 
     try:
         resp = safe_chat_completion(
             client,
             model=model_name,
             messages=[
-                {"role": "system", "content": "Возвращай строго JSON список выбранных строк из списка options на основе полной базы Q&A и резюме."},
+                {"role": "system", "content": "Возвращай строго JSON-объект с selected_indices и selected_options из нумерованного списка на основе полной базы Q&A и резюме."},
                 {"role": "user", "content": prompt},
             ],
             temperature=0.0,
@@ -2098,24 +2318,23 @@ def pick_checkbox_options(client, model_name, question_text, options, resume_tex
         content = (msg.content or "").strip()
         reasoning = getattr(msg, "reasoning_content", "") or ""
 
-        parsed_list = parse_general_json(content) or parse_general_json(reasoning)
-        if isinstance(parsed_list, list):
-            valid_picks = [
-                opt for opt in options
-                if any(str(p).lower().strip() == opt.lower().strip() or str(p).lower() in opt.lower() for p in parsed_list)
-            ]
-            if valid_picks:
-                log_question_to_queue(question_text, ", ".join(valid_picks), source="llm_checkboxes_verified")
-                return valid_picks
+        valid_picks, unmatched_items = _extract_multi_options_from_llm_output(content, reasoning, options)
+        if not valid_picks and unmatched_items:
+            for item in unmatched_items:
+                remapped = _remap_answer_to_option_with_llm(
+                    client=client,
+                    model_name=model_name,
+                    question_text=question_text,
+                    candidate_position=item,
+                    options=options,
+                    is_non_ru=is_non_ru,
+                )
+                if remapped and remapped not in valid_picks:
+                    valid_picks.append(remapped)
 
-        text_picks = []
-        for opt in options:
-            opt_clean = opt.strip()
-            if opt_clean and re.search(r'\b' + re.escape(opt_clean.lower()) + r'\b', content.lower()):
-                text_picks.append(opt)
-        if text_picks:
-            log_question_to_queue(question_text, ", ".join(text_picks), source="llm_checkboxes_text_match")
-            return text_picks
+        if valid_picks:
+            log_question_to_queue(question_text, ", ".join(valid_picks), source="llm_checkboxes_verified")
+            return valid_picks
     except Exception as e_cb:
         print(f"⚠️ Ошибка выбора чекбоксов через LLM: {e_cb}")
 
