@@ -84,7 +84,7 @@ def is_vision_model(model_name: str) -> bool:
     vision_signatures = (
         "vl", "vision", "clip", "image", "ocr", "llava", "minicpm",
         "pixtral", "internvl", "paligemma", "smolvlm", "glm-4v", "deepseek-vl",
-        "cogvlm", "phi-3-vision", "phi-4-multimodal", "gemma-3", "gemma-4",
+        "cogvlm", "phi-3-vision", "phi-4-multimodal", "gemma-3", "gemma3", "gemma-4",
         "gemma 4", "gemma4", "qwen3.5", "qwen3_5", "qwen3.6", "qwen3.8",
         "qwen4", "qwen4_moe", "inkling", "nemotron-3-nano-omni", "omni", "molmo"
     )

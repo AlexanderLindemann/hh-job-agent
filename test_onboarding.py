@@ -89,6 +89,42 @@ class TestOnboardingFlow(unittest.TestCase):
         self.assertEqual(res["recommended_model"]["model_id"], "qwen2.5vl:7b")
         self.assertTrue(res["recommended_model"]["is_multimodal"])
 
+    def test_scan_llm_discovers_ollama_cli_fallback_gemma3_and_other_local_apps(self):
+        def fake_http_get(url: str, timeout: float = 1.5):
+            if url == "http://127.0.0.1:1337/v1/models":
+                return {"data": [{"id": "jan-model"}]}
+            if url == "http://127.0.0.1:5001/v1/models":
+                return {"data": [{"id": "kobold-model"}]}
+            return None
+
+        cli_output = SimpleNamespace(
+            returncode=0,
+            stdout="NAME              ID              SIZE      MODIFIED\ngemma3:12b        abc123          8.1 GB    2 hours ago\n",
+        )
+        with patch("onboarding._http_get_json", side_effect=fake_http_get), \
+             patch("onboarding._find_ollama_binary", return_value="C:\\Users\\tihon\\AppData\\Local\\Programs\\Ollama\\ollama.exe"), \
+             patch("onboarding.subprocess.run", return_value=cli_output), \
+             patch("onboarding.check_llm_status.list_available_models", return_value=[]):
+            res = onboarding.scan_local_llm_providers(self.project_dir)
+
+        model_ids = {m["model_id"]: m for m in res["models"]}
+        self.assertIn("gemma3:12b", model_ids)
+        self.assertTrue(model_ids["gemma3:12b"]["is_multimodal"])
+        self.assertIn("jan-model", model_ids)
+        self.assertIn("kobold-model", model_ids)
+        provider_names = {p["name"] for p in res["providers"]}
+        self.assertIn("Jan", provider_names)
+        self.assertIn("KoboldCpp", provider_names)
+
+    def test_ollama_host_env_and_cli_progress_cleanup(self):
+        with patch.dict(os.environ, {"OLLAMA_HOST": "0.0.0.0:11435"}, clear=False):
+            roots = onboarding._ollama_root_urls_from_env()
+        self.assertEqual(roots[0], "http://127.0.0.1:11435")
+        self.assertIn("http://127.0.0.1:11434", roots)
+
+        dirty = "\x1b[?25l\x1b[?2026hpulling 13576eb6dd8d: 56%\x1b[?25h\x1b[?2026l\r"
+        self.assertEqual(onboarding._clean_cli_progress_line(dirty), "pulling 13576eb6dd8d: 56%")
+
     def test_docx_upload_ru_then_en_enriches_without_duplicates_and_clears_needs_review(self):
         onboarding.ensure_local_workspace_initialized(self.project_dir)
         cfg_path = self.project_dir / "config.json"

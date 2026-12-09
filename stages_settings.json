@@ -238,6 +238,17 @@
         "is_custom": true,
         "description": "Поиск и отклик в @ilgiz_recrut",
         "queue_count": 0
+      },
+      {
+        "id": "tg_yuliyashabunevich",
+        "substage_id": "YuliyaShabunevich",
+        "name": "@YuliyaShabunevich",
+        "channel_type": "telegram",
+        "channel_target": "YuliyaShabunevich",
+        "icon": "Send",
+        "enabled": true,
+        "is_custom": true,
+        "description": "Поиск и отклик в @YuliyaShabunevich"
       }
     ],
     "substages_order": [
@@ -254,7 +265,8 @@
       "nopremote",
       "java_jobs_vakansii",
       "java_jobsit",
-      "ilgiz_recrut"
+      "ilgiz_recrut",
+      "YuliyaShabunevich"
     ]
   },
   "gmail": {

@@ -1,6 +1,7 @@
 #!/Users/aleksandrlindemann/Desktop/hh-job-agent/.venv/bin/python
 import os
 import re
+import shutil
 import sys
 import json
 import time
@@ -15,7 +16,31 @@ if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
 CONFIG_PATH = os.path.join(PROJECT_DIR, "config.json")
-LMS_BIN = os.path.expanduser("~/.lmstudio/bin/lms")
+
+
+def _resolve_lms_binary() -> str:
+    """Возвращает путь к бинарнику lms (LM Studio / Bionic) для macOS, Linux и Windows."""
+    if sys.platform == "win32":
+        candidates = [
+            os.path.expanduser("~/.lmstudio/bin/lms.exe"),
+            shutil.which("lms.exe") or "",
+            shutil.which("lms") or "",
+            os.path.expanduser("~/.lmstudio/bin/lms"),
+        ]
+        default_path = os.path.expanduser("~/.lmstudio/bin/lms.exe")
+    else:
+        candidates = [
+            os.path.expanduser("~/.lmstudio/bin/lms"),
+            shutil.which("lms") or "",
+        ]
+        default_path = os.path.expanduser("~/.lmstudio/bin/lms")
+    for cand in candidates:
+        if cand and os.path.exists(cand):
+            return cand
+    return default_path
+
+
+LMS_BIN = _resolve_lms_binary()
 
 def _get_config_path() -> str:
     try:

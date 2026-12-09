@@ -16,6 +16,7 @@ import sys
 import time
 import zipfile
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple
 from urllib.error import URLError
@@ -657,9 +658,83 @@ def _http_get_json(url: str, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _ollama_root_urls_from_env() -> List[str]:
+    """Формирует список локальных URL для проверки Ollama с учётом OLLAMA_HOST."""
+    urls: List[str] = []
+    raw_host = str(os.environ.get("OLLAMA_HOST") or "").strip()
+    if raw_host:
+        if not raw_host.startswith(("http://", "https://")):
+            if raw_host.startswith(":"):
+                raw_host = f"127.0.0.1{raw_host}"
+            elif ":" not in raw_host:
+                raw_host = f"{raw_host}:11434"
+            raw_host = f"http://{raw_host}"
+        parsed = urlparse(raw_host)
+        host = parsed.hostname or "127.0.0.1"
+        if host in ("0.0.0.0", "::", "*"):
+            host = "127.0.0.1"
+        port = parsed.port or 11434
+        urls.append(f"{parsed.scheme or 'http'}://{host}:{port}")
+
+    for default_root in ("http://127.0.0.1:11434", "http://localhost:11434"):
+        if default_root not in urls:
+            urls.append(default_root)
+    return urls
+
+
+def _list_ollama_cli_models(ollama_bin: str) -> List[str]:
+    """Запасное чтение скачанных моделей через `ollama list`, если HTTP-демон ещё не поднят."""
+    if not ollama_bin:
+        return []
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        res = subprocess.run(
+            [ollama_bin, "list"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            errors="replace",
+            creationflags=creationflags,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return []
+        names: List[str] = []
+        for line in res.stdout.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.upper().startswith("NAME"):
+                continue
+            model_name = stripped.split()[0].strip()
+            if model_name and model_name not in names:
+                names.append(model_name)
+        return names
+    except Exception:
+        return []
+
+
+def _clean_cli_progress_line(raw_line: str) -> str:
+    """Очищает ANSI CSI/OSC и возвраты каретки из вывода прогресс-бара CLI."""
+    text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", raw_line)
+    text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", text)
+    text = text.replace("\r", "").strip()
+    return text
+
+
+_LOCAL_OPENAI_ENDPOINTS: Tuple[Tuple[int, str, str], ...] = (
+    (1337, "jan_1337", "Jan"),
+    (39281, "jan_39281", "Jan"),
+    (5001, "koboldcpp_5001", "KoboldCpp"),
+    (4891, "gpt4all_4891", "GPT4All"),
+    (8080, "openai_8080", "llama.cpp Server"),
+    (8081, "openai_8081", "llama.cpp Server"),
+    (5000, "openai_5000", "Local LLM Server"),
+    (8001, "openai_8001", "Local OpenAI Server"),
+)
+
+
 def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
     """
-    Сканирует установленные программы и локальные порты нейросетей (Bionic / LM Studio, Ollama, llama.cpp),
+    Сканирует установленные программы и локальные порты нейросетей
+    (Bionic / LM Studio, Ollama, Jan, KoboldCpp, GPT4All, llama.cpp и др.),
     определяет доступную RAM и приоритизирует мультимодальные модели (Vision + Text).
     """
     ensure_local_workspace_initialized(project_dir)
@@ -692,17 +767,30 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
     # 1. Bionic / LM Studio (ports 1235, 1234, configured url + lms CLI)
     lm_urls = []
     cfg_url = str(cfg.get("lm_studio_url") or "").strip().rstrip("/")
-    if cfg_url and "11434" not in cfg_url:
+    known_extra_ports = {11434, *(p for p, _, _ in _LOCAL_OPENAI_ENDPOINTS)}
+    if cfg_url and not any(f":{p}" in cfg_url for p in known_extra_ports):
         lm_urls.append(cfg_url)
     for default_u in ("http://127.0.0.1:1235/v1", "http://127.0.0.1:1234/v1"):
         if default_u not in lm_urls:
             lm_urls.append(default_u)
 
     lms_installed = os.path.exists(check_llm_status.LMS_BIN) or bool(shutil.which("lms"))
+    ollama_bin = _find_ollama_binary()
+    ollama_roots = _ollama_root_urls_from_env()
+
+    # Параллельный опрос локальных портов (на Windows ConnectionRefused может ждать ~1-2с на порт)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        lm_futures = [(u, pool.submit(_http_get_json, f"{u}/models", 1.0)) for u in lm_urls]
+        ollama_futures = [(root, pool.submit(_http_get_json, f"{root}/api/tags", 1.1)) for root in ollama_roots]
+        extra_futures = [
+            (pid, label, f"http://127.0.0.1:{port}/v1", pool.submit(_http_get_json, f"http://127.0.0.1:{port}/v1/models", 0.9))
+            for port, pid, label in _LOCAL_OPENAI_ENDPOINTS
+        ]
+
     lm_online_url = None
     lm_loaded_ids: List[str] = []
-    for u in lm_urls:
-        data = _http_get_json(f"{u}/models", timeout=1.2)
+    for u, fut in lm_futures:
+        data = fut.result()
         if data and isinstance(data.get("data"), list):
             lm_online_url = u
             for item in data["data"]:
@@ -738,11 +826,18 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
         for mid in lm_loaded_ids:
             _add_model("lmstudio", "Bionic / LM Studio", target_lm_url, mid, loaded=True)
 
-    # 2. Ollama (port 11434 + CLI)
-    ollama_bin = _find_ollama_binary()
-    ollama_base = "http://127.0.0.1:11434/v1"
-    ollama_tags = _http_get_json("http://127.0.0.1:11434/api/tags", timeout=1.2)
+    # 2. Ollama (OLLAMA_HOST / 127.0.0.1:11434 / localhost:11434 + `ollama list` CLI fallback)
+    ollama_root_hit = None
+    ollama_tags = None
+    for root, fut in ollama_futures:
+        tags_data = fut.result()
+        if tags_data is not None:
+            ollama_root_hit = root
+            ollama_tags = tags_data
+            break
+
     ollama_online = ollama_tags is not None
+    ollama_base = f"{ollama_root_hit or ollama_roots[0]}/v1"
     if ollama_bin or ollama_online:
         providers.append({
             "id": "ollama",
@@ -751,19 +846,23 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
             "online": ollama_online,
             "base_url": ollama_base,
         })
+        added_ollama = 0
         if ollama_tags and isinstance(ollama_tags.get("models"), list):
             for m in ollama_tags["models"]:
                 m_name = m.get("name") or m.get("model")
                 if m_name:
                     _add_model("ollama", "Ollama", ollama_base, m_name, loaded=True)
+                    added_ollama += 1
+        if added_ollama == 0 and ollama_bin:
+            for m_name in _list_ollama_cli_models(ollama_bin):
+                _add_model("ollama", "Ollama", ollama_base, m_name, loaded=False)
 
-    # 3. Other OpenAI-compatible local servers (llama.cpp / vLLM / LocalAI)
-    for port, label in ((8080, "llama.cpp Server"), (8001, "Local OpenAI Server"), (5000, "Local LLM Server")):
-        u = f"http://127.0.0.1:{port}/v1"
-        data = _http_get_json(f"{u}/models", timeout=0.9)
+    # 3. Other OpenAI-compatible local servers (Jan, KoboldCpp, GPT4All, llama.cpp, text-generation-webui, LocalAI)
+    for pid, label, u, fut in extra_futures:
+        data = fut.result()
         if data and isinstance(data.get("data"), list):
             providers.append({
-                "id": f"openai_{port}",
+                "id": pid,
                 "name": label,
                 "installed": True,
                 "online": True,
@@ -771,7 +870,7 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
             })
             for item in data["data"]:
                 if item.get("id"):
-                    _add_model(f"openai_{port}", label, u, item["id"], loaded=True)
+                    _add_model(pid, label, u, item["id"], loaded=True)
 
     # Сортируем: сначала мультимодальные (Vision + Text), затем уже загруженные в память
     discovered_models.sort(key=lambda m: (not m["is_multimodal"], not m["loaded"], m["model_id"]))
@@ -1017,7 +1116,7 @@ def setup_llm_provider_stream(
             last_emit = 0.0
             if proc.stdout:
                 for raw_line in proc.stdout:
-                    clean_line = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", raw_line).strip()
+                    clean_line = _clean_cli_progress_line(raw_line)
                     now = time.time()
                     if clean_line and (now - last_emit >= 0.4 or "success" in clean_line.lower()):
                         yield {"type": "stage", "stage": "pull", "label": clean_line[:110]}
