@@ -48,7 +48,7 @@
     "period": "1"
   },
   "hh_chats": {
-    "enabled": false,
+    "enabled": true,
     "period": "3"
   },
   "hh": {
@@ -318,11 +318,15 @@
     "period": "all"
   },
   "custom_url_1796786036592": {
-    "enabled": false,
+    "enabled": true,
     "period": "all"
   },
   "custom_url_1796786450568": {
-    "enabled": false,
+    "enabled": true,
+    "period": "all"
+  },
+  "custom_url_1796812697602": {
+    "enabled": true,
     "period": "all"
   }
 }
