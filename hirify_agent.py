@@ -1663,4 +1663,6 @@ def run_hirify_agent():
     print("=" * 70)
 
 if __name__ == "__main__":
-    run_hirify_agent()
+    from stage_runner import stage_entry
+    with stage_entry():
+        run_hirify_agent()

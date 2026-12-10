@@ -1812,4 +1812,6 @@ def run_telegram_job_agent():
 
 
 if __name__ == "__main__":
-    run_telegram_job_agent()
+    from stage_runner import stage_entry
+    with stage_entry():
+        run_telegram_job_agent()

@@ -1144,15 +1144,17 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
     return successful_retries, diagnosed_count
 
 if __name__ == "__main__":
-    h_lim = 24
-    if "--period" in sys.argv:
-        try:
-            p_idx = sys.argv.index("--period")
-            p_val = sys.argv[p_idx + 1].lower().strip()
-            if p_val in ["all", "inf", "infinite", "none"]:
-                h_lim = None
-            else:
-                h_lim = int(float(p_val) * 24)
-        except Exception:
-            pass
-    run_retry_failed_vacancies(hours_limit=h_lim)
+    from stage_runner import stage_entry
+    with stage_entry():
+        h_lim = 24
+        if "--period" in sys.argv:
+            try:
+                p_idx = sys.argv.index("--period")
+                p_val = sys.argv[p_idx + 1].lower().strip()
+                if p_val in ["all", "inf", "infinite", "none"]:
+                    h_lim = None
+                else:
+                    h_lim = int(float(p_val) * 24)
+            except Exception:
+                pass
+        run_retry_failed_vacancies(hours_limit=h_lim)

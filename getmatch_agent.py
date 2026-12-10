@@ -922,4 +922,6 @@ def main():
         context.close()
 
 if __name__ == "__main__":
-    main()
+    from stage_runner import stage_entry
+    with stage_entry():
+        main()

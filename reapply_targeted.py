@@ -447,6 +447,8 @@ def reapply_andersen_lab(cfg):
                 pass
 
 if __name__ == "__main__":
-    cfg = load_config()
-    reapply_emails(cfg)
-    reapply_andersen_lab(cfg)
+    from stage_runner import stage_entry
+    with stage_entry():
+        cfg = load_config()
+        reapply_emails(cfg)
+        reapply_andersen_lab(cfg)

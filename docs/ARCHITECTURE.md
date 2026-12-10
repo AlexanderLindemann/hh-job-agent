@@ -60,6 +60,7 @@ Read this before adding a system. If something below already does what you need,
    - `vision_inspector.audit_submission_visual_proof()` -> визуальное подтверждение отправки.
    - `db.upsert_vacancy()` -> сохранение статуса `applied` / `failed` / `discarded`.
 4. **Завершение**: Освобождение блокировок браузера, фиксация статистики в SQLite.
+5. **Остановка этапа пользователем**: `PipelineManager.stop()` отправляет подпроцессу SIGINT; все скрипты этапов оборачивают `__main__` в `stage_runner.stage_entry()`, который перехватывает `KeyboardInterrupt` и печатает одну краткую строку вместо трейсбека в лог UI (код выхода 0 — оркестратор трактует остановку по `stop_requested`).
 
 ## 3. Systems
 

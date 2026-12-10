@@ -2096,4 +2096,6 @@ def run_linkedin_agent():
     print("=" * 80 + "\n")
 
 if __name__ == "__main__":
-    run_linkedin_agent()
+    from stage_runner import stage_entry
+    with stage_entry():
+        run_linkedin_agent()

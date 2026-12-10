@@ -120,4 +120,6 @@ def process_hh_negotiations():
             sys.exit(3)
 
 if __name__ == "__main__":
-    process_hh_negotiations()
+    from stage_runner import stage_entry
+    with stage_entry():
+        process_hh_negotiations()

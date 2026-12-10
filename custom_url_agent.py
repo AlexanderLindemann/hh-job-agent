@@ -154,4 +154,6 @@ def main():
         sys.exit(1)
 
 if __name__ == "__main__":
-    main()
+    from stage_runner import stage_entry
+    with stage_entry():
+        main()
