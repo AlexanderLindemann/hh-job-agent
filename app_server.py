@@ -2106,6 +2106,12 @@ def get_status():
         }
     }
 
+@app.get("/api/logs")
+def get_logs(limit: int = 200):
+    """Копия буфера логов для HTTP-опроса, когда WebSocket недоступен (например, LNA-ограничение Chrome на локальную сеть)."""
+    capped = max(1, min(limit, pipeline_mgr.max_buffer_size))
+    return {"logs": pipeline_mgr.logs_buffer[-capped:]}
+
 def compute_daily_stats():
     from collections import defaultdict
 

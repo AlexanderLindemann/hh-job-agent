@@ -15,13 +15,17 @@ export interface DiagnosticsData {
 }
 
 interface ConnectionStatusWidgetProps {
+  /** WebSocket-канал к мосту: realtime-логи и видео браузера. */
   isConnected: boolean
+  /** Мост доступен по HTTP (проба /api/health + /api/status). Плашка ОНЛАЙН/ОФЛАЙН строга по нему. */
+  online: boolean
   /** Пробуждает локального агента (hhagent://start) — вызывается кнопкой «Возобновить соединение». */
   onReconnect?: () => void
 }
 
 export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
   isConnected,
+  online,
   onReconnect
 }) => {
   const [isOpen, setIsOpen] = useState(false)
@@ -53,12 +57,12 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
 
   // При восстановлении соединения прерываем цикл опроса и сбрасываем ошибку
   useEffect(() => {
-    if (isConnected) {
+    if (online || isConnected) {
       probeStopRef.current = true
       setIsProbing(false)
       setConnectionFailed(false)
     }
-  }, [isConnected])
+  }, [online, isConnected])
 
   // Остановка цикла опроса при размонтировании
   useEffect(() => {
@@ -100,10 +104,10 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
   }, [isLogDialogOpen])
 
   // Единственное действие панели: возобновить соединение с компьютером.
-  // Будит агента и опрашивает сервер, ведя журнал причин неудачи.
+  // Сначала опрашивает сервер и будит агента (hhagent://start) только если он действительно недоступен.
   const handleResumeConnection = async (e: React.MouseEvent) => {
     e.stopPropagation()
-    if (isConnected || isProbing) return
+    if (online || isProbing) return
     setIsProbing(true)
     setConnectionFailed(false)
     probeStopRef.current = false
@@ -115,16 +119,14 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
     }
 
     push(`Адрес компьютера: ${getDisplayServerAddress()}`)
-    push('Пробуждение агента на компьютере...')
-    onReconnect?.()
 
     let outcome: 'online' | 'auth' | 'failed' = 'failed'
+    let agentWoken = false
     for (let attempt = 1; attempt <= 8; attempt++) {
-      if (probeStopRef.current) return
-      await new Promise((r) => setTimeout(r, 2000))
       if (probeStopRef.current) return
       try {
         const res = await probeBridgeHealth()
+        if (probeStopRef.current) return
         if (res.state === 'online') {
           push('Сервер отвечает — соединение установлено')
           outcome = 'online'
@@ -135,10 +137,24 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
           outcome = 'auth'
           break
         }
-        push(`Попытка ${attempt}: сервер недоступен${res.error ? ` — ${res.error}` : ''}`)
+        if (!agentWoken) {
+          agentWoken = true
+          push('Сервер недоступен — пробуждение агента на компьютере...')
+          onReconnect?.()
+        } else {
+          push(`Попытка ${attempt}: сервер недоступен${res.error ? ` — ${res.error}` : ''}`)
+        }
       } catch (err) {
-        push(`Попытка ${attempt}: ошибка опроса — ${err instanceof Error ? err.message : String(err)}`)
+        if (!agentWoken) {
+          agentWoken = true
+          push('Сервер недоступен — пробуждение агента на компьютере...')
+          onReconnect?.()
+        } else {
+          push(`Попытка ${attempt}: ошибка опроса — ${err instanceof Error ? err.message : String(err)}`)
+        }
       }
+      if (probeStopRef.current) return
+      await new Promise((r) => setTimeout(r, 2000))
     }
 
     setIsProbing(false)
@@ -228,8 +244,8 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
 
         {/* Правая часть: статус подключения */}
         <div className="flex items-center gap-1.5 shrink-0">
-          <span>{isConnected ? 'ОНЛАЙН' : 'ОФЛАЙН'}</span>
-          {renderDot(isConnected, isOpen)}
+          <span>{online ? 'ОНЛАЙН' : 'ОФЛАЙН'}</span>
+          {renderDot(online, isOpen)}
         </div>
       </button>
 
@@ -255,7 +271,7 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
           <div className="flex items-center justify-between">
             <span className="text-neutral-500">Канал связи:</span>
             <div className="flex items-center gap-1.5">
-              <span className="text-neutral-950 font-bold">{isConnected ? 'WS Активен' : 'Разрыв связи'}</span>
+              <span className="text-neutral-950 font-bold">{isConnected ? 'WS Активен' : online ? 'HTTP-опрос (WS недоступен)' : 'Разрыв связи'}</span>
               {renderDot(isConnected, true)}
             </div>
           </div>

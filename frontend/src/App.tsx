@@ -333,6 +333,43 @@ export default function App() {
     }
   }, [bridgeState, bridgeGeneration])
 
+  // Fallback: если WebSocket заблокирован браузером (Chrome LNA-ограничение на локальную сеть),
+  // логи и статус пайплайна обновляются HTTP-опросом каждые 4 секунды.
+  useEffect(() => {
+    if (bridgeState !== 'online' || isConnected) return
+    let cancelled = false
+
+    const poll = async () => {
+      try {
+        const res = await apiFetch('/api/logs')
+        if (!res.ok || cancelled) return
+        const data = await res.json()
+        if (!cancelled && Array.isArray(data.logs)) setLogs(data.logs)
+      } catch {
+        // Игнорируем сетевые ошибки опроса
+      }
+      try {
+        const res = await apiFetch('/api/status')
+        if (!res.ok || cancelled) return
+        const data = await res.json()
+        if (cancelled) return
+        setIsRunning(data.is_running || false)
+        setCurrentStage(data.current_stage || null)
+        setStageStatuses(data.stage_statuses || {})
+        setTotalApplied(data.total_applications || 0)
+      } catch {
+        // Игнорируем сетевые ошибки опроса
+      }
+    }
+
+    void poll()
+    const timer = window.setInterval(() => void poll(), 4000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [bridgeState, isConnected])
+
   const checkLlmHealth = async (deep: boolean = false, target?: 'text' | 'vision') => {
     setIsCheckingLlm(true)
     if (deep) {
@@ -741,6 +778,7 @@ export default function App() {
           {/* Connection Status Dropdown Widget */}
           <ConnectionStatusWidget
             isConnected={isConnected}
+            online={bridgeState === 'online'}
             onReconnect={handleReconnectClick}
           />
 

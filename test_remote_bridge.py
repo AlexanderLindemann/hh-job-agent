@@ -90,6 +90,45 @@ class TestRemoteBridgeAndCrossPlatform(unittest.TestCase):
         self.assertEqual(ok_res.status_code, 200)
         self.assertIn("is_running", ok_res.json())
 
+    def test_logs_endpoint_returns_buffer_with_token_protection(self):
+        client = TestClient(app_server.app)
+
+        # Реальная цепочка: запись в буфер PipelineManager -> чтение через HTTP-эндпоинт
+        buffer = app_server.pipeline_mgr.logs_buffer
+        backup = list(buffer)
+        try:
+            buffer.append({
+                "type": "log",
+                "text": "test log line",
+                "stage": None,
+                "level": "info",
+                "timestamp": "00:00:00",
+            })
+
+            denied = client.get("/api/logs", headers={"Origin": "https://hh-job-agent.vercel.app"})
+            self.assertEqual(denied.status_code, 401)
+
+            ok = client.get(
+                "/api/logs",
+                headers={
+                    "Origin": "https://hh-job-agent.vercel.app",
+                    "X-Bridge-Token": app_server.BRIDGE_TOKEN,
+                },
+            )
+            self.assertEqual(ok.status_code, 200)
+            logs = ok.json()["logs"]
+            self.assertTrue(any(entry.get("text") == "test log line" for entry in logs))
+
+            # limit обрезает хвост буфера
+            capped = client.get(
+                "/api/logs?limit=1",
+                headers={"X-Bridge-Token": app_server.BRIDGE_TOKEN},
+            )
+            self.assertEqual(capped.status_code, 200)
+            self.assertEqual(len(capped.json()["logs"]), 1)
+        finally:
+            buffer[:] = backup
+
     def test_websocket_auth_for_external_origin(self):
         client = TestClient(app_server.app)
 
