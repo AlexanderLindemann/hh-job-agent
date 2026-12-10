@@ -124,6 +124,20 @@ export default function App() {
     return () => window.clearInterval(timer)
   }, [bridgeState])
 
+  const autoWakeAttemptedRef = useRef(false)
+
+  // Автопробуждение агента: при открытии страницы и офлайн-мосте страница сама отправляет
+  // команду hhagent://start установленному агенту (браузер лишь один раз спросит подтверждение).
+  // Автозапуск на ОС не требуется; попытка — одна за загрузку страницы.
+  useEffect(() => {
+    if (isLocalOrigin() || bridgeState !== 'offline' || autoWakeAttemptedRef.current) return
+    autoWakeAttemptedRef.current = true
+    const timer = window.setTimeout(() => {
+      window.location.href = 'hhagent://start'
+    }, 800)
+    return () => window.clearTimeout(timer)
+  }, [bridgeState])
+
   // Клик по плашке ОФЛАЙН будит установленного агента через протокол hhagent://.
   // Обработчик только запускает мост и НЕ открывает браузер заново — страница не перезагружается.
   const handleReconnectClick = () => {
