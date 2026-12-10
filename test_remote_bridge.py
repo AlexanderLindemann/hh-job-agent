@@ -1,4 +1,5 @@
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -203,6 +204,30 @@ class TestRemoteBridgeAndCrossPlatform(unittest.TestCase):
         unknown_api = client.get("/api/nonexistent_endpoint")
         self.assertEqual(unknown_api.status_code, 404)
         self.assertIn("application/json", unknown_api.headers.get("content-type", ""))
+
+    def test_protocol_uri_wakes_bridge_without_reopening_browser(self):
+        # Вызов через protocol-handler (hhagent://start): только будим мост, браузер НЕ открываем заново —
+        # иначе страница Web UI перезагружается и диагностика подключения прерывается
+        import bridge_launcher
+
+        with patch.object(bridge_launcher, "ensure_bridge_running", return_value=True) as ensure, \
+             patch.object(bridge_launcher.webbrowser, "open") as wb_open, \
+             patch.object(sys, "argv", ["bridge_launcher.py", "hhagent://start"]):
+            bridge_launcher.main()
+        ensure.assert_called_once()
+        wb_open.assert_not_called()
+
+    def test_open_flag_starts_bridge_and_opens_web_ui_with_token(self):
+        # Инсталляторный поток (--open без URI): запускаем мост и открываем Web UI с #token=
+        import bridge_launcher
+
+        with patch.object(bridge_launcher, "ensure_bridge_running", return_value=True), \
+             patch.object(bridge_launcher, "read_bridge_token", return_value="tok123"), \
+             patch.object(bridge_launcher.webbrowser, "open") as wb_open, \
+             patch.object(sys, "argv", ["bridge_launcher.py", "--open"]):
+            bridge_launcher.main()
+        wb_open.assert_called_once()
+        self.assertIn("#token=tok123", wb_open.call_args[0][0])
 
 
 if __name__ == "__main__":

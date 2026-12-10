@@ -139,16 +139,18 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
         }
         if (!agentWoken) {
           agentWoken = true
-          push('Сервер недоступен — пробуждение агента на компьютере...')
+          push('Сервер недоступен — пробуждение агента на компьютере (hhagent://start)...')
           onReconnect?.()
+          push('Команда пробуждения отправлена. Ожидание ответа сервера — страница не перезагружается.')
         } else {
           push(`Попытка ${attempt}: сервер недоступен${res.error ? ` — ${res.error}` : ''}`)
         }
       } catch (err) {
         if (!agentWoken) {
           agentWoken = true
-          push('Сервер недоступен — пробуждение агента на компьютере...')
+          push('Сервер недоступен — пробуждение агента на компьютере (hhagent://start)...')
           onReconnect?.()
+          push('Команда пробуждения отправлена. Ожидание ответа сервера — страница не перезагружается.')
         } else {
           push(`Попытка ${attempt}: ошибка опроса — ${err instanceof Error ? err.message : String(err)}`)
         }
@@ -161,7 +163,8 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
     if (outcome === 'online') {
       setConnectionFailed(false)
     } else {
-      push('Итог: подключение не установлено')
+      push('Итог: подключение не установлено.')
+      push('Возможные причины: агент не запущен на компьютере; обработчик hhagent:// не зарегистрирован (переустановите агент); брандмауэр блокирует порт 8000.')
       setConnectionFailed(true)
     }
   }

@@ -122,7 +122,7 @@ def register_protocol_handler() -> str:
 
         applescript = (
             f'on open location this_URL\n'
-            f'  do shell script "\\"{cli_py}\\" \\"{script_path}\\" --open >/dev/null 2>&1 &"\n'
+            f'  do shell script "\\"{cli_py}\\" \\"{script_path}\\" \\"{this_URL}\\" >/dev/null 2>&1 &"\n'
             f'end open location\n'
             f'on run\n'
             f'  do shell script "\\"{cli_py}\\" \\"{script_path}\\" --open >/dev/null 2>&1 &"\n'
@@ -193,7 +193,12 @@ def main():
         res = register_protocol_handler()
         print(f"Registered hhagent:// handler: {res}")
 
-    if args.open or args.uri.startswith("hhagent://"):
+    if args.uri.startswith("hhagent://"):
+        # Вызов через protocol-handler: пользователь уже на странице Web UI,
+        # только будим мост — повторное открытие браузера вызывало бы перезагрузку страницы.
+        ok = ensure_bridge_running(port=args.port)
+        print("Bridge running" if ok else "Failed to start bridge")
+    elif args.open:
         url = open_web_ui(web_url=args.web_url, port=args.port)
         print(f"Bridge ready. Opened: {url.split('#')[0]}")
     elif not args.register_protocol:

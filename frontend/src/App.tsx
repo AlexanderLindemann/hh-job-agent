@@ -124,7 +124,8 @@ export default function App() {
     return () => window.clearInterval(timer)
   }, [bridgeState])
 
-  // Клик по плашке ОФЛАЙН будит установленного агента через протокол hhagent://
+  // Клик по плашке ОФЛАЙН будит установленного агента через протокол hhagent://.
+  // Обработчик только запускает мост и НЕ открывает браузер заново — страница не перезагружается.
   const handleReconnectClick = () => {
     if (isLocalOrigin()) {
       window.location.reload()
