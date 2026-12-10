@@ -1218,19 +1218,19 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
                 return (
                   <div
                     key={key}
-                    className="w-full max-w-full min-w-0 flex items-center gap-2 px-1.5 py-0.5 leading-relaxed rounded-none font-mono text-[11.5px] text-neutral-300 animate-log-row"
+                    className="w-full max-w-full min-w-0 px-1.5 py-0.5 leading-relaxed rounded-none font-mono text-[11.5px] text-neutral-300 animate-log-row"
                   >
-                    <span className={`${getTimestampColor(effectiveLvl)} shrink-0 select-none font-mono text-[11px] tabular-nums font-normal`}>
+                    <span className={`${getTimestampColor(effectiveLvl)} select-none font-mono text-[10px] tabular-nums font-normal mr-1.5 opacity-70`}>
                       {log.timestamp}
                     </span>
 
                     {stageNum !== null && (
-                      <span className="text-neutral-400 shrink-0 select-none font-mono font-medium text-[11px]">
+                      <span className="text-neutral-400 select-none font-mono font-medium text-[11px] mr-1.5">
                         [{stageNum}]
                       </span>
                     )}
 
-                    <span className="text-neutral-400 font-mono text-[11px] font-medium shrink-0">
+                    <span className="text-neutral-400 font-mono text-[11px] font-medium mr-1.5">
                       {llmModuleName || '[Нейросеть]'}
                     </span>
 
@@ -1258,19 +1258,19 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
                 return (
                   <div
                     key={key}
-                    className="w-full max-w-full min-w-0 flex items-center gap-2 px-1.5 py-0.5 mt-2.5 leading-relaxed rounded-none font-mono text-[11.5px] select-text animate-log-row text-neutral-300"
+                    className="w-full max-w-full min-w-0 px-1.5 py-0.5 mt-2.5 leading-relaxed rounded-none font-mono text-[11.5px] select-text animate-log-row text-neutral-300 overflow-hidden text-ellipsis whitespace-nowrap"
                   >
-                    <span className={`${getTimestampColor(effectiveLvl)} shrink-0 select-none font-mono text-[11px] tabular-nums font-normal`}>
+                    <span className={`${getTimestampColor(effectiveLvl)} select-none font-mono text-[10px] tabular-nums font-normal mr-1.5 opacity-70`}>
                       {log.timestamp}
                     </span>
 
                     {stageNum !== null && (
-                      <span className="text-neutral-400 shrink-0 select-none font-mono font-medium text-[11px]">
+                      <span className="text-neutral-400 select-none font-mono font-medium text-[11px] mr-1.5">
                         [{stageNum}]
                       </span>
                     )}
 
-                    <div className="flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">
+                    <span>
                       {vacancyInfo.prefix && (
                         <span className="text-neutral-400 font-mono font-medium text-[11px] mr-1.5 shrink-0">
                           {vacancyInfo.prefix}
@@ -1287,7 +1287,7 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
                           ({vacancyInfo.company})
                         </span>
                       )}
-                    </div>
+                    </span>
                   </div>
                 )
               }
@@ -1300,36 +1300,36 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
                   <div
                     key={key}
                     onClick={() => toggleExpand(key)}
-                    className="w-full max-w-full min-w-0 flex items-start gap-2 px-1.5 py-0.5 leading-relaxed rounded-none font-mono text-[11.5px] cursor-pointer transition-colors text-neutral-300 animate-log-row"
+                    className={`w-full max-w-full min-w-0 px-1.5 py-0.5 leading-relaxed rounded-none font-mono text-[11.5px] cursor-pointer transition-colors text-neutral-300 animate-log-row ${isExpanded ? 'whitespace-normal break-words select-text' : 'overflow-hidden text-ellipsis whitespace-nowrap'}`}
                     title={isExpanded ? 'Нажмите, чтобы свернуть в одну строку' : 'Нажмите, чтобы развернуть полный вердикт'}
                   >
-                    <span className={`${getTimestampColor(effectiveLvl)} shrink-0 select-none font-mono text-[11px] tabular-nums font-normal pt-[1px]`}>
+                    <span className={`${getTimestampColor(effectiveLvl)} select-none font-mono text-[10px] tabular-nums font-normal mr-1.5 opacity-70`}>
                       {log.timestamp}
                     </span>
 
                     {stageNum !== null && (
-                      <span className="text-neutral-400 shrink-0 select-none font-mono font-medium text-[11px] pt-[1px]">
+                      <span className="text-neutral-400 select-none font-mono font-medium text-[11px] mr-1.5">
                         [{stageNum}]
                       </span>
                     )}
 
-                    <div className={`flex-1 min-w-0 ${isExpanded ? 'whitespace-normal break-words select-text' : 'flex items-center gap-1.5 overflow-hidden text-ellipsis whitespace-nowrap'}`}>
+                    <span className={isExpanded ? 'whitespace-normal break-words select-text' : undefined}>
                       {evalInfo.scoreText && (
                         <>
-                          <span className="text-neutral-400 shrink-0">Оценка:</span>
-                          <span className="font-bold text-neutral-100 shrink-0 mr-1.5">
+                          <span className="text-neutral-400 mr-1">Оценка:</span>
+                          <span className="font-bold text-neutral-100 mr-1.5">
                             {evalInfo.scoreText}
                           </span>
                           {evalInfo.fullVerdict && (
-                            <span className="text-neutral-500 shrink-0 mr-1.5">|</span>
+                            <span className="text-neutral-500 mr-1.5">|</span>
                           )}
                         </>
                       )}
 
                       {evalInfo.fullVerdict && (
                         <>
-                          <span className="text-neutral-400 shrink-0 mr-1.5">Вердикт:</span>
-                          <span className={isExpanded ? 'text-neutral-200 select-text leading-relaxed' : 'truncate text-neutral-300 min-w-0'}>
+                          <span className="text-neutral-400 mr-1.5">Вердикт:</span>
+                          <span className={isExpanded ? 'text-neutral-200 select-text leading-relaxed' : 'text-neutral-300'}>
                             {isExpanded ? evalInfo.fullVerdict : evalInfo.verdictPreview}
                           </span>
                         </>
@@ -1342,7 +1342,7 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
                       >
                         {isExpanded ? '▲' : '...'}
                       </span>
-                    </div>
+                    </span>
                   </div>
                 )
               }
@@ -1380,23 +1380,23 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
                 return (
                   <div
                     key={key}
-                    className={`w-full max-w-full min-w-0 flex items-start gap-2 px-1.5 py-0.5 leading-relaxed font-mono text-[11.5px] ${
+                    className={`w-full max-w-full min-w-0 px-1.5 py-0.5 leading-relaxed font-mono text-[11.5px] ${
                       status === 'vision_header' ? 'mt-1 text-neutral-200' : 'pl-3'
                     } animate-log-row`}
                   >
-                    <span className={`${tsColor} shrink-0 select-none font-mono text-[11px] tabular-nums font-normal`}>
+                    <span className={`${tsColor} select-none font-mono text-[10px] tabular-nums font-normal mr-1.5 opacity-70`}>
                       {log.timestamp}
                     </span>
 
                     {stageNum !== null && (
-                      <span className="text-neutral-400 shrink-0 select-none font-mono font-medium text-[11px]">
+                      <span className="text-neutral-400 select-none font-mono font-medium text-[11px] mr-1.5">
                         [{stageNum}]
                       </span>
                     )}
 
-                    <span className={`w-2 h-2 rounded-full shrink-0 mt-[5px] ${dotColor}`} aria-hidden="true" />
+                    <span className={`inline-block w-2 h-2 rounded-full mr-1.5 align-middle ${dotColor}`} aria-hidden="true" />
 
-                    <span className="flex-1 min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] select-text">
+                    <span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] select-text">
                       <span className={`font-semibold tracking-wide mr-1.5 ${status === 'vision_header' ? 'text-[#7ea2d6]' : textColor}`}>
                         {action}
                       </span>
@@ -1414,22 +1414,22 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
               return (
                 <div
                   key={key}
-                  className={`w-full max-w-full min-w-0 flex items-start gap-2 px-1.5 py-0.5 leading-relaxed rounded-none font-mono text-[11.5px] transition-colors ${getLogClass(
+                  className={`w-full max-w-full min-w-0 px-1.5 py-0.5 leading-relaxed rounded-none font-mono text-[11.5px] transition-colors ${getLogClass(
                     effectiveLvl,
                     log.text
                   )} animate-log-row`}
                 >
-                  <span className={`${getTimestampColor(effectiveLvl)} shrink-0 select-none font-mono text-[11px] tabular-nums font-normal`}>
+                  <span className={`${getTimestampColor(effectiveLvl)} select-none font-mono text-[10px] tabular-nums font-normal mr-1.5 opacity-70`}>
                     {log.timestamp}
                   </span>
 
                   {stageNum !== null && (
-                    <span className="text-neutral-400 shrink-0 select-none font-mono font-medium text-[11px]">
+                    <span className="text-neutral-400 select-none font-mono font-medium text-[11px] mr-1.5">
                       [{stageNum}]
                     </span>
                   )}
 
-                  <span className="flex-1 min-w-0 w-full whitespace-pre-wrap break-words break-all [overflow-wrap:anywhere] select-text">
+                  <span className="whitespace-pre-wrap break-words break-all [overflow-wrap:anywhere] select-text">
                     {renderLogTextWithLinks(cleanText)}
                   </span>
                 </div>
