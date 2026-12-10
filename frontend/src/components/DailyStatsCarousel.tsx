@@ -223,7 +223,7 @@ const DayCard: React.FC<DayCardProps> = ({
       >
         {/* ЛИЦЕВАЯ СТОРОНА КАРТОЧКИ */}
         <div
-          className={`absolute inset-0 backface-hidden p-3.5 flex flex-col rounded-none transition-colors ${
+          className={`absolute inset-0 backface-hidden overflow-hidden p-3.5 flex flex-col rounded-none transition-colors ${
             isLatest
               ? 'bg-neutral-200 text-neutral-900'
               : 'bg-neutral-900 text-neutral-100 hover:bg-neutral-850'
@@ -275,9 +275,9 @@ const DayCard: React.FC<DayCardProps> = ({
             </span>
           </div>
 
-          {/* Список площадок (flex-1 с overflow-y-auto, граница сверху) */}
+          {/* Список площадок (flex-1 min-h-0 с overflow-y-auto — min-h-0 обязателен, иначе flex-элемент не сжимается и скролл не работает) */}
           <div
-            className={`flex-1 overflow-y-auto pt-2 border-t space-y-1.5 scrollbar-none ${
+            className={`flex-1 min-h-0 overflow-y-auto pt-2 border-t space-y-1.5 scrollbar-none ${
               isLatest ? 'border-neutral-300' : 'border-neutral-800'
             }`}
           >
@@ -323,7 +323,7 @@ const DayCard: React.FC<DayCardProps> = ({
 
         {/* ОБРАТНАЯ СТОРОНА КАРТОЧКИ (ПЕРЕВЕРНУТАЯ) */}
         <div
-          className={`absolute inset-0 backface-hidden rotate-y-180 p-3.5 flex flex-col rounded-none transition-colors ${
+          className={`absolute inset-0 backface-hidden rotate-y-180 overflow-hidden p-3.5 flex flex-col rounded-none transition-colors ${
             isLatest
               ? 'bg-neutral-200 text-neutral-900'
               : 'bg-neutral-900 text-neutral-100'
@@ -351,7 +351,7 @@ const DayCard: React.FC<DayCardProps> = ({
 
           {/* Список вакансий: сперва успешно отправленные, затем ошибки, затем остальные */}
           <div
-            className={`flex-1 overflow-y-auto space-y-1 py-1 pr-1 text-xs font-mono ${
+            className={`flex-1 min-h-0 overflow-y-auto space-y-1 py-1 pr-1 text-xs font-mono ${
               isLatest ? 'scroll-light' : 'scroll-dark'
             }`}
           >

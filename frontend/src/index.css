@@ -104,6 +104,15 @@ body {
   background: rgba(255, 255, 255, 0.4);
 }
 
+/* Скрытый скроллбар (используется в карусели статистики и списках площадок) */
+.scrollbar-none {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
 /* 3D Flip Card Utilities */
 .perspective-1000 {
   perspective: 1000px;
