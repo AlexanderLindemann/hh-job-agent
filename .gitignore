@@ -63,3 +63,8 @@ data_backups/
 *.tmp
 
 *.tsbuildinfo
+
+# Runtime stage state (personal local configuration, never in git)
+custom_stages.json
+stages_order.json
+stages_settings.json
