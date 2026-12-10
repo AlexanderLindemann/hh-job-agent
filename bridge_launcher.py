@@ -89,6 +89,33 @@ def ensure_bridge_running(port: int = DEFAULT_PORT, wait_seconds: float = 18.0) 
     return is_bridge_alive(port)
 
 
+def _bridge_failure_reason(port: int) -> str:
+    """Краткая причина, почему мост не поднялся (AGENTS.md §4: сущность + причина + итог)."""
+    try:
+        os.listdir(PROJECT_DIR)
+    except OSError as exc:
+        return (
+            f"нет доступа к папке проекта {PROJECT_DIR} ({exc}); "
+            "на macOS это TCC-защита Desktop/Documents — мост должен стоять в ~/hh-job-agent"
+        )
+    if not (PROJECT_DIR / ".venv").exists():
+        return f"нет .venv в {PROJECT_DIR} — повторите команду установки"
+    tail = ""
+    log_path = PROJECT_DIR / "studio_bridge.log"
+    if log_path.exists():
+        try:
+            with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+                fh.seek(0, 2)
+                fh.seek(max(0, fh.tell() - 300))
+                tail = fh.read().strip()
+        except OSError:
+            tail = ""
+    reason = f"мост не ответил на порт {port}"
+    if tail:
+        reason += f"; хвост studio_bridge.log: {tail}"
+    return reason
+
+
 def read_bridge_token() -> str:
     token_path = PROJECT_DIR / ".bridge_token"
     if token_path.exists():
@@ -106,6 +133,23 @@ def open_web_ui(web_url: str = DEFAULT_WEB_URL, port: int = DEFAULT_PORT) -> str
     return target
 
 
+def _build_macos_applescript(cli_py: str, script_path: str) -> str:
+    """AppleScript для HHJobAgentBridge.app.
+
+    hhagent:// будит мост и НЕ открывает браузер заново (иначе страница Web UI перезагружается).
+    ВАЖНО: this_URL — переменная AppleScript-обработчика; она конкатенируется в shell-команду
+    через & и не должна интерполироваться f-строкой Python (иначе NameError при регистрации).
+    """
+    return (
+        "on open location this_URL\n"
+        f'  do shell script "\\"" & "{cli_py}" & "\\" \\"" & "{script_path}" & "\\" \\"" & this_URL & "\\" >/dev/null 2>&1 &"\n'
+        "end open location\n"
+        "on run\n"
+        f'  do shell script "\\"" & "{cli_py}" & "\\" \\"" & "{script_path}" & " --open >/dev/null 2>&1 &"\n'
+        "end run\n"
+    )
+
+
 def register_protocol_handler() -> str:
     """Регистрирует обработчик hhagent:// в текущей ОС (macOS / Linux / Windows)."""
     cli_py = _resolve_cli_python()
@@ -120,14 +164,7 @@ def register_protocol_handler() -> str:
             import shutil
             shutil.rmtree(app_path, ignore_errors=True)
 
-        applescript = (
-            f'on open location this_URL\n'
-            f'  do shell script "\\"{cli_py}\\" \\"{script_path}\\" \\"{this_URL}\\" >/dev/null 2>&1 &"\n'
-            f'end open location\n'
-            f'on run\n'
-            f'  do shell script "\\"{cli_py}\\" \\"{script_path}\\" --open >/dev/null 2>&1 &"\n'
-            f'end run\n'
-        )
+        applescript = _build_macos_applescript(cli_py, script_path)
         subprocess.run(["osacompile", "-o", str(app_path), "-e", applescript], check=True)
 
         plist_path = app_path / "Contents" / "Info.plist"
@@ -197,13 +234,13 @@ def main():
         # Вызов через protocol-handler: пользователь уже на странице Web UI,
         # только будим мост — повторное открытие браузера вызывало бы перезагрузку страницы.
         ok = ensure_bridge_running(port=args.port)
-        print("Bridge running" if ok else "Failed to start bridge")
+        print("Bridge running" if ok else f"Failed to start bridge: {_bridge_failure_reason(args.port)}")
     elif args.open:
         url = open_web_ui(web_url=args.web_url, port=args.port)
         print(f"Bridge ready. Opened: {url.split('#')[0]}")
     elif not args.register_protocol:
         ok = ensure_bridge_running(port=args.port)
-        print("Bridge running" if ok else "Failed to start bridge")
+        print("Bridge running" if ok else f"Failed to start bridge: {_bridge_failure_reason(args.port)}")
 
 
 if __name__ == "__main__":

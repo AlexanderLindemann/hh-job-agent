@@ -7,15 +7,19 @@ WEB_URL="${JOB_AGENT_WEB_URL:-https://hh-job-agent.vercel.app}"
 
 echo "==> HH Job Agent: установка локального моста..."
 
-# Определяем папку проекта: текущая, ~/Desktop/hh-job-agent или ~/hh-job-agent
-if [ -f "./app_server.py" ] && [ -f "./bridge_launcher.py" ]; then
-  APP_DIR="$(pwd)"
-elif [ -f "$HOME/Desktop/hh-job-agent/app_server.py" ]; then
-  APP_DIR="$HOME/Desktop/hh-job-agent"
-elif [ -d "$HOME/hh-job-agent/.git" ]; then
-  APP_DIR="$HOME/hh-job-agent"
+# Мост ВСЕГДА ставится в ~/hh-job-agent — вне защищённых macOS папок (Desktop/Documents/Downloads).
+# Обработчик hhagent:// запускается через LaunchServices (HHJobAgentBridge.app), который не имеет
+# TCC-доступа к защищённым папкам: python3 не сможет прочитать файлы проекта и автопробуждение
+# через hhagent://start не сработает. Поэтому текущая папка и ~/Desktop больше не используются.
+APP_DIR="$HOME/hh-job-agent"
+if [ -f "$APP_DIR/app_server.py" ] && [ -f "$APP_DIR/bridge_launcher.py" ]; then
+  echo "==> Использование существующей установки в $APP_DIR..."
+elif [ -d "$APP_DIR/.git" ]; then
+  echo "==> Обновление установки в $APP_DIR..."
+elif [ -d "$APP_DIR" ]; then
+  echo "Ошибка: $APP_DIR существует, но не является установкой проекта. Удалите папку и повторите попытку."
+  exit 1
 else
-  APP_DIR="$HOME/hh-job-agent"
   echo "==> Клонирование репозитория ($BRANCH) в $APP_DIR..."
   command -v git >/dev/null 2>&1 || { echo "Ошибка: установите git и повторите попытку."; exit 1; }
   git clone -b "$BRANCH" "$REPO_URL" "$APP_DIR"

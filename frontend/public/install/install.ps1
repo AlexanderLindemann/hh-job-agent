@@ -30,11 +30,11 @@ function Invoke-NativeChecked {
 
 Write-Host "==> HH Job Agent: установка локального моста (Windows)..."
 
+# Мост ВСЕГДА ставится в ~/hh-job-agent — единая предсказуемая папка на всех ОС.
+# На macOS это также обход TCC-защиты Desktop/Documents/Downloads для обработчика hhagent://.
 $AppDir = Join-Path $HOME "hh-job-agent"
-if ((Test-Path ".\app_server.py") -and (Test-Path ".\bridge_launcher.py")) {
-    $AppDir = (Get-Location).Path
-} elseif (Test-Path (Join-Path $HOME "Desktop\hh-job-agent\app_server.py")) {
-    $AppDir = Join-Path $HOME "Desktop\hh-job-agent"
+if ((Test-Path (Join-Path $AppDir "app_server.py")) -and (Test-Path (Join-Path $AppDir "bridge_launcher.py"))) {
+    Write-Host "==> Использование существующей установки в $AppDir..."
 } elseif (-not (Test-Path (Join-Path $AppDir ".git"))) {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         Write-Host "Ошибка: Git не найден. Установите Git for Windows (https://git-scm.com) и повторите." -ForegroundColor Red

@@ -1,3 +1,4 @@
+import io
 import os
 import sys
 import tempfile
@@ -228,6 +229,93 @@ class TestRemoteBridgeAndCrossPlatform(unittest.TestCase):
             bridge_launcher.main()
         wb_open.assert_called_once()
         self.assertIn("#token=tok123", wb_open.call_args[0][0])
+
+    def test_macos_applescript_passes_url_as_applescript_variable(self):
+        # Реальная цепочка: функция строит текст AppleScript.
+        # this_URL — переменная обработчика AppleScript, конкатенируемая через &;
+        # интерполяция её f-строкой Python давала NameError при регистрации протокола.
+        import bridge_launcher
+
+        script = bridge_launcher._build_macos_applescript("/usr/bin/python3", "/tmp/bridge_launcher.py")
+        self.assertIn("on open location this_URL", script)
+        self.assertIn('" & this_URL & "', script)
+        self.assertNotIn("{this_URL}", script)
+        self.assertIn("on run", script)
+        self.assertIn("--open", script)
+
+    @unittest.skipUnless(sys.platform == "darwin", "osacompile доступен только на macOS")
+    def test_generated_applescript_compiles_with_osacompile(self):
+        # Реальная цепочка: настоящий компилятор AppleScript проверяет сгенерированный скрипт.
+        import subprocess
+
+        import bridge_launcher
+
+        script = bridge_launcher._build_macos_applescript(sys.executable, str(Path(__file__).resolve()))
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "TestBridge.app"
+            subprocess.run(["osacompile", "-o", str(out), "-e", script], check=True)
+            self.assertTrue(out.exists())
+
+    def test_protocol_uri_reports_failure_reason(self):
+        # Реальная цепочка main(): при неудаче пробуждения печатается конкретная причина (AGENTS.md §4),
+        # а не голый "Failed to start bridge" — без неё пользователь не узнаёт, почему мост офлайн.
+        import bridge_launcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            proj.mkdir()
+            with patch.object(bridge_launcher, "PROJECT_DIR", proj), \
+                 patch.object(bridge_launcher, "ensure_bridge_running", return_value=False), \
+                 patch.object(sys, "argv", ["bridge_launcher.py", "hhagent://start"]), \
+                 patch("sys.stdout", new_callable=io.StringIO) as out:
+                bridge_launcher.main()
+            text = out.getvalue()
+            self.assertIn("Failed to start bridge", text)
+            self.assertIn(".venv", text)
+
+    def test_install_sh_targets_home_project_dir(self):
+        # Реальная цепочка: инсталлятор запускается с фиктивным HOME и заглушками git/python3.
+        # Мост ВСЕГДА ставится в ~/hh-job-agent (вне TCC-защищённых папок macOS),
+        # даже если текущая папка содержит проект (например, на Desktop).
+        import subprocess
+
+        script = Path(__file__).resolve().parent / "frontend" / "public" / "install" / "install.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            desktop_proj = root / "Desktop" / "hh-job-agent"
+            desktop_proj.mkdir(parents=True)
+            (desktop_proj / "app_server.py").write_text("")
+            (desktop_proj / "bridge_launcher.py").write_text("")
+            stub_bin = root / "bin"
+            stub_bin.mkdir()
+            git_stub = stub_bin / "git"
+            git_stub.write_text('#!/bin/sh\nmkdir -p "$HOME/hh-job-agent"\nexit 0\n')
+            git_stub.chmod(0o755)
+            py_stub = stub_bin / "python3"
+            py_stub.write_text("#!/bin/sh\nexit 1\n")
+            py_stub.chmod(0o755)
+            env = dict(os.environ, HOME=str(home), PATH=f"{stub_bin}:/usr/bin:/bin")
+
+            # Сценарий 1: чистой машины — клонируем в ~/hh-job-agent, игнорируем проект в текущей папке
+            proc = subprocess.run(
+                ["bash", str(script)],
+                cwd=str(desktop_proj), env=env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertIn("Клонирование репозитория", proc.stdout)
+            self.assertIn(str(home / "hh-job-agent"), proc.stdout)
+            self.assertNotIn(str(desktop_proj), proc.stdout)
+
+            # Сценарий 2: существующая установка в ~/hh-job-agent переиспользуется
+            (home / "hh-job-agent" / "app_server.py").write_text("")
+            (home / "hh-job-agent" / "bridge_launcher.py").write_text("")
+            proc2 = subprocess.run(
+                ["bash", str(script)],
+                cwd=str(desktop_proj), env=env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertIn("Использование существующей установки", proc2.stdout)
+            self.assertIn(str(home / "hh-job-agent"), proc2.stdout)
 
 
 if __name__ == "__main__":
