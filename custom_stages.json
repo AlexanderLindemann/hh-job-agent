@@ -1,1 +1,59 @@
-[]
+[
+  {
+    "id": "custom_url_1796786036592",
+    "name": "https://www.codingjobboard.com/job/ai-engineer-at-wrs-health-remote/37773",
+    "url": "https://www.codingjobboard.com/job/ai-engineer-at-wrs-health-remote/37773",
+    "platform": "Прямой URL",
+    "description": "Прямой отклик по ссылке https://www.codingjobboard.com/job/ai-engineer-at-wrs-health-remote/37773",
+    "command": [
+      "/Users/aleksandrlindemann/Desktop/hh-job-agent/.venv/bin/python3",
+      "-u",
+      "custom_url_agent.py",
+      "--url",
+      "https://www.codingjobboard.com/job/ai-engineer-at-wrs-health-remote/37773"
+    ],
+    "login_command": null,
+    "enabled": true,
+    "is_custom": true,
+    "icon": "Globe",
+    "color": "#06b6d4"
+  },
+  {
+    "id": "custom_url_1796786450568",
+    "name": "https://welldin.app/jobPosition/02db4083-7f2e-468b-8acc-7e1226502d74/application",
+    "url": "https://welldin.app/jobPosition/02db4083-7f2e-468b-8acc-7e1226502d74/application",
+    "platform": "Прямой URL",
+    "description": "Прямой отклик по ссылке https://welldin.app/jobPosition/02db4083-7f2e-468b-8acc-7e1226502d74/application",
+    "command": [
+      "/Users/aleksandrlindemann/Desktop/hh-job-agent/.venv/bin/python3",
+      "-u",
+      "custom_url_agent.py",
+      "--url",
+      "https://welldin.app/jobPosition/02db4083-7f2e-468b-8acc-7e1226502d74/application"
+    ],
+    "login_command": null,
+    "enabled": true,
+    "is_custom": true,
+    "icon": "Globe",
+    "color": "#06b6d4"
+  },
+  {
+    "id": "custom_url_1796812697602",
+    "name": "https://www.getyourguide.careers/jobs/senior-software-engineer-backend-focused-user-platform?utm_source=DPWrgkQl1E&src=LinkedIn&ashby_jid=de78a539-f546-4920-8b07-bd9e574c0ea1",
+    "url": "https://www.getyourguide.careers/jobs/senior-software-engineer-backend-focused-user-platform?utm_source=DPWrgkQl1E&src=LinkedIn&ashby_jid=de78a539-f546-4920-8b07-bd9e574c0ea1",
+    "platform": "Прямой URL",
+    "description": "Прямой отклик по ссылке https://www.getyourguide.careers/jobs/senior-software-engineer-backend-focused-user-platform?utm_source=DPWrgkQl1E&src=LinkedIn&ashby_jid=de78a539-f546-4920-8b07-bd9e574c0ea1",
+    "command": [
+      "/Users/aleksandrlindemann/Desktop/hh-job-agent/.venv/bin/python3",
+      "-u",
+      "custom_url_agent.py",
+      "--url",
+      "https://www.getyourguide.careers/jobs/senior-software-engineer-backend-focused-user-platform?utm_source=DPWrgkQl1E&src=LinkedIn&ashby_jid=de78a539-f546-4920-8b07-bd9e574c0ea1"
+    ],
+    "login_command": null,
+    "enabled": true,
+    "is_custom": true,
+    "icon": "Globe",
+    "color": "#06b6d4"
+  }
+]

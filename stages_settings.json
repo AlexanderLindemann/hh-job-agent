@@ -48,7 +48,7 @@
     "period": "1"
   },
   "hh_chats": {
-    "enabled": false,
+    "enabled": true,
     "period": "3"
   },
   "hh": {
@@ -238,30 +238,6 @@
         "is_custom": true,
         "description": "Поиск и отклик в @ilgiz_recrut",
         "queue_count": 0
-      },
-      {
-        "id": "tg_yuliyashabunevich",
-        "substage_id": "YuliyaShabunevich",
-        "name": "@YuliyaShabunevich",
-        "channel_type": "telegram",
-        "channel_target": "YuliyaShabunevich",
-        "icon": "Send",
-        "enabled": true,
-        "is_custom": true,
-        "description": "Поиск и отклик в @YuliyaShabunevich",
-        "queue_count": 0
-      },
-      {
-        "id": "tg_recruit_all",
-        "substage_id": "RECRUIT_ALL",
-        "name": "@RECRUIT_ALL",
-        "channel_type": "telegram",
-        "channel_target": "RECRUIT_ALL",
-        "icon": "Send",
-        "enabled": true,
-        "is_custom": true,
-        "description": "Поиск и отклик в @RECRUIT_ALL",
-        "queue_count": 0
       }
     ],
     "substages_order": [
@@ -278,9 +254,7 @@
       "nopremote",
       "java_jobs_vakansii",
       "java_jobsit",
-      "ilgiz_recrut",
-      "YuliyaShabunevich",
-      "RECRUIT_ALL"
+      "ilgiz_recrut"
     ]
   },
   "gmail": {
@@ -344,15 +318,15 @@
     "period": "all"
   },
   "custom_url_1796786036592": {
-    "enabled": false,
+    "enabled": true,
     "period": "all"
   },
   "custom_url_1796786450568": {
-    "enabled": false,
+    "enabled": true,
     "period": "all"
   },
   "custom_url_1796812697602": {
-    "enabled": false,
+    "enabled": true,
     "period": "all"
   }
 }
