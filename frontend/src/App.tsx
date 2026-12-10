@@ -741,13 +741,7 @@ export default function App() {
           {/* Connection Status Dropdown Widget */}
           <ConnectionStatusWidget
             isConnected={isConnected}
-            onShutdown={handleOpenShutdownDialog}
             onReconnect={handleReconnectClick}
-            onOpenWizard={() => {
-              fetchOnboardingStatus()
-              setWizardInitialStep(undefined)
-              setIsWizardManuallyOpen(true)
-            }}
           />
 
           {/* LLM Dual-Network Status & Real-Time Activity Widget */}

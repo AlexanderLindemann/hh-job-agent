@@ -329,7 +329,9 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
       {/* Stages List with Smooth Sliding Transitions */}
       <div className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-1.5 transition-all duration-300 scroll-dark">
         {stages.map((stage, idx) => {
-          const hasSubstages = Boolean(stage.substages && stage.substages.length > 0)
+          // Этап telegram всегда показывает панель подэтапов: у нового пользователя
+          // список каналов пуст, и строка добавления канала должна быть доступна сразу.
+          const hasSubstages = stage.id === 'telegram' || Boolean(stage.substages && stage.substages.length > 0)
           const isExpanded = Boolean(expandedStages[stage.id])
           const status = stageStatuses[stage.id] || 'idle'
           const isThisRunning =
@@ -638,16 +640,16 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                 >
                   <div className="overflow-hidden">
                     <div className="mt-1 ml-6 border-l-2 border-neutral-800 space-y-1 py-0.5">
-                      {stage.substages!.map((sub, subIdx) => {
+                      {(stage.substages ?? []).map((sub, subIdx) => {
                         const isSubRunning = currentStage === sub.id || currentStage === sub.substage_id
                         const subStatus = stageStatuses[sub.id] || 'idle'
                         const isSubExcluded = !sub.enabled
                         const queueCount = sub.queue_count ?? 0
                         const isAtsSubstage = sub.channel_type === 'ats' || sub.id === 'telegram_ats' || sub.id === 'deferred_ats'
                         const isTelegramStage = stage.id === 'telegram'
-                        const atsIdx = isTelegramStage ? stage.substages!.findIndex((s) => s.channel_type === 'ats' || s.id === 'telegram_ats') : -1
+                        const atsIdx = isTelegramStage ? (stage.substages ?? []).findIndex((s) => s.channel_type === 'ats' || s.id === 'telegram_ats') : -1
                         const isMoveUpDisabled = isRunning || subIdx === 0 || (isTelegramStage && subIdx === atsIdx)
-                        const isMoveDownDisabled = isRunning || subIdx === stage.substages!.length - 1 || (isTelegramStage && atsIdx !== -1 && (subIdx === atsIdx || subIdx === atsIdx - 1))
+                        const isMoveDownDisabled = isRunning || subIdx === (stage.substages ?? []).length - 1 || (isTelegramStage && atsIdx !== -1 && (subIdx === atsIdx || subIdx === atsIdx - 1))
 
                         return (
                           <div

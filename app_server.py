@@ -240,53 +240,7 @@ STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
         "enabled": True,
         "period": "3",
         "icon": "Send",
-        "color": "#06b6d4",
-        "substages": [
-            {
-                "id": "tg_alljvmjobs",
-                "substage_id": "alljvmjobs",
-                "name": "Geekjob (@alljvmjobs)",
-                "channel_type": "telegram",
-                "channel_target": "alljvmjobs",
-                "icon": "Send",
-                "enabled": True,
-                "is_custom": False,
-                "description": "Все вакансии Java, Scala, Clojure (@alljvmjobs)"
-            },
-            {
-                "id": "tg_job_javadevs",
-                "substage_id": "job_javadevs",
-                "name": "Java Job | Вакансии (@job_javadevs)",
-                "channel_type": "telegram",
-                "channel_target": "job_javadevs",
-                "icon": "Send",
-                "enabled": True,
-                "is_custom": False,
-                "description": "Вакансии Java разработчиков (@job_javadevs)"
-            },
-            {
-                "id": "tg_getit_jobs",
-                "substage_id": "getit_jobs",
-                "name": "GetIT Jobs (@getit_jobs)",
-                "channel_type": "telegram",
-                "channel_target": "getit_jobs",
-                "icon": "Send",
-                "enabled": True,
-                "is_custom": False,
-                "description": "Вакансии GetIT (@getit_jobs)"
-            },
-            {
-                "id": "tg_javist_jobs",
-                "substage_id": "Javist_Jobs",
-                "name": "Java Jobs (@Javist_Jobs)",
-                "channel_type": "telegram",
-                "channel_target": "Javist_Jobs",
-                "icon": "Send",
-                "enabled": True,
-                "is_custom": False,
-                "description": "Канал вакансий Java Jobs (@Javist_Jobs)"
-            }
-        ]
+        "color": "#06b6d4"
     },
     "gmail": {
         "id": "gmail",
@@ -2279,6 +2233,15 @@ def compute_daily_stats():
             "cover_letter": cover_letter_val,
             "details": details_val
         })
+
+    # Новый пользователь (ещё нет записей о вакансиях): генерируем нулевые записи
+    # за последние 7 дней, чтобы блоки статистики в UI отображались даже без истории
+    # (0 отправленных / 0 проанализированных). Реальные данные в БД не создаются.
+    if not days:
+        from datetime import date as _date, timedelta as _timedelta
+        _today = _date.today()
+        for _offset in range(7):
+            days[(_today - _timedelta(days=_offset)).isoformat()]
 
     result = []
     # Ограничиваем историю последними 14 днями для мгновенной передачи в веб-интерфейс без переполнения WebSocket

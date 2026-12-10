@@ -82,12 +82,65 @@ class TestOnboardingFlow(unittest.TestCase):
 
         with patch("onboarding._http_get_json", side_effect=fake_http_get), \
              patch("onboarding._find_ollama_binary", return_value="/usr/local/bin/ollama"), \
-             patch("onboarding.check_llm_status.list_available_models", return_value=[]):
+             patch("onboarding.check_llm_status.list_available_models", return_value=[]), \
+             patch("check_llm_status.LMS_BIN", str(self.project_dir / "no-lms")), \
+             patch("onboarding.shutil.which", return_value=None), \
+             patch("onboarding.check_llm_status.find_lmstudio_app", return_value=None):
             res = onboarding.scan_local_llm_providers(self.project_dir)
 
         self.assertGreaterEqual(len(res["models"]), 2)
         self.assertEqual(res["recommended_model"]["model_id"], "qwen2.5vl:7b")
         self.assertTrue(res["recommended_model"]["is_multimodal"])
+        self.assertIsNone(res["auto_started_provider"])
+        self.assertIsNone(res["auto_loaded_previous_model"])
+
+    def test_scan_llm_autostarts_provider_and_autoloads_previous_model(self):
+        # После перезагрузки: сервер LM Studio офлайн, но программа установлена,
+        # а в config.json сохранена ранее активная модель — скан должен всё подхватить сам.
+        cfg_path = self.project_dir / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+        cfg["lm_studio_url"] = "http://127.0.0.1:1235/v1"
+        cfg["model_name"] = "qwen2.5vl:7b"
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+        fake_lms = self.project_dir / "fake-lms"
+        fake_lms.write_text("", encoding="utf-8")
+
+        lm_probe_calls = {"n": 0}
+
+        def fake_http_get(url: str, timeout: float = 1.5):
+            if url == "http://127.0.0.1:1235/v1/models":
+                lm_probe_calls["n"] += 1
+                if lm_probe_calls["n"] == 1:
+                    return None  # сервер ещё не поднят
+                return {"data": [{"id": "qwen2.5vl:7b"}]}
+            return None
+
+        catalog_calls = {"n": 0}
+
+        def fake_list_models():
+            catalog_calls["n"] += 1
+            if catalog_calls["n"] == 1:
+                return [{"key": "qwen2.5vl:7b", "loaded": False}]
+            return [{"key": "qwen2.5vl:7b", "loaded": True}]
+
+        with patch("onboarding._http_get_json", side_effect=fake_http_get), \
+             patch("onboarding._find_ollama_binary", return_value=None), \
+             patch("check_llm_status.LMS_BIN", str(fake_lms)), \
+             patch("onboarding.shutil.which", return_value=None), \
+             patch("onboarding.check_llm_status.find_lmstudio_app", return_value=None), \
+             patch("onboarding.check_llm_status.try_autostart_server", return_value=True) as mock_autostart, \
+             patch("onboarding.check_llm_status.list_available_models", side_effect=fake_list_models), \
+             patch("onboarding.check_llm_status.try_autoload_model_with_reason", return_value=(True, "")) as mock_load, \
+             patch("onboarding.time.sleep"):
+            res = onboarding.scan_local_llm_providers(self.project_dir)
+
+        mock_autostart.assert_called_once_with(port=1235)
+        mock_load.assert_called_once_with("qwen2.5vl:7b", unload_others=True)
+        self.assertEqual(res["auto_started_provider"], "lmstudio")
+        self.assertEqual(res["auto_loaded_previous_model"], "qwen2.5vl:7b")
+        lm_models = [m for m in res["models"] if m["provider_id"] == "lmstudio"]
+        self.assertTrue(any(m["model_id"] == "qwen2.5vl:7b" and m["loaded"] for m in lm_models))
 
     def test_docx_upload_ru_then_en_enriches_without_duplicates_and_clears_needs_review(self):
         onboarding.ensure_local_workspace_initialized(self.project_dir)

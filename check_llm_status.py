@@ -1,6 +1,7 @@
 #!/Users/aleksandrlindemann/Desktop/hh-job-agent/.venv/bin/python
 import os
 import re
+import shutil
 import sys
 import json
 import time
@@ -15,7 +16,62 @@ if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
 CONFIG_PATH = os.path.join(PROJECT_DIR, "config.json")
-LMS_BIN = os.path.expanduser("~/.lmstudio/bin/lms")
+
+
+def _resolve_lms_bin() -> str:
+    """Путь к CLI `lms` с учётом платформы (Windows: `lms.exe`) и PATH-фолбэка."""
+    home = os.path.expanduser("~")
+    if sys.platform == "win32":
+        candidates = [os.path.join(home, ".lmstudio", "bin", "lms.exe")]
+    else:
+        candidates = [os.path.join(home, ".lmstudio", "bin", "lms")]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return shutil.which("lms") or candidates[0]
+
+
+LMS_BIN = _resolve_lms_bin()
+
+
+def find_lmstudio_app() -> Optional[str]:
+    """Путь к установленному приложению LM Studio / Bionic (работает даже без lms CLI)."""
+    candidates = []
+    if sys.platform == "darwin":
+        candidates = [
+            "/Applications/LM Studio.app",
+            "/Applications/Bionic.app",
+            os.path.expanduser("~/Applications/LM Studio.app"),
+        ]
+    elif sys.platform == "win32":
+        local_appdata = os.environ.get("LOCALAPPDATA", "")
+        program_files = os.environ.get("PROGRAMFILES", "")
+        if local_appdata:
+            candidates.append(os.path.join(local_appdata, "Programs", "LM Studio", "LM Studio.exe"))
+        if program_files:
+            candidates.append(os.path.join(program_files, "LM Studio", "LM Studio.exe"))
+    else:
+        candidates = ["/usr/bin/lm-studio", "/opt/LMStudio/lm-studio"]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def launch_lmstudio_app() -> bool:
+    """Запускает приложение LM Studio / Bionic (best effort после перезагрузки компьютера)."""
+    app = find_lmstudio_app()
+    if not app:
+        return False
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", "-g", app], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen([app], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
+        return True
+    except Exception:
+        return False
 
 def _get_config_path() -> str:
     try:
@@ -122,7 +178,8 @@ def try_autostart_server(port=1235):
         return False
     print(f"🔄 [LM Studio] Попытка автозапуска сервера на порту {port} через lms CLI...")
     try:
-        subprocess.run([LMS_BIN, "server", "start", "--port", str(port), "--cors"], check=True, capture_output=True, text=True, timeout=15)
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        subprocess.run([LMS_BIN, "server", "start", "--port", str(port), "--cors"], check=True, capture_output=True, text=True, timeout=15, creationflags=creationflags)
         time.sleep(2)
         return True
     except Exception as e:

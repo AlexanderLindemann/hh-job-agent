@@ -312,6 +312,12 @@ const DayCard: React.FC<DayCardProps> = ({
               </div>
             ))}
 
+            {/* Нулевой день (новый пользователь без истории): явный плейсхолдер вместо пустой области */}
+            {sortedPlatforms.length === 0 && (
+              <div className="text-[11px] font-mono text-neutral-500 py-2 text-center">
+                Нет откликов
+              </div>
+            )}
           </div>
         </div>
 

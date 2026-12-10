@@ -1095,19 +1095,45 @@ def click_chat_option(page, option_text: str) -> tuple[bool, str]:
     except Exception as e:
         return False, str(e)
 
+CHAT_INPUT_SELECTOR = 'textarea[data-qa="text-input"], [data-qa="chatik-message-input"] textarea, textarea'
+
+
+def get_chat_input_element(page):
+    """Возвращает элемент textarea ввода активного чата hh.ru, если он видим и не заблокирован, иначе None."""
+    ta = page.query_selector(CHAT_INPUT_SELECTOR)
+    if not ta:
+        return None
+    try:
+        if not ta.is_visible():
+            return None
+        if ta.get_attribute("disabled") is not None:
+            return None
+    except Exception:
+        return None
+    return ta
+
+
+def check_chat_input_available(page) -> tuple[bool, str]:
+    """
+    Единая проверка доступности поля ввода активного чата hh.ru (видимость + атрибут disabled).
+    Переиспользуется на всех этапах: предпроверка до анализа LLM, отправка ответа и follow-up напоминания.
+    Возвращает (доступно, причина недоступности).
+    """
+    dismiss_cookies_banner(page)
+    if get_chat_input_element(page) is None:
+        return False, "Поле ввода недоступно (не найдено, скрыто или заблокировано)"
+    return True, ""
+
+
 def send_chat_message(page, message_text: str) -> tuple[bool, str]:
     """Отправляет текст в активный чат hh.ru с защитой от перехвата клика баннерами."""
     dismiss_cookies_banner(page)
 
-    ta = page.query_selector('textarea[data-qa="text-input"], [data-qa="chatik-message-input"] textarea, textarea')
-    if not ta or not ta.is_visible():
-        return False, "Поле ввода не найдено или скрыто"
+    ta = get_chat_input_element(page)
+    if ta is None:
+        return False, "Поле ввода недоступно (не найдено, скрыто или заблокировано)"
 
     try:
-        is_disabled = ta.get_attribute("disabled") is not None
-        if is_disabled:
-            return False, "Поле ввода заблокировано"
-
         ta.click(force=True, timeout=3000)
         ta.fill(message_text)
         page.wait_for_timeout(500)
@@ -1580,6 +1606,23 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                 print(f"   ℹ️ [{co}] Ранее зафиксирован статус: {curr_state.get('status')}. Пропускаем.")
                 continue
 
+            # Предпроверка доступности поля ввода ДО анализа нейросетью (единый инструмент check_chat_input_available):
+            # если поле недоступно и нет готовых кнопок-ответов — диалог пропускается без вызова LLM,
+            # статус остаётся нейтральным для повторной проверки в следующем запуске.
+            input_ok, input_reason = check_chat_input_available(page)
+            if not input_ok:
+                try:
+                    page.wait_for_timeout(1500)
+                except Exception:
+                    pass
+                input_ok, input_reason = check_chat_input_available(page)
+            if not input_ok:
+                pre_options = extract_chat_options(page)
+                if not pre_options:
+                    print(f"   ⚠️ [{co}] {input_reason} — диалог пропущен без анализа нейросетью (повторная проверка в следующий запуск).")
+                    continue
+                print(f"   ℹ️ [{co}] {input_reason}, но обнаружены готовые варианты ответов ({len(pre_options)}) — обработка продолжается через кнопки.")
+
             # Цикл последовательной обработки вопросов диалога (анкета / бот до 4 шагов подряд)
             prev_turn_hash = None
             for dialog_step in range(4):
@@ -1919,16 +1962,9 @@ def _handle_followup_for_chat(
 
     if remind_count == 0:
         print(f"   🔔 [{co} | {vt}] {days_elapsed} дн. без прогресса (>= 7 дн.) — проверяем отправку напоминания...")
-        ta = page.query_selector('textarea[data-qa="text-input"], [data-qa="chatik-message-input"] textarea, textarea')
-        is_disabled = False
-        if ta:
-            try:
-                is_disabled = ta.get_attribute("disabled") is not None
-            except Exception:
-                is_disabled = False
-
-        if not ta or not ta.is_visible() or is_disabled:
-            print(f"   ⚠️ [{co}] Чат закрыт для ввода сообщения.")
+        input_ok, input_reason = check_chat_input_available(page)
+        if not input_ok:
+            print(f"   ⚠️ [{co}] Чат закрыт для ввода сообщения: {input_reason}")
             save_or_update_chat_state(
                 chat_states, final_key,
                 url=clean_vac_url, qa=target_qa, chat_id=chat_id, company=co, title=vt,
@@ -2158,6 +2194,21 @@ def _process_single_reminder_chat(
             avail_options_texts = [opt["text"] for opt in chat_options]
             if avail_options_texts:
                 print(f"   🔘 Обнаружены готовые варианты ответов в чате ({len(avail_options_texts)}): {avail_options_texts}")
+
+            # Предпроверка доступности поля ввода ДО анализа нейросетью (единый инструмент check_chat_input_available):
+            # если поле недоступно и нет готовых кнопок-ответов — анализ пропускается, статус нейтрален для повтора.
+            input_ok, input_reason = check_chat_input_available(page)
+            if not input_ok:
+                try:
+                    page.wait_for_timeout(1500)
+                except Exception:
+                    pass
+                input_ok, input_reason = check_chat_input_available(page)
+            if not input_ok and not avail_options_texts:
+                print(f"   ⚠️ [{co}] {input_reason} — анализ пропущен (повторная проверка в следующий запуск).")
+                return answered_delta, reminded_delta, page
+            if not input_ok:
+                print(f"   ℹ️ [{co}] {input_reason}, но обнаружены готовые варианты ответов — обработка продолжается через кнопки.")
 
             print(f"   📩 [{co} | {vt}] Входящее сообщение в истории: \"{incoming_text.replace(chr(10), ' ')[:140]}...\"")
             print("   🧠 Анализируем сообщение через нейросеть...")

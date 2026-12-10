@@ -87,12 +87,12 @@ export const LanQrWidget: React.FC = () => {
         className="p-0 bg-[#0c0c0f] text-neutral-100 rounded-2xl border border-white/25 shadow-[0_24px_64px_rgba(0,0,0,0.85)] m-auto outline-none overflow-hidden"
       >
         {error ? (
-          <div className="text-red-300 text-xs p-5 max-w-xs text-center">
+          <div className="text-red-300 text-xs p-6 max-w-xs text-center">
             {error}
           </div>
         ) : (
-          <div className="p-4">
-            <div className="bg-white p-2 rounded-xl">
+          <div className="p-6">
+            <div className="bg-white p-3 rounded-xl">
               {isLoading || !qrDataUrl ? (
                 <div className="w-56 h-56 flex items-center justify-center text-neutral-400 text-xs">
                   ...

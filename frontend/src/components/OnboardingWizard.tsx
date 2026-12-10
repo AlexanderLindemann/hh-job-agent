@@ -64,6 +64,8 @@ interface ScanLlmResponse {
   recommended_model: DiscoveredModel | null
   recommended_ollama_model: string
   ollama_installed: boolean
+  auto_started_provider: string | null
+  auto_loaded_previous_model: string | null
 }
 
 interface OnboardingWizardProps {
@@ -756,16 +758,29 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                     <div ref={llmLogsEndRef} />
                   </div>
                 ) : scanData && scanData.models.length > 0 ? (
-                  <div className="pt-1 flex items-center justify-between text-xs text-neutral-500">
-                    <span>Нужна другая модель?</span>
-                    <button
-                      type="button"
-                      onClick={() => handleSetupLlm('install_ollama')}
-                      disabled={isSettingUpLlm}
-                      className="text-neutral-400 hover:text-white transition-colors cursor-pointer"
-                    >
-                      Установить Ollama автоматически
-                    </button>
+                  <div className="pt-1 space-y-1.5">
+                    {scanData.auto_loaded_previous_model && (
+                      <div className="text-xs text-neutral-400">
+                        Ранее активная нейросеть автоматически загружена:{' '}
+                        <span className="text-neutral-200">{scanData.auto_loaded_previous_model}</span>
+                      </div>
+                    )}
+                    {!scanData.auto_loaded_previous_model && scanData.auto_started_provider && (
+                      <div className="text-xs text-neutral-400">
+                        Программа нейросети запущена автоматически — можно выбирать модель ниже.
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between text-xs text-neutral-500">
+                      <span>Нужна другая модель?</span>
+                      <button
+                        type="button"
+                        onClick={() => handleSetupLlm('install_ollama')}
+                        disabled={isSettingUpLlm}
+                        className="text-neutral-400 hover:text-white transition-colors cursor-pointer"
+                      >
+                        Установить Ollama автоматически
+                      </button>
+                    </div>
                   </div>
                 ) : null}
               </div>

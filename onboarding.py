@@ -699,17 +699,37 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
             lm_urls.append(default_u)
 
     lms_installed = os.path.exists(check_llm_status.LMS_BIN) or bool(shutil.which("lms"))
-    lm_online_url = None
-    lm_loaded_ids: List[str] = []
-    for u in lm_urls:
-        data = _http_get_json(f"{u}/models", timeout=1.2)
-        if data and isinstance(data.get("data"), list):
-            lm_online_url = u
-            for item in data["data"]:
-                mid = item.get("id")
-                if mid:
-                    lm_loaded_ids.append(mid)
-            break
+    lm_app_path = check_llm_status.find_lmstudio_app()
+
+    def _probe_lm_urls() -> Tuple[Optional[str], List[str]]:
+        for u in lm_urls:
+            data = _http_get_json(f"{u}/models", timeout=1.2)
+            if data and isinstance(data.get("data"), list):
+                return u, [item.get("id") for item in data["data"] if item.get("id")]
+        return None, []
+
+    lm_online_url, lm_loaded_ids = _probe_lm_urls()
+
+    # После перезагрузки компьютера программа может быть установлена, но сервер не запущен:
+    # автозапускаем её (lms CLI или само приложение) и ждём появления сервера — без действий пользователя.
+    auto_started_provider = None
+    if not lm_online_url and (lms_installed or lm_app_path):
+        if lms_installed:
+            try:
+                check_llm_status.try_autostart_server(port=1235)
+            except Exception:
+                pass
+        elif lm_app_path:
+            try:
+                check_llm_status.launch_lmstudio_app()
+            except Exception:
+                pass
+        for _ in range(20):
+            time.sleep(1.0)
+            lm_online_url, lm_loaded_ids = _probe_lm_urls()
+            if lm_online_url:
+                auto_started_provider = "lmstudio"
+                break
 
     lms_catalog = []
     if lms_installed:
@@ -718,7 +738,32 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
         except Exception:
             lms_catalog = []
 
-    if lm_online_url or lms_installed:
+    # Автоподхват ранее активной нейросети из config.json: если сервер онлайн и модель установлена,
+    # загружаем её в память автоматически — на шаге 2 она сразу будет выбрана и готова к работе.
+    auto_loaded_previous_model = None
+    prev_model = str(cfg.get("model_name") or "").strip()
+    prev_url = str(cfg.get("lm_studio_url") or "").strip().rstrip("/")
+    if (
+        lm_online_url
+        and lms_installed
+        and prev_model
+        and not _is_placeholder(prev_model)
+        and (not prev_url or prev_url == lm_online_url)
+    ):
+        catalog_keys = {str(e.get("key") or "") for e in lms_catalog}
+        if not catalog_keys or prev_model in catalog_keys:
+            try:
+                ok_load, _load_err = check_llm_status.try_autoload_model_with_reason(prev_model, unload_others=True)
+            except Exception:
+                ok_load = False
+            if ok_load:
+                auto_loaded_previous_model = prev_model
+                try:
+                    lms_catalog = check_llm_status.list_available_models()
+                except Exception:
+                    pass
+
+    if lm_online_url or lms_installed or lm_app_path:
         target_lm_url = lm_online_url or lm_urls[0]
         providers.append({
             "id": "lmstudio",
@@ -743,6 +788,13 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
     ollama_base = "http://127.0.0.1:11434/v1"
     ollama_tags = _http_get_json("http://127.0.0.1:11434/api/tags", timeout=1.2)
     ollama_online = ollama_tags is not None
+    if ollama_bin and not ollama_online:
+        # Автозапуск сервера Ollama после перезагрузки — без действий пользователя
+        if _ensure_ollama_running(ollama_bin):
+            ollama_tags = _http_get_json("http://127.0.0.1:11434/api/tags", timeout=1.2)
+            ollama_online = ollama_tags is not None
+            if ollama_online and not auto_started_provider:
+                auto_started_provider = "ollama"
     if ollama_bin or ollama_online:
         providers.append({
             "id": "ollama",
@@ -784,6 +836,8 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
         "recommended_model": discovered_models[0] if discovered_models else None,
         "recommended_ollama_model": recommended_ollama,
         "ollama_installed": bool(ollama_bin or ollama_online),
+        "auto_started_provider": auto_started_provider,
+        "auto_loaded_previous_model": auto_loaded_previous_model,
     }
 
 

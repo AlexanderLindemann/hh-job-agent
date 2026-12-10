@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react'
-import { Server } from 'lucide-react'
-import { apiFetch, getDisplayServerAddress } from '@/lib/api'
+import { Server, AlertTriangle, Copy } from 'lucide-react'
+import { apiFetch, getDisplayServerAddress, probeBridgeHealth } from '@/lib/api'
 
 export interface DiagnosticsData {
   status: string
@@ -16,27 +16,26 @@ export interface DiagnosticsData {
 
 interface ConnectionStatusWidgetProps {
   isConnected: boolean
-  onShutdown?: () => void
-  onOpenWizard?: () => void
-  /** Будит локального агента (hhagent://start) — вызывается при клике по плашке ОФЛАЙН. */
+  /** Пробуждает локального агента (hhagent://start) — вызывается кнопкой «Возобновить соединение». */
   onReconnect?: () => void
 }
 
 export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
   isConnected,
-  onShutdown,
-  onOpenWizard,
   onReconnect
 }) => {
   const [isOpen, setIsOpen] = useState(false)
   const [data, setData] = useState<DiagnosticsData | null>(null)
-  const [isLoading, setIsLoading] = useState(false)
-  const [isRebuilding, setIsRebuilding] = useState(false)
-  const [statusMessage, setStatusMessage] = useState<string | null>(null)
+  const [isProbing, setIsProbing] = useState(false)
+  const [connectionFailed, setConnectionFailed] = useState(false)
+  const [reconnectLog, setReconnectLog] = useState<string[]>([])
+  const [isLogDialogOpen, setIsLogDialogOpen] = useState(false)
+  const [copyFeedback, setCopyFeedback] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
+  const logDialogRef = useRef<HTMLDialogElement>(null)
+  const probeStopRef = useRef(false)
 
   const fetchDiagnostics = async () => {
-    setIsLoading(true)
     try {
       const res = await apiFetch('/api/diagnostics')
       if (res.ok) {
@@ -45,13 +44,27 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
       }
     } catch {
       // Игнорируем сетевые ошибки при падении сервера
-    } finally {
-      setIsLoading(false)
     }
   }
 
   useEffect(() => {
     fetchDiagnostics()
+  }, [])
+
+  // При восстановлении соединения прерываем цикл опроса и сбрасываем ошибку
+  useEffect(() => {
+    if (isConnected) {
+      probeStopRef.current = true
+      setIsProbing(false)
+      setConnectionFailed(false)
+    }
+  }, [isConnected])
+
+  // Остановка цикла опроса при размонтировании
+  useEffect(() => {
+    return () => {
+      probeStopRef.current = true
+    }
   }, [])
 
   useEffect(() => {
@@ -75,50 +88,75 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
     }
   }, [isOpen])
 
-  const handleRebuildFrontend = async (e: React.MouseEvent) => {
+  // Минималистичный диалог журнала подключения (тот же стиль, что и у QR-кода)
+  useEffect(() => {
+    const dlg = logDialogRef.current
+    if (!dlg) return
+    if (isLogDialogOpen) {
+      if (!dlg.open) dlg.showModal()
+    } else if (dlg.open) {
+      dlg.close()
+    }
+  }, [isLogDialogOpen])
+
+  // Единственное действие панели: возобновить соединение с компьютером.
+  // Будит агента и опрашивает сервер, ведя журнал причин неудачи.
+  const handleResumeConnection = async (e: React.MouseEvent) => {
     e.stopPropagation()
-    if (isRebuilding) return
-    setIsRebuilding(true)
-    setStatusMessage('Сборка интерфейса...')
-    try {
-      const res = await apiFetch('/api/rebuild_frontend', { method: 'POST' })
-      const resJson = await res.json()
-      if (resJson.status === 'success') {
-        setStatusMessage('Готово! Перезагрузка...')
-        setTimeout(() => {
-          window.location.reload()
-        }, 600)
-      } else {
-        setStatusMessage(`Ошибка сборки: ${resJson.output || resJson.detail || 'сбой'}`)
+    if (isConnected || isProbing) return
+    setIsProbing(true)
+    setConnectionFailed(false)
+    probeStopRef.current = false
+
+    const entries: string[] = []
+    const push = (msg: string) => {
+      entries.push(`[${new Date().toLocaleTimeString('ru-RU')}] ${msg}`)
+      setReconnectLog([...entries])
+    }
+
+    push(`Адрес компьютера: ${getDisplayServerAddress()}`)
+    push('Пробуждение агента на компьютере...')
+    onReconnect?.()
+
+    let outcome: 'online' | 'auth' | 'failed' = 'failed'
+    for (let attempt = 1; attempt <= 8; attempt++) {
+      if (probeStopRef.current) return
+      await new Promise((r) => setTimeout(r, 2000))
+      if (probeStopRef.current) return
+      try {
+        const res = await probeBridgeHealth()
+        if (res.state === 'online') {
+          push('Сервер отвечает — соединение установлено')
+          outcome = 'online'
+          break
+        }
+        if (res.state === 'auth_required') {
+          push('Сервер доступен, но требуется ключ доступа (token). Откройте мастер настройки и введите токен.')
+          outcome = 'auth'
+          break
+        }
+        push(`Попытка ${attempt}: сервер недоступен${res.error ? ` — ${res.error}` : ''}`)
+      } catch (err) {
+        push(`Попытка ${attempt}: ошибка опроса — ${err instanceof Error ? err.message : String(err)}`)
       }
-    } catch (err) {
-      setStatusMessage(`Ошибка запроса: ${String(err)}`)
-    } finally {
-      setIsRebuilding(false)
+    }
+
+    setIsProbing(false)
+    if (outcome === 'online') {
+      setConnectionFailed(false)
+    } else {
+      push('Итог: подключение не установлено')
+      setConnectionFailed(true)
     }
   }
 
-  const handleForceReload = (e: React.MouseEvent) => {
-    e.stopPropagation()
-    window.location.reload()
-  }
-
-  const handlePoll = (e: React.MouseEvent) => {
-    e.stopPropagation()
-    fetchDiagnostics()
-  }
-
-  const handleShutdownClick = async (e: React.MouseEvent) => {
-    e.stopPropagation()
-    if (onShutdown) {
-      onShutdown()
-      return
-    }
-    if (!confirm('Выключить сервер Studio и завершить приложение?')) return
+  const handleCopyLog = async () => {
     try {
-      await apiFetch('/api/shutdown', { method: 'POST' })
+      await navigator.clipboard.writeText(reconnectLog.join('\n'))
+      setCopyFeedback(true)
+      setTimeout(() => setCopyFeedback(false), 1500)
     } catch {
-      // Игнорируем сетевые ошибки, так как сервер завершается немедленно
+      // Игнорируем ошибки буфера обмена
     }
   }
 
@@ -169,17 +207,11 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
       className={`relative w-auto lg:w-[245px] shrink-0 ${isOpen ? 'shadow-2xl z-50' : ''}`}
       ref={containerRef}
     >
-      {/* Кнопка-плашка сервера: офлайн — будит агента, онлайн — открывает диагностику */}
+      {/* Кнопка-плашка сервера: открывает панель подключения */}
       <button
         type="button"
-        title={!isConnected ? 'Агент офлайн — нажмите, чтобы запустить его и подключиться' : undefined}
-        onClick={() => {
-          if (!isConnected && onReconnect) {
-            onReconnect()
-            return
-          }
-          setIsOpen((prev) => !prev)
-        }}
+        title="Подключение к компьютеру"
+        onClick={() => setIsOpen((prev) => !prev)}
         className={`w-full h-8 flex items-center justify-between gap-1.5 lg:gap-0 px-2 lg:px-3 text-[11px] lg:text-xs font-mono font-semibold rounded-none cursor-pointer select-none transition-colors ${
           isOpen
             ? 'bg-white text-neutral-950'
@@ -256,11 +288,9 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
             <span className="text-neutral-800 font-semibold text-[10px]">No-Cache (активен)</span>
           </div>
 
-          {/* Последнее событие запуска или ошибка */}
+          {/* Последнее событие запуска */}
           <div className="pt-1 text-[10px] text-neutral-500 h-[16px] truncate" title={lastLaunchEvent || ''}>
-            {statusMessage ? (
-              <span className="text-neutral-900 font-semibold">{statusMessage}</span>
-            ) : lastLaunchEvent ? (
+            {lastLaunchEvent ? (
               <span>{lastLaunchEvent}</span>
             ) : (
               <span className="text-neutral-400">Система готова</span>
@@ -268,62 +298,61 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
           </div>
         </div>
 
-        {/* Кнопки действий */}
-        <div className="grid grid-cols-2 gap-1.5 pt-2">
-          <button
-            type="button"
-            onClick={handlePoll}
-            disabled={isLoading}
-            className="h-7 flex items-center justify-center bg-neutral-100 hover:bg-neutral-200 text-neutral-800 transition-colors text-[11px] font-semibold text-center rounded-none disabled:opacity-50 select-none cursor-pointer"
-            title="Опросить статус сервера"
-          >
-            {isLoading ? 'Опрос...' : 'Опрос'}
-          </button>
-
-          <button
-            type="button"
-            onClick={handleForceReload}
-            className="h-7 flex items-center justify-center bg-neutral-100 hover:bg-neutral-200 text-neutral-800 transition-colors text-[11px] font-semibold text-center rounded-none select-none cursor-pointer"
-            title="Перезагрузить страницу (сброс кэша)"
-          >
-            Обновить UI
-          </button>
-
-          <button
-            type="button"
-            onClick={handleRebuildFrontend}
-            disabled={isRebuilding}
-            className="h-7 flex items-center justify-center bg-neutral-900 hover:bg-neutral-800 text-white transition-colors text-[11px] font-bold text-center rounded-none disabled:opacity-50 select-none cursor-pointer"
-            title="Скомпилировать исходники UI через npm run build"
-          >
-            {isRebuilding ? 'Сборка...' : 'Сборка UI'}
-          </button>
-
-          <button
-            type="button"
-            onClick={handleShutdownClick}
-            className="h-7 flex items-center justify-center bg-neutral-100 hover:bg-red-50 text-neutral-700 hover:text-red-700 border border-transparent hover:border-red-200 transition-colors text-[11px] font-semibold text-center rounded-none select-none cursor-pointer"
-            title="Остановить сервер и выключить приложение"
-          >
-            Выйти
-          </button>
-
-          {onOpenWizard && (
+        {/* Единственное действие: возобновить соединение (+ журнал при неудаче) */}
+        <div className="pt-2 flex items-center gap-1.5">
+          {connectionFailed && (
             <button
               type="button"
               onClick={(e) => {
                 e.stopPropagation()
-                setIsOpen(false)
-                onOpenWizard()
+                setIsLogDialogOpen(true)
               }}
-              className="col-span-2 h-7 flex items-center justify-center bg-neutral-100 hover:bg-neutral-200 text-neutral-900 transition-colors text-[11px] font-semibold text-center rounded-none select-none cursor-pointer"
-              title="Открыть мастер настройки (нейросеть, резюме, Q&A)"
+              title="Журнал: почему не удалось подключиться"
+              aria-label="Открыть журнал подключения"
+              className="w-7 h-7 shrink-0 flex items-center justify-center bg-neutral-100 hover:bg-neutral-200 text-amber-600 transition-colors rounded-none cursor-pointer select-none"
             >
-              Мастер настройки
+              <AlertTriangle className="w-3.5 h-3.5" />
             </button>
           )}
+          <button
+            type="button"
+            onClick={handleResumeConnection}
+            disabled={isConnected || isProbing}
+            className="flex-1 h-7 flex items-center justify-center bg-neutral-900 hover:bg-neutral-800 text-white transition-colors text-[11px] font-bold text-center rounded-none disabled:opacity-50 disabled:cursor-default select-none cursor-pointer"
+            title="Возобновить соединение с компьютером"
+          >
+            {isConnected ? 'Соединение активно' : isProbing ? 'Подключение...' : 'Возобновить соединение'}
+          </button>
         </div>
       </div>
+
+      {/* Минималистичный диалог журнала: только логи и кнопка «Скопировать» */}
+      <dialog
+        ref={logDialogRef}
+        {...({ closedby: 'any' } as Record<string, string>)}
+        aria-label="Журнал подключения"
+        onClose={() => setIsLogDialogOpen(false)}
+        onClick={(e) => {
+          if (e.target === logDialogRef.current) {
+            setIsLogDialogOpen(false)
+          }
+        }}
+        className="p-0 bg-[#0c0c0f] text-neutral-100 rounded-2xl border border-white/25 shadow-[0_24px_64px_rgba(0,0,0,0.85)] m-auto outline-none overflow-hidden w-[min(90vw,420px)]"
+      >
+        <div className="p-4 flex flex-col gap-3">
+          <div className="max-h-[50vh] overflow-y-auto font-mono text-[11px] leading-relaxed text-neutral-300 whitespace-pre-wrap break-words">
+            {reconnectLog.length > 0 ? reconnectLog.join('\n') : 'Журнал пуст'}
+          </div>
+          <button
+            type="button"
+            onClick={handleCopyLog}
+            className="self-end h-7 px-3 flex items-center gap-1.5 bg-white/10 hover:bg-white/20 text-neutral-100 text-[11px] font-semibold transition-colors cursor-pointer select-none"
+          >
+            <Copy className="w-3 h-3" />
+            {copyFeedback ? 'Скопировано' : 'Скопировать'}
+          </button>
+        </div>
+      </dialog>
     </div>
   )
 }

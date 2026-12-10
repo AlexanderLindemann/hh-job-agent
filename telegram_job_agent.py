@@ -818,41 +818,11 @@ def _enqueue_and_log_vacancy(
 
 
 def get_telegram_substages_config() -> tuple[list, list]:
-    """Читает сохранённый порядок и список подэтапов-каналов Telegram из stages_settings.json."""
-    default_channels = [
-        {
-            "id": "tg_alljvmjobs",
-            "substage_id": "alljvmjobs",
-            "name": "Geekjob (@alljvmjobs)",
-            "channel_type": "telegram",
-            "channel_target": "alljvmjobs",
-            "enabled": True,
-        },
-        {
-            "id": "tg_job_javadevs",
-            "substage_id": "job_javadevs",
-            "name": "Java Job | Вакансии (@job_javadevs)",
-            "channel_type": "telegram",
-            "channel_target": "job_javadevs",
-            "enabled": True,
-        },
-        {
-            "id": "tg_getit_jobs",
-            "substage_id": "getit_jobs",
-            "name": "GetIT Jobs (@getit_jobs)",
-            "channel_type": "telegram",
-            "channel_target": "getit_jobs",
-            "enabled": True,
-        },
-        {
-            "id": "tg_javist_jobs",
-            "substage_id": "Javist_Jobs",
-            "name": "Java Jobs (@Javist_Jobs)",
-            "channel_type": "telegram",
-            "channel_target": "Javist_Jobs",
-            "enabled": True,
-        },
-    ]
+    """Читает сохранённый порядок и список подэтапов-каналов Telegram из stages_settings.json.
+
+    Дефолтных каналов нет: у нового пользователя список пуст, пока каналы не добавлены
+    вручную через интерфейс (POST /api/stages/telegram/substage).
+    """
     try:
         settings_path = os.path.abspath("./stages_settings.json")
         if os.path.exists(settings_path):
@@ -871,7 +841,7 @@ def get_telegram_substages_config() -> tuple[list, list]:
                 return order, clean_subs
     except Exception:
         pass
-    return [s["substage_id"] for s in default_channels], default_channels
+    return [], []
 
 
 def _notify_telegram_event(title: str, message: str):
@@ -1644,6 +1614,16 @@ def run_telegram_job_agent():
     chat_states = db.get_chat_states()
     reply_stats = {"replied": 0}
 
+    # Проверка настроенных каналов до запуска браузера: у нового пользователя
+    # список каналов пуст, этап корректно пропускается без открывания Telegram Web.
+    enabled_channels: list = []
+    if not args.channel:
+        _, sub_channels = get_telegram_substages_config()
+        enabled_channels = [c for c in sub_channels if c.get("enabled", True)]
+        if not enabled_channels:
+            print("ℹ️ [Telegram] Список каналов пуст — добавьте каналы через интерфейс. Этап пропущен.")
+            sys.exit(0)
+
     cleanup_stale_singleton_lock(TG_USER_DATA_DIR)
     if args.headful:
         is_headless = False
@@ -1769,9 +1749,6 @@ def run_telegram_job_agent():
             skipped_count += s
             processed_count += p_cnt
         else:
-            _, sub_channels = get_telegram_substages_config()
-            enabled_channels = [c for c in sub_channels if c.get("enabled", True)]
-
             for ch_info in enabled_channels:
                 ch_target = ch_info.get("channel_target") or ch_info.get("substage_id") or ch_info.get("id", "")
                 ch_label = ch_info.get("name") or ch_target

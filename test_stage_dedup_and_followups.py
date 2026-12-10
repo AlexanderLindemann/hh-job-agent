@@ -1344,6 +1344,172 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
         self.assertEqual(payload["items"][0]["error_signature"], "hh:set_chats_unread_filter:hh_unread_checkbox_toggle_failed")
         self.assertTrue(error_reporter.DEFAULT_REPORT_PATH.exists())
 
+    def test_hh_unread_phase_skips_chat_without_llm_when_input_unavailable(self):
+        """Если поле ввода недоступно и готовых кнопок-ответов нет — диалог пропускается БЕЗ вызова LLM, статус нейтрален."""
+        html = """
+        <html><body>
+          <label class="magritte-cell" data-qa="cell">
+            <input data-qa="chatik-checkbox-only-unread"
+                   class="magritte-checkbox-input magritte-checkbox-input-checked"
+                   type="checkbox" />
+            <span data-qa="cell-text-content">Только непрочитанные</span>
+          </label>
+          <div data-qa="chatik-chat-list" style="height: 300px; overflow-y: auto;">
+            <a data-qa="chatik-open-chat-101" href="/chat/101" style="display:block;">
+              <span data-qa="chat-cell-title">Senior Java</span>
+              <span data-qa="chat-cell-subtitle">NoInputCo</span>
+              <span data-qa="chat-cell-creation-time">Сегодня</span>
+              <span data-qa="chat-cell-last-message">Какой у вас стек?</span>
+              <span data-qa="chatik-info-badges">1</span>
+            </a>
+          </div>
+          <div data-qa="chatik-layout">
+            <div id="chat-header"></div>
+            <div id="chat-messages"></div>
+            <button data-qa="chatik-send-message">Отправить</button>
+          </div>
+          <script>
+            window.__opened = [];
+            document.querySelector('a[data-qa="chatik-open-chat-101"]').onclick = (e) => {
+              e.preventDefault();
+              window.__opened.push('101');
+              document.getElementById('chat-header').innerHTML = '<a data-qa="chatik-header-vacancy-link" href="https://hh.ru/vacancy/101001">Senior Java</a>';
+              document.getElementById('chat-messages').innerHTML = '<div data-qa="chatik-chat-message-0" class="incoming"><div data-qa="bubble" class="incoming">Какой у вас стек?</div></div>';
+            };
+          </script>
+        </body></html>
+        """
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+
+            with patch.object(
+                vision_inspector,
+                "verify_hh_unread_filter_visually",
+                return_value={"checked": True, "confirmed": True, "reason": ""},
+            ), \
+                 patch.object(hh_chats_processor, "update_stream"), \
+                 patch.object(hh_chats_processor, "notify_user_macos"), \
+                 patch.object(hh_chats_processor, "analyze_and_reply_hh_chat") as mock_analyze, \
+                 patch.object(hh_chats_processor, "confirm_or_edit_chat_reply", return_value=(True, "Java и Kotlin.")):
+                answered, page = hh_chats_processor.process_unread_chats_phase(
+                    page=page,
+                    llm_client=object(),
+                    model_name="test-model",
+                    resume_text="Senior Java",
+                    qa_cfg={"answers": []},
+                    candidate_cfg={},
+                    history=[],
+                    history_urls=set(),
+                    chat_states=db.get_chat_states(),
+                    now=datetime(2026, 12, 7, 15, 0, 0),
+                )
+
+            opened = page.evaluate("() => window.__opened")
+            browser.close()
+
+        # Чат открыт, но анализ нейросетью НЕ вызывался (предпроверка поля ввода сработала до LLM)
+        self.assertEqual(opened, ["101"])
+        mock_analyze.assert_not_called()
+        self.assertEqual(answered, 0)
+        # Статус остаётся нейтральным для повторной проверки в следующий запуск
+        states = db.get_chat_states()
+        self.assertFalse(
+            any(s.get("status") in ("rejected", "interview", "forgotten") for s in states.values())
+        )
+
+    def test_hh_unread_phase_continues_when_input_unavailable_but_option_buttons_exist(self):
+        """Если поле ввода заблокировано, но есть готовые кнопки-ответов — обработка продолжается через кнопки (LLM вызывается)."""
+        html = """
+        <html><body>
+          <label class="magritte-cell" data-qa="cell">
+            <input data-qa="chatik-checkbox-only-unread"
+                   class="magritte-checkbox-input magritte-checkbox-input-checked"
+                   type="checkbox" />
+            <span data-qa="cell-text-content">Только непрочитанные</span>
+          </label>
+          <div data-qa="chatik-chat-list" style="height: 300px; overflow-y: auto;">
+            <a data-qa="chatik-open-chat-101" href="/chat/101" style="display:block;">
+              <span data-qa="chat-cell-title">Senior Java</span>
+              <span data-qa="chat-cell-subtitle">BotCo</span>
+              <span data-qa="chat-cell-creation-time">Сегодня</span>
+              <span data-qa="chat-cell-last-message">Пройдите интервью с ботом</span>
+              <span data-qa="chatik-info-badges">1</span>
+            </a>
+          </div>
+          <div data-qa="chatik-layout">
+            <div id="chat-header"></div>
+            <div id="chat-messages"></div>
+            <textarea data-qa="text-input" disabled></textarea>
+            <button data-qa="chatik-send-message">Отправить</button>
+          </div>
+          <script>
+            window.__opened = [];
+            document.querySelector('a[data-qa="chatik-open-chat-101"]').onclick = (e) => {
+              e.preventDefault();
+              window.__opened.push('101');
+              document.getElementById('chat-header').innerHTML = '<a data-qa="chatik-header-vacancy-link" href="https://hh.ru/vacancy/101001">Senior Java</a>';
+              document.getElementById('chat-messages').innerHTML = '<div data-qa="chatik-chat-message-0" class="incoming"><div data-qa="bubble" class="incoming">Пройдите интервью с ботом</div><button data-qa="quick-repl-option">Готов созвониться</button></div>';
+            };
+          </script>
+        </body></html>
+        """
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+
+            with patch.object(
+                vision_inspector,
+                "verify_hh_unread_filter_visually",
+                return_value={"checked": True, "confirmed": True, "reason": ""},
+            ), \
+                 patch.object(hh_chats_processor, "update_stream"), \
+                 patch.object(hh_chats_processor, "notify_user_macos"), \
+                 patch.object(
+                     hh_chats_processor,
+                     "analyze_and_reply_hh_chat",
+                     return_value={
+                         "is_rejection": False,
+                         "is_canned_ack": True,
+                         "is_interview_or_meeting": False,
+                         "is_unknown_question": False,
+                         "has_question": False,
+                         "question_summary": "",
+                         "needs_reply": False,
+                         "action_type": None,
+                         "selected_option": None,
+                         "reply_text": "",
+                     },
+                 ) as mock_analyze, \
+                 patch.object(hh_chats_processor, "confirm_or_edit_chat_reply", return_value=(True, "")):
+                answered, page = hh_chats_processor.process_unread_chats_phase(
+                    page=page,
+                    llm_client=object(),
+                    model_name="test-model",
+                    resume_text="Senior Java",
+                    qa_cfg={"answers": []},
+                    candidate_cfg={},
+                    history=[],
+                    history_urls=set(),
+                    chat_states=db.get_chat_states(),
+                    now=datetime(2026, 12, 7, 15, 0, 0),
+                )
+
+            opened = page.evaluate("() => window.__opened")
+            browser.close()
+
+        # Поле ввода недоступно, но готовые кнопки есть -> анализ всё равно выполнен
+        self.assertEqual(opened, ["101"])
+        self.assertGreaterEqual(mock_analyze.call_count, 1)
+        self.assertEqual(answered, 0)
+        # Дежурное подтверждение -> статус waiting (обработка дошла до классификации)
+        states = db.get_chat_states()
+        self.assertTrue(any(s.get("status") == "waiting" for s in states.values()))
+
     def test_hh_reminders_scrolls_beyond_40_and_sends_followup_for_28_day_old_chat(self):
         """Без лимита 40 скроллов / 21 дня: доходит до >45 скроллов и шлёт напоминание чату старше 3 недель без ответа."""
         now = datetime(2026, 12, 7, 14, 0, 0)
