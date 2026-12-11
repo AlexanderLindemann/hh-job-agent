@@ -1427,7 +1427,7 @@ def process_telegram_channel(
             lang = analysis.get("language") or detect_language(post.get("text", ""))
 
             if analysis.get("is_error") or score is None:
-                print(f"🛑 [Сбой нейросети] Вакансия '{title}' не проанализирована: {verdict}")
+                print(f"🛑 [Сбой нейросети] Вакансия '{title}' не проанализирована: {verdict}. Инцидент зарегистрирован в реестре ошибок.")
                 continue
 
             print(f"⭐ Оценка: {score}/10 | Вердикт: {verdict} | Язык: {lang.upper()}")

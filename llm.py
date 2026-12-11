@@ -367,6 +367,211 @@ def safe_chat_completion(client, **kwargs):
                 print(f"🛑 [LLM Error Details] {model}: {err_details}")
                 raise last_err
 
+def _build_llm_recovery_stats(model_name: str, t_start: float, prompt_tokens: int, completion_tokens: int) -> dict:
+    """Суммарная метрика LLM за все попытки восстановительного вызова (совместима с _merge_llm_stats)."""
+    elapsed = time.time() - t_start
+    tok_per_sec = round(completion_tokens / elapsed, 1) if elapsed > 0 and completion_tokens > 0 else 0
+    return {
+        "model": model_name,
+        "time_sec": round(elapsed, 2),
+        "speed_tok_s": tok_per_sec,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+    }
+
+def _report_llm_incident(error_message: str):
+    """
+    Фиксирует инцидент сбоя LLM в реестре ошибок (error_reporter).
+    LLM-кластеризация при этом отключена (use_llm=False), чтобы не вызывать нейросеть
+    во время её же сбоя; группировка идёт по детерминированной сигнатуре.
+    """
+    try:
+        import error_reporter
+        error_reporter.report_failure_incident(
+            platform="llm",
+            source_file="llm.py",
+            function_name="llm_json_call_with_recovery",
+            error_message=error_message,
+            use_llm=False,
+            dedupe_seconds=300,
+        )
+    except Exception as e:
+        print(f"⚠️ [JSON Failure] Не удалось зафиксировать инцидент в error_reporter: {e}")
+
+def llm_json_call_with_recovery(client, model_name, messages, parse_fn, *, temperature=0.15, max_tokens=700, task_name="", context_label="", max_repair_attempts=2, required_fields=()):
+    """
+    Единый инструмент LLM-вызовов с гарантией валидного JSON-результата.
+
+    Что делает при невалидном/обрезанном JSON (типичная причина — finish_reason=length,
+    ответ упирается в max_tokens и JSON обрывается на середине):
+    1. Логирует точную причину сбоя: finish_reason и начало сырого ответа модели.
+    2. Делает до max_repair_attempts восстановительных повторов с ремонт-промптом:
+       модель видит свой предыдущий ответ и обязана вернуть полный валидный JSON,
+       а лимит токенов увеличивается на 400 за каждую попытку.
+    3. Если fit_score извлечён regex-фолбэком parse-функции (ответ обрезан до основной структуры),
+       сохраняет его как последний резерв и использует при исчерпании повторов.
+    4. Если валидный JSON так и не получен — фиксирует инцидент через error_reporter
+       (с сырым ответом для диагностики) и возвращает (None, stats).
+
+    Возвращает (data, stats): data — распарсенный JSON или None; stats — суммарные
+    метрики за все попытки (model/time_sec/speed_tok_s/prompt_tokens/completion_tokens).
+    """
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    t_start = time.time()
+    current_messages = list(messages)
+    current_max_tokens = max_tokens
+    last_raw = ""
+    last_finish_reason = ""
+    salvaged_data = None
+
+    for attempt in range(max_repair_attempts + 1):
+        response = safe_chat_completion(
+            client,
+            model=model_name,
+            messages=current_messages,
+            temperature=temperature,
+            max_tokens=current_max_tokens,
+            task_name=task_name,
+        )
+        usage = getattr(response, "usage", None)
+        if usage:
+            total_prompt_tokens += int(getattr(usage, "prompt_tokens", 0) or 0)
+            total_completion_tokens += int(getattr(usage, "completion_tokens", 0) or 0)
+
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        reasoning = getattr(choice.message, "reasoning_content", "") or ""
+        last_finish_reason = str(getattr(choice, "finish_reason", "") or "")
+        last_raw = content or reasoning
+
+        data = parse_fn(content) or parse_fn(reasoning)
+        # Неполный ответ: ответ упёрся в лимит токенов (finish_reason=length — JSON обрезан,
+        # даже если ремонт вернул формально валидный dict), либо fit_score извлечён regex-фолбэком
+        # (verdict "Извлечено из ответа модели"), либо отсутствует обязательное поле задачи
+        incomplete = False
+        if last_finish_reason == "length":
+            incomplete = True
+        elif isinstance(data, dict):
+            if str(data.get("verdict") or "") == "Извлечено из ответа модели":
+                incomplete = True
+            elif any(not data.get(f) for f in required_fields):
+                incomplete = True
+        if data is not None and not incomplete:
+            return data, _build_llm_recovery_stats(model_name, t_start, total_prompt_tokens, total_completion_tokens)
+        if data is not None and incomplete and salvaged_data is None:
+            salvaged_data = data
+
+        if attempt >= max_repair_attempts:
+            break
+
+        print(f"⚠️ [JSON Recovery] {context_label}: ответ модели не является полным валидным JSON (finish_reason={last_finish_reason or 'stop'}). Восстановительная попытка {attempt + 1}/{max_repair_attempts}...")
+        current_messages = current_messages + [
+            {"role": "assistant", "content": last_raw},
+            {"role": "user", "content": (
+                "Предыдущий ответ был обрезан или не является валидным JSON. "
+                "Верни ТОЛЬКО полный валидный JSON строго по требуемой структуре — без markdown, пояснений и размышлений. "
+                "Сократи текстовые поля (verdict, cover_letter и др.) до 1-2 коротких предложений, "
+                "чтобы ответ гарантированно поместился в лимит токенов."
+            )},
+        ]
+        current_max_tokens = min(current_max_tokens + 400, 2000)
+
+    stats = _build_llm_recovery_stats(model_name, t_start, total_prompt_tokens, total_completion_tokens)
+    snippet = (last_raw or "").strip()[:400]
+
+    if salvaged_data is not None:
+        print(f"⚠️ [JSON Recovery] {context_label}: полный JSON не получен после {max_repair_attempts + 1} попыток, используется резервный fit_score из обрезанного ответа.")
+        return salvaged_data, stats
+
+    print(f"🛑 [JSON Failure] {context_label}: валидный JSON не получен после {max_repair_attempts + 1} попыток (finish_reason={last_finish_reason or 'stop'}).")
+    print(f"🛑 [JSON Failure] Сырой ответ (начало): {snippet!r}")
+    _report_llm_incident(f"LLM не вернула валидный JSON ({context_label}, finish_reason={last_finish_reason or 'stop'}): {snippet[:200]}")
+    return None, stats
+
+def _repair_truncated_json(raw_text):
+    """
+    Восстанавливает валидный JSON из обрезанного ответа LLM (finish_reason=length).
+    Сохраняет все завершённые пары верхнеуровневого объекта, отбрасывает незавершённую
+    строку/пару и закрывает открытые скобки. Для полностью сбалансированного JSON
+    возвращает None (ремонт не требуется).
+    """
+    if not raw_text:
+        return None
+    text = re.sub(r'<think>.*?</think>', '', raw_text, flags=re.DOTALL).strip()
+    start = text.find('{')
+    if start == -1:
+        return None
+
+    depth = 0
+    in_string = False
+    escape = False
+    string_start = -1
+    stack = []
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == '\\':
+                escape = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+                string_start = i
+            elif ch in '{[':
+                stack.append(ch)
+                depth += 1
+            elif ch in '}]':
+                if stack:
+                    stack.pop()
+                depth -= 1
+                if depth == 0:
+                    return None  # JSON уже полный — ремонт не требуется
+        i += 1
+
+    # Обрезанный ответ: отбрасываем незавершённую строку, затем незавершённые пары и висячие запятые
+    candidate = text[start:string_start] if in_string else text[start:]
+    for _ in range(3):
+        candidate = candidate.rstrip()
+        candidate = re.sub(r',\s*$', '', candidate)
+        candidate = re.sub(r'"[^"\\]*(?:\\.[^"\\])*"\s*:\s*$', '', candidate)
+        candidate = candidate.rstrip()
+        candidate = re.sub(r',\s*$', '', candidate)
+
+    # Закрываем оставшиеся открытые скобки в правильном порядке
+    open_stack = []
+    in_s = False
+    esc = False
+    for ch in candidate:
+        if in_s:
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_s = False
+        else:
+            if ch == '"':
+                in_s = True
+            elif ch in '{[':
+                open_stack.append(ch)
+            elif ch in '}]':
+                if open_stack:
+                    open_stack.pop()
+    if in_s:
+        return None  # незакрытая строка после чистки — ремонт невозможен
+    suffix = ''.join('}' if b == '{' else ']' for b in reversed(open_stack))
+    try:
+        data = json.loads(candidate + suffix)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
 def extract_json_safely(raw_text):
     if not raw_text:
         return None
@@ -383,6 +588,11 @@ def extract_json_safely(raw_text):
             return data
     except Exception:
         pass
+
+    # Ремонт обрезанного JSON (finish_reason=length): сохраняем завершённые пары
+    repaired = _repair_truncated_json(clean)
+    if repaired and "fit_score" in repaired:
+        return repaired
 
     match = re.search(r'\{[^{}]*"fit_score"\s*:\s*\d+[^}]*\}', raw_text, re.DOTALL)
     if match:
@@ -410,6 +620,11 @@ def _try_load_json(candidate: str, expected_types):
                 return data
         except Exception:
             pass
+    # Ремонт обрезанного JSON (finish_reason=length) для словарных ответов
+    if dict in expected_types:
+        repaired = _repair_truncated_json(candidate)
+        if isinstance(repaired, dict) and not isinstance(repaired, bool):
+            return repaired
     return None
 
 
@@ -2841,26 +3056,21 @@ def classify_vacancy_market(client, model_name, vacancy_title, company_name, vac
   "reason": "<1 короткое предложение на русском>"
 }}"""
 
-    start_time = time.time()
     try:
-        response = safe_chat_completion(
+        parsed, llm_stats = llm_json_call_with_recovery(
             client,
-            model=model_name,
-            messages=[
+            model_name,
+            [
                 {"role": "system", "content": "Ты классификатор рынка найма вакансий. Отвечай строго валидным JSON."},
                 {"role": "user", "content": prompt},
             ],
+            parse_general_json,
             temperature=0.05,
-            max_tokens=180,
+            max_tokens=300,
             task_name="vacancy_market_classification",
+            context_label=f"Классификация рынка вакансии '{vacancy_title}'",
+            required_fields=("market_scope",),
         )
-        elapsed = time.time() - start_time
-        llm_stats = _extract_llm_usage_stats(response, model_name, elapsed)
-
-        choice = response.choices[0]
-        content = choice.message.content or ""
-        reasoning = getattr(choice.message, "reasoning_content", "") or ""
-        parsed = parse_general_json(content) or parse_general_json(reasoning)
         if not isinstance(parsed, dict):
             return {
                 "is_error": True,
@@ -2893,14 +3103,14 @@ def classify_vacancy_market(client, model_name, vacancy_title, company_name, vac
             "llm_stats": llm_stats,
         }
     except Exception as e:
-        elapsed = time.time() - start_time
         print(f"🛑 [LLM Error in classify_vacancy_market] Сбой классификации рынка: {e}")
+        _report_llm_incident(f"Сбой инференса при классификации рынка вакансии '{vacancy_title}': {str(e)[:200]}")
         return {
             "is_error": True,
             "market_scope": None,
             "language": fallback_lang,
             "reason": f"Сбой вызова нейросети при классификации рынка: {str(e)[:120]}",
-            "llm_stats": {"model": model_name, "time_sec": round(elapsed, 2), "speed_tok_s": 0, "tokens": 0},
+            "llm_stats": {"model": model_name, "time_sec": 0, "speed_tok_s": 0, "prompt_tokens": 0, "completion_tokens": 0},
         }
 
 
@@ -2956,27 +3166,22 @@ def _score_rf_domestic_vacancy(
   "cover_letter": "<1-2 коротких живых предложения по делу на языке вакансии>"
 }}
 """
-    start_time = time.time()
     try:
-        response = safe_chat_completion(
+        data, recovery_stats = llm_json_call_with_recovery(
             client,
-            model=model_name,
-            messages=[
+            model_name,
+            [
                 {"role": "system", "content": "Ты экспертный технический рекрутер по рынку РФ. Всегда возвращай валидный JSON строго по структуре. Оценивай вакансии строго логически по стеку, роли и грейду из резюме, без штрафов за формат офис/удалёнка."},
                 {"role": "user", "content": prompt},
             ],
+            extract_json_safely,
             temperature=0.15,
-            max_tokens=700,
+            max_tokens=900,
             task_name="vacancy_matching",
+            context_label=f"Скоринг РФ-вакансии '{vacancy_title}'",
+            required_fields=("fit_score", "verdict"),
         )
-        elapsed = time.time() - start_time
-        step_stats = _extract_llm_usage_stats(response, model_name, elapsed)
-        total_stats = _merge_llm_stats(market_info.get("llm_stats"), step_stats, model_name)
-
-        choice = response.choices[0]
-        content = choice.message.content or ""
-        reasoning = getattr(choice.message, "reasoning_content", "") or ""
-        data = extract_json_safely(content) or extract_json_safely(reasoning)
+        total_stats = _merge_llm_stats(market_info.get("llm_stats"), recovery_stats, model_name)
         if not data:
             return {
                 "fit_score": None,
@@ -3012,13 +3217,13 @@ def _score_rf_domestic_vacancy(
         )
         return data
     except Exception as e:
-        elapsed = time.time() - start_time
         total_stats = _merge_llm_stats(
             market_info.get("llm_stats"),
-            {"model": model_name, "time_sec": round(elapsed, 2), "speed_tok_s": 0, "tokens": 0},
+            {"model": model_name, "time_sec": 0, "speed_tok_s": 0, "prompt_tokens": 0, "completion_tokens": 0},
             model_name,
         )
         print(f"🛑 [LLM Error in _score_rf_domestic_vacancy] Сбой инференса нейросети: {e}")
+        _report_llm_incident(f"Сбой инференса при скоринге РФ-вакансии '{vacancy_title}': {str(e)[:200]}")
         return {
             "fit_score": None,
             "is_error": True,
@@ -3105,27 +3310,22 @@ def _score_international_vacancy(
   "cover_letter": "<1-2 коротких предложения по делу на языке вакансии или пустая строка>"
 }}
 """
-    start_time = time.time()
     try:
-        response = safe_chat_completion(
+        data, recovery_stats = llm_json_call_with_recovery(
             client,
-            model=model_name,
-            messages=[
+            model_name,
+            [
                 {"role": "system", "content": "Ты экспертный международный IT-рекрутер. Всегда возвращай валидный JSON строго по структуре. Оценивай вакансии семантически с учетом стека, реальных гео- и визовых ограничений, языкового барьера и факторов дружественной среды."},
                 {"role": "user", "content": prompt},
             ],
+            extract_json_safely,
             temperature=0.1,
-            max_tokens=750,
+            max_tokens=900,
             task_name="vacancy_matching",
+            context_label=f"Скоринг международной вакансии '{vacancy_title}'",
+            required_fields=("fit_score", "verdict"),
         )
-        elapsed = time.time() - start_time
-        step_stats = _extract_llm_usage_stats(response, model_name, elapsed)
-        total_stats = _merge_llm_stats(m_info.get("llm_stats"), step_stats, model_name) if m_info.get("llm_stats") else step_stats
-
-        choice = response.choices[0]
-        content = choice.message.content or ""
-        reasoning = getattr(choice.message, "reasoning_content", "") or ""
-        data = extract_json_safely(content) or extract_json_safely(reasoning)
+        total_stats = _merge_llm_stats(m_info.get("llm_stats"), recovery_stats, model_name) if m_info.get("llm_stats") else recovery_stats
         if not data:
             return {
                 "fit_score": None,
@@ -3206,13 +3406,13 @@ def _score_international_vacancy(
         )
         return data
     except Exception as e:
-        elapsed = time.time() - start_time
         total_stats = _merge_llm_stats(
             m_info.get("llm_stats"),
-            {"model": model_name, "time_sec": round(elapsed, 2), "speed_tok_s": 0, "tokens": 0},
+            {"model": model_name, "time_sec": 0, "speed_tok_s": 0, "prompt_tokens": 0, "completion_tokens": 0},
             model_name,
-        ) if m_info.get("llm_stats") else {"model": model_name, "time_sec": round(elapsed, 2), "speed_tok_s": 0, "tokens": 0}
+        ) if m_info.get("llm_stats") else {"model": model_name, "time_sec": 0, "speed_tok_s": 0, "prompt_tokens": 0, "completion_tokens": 0}
         print(f"🛑 [LLM Error in _score_international_vacancy] Ошибка модели: {e}")
+        _report_llm_incident(f"Сбой инференса при скоринге международной вакансии '{vacancy_title}': {str(e)[:200]}")
         return {
             "fit_score": None,
             "is_error": True,

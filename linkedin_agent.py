@@ -1889,7 +1889,7 @@ def run_linkedin_agent():
                                     vac_lang = "en"
 
                                 if analysis.get("is_error") or score is None:
-                                    print(f"🛑 [Сбой нейросети] Вакансия '{title}' не проанализирована: {verdict}. Пропускаем без записи в историю.")
+                                    print(f"🛑 [Сбой нейросети] Вакансия '{title}' не проанализирована: {verdict}. Пропускаем без записи в историю; инцидент зарегистрирован в реестре ошибок.")
                                 else:
                                     if score < min_score:
                                         print(f"⏭️ Пропуск ({score}/{min_score}): {verdict}")
