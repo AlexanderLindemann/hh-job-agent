@@ -80,13 +80,8 @@ interface OnboardingWizardProps {
   onClose?: () => void
 }
 
-// Источники, которые агент перебирает при поиске нейросети на компьютере
-// (порядок соответствует scan_local_llm_providers() в onboarding.py)
-const LLM_SCAN_SOURCES = [
-  { name: 'Bionic / LM Studio', delay: '' },
-  { name: 'Ollama', delay: 'shimmer-dot-2' },
-  { name: 'Локальные OpenAI-сервисы (llama.cpp, vLLM)', delay: 'shimmer-dot-3' }
-] as const
+// Длительность одного цикла заполнения прогресс-шкалы поиска нейросетей (Шаг 2)
+const SCAN_FILL_CYCLE_SEC = 2.5
 
 function detectBrowserOs(): 'macOS' | 'Windows' | 'Linux' {
   if (typeof navigator === 'undefined') return 'macOS'
@@ -152,6 +147,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [llmLogs, setLlmLogs] = useState<string[]>([])
   const [llmSetupError, setLlmSetupError] = useState<string | null>(null)
   const llmLogsEndRef = useRef<HTMLDivElement>(null)
+  // Реальное время поиска нейросетей: движет циклической прогресс-шкалой Шага 2
+  const [scanElapsedSec, setScanElapsedSec] = useState(0)
+  const scanStartedAtRef = useRef<number | null>(null)
 
   // Step 3: Resume upload + logs
   const [isProcessingRu, setIsProcessingRu] = useState(false)
@@ -225,6 +223,8 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     if (bridgeState !== 'online') return
     setIsScanningLlm(true)
     setLlmSetupError(null)
+    scanStartedAtRef.current = Date.now()
+    setScanElapsedSec(0)
     try {
       const res = await apiFetch('/api/onboarding/scan_llm')
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -260,6 +260,23 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       runLlmScan()
     }
   }, [bridgeState, activeStep, scanData, isScanningLlm, runLlmScan])
+
+  // Прогресс-шкала Шага 2 привязана к реальному времени поиска: пока агент сканирует,
+  // полоса заполняется циклами; когда ответ приходит, панель заменяется списком моделей.
+  useEffect(() => {
+    if (!isScanningLlm || scanData) {
+      setScanElapsedSec(0)
+      return
+    }
+    const timer = window.setInterval(() => {
+      if (scanStartedAtRef.current !== null) {
+        setScanElapsedSec((Date.now() - scanStartedAtRef.current) / 1000)
+      }
+    }, 100)
+    return () => window.clearInterval(timer)
+  }, [isScanningLlm, scanData])
+
+  const scanFillPct = ((scanElapsedSec % SCAN_FILL_CYCLE_SEC) / SCAN_FILL_CYCLE_SEC) * 100
 
   // Ручной запуск агента через протокол hhagent:// (запасной путь, если автопробуждение не сработало)
   const handleLaunchAgent = () => {
@@ -460,8 +477,8 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     }
     step3VerifyStartedRef.current = true
     setStep3Verify('checking')
-    window.setTimeout(() => setStep3Verify('ok'), 1700)
-    window.setTimeout(() => onComplete(), 2600)
+    window.setTimeout(() => setStep3Verify('ok'), 1500)
+    window.setTimeout(() => onComplete(), 2900)
   }, [isManualOpen, bridgeState, activeStep, step3HasResume, ruUploaded, enUploaded, isProcessingRu, isProcessingEn, onComplete])
 
   const configuredModelKey =
@@ -783,32 +800,17 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
               <div className="h-[224px] shrink-0">
                 {isScanningLlm && !scanData ? (
                   <div className="h-full bg-white/[0.03] rounded-xl p-5 flex flex-col justify-center gap-4">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-neutral-400">
-                        Поиск нейросетей на этом компьютере
-                      </span>
-                      <span className="flex items-center gap-1">
-                        <span className="shimmer-dot w-1 h-1 bg-neutral-400" />
-                        <span className="shimmer-dot shimmer-dot-2 w-1 h-1 bg-neutral-400" />
-                        <span className="shimmer-dot shimmer-dot-3 w-1 h-1 bg-neutral-400" />
-                      </span>
-                    </div>
+                    <span className="text-xs text-neutral-400">
+                      Поиск нейросетей на этом компьютере
+                    </span>
 
-                    {/* Бегущая полоса поиска — завершится, когда ответит агент */}
+                    {/* Полоса заполняется циклами, привязана к реальному времени поиска */}
                     <div className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden">
-                      <div className="h-full w-1/4 rounded-full bg-white/60 scan-sweep-bar" />
+                      <div
+                        className="h-full rounded-full bg-white/60"
+                        style={{ width: `${scanFillPct}%`, transition: 'width 100ms linear' }}
+                      />
                     </div>
-
-                    <ul className="space-y-1.5">
-                      {LLM_SCAN_SOURCES.map((s) => (
-                        <li key={s.name} className="flex items-center gap-2.5 text-xs text-neutral-300">
-                          <span className="shrink-0 w-3.5 h-3.5 rounded-full border border-white/50 flex items-center justify-center">
-                            <span className={`w-1.5 h-1.5 rounded-full bg-white shimmer-dot ${s.delay}`} />
-                          </span>
-                          {s.name}
-                        </li>
-                      ))}
-                    </ul>
 
                     <p className="text-xs text-neutral-500">
                       Подключение выполнится сразу после завершения поиска
@@ -986,16 +988,16 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                         <span className="flex items-center gap-1 text-[11px] font-normal text-neutral-300 leading-tight">
                           {step3Verify === 'ok' && (
                             <svg
-                              className="animate-check-in h-3.5 w-3.5 text-white/80"
+                              className="animate-check-in h-4 w-4 text-white drop-shadow-[0_0_6px_rgba(255,255,255,0.4)]"
                               viewBox="0 0 20 20"
                               fill="none"
                               aria-hidden="true"
                             >
-                              <circle cx="10" cy="10" r="8.25" stroke="currentColor" strokeWidth="1.5" />
+                              <circle cx="10" cy="10" r="8.25" stroke="currentColor" strokeWidth="1.75" />
                               <path
                                 d="M6.5 10.2l2.3 2.3 4.7-5"
                                 stroke="currentColor"
-                                strokeWidth="1.5"
+                                strokeWidth="1.75"
                                 strokeLinecap="round"
                                 strokeLinejoin="round"
                               />

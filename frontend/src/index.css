@@ -289,14 +289,16 @@ dialog::backdrop {
   animation: scanSweep 1.8s infinite cubic-bezier(0.4, 0, 0.2, 1);
 }
 
-/* Еле заметное свечение загруженной кнопки резюме при быстрой автопроверке Шага 3 */
+/* Свечение загруженной кнопки резюме при быстрой автопроверке Шага 3 */
 @keyframes softGlow {
   0%,
   100% {
     box-shadow: 0 0 0 0 rgba(255, 255, 255, 0);
+    filter: brightness(1);
   }
   50% {
-    box-shadow: 0 0 16px 2px rgba(255, 255, 255, 0.12);
+    box-shadow: 0 0 22px 5px rgba(255, 255, 255, 0.25);
+    filter: brightness(1.12);
   }
 }
 
@@ -308,7 +310,7 @@ dialog::backdrop {
 @keyframes checkIn {
   from {
     opacity: 0;
-    transform: scale(0.7);
+    transform: scale(0.6);
   }
   to {
     opacity: 1;
@@ -317,7 +319,7 @@ dialog::backdrop {
 }
 
 .animate-check-in {
-  animation: checkIn 0.45s ease-out both;
+  animation: checkIn 0.5s ease-out both;
 }
 
 /* Анимации для иконок нейросетей при активной работе */
