@@ -1035,11 +1035,15 @@ class PipelineManager:
                         continue
                     level = "info"
                     lower = decoded.lower()
-                    if "error" in lower or "ошибка" in lower or "failed" in lower or "exception" in lower:
+                    stripped = decoded.strip()
+                    # Уровень определяется явными маркерами в начале строки, а не произвольными
+                    # подстроками: цитируемый текст (например, тема письма «Ошибка, которую
+                    # легко не заметить») не должен превращать обычный лог в ошибку.
+                    if stripped.startswith("❌") or stripped.startswith("🛑") or stripped.startswith("⛔") or stripped.startswith("Traceback") or "[FAIL]" in decoded or "[ERROR]" in decoded:
                         level = "error"
-                    elif "warning" in lower or "внимание" in lower or "⚠️" in decoded:
+                    elif "⚠️" in decoded or "⚠" in stripped:
                         level = "warning"
-                    elif ("успешно" in lower or "success" in lower or "отправлен отклик" in lower or "резюме отправлено" in lower or "письмо отправлено" in lower) and "напоминать рано" not in lower and "рано" not in lower:
+                    elif ("✅" in decoded or "успешно" in lower or "success" in lower or "отправлен отклик" in lower or "резюме отправлено" in lower or "письмо отправлено" in lower) and "напоминать рано" not in lower and "рано" not in lower:
                         level = "success"
                     if "[LLM_LIVE_START]" in decoded or "[LLM_LIVE_END]" in decoded:
                         asyncio.create_task(self.broadcast_llm_activity())
