@@ -67,6 +67,9 @@ export default function App() {
 
   const wsRef = useRef<WebSocket | null>(null)
   const layoutRef = useRef<HorizontalWorkspaceLayoutHandle | null>(null)
+  // Последний просмотренный seq лога: позволяет при HTTP-опросе отличать новые записи
+  // от скользящего окна /api/logs (иначе при буфере > 200 записей новые логи не отображаются).
+  const lastLogSeqRef = useRef<number>(0)
 
   const fetchOnboardingStatus = async (): Promise<OnboardingStatusPayload | null> => {
     try {
@@ -248,7 +251,12 @@ export default function App() {
         try {
           const msg = JSON.parse(event.data)
           if (msg.type === 'init') {
-            if (msg.logs) setLogs(msg.logs)
+            if (msg.logs) {
+              setLogs(msg.logs)
+              lastLogSeqRef.current = msg.logs.length
+                ? (msg.logs[msg.logs.length - 1].seq ?? 0)
+                : 0
+            }
             if (typeof msg.is_running === 'boolean') setIsRunning(msg.is_running)
             if (msg.current_stage !== undefined) setCurrentStage(msg.current_stage)
             if (msg.stage_statuses) setStageStatuses(msg.stage_statuses)
@@ -266,6 +274,7 @@ export default function App() {
             }
           } else if (msg.type === 'log') {
             setLogs((prev) => [...prev, msg])
+            if (typeof msg.seq === 'number') lastLogSeqRef.current = msg.seq
             if (msg.text && (msg.text.includes('http://') || msg.text.includes('https://'))) {
               const match = msg.text.match(/(https?:\/\/[^\s\)\'\"]+)/)
               if (match && match[1]) {
@@ -310,6 +319,9 @@ export default function App() {
               score: msg.score !== undefined ? msg.score : prev?.score,
               platform: msg.platform || prev?.platform
             }))
+          } else if (msg.type === 'logs_cleared') {
+            setLogs([])
+            lastLogSeqRef.current = 0
           }
         } catch (e) {
           console.error('Ошибка WebSocket:', e)
@@ -359,7 +371,30 @@ export default function App() {
         const res = await apiFetch('/api/logs')
         if (!res.ok || cancelled) return
         const data = await res.json()
-        if (!cancelled && Array.isArray(data.logs)) setLogs(data.logs)
+        if (!cancelled && Array.isArray(data.logs)) {
+          const serverLogs: LogEntry[] = data.logs
+          if (serverLogs.length === 0) {
+            // Буфер на мосту пуст (логи очищены) — синхронизируемся
+            setLogs([])
+            lastLogSeqRef.current = 0
+          } else {
+            const lastSeq = serverLogs[serverLogs.length - 1].seq ?? serverLogs.length
+            if (lastSeq < lastLogSeqRef.current) {
+              // Буфер на мосту был сброшен (очистка из другой вкладки) — полная замена
+              setLogs(serverLogs)
+              lastLogSeqRef.current = lastSeq
+            } else {
+              // Добираем только записи с seq больше последнего просмотренного:
+              // скользящее окно /api/logs может возвращать постоянную длину массива,
+              // поэтому сравнение по длине не работает.
+              const fresh = serverLogs.filter((l) => (l.seq ?? 0) > lastLogSeqRef.current)
+              if (fresh.length > 0) {
+                setLogs((prev) => [...prev, ...fresh])
+                lastLogSeqRef.current = lastSeq
+              }
+            }
+          }
+        }
       } catch {
         // Игнорируем сетевые ошибки опроса
       }
@@ -1022,7 +1057,12 @@ export default function App() {
                   <LiveTerminal
                     logs={logs}
                     stages={stages}
-                    onClear={() => setLogs([])}
+                    onClear={() => {
+                      // Очищаем буфер на мосту, иначе логи вернутся при следующем опросе/переподключении
+                      void apiFetch('/api/logs/clear', { method: 'POST' }).catch(() => {})
+                      setLogs([])
+                      lastLogSeqRef.current = 0
+                    }}
                     isRunning={isRunning}
                     currentStage={currentStage}
                     onSendInput={handleSendTerminalInput}

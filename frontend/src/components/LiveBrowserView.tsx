@@ -36,7 +36,9 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
 
   const imgRef = useRef<HTMLImageElement>(null)
 
-  // Fallback screenshot fetch when no WebSocket frame has arrived yet
+  // Fallback screenshot polling when no WebSocket frame has arrived yet:
+  // кадры сохраняются на мосту независимо от WS, поэтому периодический HTTP-опрос
+  // даёт картинку даже при заблокированном WS (LNA-ограничение браузера).
   useEffect(() => {
     if (browserState?.frame) return
     let cancelled = false
@@ -53,8 +55,10 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
       }
     }
     fetchFallback()
+    const intervalId = setInterval(fetchFallback, 3000)
     return () => {
       cancelled = true
+      clearInterval(intervalId)
     }
   }, [isRunning, currentStage, browserState?.frame])
 

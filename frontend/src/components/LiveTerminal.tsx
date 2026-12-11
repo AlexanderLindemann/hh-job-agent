@@ -7,6 +7,7 @@ export interface LogEntry {
   stage?: string | null
   level: string
   timestamp: string
+  seq?: number
 }
 
 export interface StageInfo {

@@ -702,6 +702,9 @@ class PipelineManager:
         self.llm_fatal_abort = False
         self.logs_buffer: List[Dict[str, Any]] = []
         self.max_buffer_size = 2000
+        # Монотонный счётчик записей логов: позволяет клиенту отличать новые записи
+        # от скользящего окна /api/logs (последние N записей) при HTTP-опросе.
+        self.log_seq = 0
         self._last_input_time = 0.0
         self._last_input_text = ""
         self.stats_task: Optional[asyncio.Task] = None
@@ -763,7 +766,12 @@ class PipelineManager:
                                     })
             except Exception:
                 pass
-                pass
+
+        # Присваиваем seq всем восстановленным записям, чтобы счётчик был согласован с буфером
+        for idx, entry in enumerate(self.logs_buffer, start=1):
+            entry["seq"] = idx
+        self.log_seq = len(self.logs_buffer)
+
         self.connected_websockets: List[WebSocket] = []
         self.run_task: Optional[asyncio.Task] = None
         self.stats_task: Optional[asyncio.Task] = None
@@ -821,12 +829,14 @@ class PipelineManager:
         if not clean_text or is_separator_line(clean_text):
             return
         timestamp_str = time.strftime("%H:%M:%S")
+        self.log_seq += 1
         log_entry = {
             "type": "log",
             "text": clean_text,
             "stage": stage,
             "level": level,
-            "timestamp": timestamp_str
+            "timestamp": timestamp_str,
+            "seq": self.log_seq
         }
         self.logs_buffer.append(log_entry)
         if len(self.logs_buffer) > self.max_buffer_size:
@@ -2111,6 +2121,24 @@ def get_logs(limit: int = 200):
     """Копия буфера логов для HTTP-опроса, когда WebSocket недоступен (например, LNA-ограничение Chrome на локальную сеть)."""
     capped = max(1, min(limit, pipeline_mgr.max_buffer_size))
     return {"logs": pipeline_mgr.logs_buffer[-capped:]}
+
+@app.post("/api/logs/clear")
+async def clear_logs():
+    """Очищает буфер логов на мосту, чтобы после очистки они не возвращались при HTTP-опросе/переподключении WS."""
+    pipeline_mgr.logs_buffer.clear()
+    pipeline_mgr.log_seq = 0
+    # Уведомляем остальные подключённые вкладки (если WS жив)
+    cleared_msg = {"type": "logs_cleared"}
+    dead_ws = []
+    for ws in pipeline_mgr.connected_websockets:
+        try:
+            await ws.send_json(cleared_msg)
+        except Exception:
+            dead_ws.append(ws)
+    for ws in dead_ws:
+        if ws in pipeline_mgr.connected_websockets:
+            pipeline_mgr.connected_websockets.remove(ws)
+    return {"status": "cleared"}
 
 def compute_daily_stats():
     from collections import defaultdict
