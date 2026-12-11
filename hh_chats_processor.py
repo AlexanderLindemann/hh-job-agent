@@ -531,6 +531,25 @@ def _wait_chat_list_settled(page, enable: Optional[bool] = None, timeout_ms: int
             return
 
 
+def _wait_hh_page_fully_loaded(page, timeout_sec: float = 8.0, min_text_len: int = 200) -> bool:
+    """
+    Ожидает полной загрузки и гидратации страницы через единый хелпер
+    browser_resilience.wait_for_page_ready() (readyState, спиннеры SPA, объём контента).
+    Нужен, чтобы клик по фильтру не попадал в период гидратации React
+    (рассинхрон checked/className), а Vision-аудит не снимал пустой экран загрузки.
+    """
+    try:
+        ok, reason = browser_resilience.wait_for_page_ready(
+            page, timeout_sec=timeout_sec, min_text_len=min_text_len,
+        )
+        if not ok:
+            print(f"⚠️ [HH Chats] Страница ещё не догружена: {reason}")
+        return ok
+    except Exception as e:
+        print(f"⚠️ [HH Chats] Ошибка ожидания готовности страницы: {e}")
+        return False
+
+
 def _click_hh_unread_filter_control(page, enable: bool, attempt: int = 0) -> str:
     """
     Выполняет клик по элементу управления фильтром 'Только непрочитанные'.
@@ -659,6 +678,9 @@ def set_chats_unread_filter(
             print(f"⚠️ Не удалось зарегистрировать ошибку фильтра чатов: {e_rep}")
 
     try:
+        # Дожидаемся полной загрузки страницы (единый хелпер готовности browser_resilience),
+        # чтобы клик по галочке не попадал в период гидратации React (рассинхрон checked/className).
+        _wait_hh_page_fully_loaded(page, timeout_sec=8.0)
         # Ждём гидратацию контрола до 4 сек
         state = _read_hh_unread_filter_state(page)
         for _ in range(12):
@@ -695,6 +717,9 @@ def set_chats_unread_filter(
         if verify_with_vision and llm_client is not None:
             try:
                 from vision_inspector import verify_hh_unread_filter_visually
+                # Vision-аудит снимаем только после полной загрузки страницы,
+                # иначе скриншот может зафиксировать пустой экран загрузки.
+                _wait_hh_page_fully_loaded(page, timeout_sec=6.0)
                 vision_res = verify_hh_unread_filter_visually(
                     page=page,
                     client=llm_client,
@@ -725,6 +750,7 @@ def set_chats_unread_filter(
             if verify_with_vision and llm_client is not None:
                 try:
                     from vision_inspector import verify_hh_unread_filter_visually
+                    _wait_hh_page_fully_loaded(page, timeout_sec=6.0)
                     vision_res = verify_hh_unread_filter_visually(
                         page=page,
                         client=llm_client,

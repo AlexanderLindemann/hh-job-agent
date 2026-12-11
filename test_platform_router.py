@@ -913,6 +913,138 @@ def test_linkedin_post_comments_disabled_routes_links():
     print("✓ test_linkedin_post_comments_disabled_routes_links")
 
 
+def test_linkedin_post_sdui_tiptap_editor_and_submit_without_contacts():
+    post_url = "https://www.linkedin.com/posts/sirazhmaria_estonia-vacancy-softwareengineer-share-7533833641882456064-Q7v0/"
+    li_page = _make_fake_page(post_url, title="Post | LinkedIn")
+    li_auth = AuthCheckResult(AuthState.LOGGED_IN, "linkedin", "OK")
+
+    editor_el = MagicMock()
+    editor_el.is_visible.return_value = True
+    editor_el.inner_text.return_value = ""  # после отправки редактор очищен
+
+    sdui_submit_el = MagicMock()
+    sdui_submit_el.is_visible.return_value = True
+    sdui_submit_el.is_enabled.return_value = True
+    submit_handle = MagicMock()
+    submit_handle.as_element.return_value = sdui_submit_el
+    editor_el.evaluate_handle.return_value = submit_handle
+
+    def custom_qs(sel):
+        if 'componentkey^="commentBox-"' in sel or "tiptap" in sel:
+            return editor_el
+        return None
+
+    li_page.query_selector.side_effect = custom_qs
+    li_page.query_selector_all.return_value = []
+    li_page.evaluate.side_effect = [
+        {"text": "We're hiring a Full-Stack Software Engineer in Estonia!", "links": []},
+        {"mySlug": "aleksandr-lindemann", "myName": "aleksandr lindemann", "comments": []},
+    ]
+    li_page.keyboard = MagicMock()
+
+    orig_letter = "Hi Sirazh! Interested in the Full-Stack Software Engineer role."
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=li_auth), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.llm_extract_recruiter_contacts", return_value=[]), \
+         patch("db.enqueue_multichannel_items") as mock_enq:
+        out = platform_router.dispatch_on_open_page(
+            page=li_page,
+            cfg={"min_fit_score": 7, "dry_run": False},
+            vacancy_title="Full-Stack Software Engineer",
+            company="Awesome Graphs",
+            cover_letter=orig_letter,
+            pdf_path="/tmp/cv_en.pdf",
+            score=7,
+            lang="en",
+            rescore=True,
+            enforce_min_score=True,
+            queue_source="hirify",
+        )
+
+    assert out.success and out.status == "applied"
+    assert out.platform_label == "LinkedIn (Post)"
+    mock_enq.assert_not_called()
+    li_page.keyboard.insert_text.assert_called_once_with(orig_letter)
+    sdui_submit_el.click.assert_called_once()
+    print("✓ test_linkedin_post_sdui_tiptap_editor_and_submit_without_contacts")
+
+
+def test_linkedin_post_unscored_rescores_post_text_and_comments():
+    post_url = "https://www.linkedin.com/posts/hr_senior-java-7533999999999999999-XYZ/"
+    li_page = _make_fake_page(post_url, title="Post | LinkedIn")
+    li_auth = AuthCheckResult(AuthState.LOGGED_IN, "linkedin", "OK")
+
+    editor_el = MagicMock()
+    editor_el.is_visible.return_value = True
+    editor_el.inner_text.return_value = ""
+
+    sdui_submit_el = MagicMock()
+    sdui_submit_el.is_visible.return_value = True
+    sdui_submit_el.is_enabled.return_value = True
+    submit_handle = MagicMock()
+    submit_handle.as_element.return_value = sdui_submit_el
+    editor_el.evaluate_handle.return_value = submit_handle
+
+    def custom_qs(sel):
+        if 'componentkey^="commentBox-"' in sel:
+            return editor_el
+        return None
+
+    li_page.query_selector.side_effect = custom_qs
+    li_page.query_selector_all.return_value = []
+    # 1: _extract_vacancy_details_from_page -> _extract_linkedin_post_dom
+    # 2: _handle_linkedin_post_page -> _extract_linkedin_post_content_and_contacts -> _extract_linkedin_post_dom
+    # 3: _check_already_commented_on_linkedin_post
+    li_page.evaluate.side_effect = [
+        {"text": "Hiring Senior Java Engineer (Remote EU). Send CV to jobs@acme.dev", "links": []},
+        {"text": "Hiring Senior Java Engineer (Remote EU). Send CV to jobs@acme.dev", "links": [{"href": "mailto:jobs@acme.dev", "text": "jobs@acme.dev"}]},
+        {"mySlug": "aleksandr-lindemann", "myName": "aleksandr lindemann", "comments": []},
+    ]
+    li_page.keyboard = MagicMock()
+
+    en_letter = "Hello! I have 8+ years of Java backend experience and would love to connect."
+    with patch("platform_router.check_and_solve_captcha", return_value=True), \
+         patch("platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("platform_router._check_settled_auth_state", return_value=li_auth), \
+         patch("llm.get_llm_client", return_value=object()), \
+         patch("llm.analyze_linkedin_vacancy", return_value={
+             "fit_score": 8,
+             "verdict": "Strong Java match",
+             "language": "en",
+             "cover_letter": en_letter,
+         }) as mock_li_score, \
+         patch("llm.llm_extract_recruiter_contacts", return_value=[
+             {"network": "email", "account": "jobs@acme.dev", "is_service_support_or_bot": False},
+         ]), \
+         patch("db.enqueue_multichannel_items", return_value=1) as mock_enq:
+        out = platform_router.dispatch_on_open_page(
+            page=li_page,
+            cfg={"min_fit_score": 7, "dry_run": False, "cv_files": {"en": "/tmp/cv_en.pdf", "ru": "/tmp/cv_ru.pdf"}},
+            cover_letter="Старое RU письмо",
+            score=0,
+            lang="ru",
+            rescore=True,
+            enforce_min_score=True,
+            queue_source="custom_url",
+        )
+
+    assert out.success and out.status == "applied"
+    assert out.lang == "en"
+    assert out.score == 8
+    mock_li_score.assert_called_once()
+    assert "Hiring Senior Java Engineer" in mock_li_score.call_args.args[4]
+    mock_enq.assert_called_once()
+    enq_item = mock_enq.call_args.args[0][0]
+    assert enq_item["emails"] == ["jobs@acme.dev"]
+    assert enq_item["cover_letter"] == en_letter
+    assert enq_item["lang"] == "en"
+    li_page.keyboard.insert_text.assert_called_once_with(en_letter)
+    sdui_submit_el.click.assert_called_once()
+    print("✓ test_linkedin_post_unscored_rescores_post_text_and_comments")
+
+
 def test_mid_react_mailto_and_telegram_deferred_in_ats_mode():
     ext_page = _make_fake_page("https://finerymarkets.com/java-developer.html", title="Senior Java Backend Engineer")
 
@@ -1287,6 +1419,8 @@ if __name__ == "__main__":
     test_linkedin_post_skips_duplicate_comment_on_page_and_in_db()
     test_linkedin_job_prescored_low_rescore_extracts_nested_link_to_queue()
     test_linkedin_post_comments_disabled_routes_links()
+    test_linkedin_post_sdui_tiptap_editor_and_submit_without_contacts()
+    test_linkedin_post_unscored_rescores_post_text_and_comments()
     test_mid_react_mailto_and_telegram_deferred_in_ats_mode()
     test_restricted_telegram_skips_without_error_incident_and_dismisses_ats_queue()
     test_unified_cross_domain_apply_deferral_and_custom_url_and_hh()

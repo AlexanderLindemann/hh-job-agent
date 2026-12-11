@@ -275,6 +275,51 @@ dialog::backdrop {
   animation-delay: 0.44s;
 }
 
+/* Бегущая полоса неопределённого прогресса (поиск нейросетей на Шаге 2) */
+@keyframes scanSweep {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(430%);
+  }
+}
+
+.scan-sweep-bar {
+  animation: scanSweep 1.8s infinite cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* Еле заметное свечение загруженной кнопки резюме при быстрой автопроверке Шага 3 */
+@keyframes softGlow {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(255, 255, 255, 0);
+  }
+  50% {
+    box-shadow: 0 0 16px 2px rgba(255, 255, 255, 0.12);
+  }
+}
+
+.animate-soft-glow {
+  animation: softGlow 1.7s ease-in-out infinite;
+}
+
+/* Появление отметки OK после автопроверки Шага 3 */
+@keyframes checkIn {
+  from {
+    opacity: 0;
+    transform: scale(0.7);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-check-in {
+  animation: checkIn 0.45s ease-out both;
+}
+
 /* Анимации для иконок нейросетей при активной работе */
 @keyframes cpu-pulse {
   0%, 100% {

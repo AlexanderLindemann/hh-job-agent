@@ -795,7 +795,7 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                               type="text"
                               value={newTgChannel}
                               onChange={(e) => setNewTgChannel(e.target.value)}
-                              placeholder="Добавить канал или группу (адрес https://t.me/..., @имя или ссылка)..."
+                              placeholder="Добавить канал или группу (https://t.me/..., t.me/c/..., @имя)..."
                               className="w-full bg-transparent border-b border-dashed border-neutral-800 hover:border-neutral-600 focus:border-neutral-400 py-1 text-xs text-neutral-200 placeholder-neutral-500 focus:outline-none transition-colors font-mono"
                             />
                             <button

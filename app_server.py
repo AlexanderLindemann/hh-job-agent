@@ -1918,66 +1918,17 @@ def delete_custom_stage(stage_id: str):
     return {"status": "ok", "deleted": stage_id}
 
 def parse_telegram_target_info(raw: str) -> Dict[str, str]:
-    """Универсальный парсер ссылок, адресов и названий Telegram каналов и групп."""
-    s = (raw or "").strip().strip("\"' ")
-    if not s:
+    """Универсальный парсер ссылок, адресов и ID Telegram каналов и групп."""
+    from telegram_sender import parse_telegram_channel_target
+
+    info = parse_telegram_channel_target(raw)
+    if not info:
         return {}
-
-    target = ""
-    display_name = ""
-
-    # 1. Приватная ссылка-приглашение (t.me/+..., t.me/joinchat/..., web.telegram.org/k/#+...)
-    inv_m = re.search(r'(?:t\.me/(?:\+|joinchat/)|telegram\.me/(?:\+|joinchat/)|web\.telegram\.org/[ka]/#\+)([a-zA-Z0-9_\-]+)', s)
-    if inv_m:
-        h = inv_m.group(1)
-        target = f"+{h}"
-        display_name = f"Группа (+{h[:6]}...)"
-    elif s.startswith("+"):
-        h = s.lstrip("+").strip()
-        target = f"+{h}"
-        display_name = f"Группа (+{h[:6]}...)"
-    elif "web.telegram.org" in s and "#@" in s:
-        # web.telegram.org/k/#@username
-        u_m = re.search(r'#@([a-zA-Z0-9_]+)', s)
-        if u_m:
-            target = u_m.group(1)
-            display_name = f"@{target}"
-    elif "tgaddr=" in s:
-        import urllib.parse
-        parsed_url = urllib.parse.urlparse(s)
-        qs = urllib.parse.parse_qs(parsed_url.fragment or parsed_url.query)
-        tgaddr = qs.get("tgaddr", [""])[0]
-        unquoted = urllib.parse.unquote(tgaddr)
-        d_m = re.search(r'domain=([a-zA-Z0-9_]+)', unquoted)
-        if d_m:
-            target = d_m.group(1)
-            display_name = f"@{target}"
-    elif "t.me/" in s or "telegram.me/" in s:
-        # https://t.me/channel_name/123?param=val
-        clean = re.sub(r'^https?://(?:www\.)?(?:t\.me|telegram\.me)/', '', s)
-        clean = clean.split("?")[0].split("/")[0].strip().lstrip("@")
-        if clean:
-            target = clean
-            display_name = f"@{clean}"
-    else:
-        # Введен username с @ или без
-        clean = s.lstrip("@").strip()
-        if "/" in clean:
-            clean = clean.split("?")[0].split("/")[0].strip()
-        clean = re.sub(r'[^a-zA-Z0-9_]', '', clean)
-        if clean:
-            target = clean
-            display_name = f"@{clean}"
-
-    if not target:
-        return {}
-
-    sub_id = f"tg_{target.lstrip('+').lower()}"
     return {
-        "id": sub_id,
-        "substage_id": target,
-        "name": display_name,
-        "channel_target": target
+        "id": info["id"],
+        "substage_id": info["substage_id"],
+        "name": info["name"],
+        "channel_target": info["channel_target"],
     }
 
 class TelegramSubstageRequest(BaseModel):

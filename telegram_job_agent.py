@@ -47,6 +47,7 @@ from llm import (
 from telegram_sender import (
     cleanup_stale_singleton_lock,
     extract_tg_username,
+    parse_telegram_channel_target,
     load_telegram_contacts_cache,
     detect_telegram_chat_peer_type,
     find_writable_chat_input,
@@ -419,25 +420,39 @@ def _dismiss_telegram_prompts(page):
 
 def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool, str]:
     """
-    Надёжно открывает нужный канал/группу в Telegram Web K и проверяет,
-    что активный чат (.chat.active) действительно переключился.
+    Надёжно открывает нужный канал/группу в Telegram Web K (публичный, инвайт или приватный t.me/c/<id>)
+    и проверяет, что активный чат (.chat.active) действительно переключился.
     """
     prev_meta = _get_active_chat_meta(page)
     prev_peer = prev_meta.get("peerId", "")
     prev_title = prev_meta.get("title", "")
-    target_low = clean_target.lower()
-    is_invite = clean_target.startswith("+")
+
+    target_info = parse_telegram_channel_target(clean_target)
+    kind = target_info.get("kind") or ("invite" if clean_target.startswith("+") else "public")
+    norm_target = target_info.get("channel_target") or target_info.get("target") or clean_target
+    target_low = norm_target.lower()
+    is_invite = kind == "invite"
+    is_private = kind == "private"
+    peer_id_target = target_info.get("peer_id", "")
+    web_hash = target_info.get("web_hash") or (
+        f"#{norm_target}" if is_invite else f"#@{norm_target}"
+    )
+    display_target = (
+        f"t.me/c/{target_info.get('private_id')}"
+        if is_private and target_info.get("private_id")
+        else (norm_target if is_invite else f"@{norm_target}")
+    )
 
     switched = False
 
-    # 1. Пробуем поиск через верхнюю строку поиска Telegram Web K (как в telegram_sender.py)
-    if not is_invite:
+    # 1. Пробуем поиск через верхнюю строку поиска Telegram Web K (для публичных @username)
+    if kind == "public":
         search_input = page.query_selector("input.input-search-input")
         if search_input and search_input.is_visible():
             try:
                 search_input.click()
                 search_input.fill("")
-                page.keyboard.type(f"@{clean_target}", delay=20)
+                page.keyboard.type(f"@{norm_target}", delay=20)
                 page.wait_for_timeout(2000)
 
                 results = page.query_selector_all(
@@ -464,14 +479,20 @@ def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool,
                     except Exception:
                         pass
             except Exception as e_search:
-                print(f"ℹ️ Поиск @{clean_target} через строку поиска: {e_search}")
+                print(f"ℹ️ Поиск @{norm_target} через строку поиска: {e_search}")
 
-    # 2. Если поиск не сработал — проверяем видимый список чатов
+    # 2. Если поиск не сработал или чат приватный — проверяем видимый список чатов
     if not switched:
-        ch_el = (
-            page.query_selector(f'.chatlist-chat:has-text("{clean_target}")')
-            or page.query_selector(f'.chatlist-chat:has-text("{ch_label}")')
-        )
+        if is_private and peer_id_target:
+            ch_el = (
+                page.query_selector(f'.chatlist-chat[data-peer-id="{peer_id_target}"]')
+                or page.query_selector(f'.chatlist-chat[href="{web_hash}"]')
+            )
+        else:
+            ch_el = (
+                page.query_selector(f'.chatlist-chat:has-text("{norm_target}")')
+                or page.query_selector(f'.chatlist-chat:has-text("{ch_label}")')
+            )
         if ch_el and ch_el.is_visible():
             try:
                 ch_el.click()
@@ -483,21 +504,26 @@ def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool,
 
     # 3. Если не открылось или чат остался прежним — чистая навигация через about:blank (сброс SPA-состояния)
     cur_meta = _get_active_chat_meta(page)
-    still_same_chat = (
-        switched
-        and prev_meta.get("exists")
-        and cur_meta.get("peerId") == prev_peer
-        and cur_meta.get("title") == prev_title
-        and target_low not in (prev_title or "").lower()
-        and target_low not in (cur_meta.get("hash") or "").lower()
-    )
+    if is_private:
+        still_same_chat = (
+            switched
+            and prev_meta.get("exists")
+            and bool(prev_peer)
+            and cur_meta.get("peerId") == prev_peer
+            and prev_peer != peer_id_target
+        )
+    else:
+        still_same_chat = (
+            switched
+            and prev_meta.get("exists")
+            and cur_meta.get("peerId") == prev_peer
+            and cur_meta.get("title") == prev_title
+            and target_low not in (prev_title or "").lower()
+            and target_low not in (cur_meta.get("hash") or "").lower()
+        )
 
     if not switched or not cur_meta.get("exists") or still_same_chat:
-        tg_url = (
-            f"https://web.telegram.org/k/#{clean_target}"
-            if is_invite
-            else f"https://web.telegram.org/k/#@{clean_target}"
-        )
+        tg_url = f"https://web.telegram.org/k/{web_hash}"
         print(f"🔗 Чистый переход по ссылке: {tg_url}")
         try:
             page.goto("about:blank", wait_until="domcontentloaded", timeout=10000)
@@ -510,12 +536,24 @@ def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool,
     # Ждём появления активного чата и постов
     for _ in range(8):
         cur_meta = _get_active_chat_meta(page)
-        if cur_meta.get("exists") and (cur_meta.get("bubblesCount", 0) > 0 or cur_meta.get("title")):
+        if cur_meta.get("exists") and (
+            cur_meta.get("bubblesCount", 0) > 0
+            or cur_meta.get("title")
+            or (is_private and peer_id_target and cur_meta.get("peerId") == peer_id_target)
+        ):
             break
         page.wait_for_timeout(600)
 
     if not cur_meta.get("exists"):
-        return False, f"Активный чат для @{clean_target} не открылся в Telegram Web"
+        return False, f"Активный чат для {display_target} не открылся в Telegram Web"
+
+    if (
+        is_private
+        and not cur_meta.get("title")
+        and cur_meta.get("bubblesCount", 0) == 0
+        and cur_meta.get("peerId") != peer_id_target
+    ):
+        return False, f"Приватный канал/группа {display_target} не найден(а) в Telegram Web (проверьте подписку)"
 
     # Проверка на всплывающую ошибку "Username not found"
     toast_el = page.query_selector(".toast")
@@ -524,8 +562,16 @@ def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool,
         if any(err_w in toast_txt.lower() for err_w in ["not found", "не найден", "invalid", "expired"]):
             return False, f"Telegram вернул ошибку: {toast_txt}"
 
-    # Если при наличии предыдущего чата peerId, title и hash не сменились и целевой юзернейм не в hash — отказ
-    if (
+    # Если при наличии предыдущего чата peerId, title и hash не сменились — отказ
+    if is_private:
+        if (
+            prev_meta.get("exists")
+            and prev_peer
+            and cur_meta.get("peerId") == prev_peer
+            and cur_meta.get("peerId") != peer_id_target
+        ):
+            return False, f"Не удалось переключиться со старого чата '{prev_title}' на {display_target}"
+    elif (
         prev_meta.get("exists")
         and prev_peer
         and cur_meta.get("peerId") == prev_peer
@@ -534,7 +580,7 @@ def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool,
         and f"@{target_low}" not in (cur_meta.get("hash") or "").lower()
         and target_low not in (cur_meta.get("title") or "").lower()
     ):
-        return False, f"Не удалось переключиться со старого чата '{prev_title}' на @{clean_target}"
+        return False, f"Не удалось переключиться со старого чата '{prev_title}' на @{norm_target}"
 
     return True, cur_meta.get("title") or ch_label
 
@@ -691,19 +737,25 @@ def extract_channel_posts(page, clean_target: str, max_posts: int = 80) -> list[
         return results.slice(-maxPosts);
     }""", max_posts)
 
-    is_invite = clean_target.startswith("+")
+    target_info = parse_telegram_channel_target(clean_target)
+    norm_target = target_info.get("channel_target") or target_info.get("target") or clean_target
+    post_url_prefix = target_info.get("post_url_prefix")
+    if post_url_prefix is None:
+        is_invite = norm_target.startswith("+")
+        post_url_prefix = "" if is_invite else f"https://t.me/{norm_target}"
+
     for post in raw_posts:
         mid = str(post.get("mid") or "").strip()
         real_id = _compute_real_msg_id(mid)
         post["real_msg_id"] = real_id
         post["post_hash"] = (
-            f"tg://@{clean_target}/{mid}"
+            f"tg://@{norm_target}/{mid}"
             if mid
-            else f"tg://@{clean_target}/{hashlib.md5((post.get('text') or '')[:120].encode()).hexdigest()}"
+            else f"tg://@{norm_target}/{hashlib.md5((post.get('text') or '')[:120].encode()).hexdigest()}"
         )
         post["post_link"] = (
-            f"https://t.me/{clean_target}/{real_id}"
-            if (not is_invite and real_id > 0)
+            f"{post_url_prefix}/{real_id}"
+            if (post_url_prefix and real_id > 0)
             else post["post_hash"]
         )
     return raw_posts
@@ -1107,12 +1159,14 @@ def _process_telegram_chat_dialogue(
     if (analysis.get("is_interview_or_meeting") or analysis.get("is_unknown_question")) and not analysis.get("needs_reply"):
         q_sum = analysis.get("question_summary") or analysis.get("reason") or "Требуется внимание кандидата"
         st_name = "interview" if analysis.get("is_interview_or_meeting") else "unknown_question"
-        tg_url = f"https://t.me/{clean_target}"
+        t_info = parse_telegram_channel_target(clean_target)
+        tg_url = t_info.get("post_url_prefix") or f"https://t.me/{clean_target}"
+        chat_web_hash = t_info.get("web_hash") or f"#@{clean_target}"
         db.add_bot_interview({
             "company": open_info or f"@{clean_target}",
             "vacancy": f"Telegram ({peer_type}): @{clean_target}",
             "url": tg_url,
-            "chat_url": f"https://web.telegram.org/k/#@{clean_target}",
+            "chat_url": f"https://web.telegram.org/k/{chat_web_hash}",
             "chat_id": clean_target,
             "message": last_in_msg.get("text") or "",
             "reason": q_sum,
@@ -1205,14 +1259,8 @@ def process_telegram_channel(
     print("=" * 65)
 
     queued_cnt, skp_cnt, prc_cnt = 0, 0, 0
-    clean_target = (
-        ch_target.lstrip("@")
-        .replace("https://t.me/", "")
-        .replace("t.me/", "")
-        .split("?")[0]
-        .split("/")[0]
-        .strip()
-    )
+    target_info = parse_telegram_channel_target(ch_target)
+    clean_target = target_info.get("channel_target") or target_info.get("target") or ""
     if not clean_target:
         return 0, 0, 0
 

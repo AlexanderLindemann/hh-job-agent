@@ -456,11 +456,14 @@ def _extract_vacancy_details_from_page(platform_key: str, page, fallback_title: 
             desc_el = page.query_selector(".b-vacancy-description, .vacancy-description, main")
             desc_text = desc_el.inner_text().strip() if desc_el else ""
         elif platform_key == "linkedin":
-            comp_el = page.query_selector(".job-details-jobs-unified-top-card__company-name, .topcard__org-name-link")
-            if comp_el:
-                company = comp_el.inner_text().strip() or company
-            desc_el = page.query_selector(".jobs-description__content, .description__text, main")
-            desc_text = desc_el.inner_text().strip() if desc_el else ""
+            if _is_linkedin_post_page(page, getattr(page, "url", "") or ""):
+                desc_text, _ = _extract_linkedin_post_dom(page, scope_mode="post")
+            else:
+                comp_el = page.query_selector(".job-details-jobs-unified-top-card__company-name, .topcard__org-name-link")
+                if comp_el:
+                    company = comp_el.inner_text().strip() or company
+                desc_el = page.query_selector(".jobs-description__content, .description__text, main")
+                desc_text = desc_el.inner_text().strip() if desc_el else ""
     except Exception:
         pass
 
@@ -1642,7 +1645,12 @@ def _is_linkedin_post_page(page, url: str) -> bool:
         if has_job_card:
             return False
         has_post_dom = bool(
-            page.query_selector('.feed-shared-update-v2, .comments-comment-box, [data-urn*="urn:li:activity"]')
+            page.query_selector(
+                '.feed-shared-update-v2, .comments-comment-box, [data-urn*="urn:li:activity"], '
+                '[data-testid*="commentList"], [componentkey^="commentBox-"], '
+                '[data-testid="ui-core-tiptap-text-editor-wrapper"], '
+                '[data-testid^="ReactionFacepileCollection-urn:li:activity:"]'
+            )
         )
         return has_post_dom
     except Exception:
@@ -1670,25 +1678,10 @@ def _unwrap_linkedin_redirect_url(raw_url: str) -> str:
     return u
 
 
-def _extract_linkedin_post_content_and_contacts(
-    page,
-    curr_url: str,
-    candidate_cfg: dict,
-    cfg: dict,
-    vacancy_title: str = "",
-    company: str = "",
-    scope_mode: str = "post",
-) -> Dict[str, Any]:
-    """
-    Извлекает текст и ссылки строго из области поста LinkedIn (или описания /jobs/view/)
-    и классифицирует контакты рекрутера и внешние ссылки через LLM (`llm_extract_recruiter_contacts`).
-    """
-    from urllib.parse import urljoin
-    from ats_handler import is_valid_recruiter_telegram
-    from hirify_agent import route_and_dedupe_contacts
-    from llm import get_llm_client, llm_extract_recruiter_contacts, organize_extracted_contacts
-
+def _extract_linkedin_post_dom(page, scope_mode: str = "post") -> Tuple[str, List[Dict[str, str]]]:
+    """Извлекает текст и ссылки из области поста LinkedIn (поддерживает legacy Ember и новый SDUI DOM)."""
     if scope_mode == "post":
+        expanded = False
         for expand_sel in (
             ".feed-shared-inline-show-more-text__see-more-less-toggle",
             '.update-components-text button[aria-expanded="false"]',
@@ -1699,18 +1692,47 @@ def _extract_linkedin_post_content_and_contacts(
                 if btn and btn.is_visible():
                     btn.click(timeout=1500)
                     page.wait_for_timeout(400)
+                    expanded = True
                     break
+            except Exception:
+                pass
+        if not expanded:
+            try:
+                for btn in page.query_selector_all('button[data-testid="expandable-text-button"]') or []:
+                    try:
+                        if not btn.is_visible():
+                            continue
+                        is_in_comment = bool(
+                            btn.evaluate("el => Boolean(el.closest('[componentkey^=\"CommentComponentReference_\"]'))")
+                        )
+                        if not is_in_comment:
+                            btn.click(timeout=1500)
+                            page.wait_for_timeout(400)
+                            break
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
     extracted_dom = None
     try:
         js_extract = """(mode) => {
+            const COMMENT_EXCLUDE_SEL = '.comments-comments-list, .comments-comment-box, nav, aside, [componentkey^="CommentComponentReference_"], [componentkey^="commentBox-"], [data-testid="ui-core-tiptap-text-editor-wrapper"], [data-testid^="ReactionFacepileCollection-"]';
+            const isInsideExcluded = (el) => Boolean(
+                el.closest('.comments-comments-list')
+                || el.closest('.comments-comment-box')
+                || el.closest('aside')
+                || el.closest('nav')
+                || el.closest('[componentkey^="CommentComponentReference_"]')
+                || el.closest('[componentkey^="commentBox-"]')
+                || el.closest('[data-testid="ui-core-tiptap-text-editor-wrapper"]')
+                || el.closest('[data-testid^="ReactionFacepileCollection-"]')
+            );
             let root = null;
             if (mode === 'job_desc') {
                 root = document.querySelector('.jobs-description__content, .description__text, #job-details, main');
             } else {
-                root = document.querySelector('main .feed-shared-update-v2, .scaffold-layout__main .feed-shared-update-v2, [data-urn*="urn:li:activity"], [data-urn*="urn:li:share"], main');
+                root = document.querySelector('main .feed-shared-update-v2, .scaffold-layout__main .feed-shared-update-v2, [data-urn*="urn:li:activity"], [data-urn*="urn:li:share"], [data-testid*="commentList"], main');
             }
             if (!root) root = document.body;
             if (!root) return { text: '', links: [] };
@@ -1719,12 +1741,12 @@ def _extract_linkedin_post_content_and_contacts(
             let linkRoots = [];
             if (mode === 'post') {
                 const bodyBlocks = root.querySelectorAll(
-                    '.update-components-text, .feed-shared-update-v2__description, .feed-shared-text, .update-components-article, .feed-shared-article, .update-components-entity'
+                    '.update-components-text, .feed-shared-update-v2__description, .feed-shared-text, .update-components-article, .feed-shared-article, .update-components-entity, [data-testid="expandable-text-box"]'
                 );
                 if (bodyBlocks.length > 0) {
                     const parts = [];
                     bodyBlocks.forEach(el => {
-                        if (!el.closest('.comments-comments-list') && !el.closest('.comments-comment-box')) {
+                        if (!isInsideExcluded(el)) {
                             const t = (el.innerText || '').trim();
                             if (t) parts.push(t);
                             linkRoots.push(el);
@@ -1732,10 +1754,13 @@ def _extract_linkedin_post_content_and_contacts(
                     });
                     text = parts.join('\\n\\n');
                 }
+                if (linkRoots.length > 0) {
+                    linkRoots.push(root);
+                }
             }
             if (!text) {
                 const clone = root.cloneNode(true);
-                clone.querySelectorAll('.comments-comments-list, .comments-comment-box, nav').forEach(n => n.remove());
+                clone.querySelectorAll(COMMENT_EXCLUDE_SEL).forEach(n => n.remove());
                 text = (clone.innerText || '').trim();
                 linkRoots = [root];
             }
@@ -1744,7 +1769,7 @@ def _extract_linkedin_post_content_and_contacts(
             const seen = new Set();
             for (const lr of linkRoots) {
                 lr.querySelectorAll('a[href]').forEach(a => {
-                    if (a.closest('.comments-comments-list') || a.closest('.comments-comment-box') || a.closest('.feed-shared-actor')) {
+                    if (isInsideExcluded(a) || a.closest('.feed-shared-actor')) {
                         return;
                     }
                     const href = (a.getAttribute('href') || '').trim();
@@ -1784,6 +1809,29 @@ def _extract_linkedin_post_content_and_contacts(
                     raw_links.append({"href": href, "text": (lk.inner_text() or "").strip()})
         except Exception:
             pass
+
+    return post_text, raw_links
+
+
+def _extract_linkedin_post_content_and_contacts(
+    page,
+    curr_url: str,
+    candidate_cfg: dict,
+    cfg: dict,
+    vacancy_title: str = "",
+    company: str = "",
+    scope_mode: str = "post",
+) -> Dict[str, Any]:
+    """
+    Извлекает текст и ссылки строго из области поста LinkedIn (или описания /jobs/view/)
+    и классифицирует контакты рекрутера и внешние ссылки через LLM (`llm_extract_recruiter_contacts`).
+    """
+    from urllib.parse import urljoin
+    from ats_handler import is_valid_recruiter_telegram
+    from hirify_agent import route_and_dedupe_contacts
+    from llm import get_llm_client, llm_extract_recruiter_contacts, organize_extracted_contacts
+
+    post_text, raw_links = _extract_linkedin_post_dom(page, scope_mode=scope_mode)
 
     curr_canon = db.canonical_url(curr_url)
     dom_links: List[Dict[str, str]] = []
@@ -1936,18 +1984,41 @@ def _check_already_commented_on_linkedin_post(
                 const s = getSlug(el.getAttribute('href'));
                 if (s) { mySlug = s; break; }
             }
+            if (!mySlug) {
+                const fallbackLinks = document.querySelectorAll(
+                    'aside a[href*="/in/"], header a[href*="/in/"], nav a[href*="/in/"]'
+                );
+                for (const el of fallbackLinks) {
+                    const s = getSlug(el.getAttribute('href'));
+                    if (s) { mySlug = s; break; }
+                }
+            }
             let myName = '';
             const meImg = document.querySelector('img.global-nav__me-photo, .comments-comment-box img[alt]');
             if (meImg && meImg.getAttribute('alt')) {
                 myName = meImg.getAttribute('alt').trim().toLowerCase();
             }
+            if (!myName && mySlug) {
+                const myCardLink = document.querySelector(`aside a[href*="/in/${mySlug}"], header a[href*="/in/${mySlug}"]`);
+                if (myCardLink) {
+                    const firstLine = (myCardLink.innerText || '').split('\\n')[0].trim().toLowerCase();
+                    if (firstLine && firstLine.length < 80) myName = firstLine;
+                }
+            }
             const comments = [];
-            document.querySelectorAll('.comments-comment-item, .comments-comment-entity').forEach(node => {
+            document.querySelectorAll(
+                '.comments-comment-item, .comments-comment-entity, [componentkey^="CommentComponentReference_"]'
+            ).forEach(node => {
                 const aEl = node.querySelector('a[href*="/in/"]');
                 const slug = aEl ? getSlug(aEl.getAttribute('href')) : '';
                 const nameEl = node.querySelector('.comments-post-meta__name-text, .comments-comment-meta__description-title');
-                const authorName = nameEl ? (nameEl.innerText || '').trim().toLowerCase() : '';
-                const txtEl = node.querySelector('.comments-comment-item__main-content, .comments-comment-entity__content, .update-components-text');
+                let authorName = nameEl ? (nameEl.innerText || '').trim().toLowerCase() : '';
+                if (!authorName && aEl) {
+                    authorName = (aEl.innerText || '').split('\\n')[0].trim().toLowerCase();
+                }
+                const txtEl = node.querySelector(
+                    '.comments-comment-item__main-content, .comments-comment-entity__content, .update-components-text, [data-testid="expandable-text-box"]'
+                );
                 const text = txtEl ? (txtEl.innerText || '').trim() : (node.innerText || '').trim();
                 comments.push({ slug, authorName, text: text.slice(0, 500) });
             });
@@ -2004,11 +2075,20 @@ def _post_comment_on_linkedin_post(
         pass
 
     editor_selectors = (
+        '[componentkey^="commentBox-"][contenteditable="true"]',
+        '[data-testid="ui-core-tiptap-text-editor-wrapper"] [contenteditable="true"][role="textbox"]',
+        '[data-testid*="commentList"] [role="textbox"][contenteditable="true"]',
+        'div.tiptap.ProseMirror[role="textbox"][contenteditable="true"]',
+        'div[role="textbox"][contenteditable="true"][aria-label*="comment" i]',
+        'div[role="textbox"][contenteditable="true"][aria-placeholder*="comment" i]',
+        'div[role="textbox"][contenteditable="true"][aria-label*="комментар" i]',
+        'div[role="textbox"][contenteditable="true"][aria-placeholder*="комментар" i]',
         '.comments-comment-box--cr .ql-editor[contenteditable="true"]',
         '.comments-comment-box__form .ql-editor[contenteditable="true"]',
         '.comments-comment-texteditor .ql-editor[contenteditable="true"]',
         '.comments-comment-box [role="textbox"][contenteditable="true"]',
         '.ql-editor[contenteditable="true"]',
+        'main [role="textbox"][contenteditable="true"]',
     )
 
     def _find_visible_editor():
@@ -2023,9 +2103,19 @@ def _post_comment_on_linkedin_post(
 
     editor = _find_visible_editor()
     if not editor:
+        # После загрузки по commit SDUI-редактор TipTap может гидрироваться с задержкой
+        for _ in range(4):
+            page.wait_for_timeout(600)
+            editor = _find_visible_editor()
+            if editor:
+                break
+
+    if not editor:
         toggle_selectors = (
-            'button[aria-label*="Comment" i]',
-            'button[aria-label*="Комментировать" i]',
+            'button[aria-label="Comment" i]',
+            'button[aria-label="Комментировать" i]',
+            'button[aria-label^="Add a comment" i]',
+            'button[aria-label^="Оставить комментарий" i]',
             'button.comment-button',
             'button.social-actions-button[data-control-name*="comment"]',
         )
@@ -2035,8 +2125,11 @@ def _post_comment_on_linkedin_post(
                 if btn and btn.is_visible():
                     btn.scroll_into_view_if_needed()
                     btn.click(timeout=3000)
-                    page.wait_for_timeout(900)
-                    editor = _find_visible_editor()
+                    for _ in range(3):
+                        page.wait_for_timeout(600)
+                        editor = _find_visible_editor()
+                        if editor:
+                            break
                     if editor:
                         break
             except Exception:
@@ -2104,8 +2197,47 @@ def _post_comment_on_linkedin_post(
         '.comments-comment-box button:has-text("Отправить")',
         '.comments-comment-box button:has-text("Опубликовать")',
     )
+
+    def _find_sdui_submit_button():
+        if not hasattr(editor, "evaluate_handle"):
+            return None
+        try:
+            handle = editor.evaluate_handle(
+                """(ed) => {
+                    const SUBMIT_RE = /^(comment|post|reply|send|комментировать|отправить|опубликовать|ответить)$/i;
+                    const SKIP_RE = /(emoji|gif|photo|image|sticker|эмодзи|фото|картинк|options|параметр)/i;
+                    let cur = ed ? ed.parentElement : null;
+                    for (let level = 0; level < 8 && cur; level++) {
+                        const tag = (cur.tagName || '').toUpperCase();
+                        if (tag === 'MAIN' || tag === 'BODY' || tag === 'HTML') break;
+                        const btns = cur.querySelectorAll('button');
+                        for (const b of btns) {
+                            const rect = b.getBoundingClientRect();
+                            if (rect.width <= 0 || rect.height <= 0) continue;
+                            const st = window.getComputedStyle(b);
+                            if (st.display === 'none' || st.visibility === 'hidden') continue;
+                            if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+                            const aria = (b.getAttribute('aria-label') || '').trim();
+                            if (SKIP_RE.test(aria)) continue;
+                            const txt = (b.innerText || '').trim();
+                            if (SUBMIT_RE.test(txt) || SUBMIT_RE.test(aria) || (b.type === 'submit' && !txt)) {
+                                return b;
+                            }
+                        }
+                        cur = cur.parentElement;
+                    }
+                    return null;
+                }"""
+            )
+            btn_el = handle.as_element() if hasattr(handle, "as_element") else None
+            if btn_el and (btn_el.is_visible() is True) and (btn_el.is_enabled() is True):
+                return btn_el
+        except Exception:
+            pass
+        return None
+
     submit_btn = None
-    for _ in range(5):
+    for attempt_sub in range(6):
         for sel in submit_selectors:
             try:
                 cand = page.query_selector(sel)
@@ -2114,8 +2246,15 @@ def _post_comment_on_linkedin_post(
                     break
             except Exception:
                 pass
+        if not submit_btn:
+            submit_btn = _find_sdui_submit_button()
         if submit_btn:
             break
+        if attempt_sub == 2:
+            try:
+                editor.evaluate("el => el.dispatchEvent(new Event('input', { bubbles: true }))")
+            except Exception:
+                pass
         page.wait_for_timeout(400)
 
     if not submit_btn:
@@ -2126,27 +2265,33 @@ def _post_comment_on_linkedin_post(
     except Exception:
         submit_btn.evaluate("e => e.click()")
 
-    page.wait_for_timeout(2500)
-
     # Верифицируем публикацию по очистке редактора или появлению текста в списке комментариев
     verified = False
-    try:
-        cur_editor_txt = (editor.inner_text() or "").strip()
-        if not cur_editor_txt:
-            verified = True
-    except Exception:
-        verified = True
-
-    if not verified:
-        prefix = re.sub(r"\s+", " ", clean_text).lower()[:40]
+    prefix = re.sub(r"\s+", " ", clean_text).lower()[:40]
+    for _ in range(8):
+        page.wait_for_timeout(500)
         try:
-            for c_el in page.query_selector_all(".comments-comment-item, .comments-comment-entity") or []:
+            cur_editor_txt = (editor.inner_text() or "").strip()
+            if not cur_editor_txt:
+                verified = True
+                break
+        except Exception:
+            verified = True
+            break
+
+        try:
+            comment_nodes = page.query_selector_all(
+                '.comments-comment-item, .comments-comment-entity, [componentkey^="CommentComponentReference_"]'
+            ) or []
+            for c_el in comment_nodes:
                 c_txt = re.sub(r"\s+", " ", (c_el.inner_text() or "")).lower()
                 if prefix and prefix in c_txt:
                     verified = True
                     break
         except Exception:
             pass
+        if verified:
+            break
 
     if not verified:
         return False, "После нажатия кнопки отправки комментарий не появился и поле ввода не очистилось", False

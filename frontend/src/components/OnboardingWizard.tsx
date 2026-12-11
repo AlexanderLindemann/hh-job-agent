@@ -80,6 +80,14 @@ interface OnboardingWizardProps {
   onClose?: () => void
 }
 
+// Источники, которые агент перебирает при поиске нейросети на компьютере
+// (порядок соответствует scan_local_llm_providers() в onboarding.py)
+const LLM_SCAN_SOURCES = [
+  { name: 'Bionic / LM Studio', delay: '' },
+  { name: 'Ollama', delay: 'shimmer-dot-2' },
+  { name: 'Локальные OpenAI-сервисы (llama.cpp, vLLM)', delay: 'shimmer-dot-3' }
+] as const
+
 function detectBrowserOs(): 'macOS' | 'Windows' | 'Linux' {
   if (typeof navigator === 'undefined') return 'macOS'
   const ua = navigator.userAgent.toLowerCase()
@@ -117,20 +125,24 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   })
 
   // Step 1: Local agent bridge
-  const [apiBaseInput, setApiBaseInput] = useState(
-    () =>
-      getApiBase() ||
-      (isLocalOrigin() && typeof window !== 'undefined'
-        ? window.location.origin
-        : DEFAULT_LOCAL_API_BASE)
-  )
+  const apiBaseInput =
+    getApiBase() ||
+    (isLocalOrigin() && typeof window !== 'undefined'
+      ? window.location.origin
+      : DEFAULT_LOCAL_API_BASE)
   const [tokenInput, setTokenInput] = useState(() => getBridgeToken())
   const [showToken, setShowToken] = useState(false)
-  const [showManualTokenBox, setShowManualTokenBox] = useState(bridgeState === 'auth_required')
   const [isConnectingBridge, setIsConnectingBridge] = useState(false)
   const [bridgeFeedback, setBridgeFeedback] = useState<string | null>(null)
-  const [isLaunchingAgent, setIsLaunchingAgent] = useState(false)
   const [copiedCmd, setCopiedCmd] = useState(false)
+
+  // Ход автоподключения к локальному агенту: живые этапы сканирования для прогресс-шкалы Шага 1.
+  // Этапы двигаются только по реальным состояниям моста (probe -> wake -> online),
+  // без фейковых завершений: пока агент не ответил, текущий этап остаётся активным.
+  const [connectStage, setConnectStage] = useState<'wake' | 'probe' | 'online'>('probe')
+  const connectStartedAtRef = useRef<number | null>(null)
+  const [connectElapsedSec, setConnectElapsedSec] = useState(0)
+  const [showInstallFallback, setShowInstallFallback] = useState(false)
 
   // Step 2: Local LLM scan & setup
   const [scanData, setScanData] = useState<ScanLlmResponse | null>(null)
@@ -150,6 +162,10 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [enUploaded, setEnUploaded] = useState(false)
   const ruInputRef = useRef<HTMLInputElement>(null)
   const enInputRef = useRef<HTMLInputElement>(null)
+  // Быстрая автопроверка Шага 3: когда шаг открыт автоматически и резюме уже загружено,
+  // кнопка мягко вспыхивает, появляется отметка OK и мастер завершается сам.
+  const [step3Verify, setStep3Verify] = useState<'idle' | 'checking' | 'ok'>('idle')
+  const step3VerifyStartedRef = useRef(false)
   const resumeLogsEndRef = useRef<HTMLDivElement>(null)
 
   const osName = detectBrowserOs()
@@ -173,11 +189,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   useEffect(() => {
     if (bridgeState !== 'online') {
       setActiveStep(1)
-      if (bridgeState === 'auth_required') {
-        setShowManualTokenBox(true)
-      }
       return
     }
+    setConnectStage('online')
     if (!isManualOpen && onboardingStatus) {
       if (!onboardingStatus.step2_llm_ready) {
         setActiveStep(2)
@@ -186,6 +200,26 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       }
     }
   }, [bridgeState, onboardingStatus, isManualOpen])
+
+  // Отсчёт времени автоподключения: питает пульсирующий индикатор прогресса,
+  // пока мост не отвечает (реальный таймер, а не имитация).
+  useEffect(() => {
+    if (bridgeState === 'online') {
+      connectStartedAtRef.current = null
+      setConnectElapsedSec(0)
+      return
+    }
+    if (connectStartedAtRef.current === null) {
+      connectStartedAtRef.current = Date.now()
+      setConnectElapsedSec(0)
+    }
+    const timer = window.setInterval(() => {
+      if (connectStartedAtRef.current !== null) {
+        setConnectElapsedSec(Math.floor((Date.now() - connectStartedAtRef.current) / 1000))
+      }
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [bridgeState])
 
   const runLlmScan = useCallback(async () => {
     if (bridgeState !== 'online') return
@@ -227,10 +261,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     }
   }, [bridgeState, activeStep, scanData, isScanningLlm, runLlmScan])
 
-  // Будит установленного агента через протокол hhagent:// — страница подключится автоматически
+  // Ручной запуск агента через протокол hhagent:// (запасной путь, если автопробуждение не сработало)
   const handleLaunchAgent = () => {
-    setIsLaunchingAgent(true)
-    setBridgeFeedback('Запускаем агента на этом компьютере. Подключение произойдёт автоматически.')
+    setConnectStage('wake')
     window.location.href = 'hhagent://start'
   }
 
@@ -246,7 +279,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       setBridgeToken(cleanedToken)
       const res = await onRetryBridge(cleanedBase, cleanedToken)
       if (res.state === 'auth_required') {
-        setShowManualTokenBox(true)
         setBridgeFeedback(
           cleanedToken ? 'Неверный ключ подключения.' : 'Введите ключ из терминала.'
         )
@@ -377,12 +409,60 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     }
   }
 
+  // Этапы живой шкалы автоподключения (Шаг 1). Прогресс привязан к реальным состояниям:
+  // offline -> будим агента, checking -> опрашиваем мост, online -> готово.
+  const connectProgress =
+    bridgeState === 'online' ? 1 : bridgeState === 'checking' ? 0.62 : 0.3
+  const connectSteps = [
+    {
+      label: 'Поиск агента на этом компьютере',
+      done: bridgeState === 'online',
+      active: bridgeState !== 'online'
+    },
+    {
+      label:
+        bridgeState === 'offline'
+          ? 'Пробуждаем установленного агента'
+          : 'Опрашиваем локальный мост',
+      done: bridgeState === 'online',
+      active: bridgeState !== 'online'
+    },
+    {
+      label: 'Агент готов к настройке',
+      done: bridgeState === 'online',
+      active: false
+    }
+  ] as const
+
   const step1Done = bridgeState === 'online'
   const step2Done = Boolean(onboardingStatus?.step2_llm_ready)
   const hasRu = ruUploaded || Boolean(onboardingStatus?.step3_resumes?.has_ru)
   const hasEn = enUploaded || Boolean(onboardingStatus?.step3_resumes?.has_en)
   const step3HasResume = hasRu || hasEn
   const canClose = step1Done && (isManualOpen || (step2Done && step3HasResume))
+
+  // Быстрая автопроверка Шага 3: если шаг открыт автоматически (не вручную) и резюме уже было
+  // загружено ранее, кнопка еле заметно вспыхивает, появляется отметка OK и «Завершить»
+  // нажимается автоматически — выглядит как мгновенная проверка готовности.
+  useEffect(() => {
+    if (
+      isManualOpen ||
+      bridgeState !== 'online' ||
+      activeStep !== 3 ||
+      !step3HasResume ||
+      ruUploaded ||
+      enUploaded ||
+      isProcessingRu ||
+      isProcessingEn ||
+      step3VerifyStartedRef.current
+    ) {
+      return
+    }
+    step3VerifyStartedRef.current = true
+    setStep3Verify('checking')
+    window.setTimeout(() => setStep3Verify('ok'), 1700)
+    window.setTimeout(() => onComplete(), 2600)
+  }, [isManualOpen, bridgeState, activeStep, step3HasResume, ruUploaded, enUploaded, isProcessingRu, isProcessingEn, onComplete])
 
   const configuredModelKey =
     onboardingStatus?.step2_config?.lm_studio_url && onboardingStatus?.step2_config?.model_name
@@ -435,7 +515,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     activeStep === 1
       ? isConnectingBridge
         ? 'Проверка...'
-        : 'Продолжить'
+        : step1Done
+          ? 'Продолжить'
+          : 'Подключить'
       : activeStep === 2
         ? isSettingUpLlm
           ? 'Подключение...'
@@ -512,131 +594,167 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
         {/* Fixed-height Middle Zone — prevents any vertical jump across steps */}
         <div className="h-[380px] shrink-0 flex flex-col">
-          {/* STEP 1: LOCAL AGENT */}
+          {/* STEP 1: LOCAL AGENT — живой прогресс автоподключения */}
           {activeStep === 1 && (
-            <div className="h-full flex flex-col justify-between">
-              <div className="space-y-5 overflow-y-auto pr-1 scroll-dark">
-                <div className="space-y-1.5">
-                  <h1 className="text-xl font-medium tracking-tight text-white">
-                    {bridgeState === 'checking'
-                      ? 'Проверка подключения'
-                      : step1Done
-                        ? 'Агент подключён'
-                        : bridgeState === 'auth_required'
-                          ? 'Требуется ключ доступа'
-                          : 'Подключите компьютер'}
-                  </h1>
-                  <p className="text-sm text-neutral-400 leading-relaxed">
-                    {bridgeState === 'checking'
-                      ? 'Ищем локальный агент на этом компьютере.'
-                      : step1Done
-                        ? 'Всё готово для настройки нейросети.'
-                        : bridgeState === 'auth_required'
-                          ? 'Введите ключ доступа моста.'
-                          : 'Страница будит установленного агента на этом компьютере — подтвердите открытие агента в окне браузера. Если агент ещё не установлен, выполните команду ниже.'}
-                  </p>
+            <div className="h-full flex flex-col">
+              <div className="mb-4 shrink-0">
+                <h1 className="text-xl font-medium tracking-tight text-white">
+                  {step1Done
+                    ? 'Агент подключён'
+                    : bridgeState === 'auth_required'
+                      ? 'Требуется ключ доступа'
+                      : 'Подключение к агенту'}
+                </h1>
+              </div>
+
+              {/* Прогресс-шкала с живыми этапами: движется по реальным состояниям моста */}
+              <div className="shrink-0 space-y-3">
+                <div className="flex items-center justify-between text-xs">
+                  <span className={step1Done ? 'text-neutral-300' : 'text-neutral-400'}>
+                    {step1Done
+                      ? 'Соединение установлено'
+                      : connectStage === 'wake'
+                        ? 'Будим агента'
+                        : connectStage === 'online'
+                          ? 'Соединение установлено'
+                          : 'Устанавливаем соединение'}
+                  </span>
+                  {!step1Done && (
+                    <span className="text-neutral-500 font-mono tabular-nums">
+                      {connectElapsedSec > 0 ? `${connectElapsedSec}s` : '\u00A0'}
+                    </span>
+                  )}
+                </div>
+                <div
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(connectProgress * 100)}
+                  className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden"
+                >
+                  <div
+                    className={`h-full rounded-full transition-all duration-700 ease-out ${
+                      step1Done ? 'bg-white' : 'bg-white/60 animate-pulse'
+                    }`}
+                    style={{ width: `${Math.max(connectProgress * 100, 8)}%` }}
+                  />
                 </div>
 
-                {!step1Done && bridgeState !== 'checking' && (
-                  <div className="space-y-3">
-                    <div className="bg-white/[0.04] rounded-xl px-4 py-3 flex items-center justify-between gap-3">
-                      <code className="text-xs font-mono text-neutral-200 truncate select-all">
-                        {installCommand}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={handleCopyCommand}
-                        className="text-xs font-medium text-neutral-300 hover:text-white px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
-                      >
-                        {copiedCmd ? 'Скопировано' : 'Копировать'}
-                      </button>
-                    </div>
+                <ul className="space-y-1.5 pt-1">
+                  {connectSteps.map((s) => (
+                    <li key={s.label} className="flex items-center gap-2.5 text-xs">
+                      {s.done ? (
+                        <span className="shrink-0 w-3.5 h-3.5 rounded-full bg-white/90 flex items-center justify-center">
+                          <svg
+                            viewBox="0 0 12 12"
+                            className="w-2 h-2 text-neutral-950"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                          >
+                            <path d="M2 6.5L5 9L10 3" strokeLinecap="round" strokeLinejoin="round" />
+                          </svg>
+                        </span>
+                      ) : s.active ? (
+                        <span className="shrink-0 w-3.5 h-3.5 rounded-full border border-white/50 flex items-center justify-center">
+                          <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+                        </span>
+                      ) : (
+                        <span className="shrink-0 w-3.5 h-3.5 rounded-full border border-white/15" />
+                      )}
+                      <span className={s.done ? 'text-neutral-200' : s.active ? 'text-neutral-300' : 'text-neutral-500'}>
+                        {s.label}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
 
-                    <div className="flex flex-wrap items-center gap-4 text-xs text-neutral-500 pt-0.5">
+              {/* Запасные пути появляются только при длительном ожидании или ошибке */}
+              <div className="mt-5 flex-1 min-h-0 overflow-y-auto scroll-dark space-y-3">
+                {(bridgeFeedback || bridgeError) && (
+                  <p className="text-xs text-red-300/90" role="alert">
+                    {bridgeFeedback || bridgeError}
+                  </p>
+                )}
+
+                {bridgeState === 'auth_required' && (
+                  <div className="bg-white/[0.03] rounded-xl p-4 space-y-3">
+                    <div>
+                      <label
+                        htmlFor="bridge-token-input"
+                        className="block text-xs text-neutral-400 mb-1.5"
+                      >
+                        Ключ доступа
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="bridge-token-input"
+                          type={showToken ? 'text' : 'password'}
+                          autoComplete="off"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={tokenInput}
+                          onChange={(e) => {
+                            setTokenInput(e.target.value)
+                            if (bridgeFeedback) setBridgeFeedback(null)
+                          }}
+                          placeholder="Вставьте ключ"
+                          className="w-full h-9 pl-3 pr-16 rounded-lg bg-white/[0.05] focus:bg-white/[0.08] outline-none text-xs font-mono text-white transition-colors focus-visible:ring-2 focus-visible:ring-white/30"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowToken((v) => !v)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] text-neutral-400 hover:text-white px-1.5 py-0.5 cursor-pointer"
+                        >
+                          {showToken ? 'Скрыть' : 'Показать'}
+                        </button>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleBridgeConnect}
+                      disabled={isConnectingBridge}
+                      className="text-xs font-medium text-neutral-300 hover:text-white px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] transition-colors cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+                    >
+                      {isConnectingBridge ? 'Проверка...' : 'Подключить'}
+                    </button>
+                  </div>
+                )}
+
+                {!step1Done && connectElapsedSec >= 15 && (
+                  <div className="space-y-3 pt-1 border-t border-white/[0.06]">
+                    <div className="flex flex-wrap items-center gap-4 text-xs text-neutral-500">
                       <button
                         type="button"
                         onClick={handleLaunchAgent}
                         className="hover:text-neutral-200 transition-colors cursor-pointer"
                       >
-                        Запустить установленный агент
+                        Запустить агента вручную
                       </button>
                       <button
                         type="button"
-                        onClick={() => setShowManualTokenBox((v) => !v)}
+                        onClick={() => setShowInstallFallback((v) => !v)}
                         className="hover:text-neutral-200 transition-colors cursor-pointer"
                       >
-                        {showManualTokenBox ? 'Скрыть параметры' : 'Ввести ключ вручную'}
+                        {showInstallFallback ? 'Скрыть установку' : 'Агент не установлен?'}
                       </button>
                     </div>
 
-                    {(showManualTokenBox || bridgeFeedback || (bridgeError && bridgeState === 'offline')) && (
-                      <form
-                        onSubmit={handleBridgeConnect}
-                        className="bg-white/[0.03] rounded-xl p-4 space-y-3"
-                      >
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          <div>
-                            <label
-                              htmlFor="bridge-url-input"
-                              className="block text-xs text-neutral-400 mb-1.5"
-                            >
-                              Адрес
-                            </label>
-                            <input
-                              id="bridge-url-input"
-                              type="text"
-                              value={apiBaseInput}
-                              onChange={(e) => setApiBaseInput(e.target.value)}
-                              placeholder={DEFAULT_LOCAL_API_BASE}
-                              autoCorrect="off"
-                              autoCapitalize="none"
-                              spellCheck={false}
-                              className="w-full h-9 px-3 rounded-lg bg-white/[0.05] focus:bg-white/[0.08] outline-none text-xs font-mono text-white transition-colors focus-visible:ring-2 focus-visible:ring-white/30"
-                            />
-                          </div>
-                          <div>
-                            <label
-                              htmlFor="bridge-token-input"
-                              className="block text-xs text-neutral-400 mb-1.5"
-                            >
-                              Ключ доступа
-                            </label>
-                            <div className="relative">
-                              <input
-                                id="bridge-token-input"
-                                type={showToken ? 'text' : 'password'}
-                                autoComplete="off"
-                                autoCorrect="off"
-                                autoCapitalize="none"
-                                spellCheck={false}
-                                value={tokenInput}
-                                onChange={(e) => {
-                                  setTokenInput(e.target.value)
-                                  if (bridgeFeedback) setBridgeFeedback(null)
-                                }}
-                                placeholder="Вставьте ключ"
-                                className="w-full h-9 pl-3 pr-16 rounded-lg bg-white/[0.05] focus:bg-white/[0.08] outline-none text-xs font-mono text-white transition-colors focus-visible:ring-2 focus-visible:ring-white/30"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => setShowToken((v) => !v)}
-                                className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] text-neutral-400 hover:text-white px-1.5 py-0.5 cursor-pointer"
-                              >
-                                {showToken ? 'Скрыть' : 'Показать'}
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-
-                        {(bridgeFeedback || bridgeError) && (
-                          <p
-                            className={`text-xs ${isLaunchingAgent ? 'text-neutral-300' : 'text-red-300/90'}`}
-                            role="alert"
-                          >
-                            {bridgeFeedback || bridgeError}
-                          </p>
-                        )}
-                      </form>
+                    {showInstallFallback && (
+                      <div className="bg-white/[0.04] rounded-xl px-4 py-3 flex items-center justify-between gap-3">
+                        <code className="text-xs font-mono text-neutral-200 truncate select-all">
+                          {installCommand}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={handleCopyCommand}
+                          className="text-xs font-medium text-neutral-300 hover:text-white px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+                        >
+                          {copiedCmd ? 'Скопировано' : 'Копировать'}
+                        </button>
+                      </div>
                     )}
                   </div>
                 )}
@@ -664,15 +782,50 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
               {/* Fixed-height model picker area */}
               <div className="h-[224px] shrink-0">
                 {isScanningLlm && !scanData ? (
-                  <div className="h-full bg-white/[0.03] rounded-xl flex items-center justify-center text-sm text-neutral-400">
-                    Поиск моделей на компьютере...
+                  <div className="h-full bg-white/[0.03] rounded-xl p-5 flex flex-col justify-center gap-4">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-neutral-400">
+                        Поиск нейросетей на этом компьютере
+                      </span>
+                      <span className="flex items-center gap-1">
+                        <span className="shimmer-dot w-1 h-1 bg-neutral-400" />
+                        <span className="shimmer-dot shimmer-dot-2 w-1 h-1 bg-neutral-400" />
+                        <span className="shimmer-dot shimmer-dot-3 w-1 h-1 bg-neutral-400" />
+                      </span>
+                    </div>
+
+                    {/* Бегущая полоса поиска — завершится, когда ответит агент */}
+                    <div className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden">
+                      <div className="h-full w-1/4 rounded-full bg-white/60 scan-sweep-bar" />
+                    </div>
+
+                    <ul className="space-y-1.5">
+                      {LLM_SCAN_SOURCES.map((s) => (
+                        <li key={s.name} className="flex items-center gap-2.5 text-xs text-neutral-300">
+                          <span className="shrink-0 w-3.5 h-3.5 rounded-full border border-white/50 flex items-center justify-center">
+                            <span className={`w-1.5 h-1.5 rounded-full bg-white shimmer-dot ${s.delay}`} />
+                          </span>
+                          {s.name}
+                        </li>
+                      ))}
+                    </ul>
+
+                    <p className="text-xs text-neutral-500">
+                      Подключение выполнится сразу после завершения поиска
+                    </p>
                   </div>
                 ) : scanData && scanData.models.length > 0 ? (
-                  <div
-                    role="radiogroup"
-                    aria-label="Доступные модели"
-                    className="h-full overflow-y-auto space-y-2 pr-1 scroll-dark"
-                  >
+                  <div className="h-full flex flex-col">
+                    {isScanningLlm && (
+                      <div className="h-1 rounded-full bg-white/[0.06] overflow-hidden mb-2 shrink-0">
+                        <div className="h-full w-1/4 rounded-full bg-white/60 scan-sweep-bar" />
+                      </div>
+                    )}
+                    <div
+                      role="radiogroup"
+                      aria-label="Доступные модели"
+                      className="flex-1 min-h-0 overflow-y-auto space-y-2 pr-1 scroll-dark"
+                    >
                     {scanData.models.map((m) => {
                       const key = `${m.base_url}||${m.model_id}`
                       const isSelected = selectedModelKey === key
@@ -718,6 +871,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                         </label>
                       )
                     })}
+                    </div>
                   </div>
                 ) : (
                   <div className="h-full bg-white/[0.03] rounded-xl p-5 flex flex-col justify-center items-start gap-2.5">
@@ -825,11 +979,28 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                         isUploaded
                           ? 'bg-white/[0.12] hover:bg-white/[0.16] border border-white/30 text-white'
                           : 'bg-white/[0.04] hover:bg-white/[0.09] border border-white/15 text-neutral-100'
-                      }`}
+                      } ${isUploaded && step3Verify === 'checking' ? 'animate-soft-glow' : ''}`}
                     >
                       <span>{isProcessing ? 'Обработка...' : label}</span>
                       {!isProcessing && isUploaded && (
-                        <span className="text-[11px] font-normal text-neutral-300 leading-tight">
+                        <span className="flex items-center gap-1 text-[11px] font-normal text-neutral-300 leading-tight">
+                          {step3Verify === 'ok' && (
+                            <svg
+                              className="animate-check-in h-3.5 w-3.5 text-white/80"
+                              viewBox="0 0 20 20"
+                              fill="none"
+                              aria-hidden="true"
+                            >
+                              <circle cx="10" cy="10" r="8.25" stroke="currentColor" strokeWidth="1.5" />
+                              <path
+                                d="M6.5 10.2l2.3 2.3 4.7-5"
+                                stroke="currentColor"
+                                strokeWidth="1.5"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              />
+                            </svg>
+                          )}
                           загружено
                         </span>
                       )}

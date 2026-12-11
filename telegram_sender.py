@@ -72,6 +72,163 @@ def extract_tg_username(contact_str: str) -> str:
 
     return ""
 
+
+def _normalize_private_peer_digits(raw_digits: str, allow_bot_prefix: bool = False) -> str:
+    """Нормализует числовой ID приватного канала/супергруппы для Telegram Web K.
+
+    В Bot API / Web A каналы часто имеют префикс -100 перед 10-значным ID (итого >= 12 цифр),
+    тогда как Telegram Web K использует сырой отрицательный ID без -100 (например #-1511126068).
+    """
+    digits = re.sub(r"\D", "", raw_digits or "")
+    if len(digits) < 5:
+        return ""
+    if allow_bot_prefix and len(digits) >= 12 and digits.startswith("100"):
+        return digits[3:]
+    return digits
+
+
+def parse_telegram_channel_target(raw: str) -> dict:
+    """Универсальный парсер ссылок, адресов и ID Telegram каналов и групп.
+
+    Поддерживает публичные @username, t.me/s/..., инвайты t.me/+..., joinchat,
+    приватные каналы/группы t.me/c/<id>(/<msg_id>), web.telegram.org/k/#-<id> и -<id>.
+    """
+    s = (raw or "").strip().strip("\"' ")
+    if not s:
+        return {}
+
+    target = ""
+    display_name = ""
+    kind = ""
+    private_id = ""
+    peer_id = ""
+    web_hash = ""
+    post_url_prefix = ""
+    message_id = ""
+
+    def _make_private(pid: str, msg_id: str = "") -> dict:
+        t = f"c_{pid}"
+        return {
+            "id": f"tg_{t}",
+            "substage_id": t,
+            "name": f"Канал/группа (t.me/c/{pid})",
+            "channel_target": t,
+            "target": t,
+            "kind": "private",
+            "private_id": pid,
+            "peer_id": f"-{pid}",
+            "web_hash": f"#-{pid}",
+            "post_url_prefix": f"https://t.me/c/{pid}",
+            "message_id": msg_id,
+        }
+
+    # 1. Приватная ссылка-приглашение (t.me/+..., t.me/joinchat/..., web.telegram.org/k/#+...)
+    inv_m = re.search(
+        r'(?:t\.me/(?:\+|joinchat/)|telegram\.me/(?:\+|joinchat/)|web\.telegram\.org/[ka]/#\+)([a-zA-Z0-9_\-]+)',
+        s,
+        re.IGNORECASE,
+    )
+    if inv_m:
+        h = inv_m.group(1)
+        target = f"+{h}"
+        kind = "invite"
+        web_hash = f"#+{h}"
+        display_name = f"Группа (+{h[:6]}...)"
+    elif s.startswith("+"):
+        h = s.lstrip("+").strip()
+        if h:
+            target = f"+{h}"
+            kind = "invite"
+            web_hash = f"#+{h}"
+            display_name = f"Группа (+{h[:6]}...)"
+    else:
+        # 2. Приватный канал/группа по ссылке t.me/c/<id>(/<msg_id>) или каноническому c_<id>
+        priv_c_m = re.search(
+            r'(?:^|(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/)c/(\d{5,})(?:/(\d+))?(?:[?#\s/]|$)',
+            s,
+            re.IGNORECASE,
+        )
+        if priv_c_m:
+            pid = _normalize_private_peer_digits(priv_c_m.group(1), allow_bot_prefix=False)
+            if pid:
+                return _make_private(pid, priv_c_m.group(2) or "")
+
+        canon_c_m = re.match(r'^@?c_(\d{5,})$', s, re.IGNORECASE)
+        if canon_c_m:
+            pid = _normalize_private_peer_digits(canon_c_m.group(1), allow_bot_prefix=False)
+            if pid:
+                return _make_private(pid)
+
+        # 3. Ссылка Telegram Web (web.telegram.org/k/#-<id>, web.telegram.org/a/#-100<id>, web.telegram.org/k/#@user)
+        web_priv_m = re.search(r'web\.telegram\.org/([ka])/#-(\d{5,})', s, re.IGNORECASE)
+        if web_priv_m:
+            pid = _normalize_private_peer_digits(web_priv_m.group(2), allow_bot_prefix=True)
+            if pid:
+                return _make_private(pid)
+
+        raw_priv_m = re.match(r'^#?-(\d{5,})$', s)
+        if raw_priv_m:
+            pid = _normalize_private_peer_digits(raw_priv_m.group(1), allow_bot_prefix=True)
+            if pid:
+                return _make_private(pid)
+
+        if "web.telegram.org" in s.lower() and "#@" in s:
+            u_m = re.search(r'#@([a-zA-Z0-9_]+)', s)
+            if u_m:
+                target = u_m.group(1)
+        elif "tgaddr=" in s:
+            import urllib.parse
+            parsed_url = urllib.parse.urlparse(s)
+            qs = urllib.parse.parse_qs(parsed_url.fragment or parsed_url.query)
+            tgaddr = qs.get("tgaddr", [""])[0]
+            unquoted = urllib.parse.unquote(tgaddr)
+            d_m = re.search(r'domain=([a-zA-Z0-9_]+)', unquoted)
+            if d_m:
+                target = d_m.group(1)
+        elif re.search(r'(?:t\.me|telegram\.me)/', s, re.IGNORECASE):
+            clean = re.sub(r'^https?://(?:www\.)?(?:t\.me|telegram\.me)/', '', s, flags=re.IGNORECASE)
+            parts = [p for p in clean.split("?")[0].split("#")[0].split("/") if p]
+            if parts and parts[0].lower() == "s" and len(parts) >= 2:
+                cand = parts[1].strip().lstrip("@")
+            elif parts:
+                cand = parts[0].strip().lstrip("@")
+            else:
+                cand = ""
+            cand = re.sub(r'[^a-zA-Z0-9_]', '', cand)
+            if cand:
+                target = cand
+        else:
+            clean = s.lstrip("@").strip()
+            if "/" in clean:
+                clean = clean.split("?")[0].split("/")[0].strip()
+            clean = re.sub(r'[^a-zA-Z0-9_]', '', clean)
+            if clean:
+                target = clean
+
+        if target:
+            kind = "public"
+            web_hash = f"#@{target}"
+            post_url_prefix = f"https://t.me/{target}"
+            display_name = f"@{target}"
+
+    if not target:
+        return {}
+
+    sub_id = f"tg_{target.lstrip('+').lower()}"
+    return {
+        "id": sub_id,
+        "substage_id": target,
+        "name": display_name,
+        "channel_target": target,
+        "target": target,
+        "kind": kind,
+        "private_id": private_id,
+        "peer_id": peer_id,
+        "web_hash": web_hash,
+        "post_url_prefix": post_url_prefix,
+        "message_id": message_id,
+    }
+
 def _get_active_chat_js() -> str:
     """Возвращает JS-выражение для получения активного контейнера чата в Telegram Web K."""
     return "(document.querySelector('.chat.active') || document.querySelector('.chat'))"

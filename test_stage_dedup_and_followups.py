@@ -450,6 +450,151 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
         self.assertEqual(day2_stat["platforms"]["HeadHunter"]["applied"], 1)
         self.assertEqual(day2_stat["platforms"]["Хабр"]["scanned"], 2)
 
+    def test_private_telegram_channel_tme_c_parsing_open_and_enqueue_real_chain(self):
+        """Приватные каналы/группы (t.me/c/<id>/<msg>, web.telegram.org/k/#-<id>): парсинг API, открытие в DOM и постановка в multichannel_queue."""
+        import app_server
+        import telegram_sender
+
+        # 1. Единый парсер корректно нормализует все форматы приватных и публичных ссылок
+        info_post = app_server.parse_telegram_target_info("https://t.me/c/1511126068/3644")
+        self.assertEqual(info_post["id"], "tg_c_1511126068")
+        self.assertEqual(info_post["channel_target"], "c_1511126068")
+        self.assertEqual(info_post["substage_id"], "c_1511126068")
+
+        info_web_k = telegram_sender.parse_telegram_channel_target("https://web.telegram.org/k/#-1511126068")
+        self.assertEqual(info_web_k["channel_target"], "c_1511126068")
+        self.assertEqual(info_web_k["peer_id"], "-1511126068")
+        self.assertEqual(info_web_k["web_hash"], "#-1511126068")
+        self.assertEqual(info_web_k["post_url_prefix"], "https://t.me/c/1511126068")
+
+        info_bot_api = telegram_sender.parse_telegram_channel_target("-1001511126068")
+        self.assertEqual(info_bot_api["channel_target"], "c_1511126068")
+        self.assertEqual(info_bot_api["peer_id"], "-1511126068")
+
+        # 10-значный ID, начинающийся на 100 (без -100 префикса Bot API), не должен обрезаться
+        info_ten_digit = telegram_sender.parse_telegram_channel_target("https://web.telegram.org/k/#-1007302005")
+        self.assertEqual(info_ten_digit["channel_target"], "c_1007302005")
+        self.assertEqual(info_ten_digit["peer_id"], "-1007302005")
+
+        info_preview = app_server.parse_telegram_target_info("https://t.me/s/alljvmjobs/4942")
+        self.assertEqual(info_preview["channel_target"], "alljvmjobs")
+
+        # 2. Реальный DOM Telegram Web K (список чатов с data-peer-id="-1511126068" + пост #3644) -> SQLite multichannel_queue
+        now_ts = int(datetime.now().timestamp())
+        mid_3644 = telegram_job_agent.TG_MID_OFFSET + 3644
+        html = f"""
+        <html><body>
+          <div class="sidebar">
+            <a class="chatlist-chat" data-peer-id="-999999999" href="#-999999999" onclick="switchTo('-999999999', 'Другой чат', false); return false;">
+              <span class="peer-title">Другой чат</span>
+            </a>
+            <a class="chatlist-chat" data-peer-id="-1511126068" href="#-1511126068" onclick="switchTo('-1511126068', 'Аутстаффинг-проекты в IT для фрилансеров', true); return false;">
+              <span class="peer-title">Аутстаффинг-проекты в IT для фрилансеров</span>
+            </a>
+          </div>
+          <div id="chat-container">
+            <div class="chat active">
+              <div class="chat-info"><span class="peer-title" data-peer-id="-999999999">Другой чат</span></div>
+              <div class="bubbles"><div class="scrollable"></div></div>
+            </div>
+          </div>
+          <script>
+            function switchTo(peerId, title, showTarget) {{
+              const c = document.getElementById('chat-container');
+              if (!showTarget) return;
+              c.innerHTML = `
+                <div class="chat active">
+                  <div class="chat-info">
+                    <span class="peer-title" data-peer-id="${{peerId}}">${{title}}</span>
+                    <div class="bottom"><div class="info">2 422 subscribers</div></div>
+                  </div>
+                  <div class="bubbles"><div class="scrollable">
+                    <div class="bubble service is-date"><div class="service-msg">Today</div></div>
+                    <div class="bubble" data-mid="{mid_3644}" data-timestamp="{now_ts - 60}">
+                      <div class="bubble-content">Мы в поиске Senior Java Developer в финтех. Стек: Java 21, Spring Boot, Kafka. Контакт: @Olga_Ya_73</div>
+                      <a class="reply-markup-button" href="https://t.me/Olga_Ya_73">@Olga_Ya_73</a>
+                      <a class="reply-markup-button" href="https://careers.example.com/java-3644">Откликнуться</a>
+                      <div class="time" title="Today at 18:00"><div class="time-inner">18:00</div></div>
+                    </div>
+                  </div></div>
+                </div>
+              `;
+            }}
+          </script>
+        </body></html>
+        """
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+
+            def fake_triage(client, model_name, posts_batch, channel_label):
+                return {
+                    "items": [
+                        {
+                            "index": 0,
+                            "is_vacancy": True,
+                            "title": "Senior Java Developer",
+                            "company": "FinTech Outstaff",
+                            "needs_external_fetch": False,
+                        }
+                    ]
+                }
+
+            def fake_analyze(client, model_name, title, company, text, resume_text):
+                return {
+                    "fit_score": 9,
+                    "verdict": "Отличное совпадение Java/Spring/Kafka",
+                    "language": "ru",
+                    "cover_letter": "Добрый день! Готов присоединиться к проекту на Java/Spring.",
+                }
+
+            def fake_extract_contacts(**kwargs):
+                return {
+                    "contacts": [
+                        {"network": "telegram", "account": "@Olga_Ya_73"},
+                        {"network": "external_apply", "account": "https://careers.example.com/java-3644"},
+                    ]
+                }
+
+            with patch.object(telegram_job_agent, "_scroll_to_bottom_and_load_period"), \
+                 patch.object(telegram_job_agent, "llm_triage_telegram_posts", side_effect=fake_triage), \
+                 patch.object(telegram_job_agent, "analyze_vacancy", side_effect=fake_analyze), \
+                 patch("telegram_job_agent.llm_extract_recruiter_contacts", side_effect=fake_extract_contacts):
+                q_cnt, s_cnt, p_cnt = telegram_job_agent.process_telegram_channel(
+                    page=page,
+                    context=page.context,
+                    ch_target="https://t.me/c/1511126068/3644",
+                    ch_label="Канал/группа (t.me/c/1511126068)",
+                    tg_period="1",
+                    streamer=None,
+                    cfg={},
+                    applied_hashes=set(),
+                    queued_vac_urls=set(),
+                    contacted_tgs=set(),
+                    contacted_emails=set(),
+                    contacted_ext_urls=set(),
+                    processed_vacancies=set(),
+                    contacts_cache={},
+                    llm_client=object(),
+                    model_name="test-model",
+                    resume_text="Java",
+                    candidate_cfg={},
+                    min_score=7,
+                    default_pdf_ru="/tmp/ru.pdf",
+                    default_pdf_en="/tmp/en.pdf",
+                )
+
+            self.assertEqual((q_cnt, s_cnt, p_cnt), (1, 0, 1))
+            queued = db.get_deferred_queue_items(source="telegram")
+            self.assertEqual(len(queued), 2)
+            self.assertTrue(all(item["vac_url"] == "https://t.me/c/1511126068/3644" for item in queued))
+            targets_by_type = {item["channel_type"]: item["target"] for item in queued}
+            self.assertEqual(targets_by_type.get("telegram"), "@Olga_Ya_73")
+            self.assertEqual(targets_by_type.get("ats"), "https://careers.example.com/java-3644")
+            browser.close()
+
 
 class TestHhChatsVirtualizedFollowupRealChain(unittest.TestCase, _TempDbMixin):
     def setUp(self):
@@ -1343,6 +1488,110 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
         self.assertEqual(payload["items"][0]["occurrence_count"], 1)
         self.assertEqual(payload["items"][0]["error_signature"], "hh:set_chats_unread_filter:hh_unread_checkbox_toggle_failed")
         self.assertTrue(error_reporter.DEFAULT_REPORT_PATH.exists())
+
+    def test_hh_unread_filter_vision_audit_waits_for_full_page_load(self):
+        """Регрессия инцидента hh_checkbox_state_mismatch_after_click: Vision-аудит фильтра
+        вызывается только после полной загрузки страницы (browser_resilience.wait_for_page_ready),
+        а не на пустом экране загрузки SPA."""
+        import http.server
+        import threading
+        from functools import partial
+
+        html = """
+        <html><head><title>\u0427\u0430\u0442\u044b</title></head><body>
+          <div class="spinner" id="loader">\u0417\u0430\u0433\u0440\u0443\u0437\u043a\u0430...</div>
+          <label class="magritte-cell" data-qa="cell">
+            <input data-qa="chatik-checkbox-only-unread"
+                   class="magritte-checkbox-input magritte-checkbox-input-unchecked"
+                   type="checkbox" />
+            <span data-qa="checkbox"></span>
+            <span data-qa="cell-text-content" style="cursor:pointer;">\u0422\u043e\u043b\u044c\u043a\u043e \u043d\u0435\u043f\u0440\u043e\u0447\u0438\u0442\u0430\u043d\u043d\u044b\u0435</span>
+          </label>
+          <div data-qa="chatik-chat-list" id="chat-list"></div>
+          <script>
+            window.__onlyUnread = false;
+            const cb = document.querySelector('input[data-qa="chatik-checkbox-only-unread"]');
+            document.querySelector('[data-qa="cell-text-content"]').addEventListener('click', () => {
+              window.__onlyUnread = !window.__onlyUnread;
+              cb.checked = window.__onlyUnread;
+              cb.className = window.__onlyUnread
+                ? 'magritte-checkbox-input magritte-checkbox-input-checked'
+                : 'magritte-checkbox-input magritte-checkbox-input-unchecked';
+            });
+            // \u0418\u043c\u0438\u0442\u0430\u0446\u0438\u044f \u043c\u0435\u0434\u043b\u0435\u043d\u043d\u043e\u0439 \u0437\u0430\u0433\u0440\u0443\u0437\u043a\u0438 hh.ru/chat: \u0447\u0435\u043a\u0431\u043e\u043a\u0441 \u0435\u0441\u0442\u044c \u0432 DOM \u0441\u0440\u0430\u0437\u0443,
+            // \u043d\u043e \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u0430 \u043e\u0441\u0442\u0430\u0435\u0442\u0441\u044f \u00ab\u043d\u0435\u0433\u043e\u0442\u043e\u0432\u043e\u0439\u00bb (\u0441\u043f\u0438\u043d\u043d\u0435\u0440 + \u043c\u0430\u043b\u043e \u0442\u0435\u043a\u0441\u0442\u0430) \u0435\u0449\u0435 3 \u0441\u0435\u043a\u0443\u043d\u0434\u044b.
+            setTimeout(() => {
+              document.getElementById('loader').remove();
+              const rows = [
+                { qa: 'chatik-open-chat-101', title: 'Senior Java', company: 'UnreadCo', unread: 1, date: '\u0421\u0435\u0433\u043e\u0434\u043d\u044f', msg: '\u0417\u0434\u0440\u0430\u0432\u0441\u0442\u0432\u0443\u0439\u0442\u0435!' },
+                { qa: 'chatik-open-chat-102', title: 'Kotlin Dev', company: 'ReadCo', unread: 0, date: '\u0412\u0447\u0435\u0440\u0430', msg: '\u0421\u043f\u0430\u0441\u0438\u0431\u043e' }
+              ];
+              document.getElementById('chat-list').innerHTML = rows.map(r => `
+                <a data-qa="${r.qa}" href="/chat/101" style="display:block;">
+                  <span data-qa="chat-cell-title">${r.title}</span>
+                  <span data-qa="chat-cell-subtitle">${r.company}</span>
+                  <span data-qa="chat-cell-creation-time">${r.date}</span>
+                  <span data-qa="chat-cell-last-message">${r.msg}</span>
+                  ${r.unread ? '<span data-qa="chatik-info-badges">' + r.unread + '</span>' : ''}
+                </a>`).join('');
+              document.body.insertAdjacentHTML('beforeend',
+                '<p>' + '\u041b\u0435\u043d\u0442\u0430 \u0434\u0438\u0430\u043b\u043e\u0433\u043e\u0432 HeadHunter: \u0447\u0430\u0442\u044b, \u043e\u0442\u043a\u043b\u0438\u043a\u0438 \u0438 \u0444\u0438\u043b\u044c\u0442\u0440\u044b \u043d\u0435\u043f\u0440\u043e\u0447\u0438\u0442\u0430\u043d\u043d\u044b\u0445 \u0441\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u0439. '.repeat(12) + '</p>');
+              window.__pageLoadedAt = Date.now();
+            }, 3000);
+          </script>
+        </body></html>
+        """
+
+        class _QuietHTTPHandler(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "index.html").write_text(html, encoding="utf-8")
+            handler = partial(_QuietHTTPHandler, directory=tmp)
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with sync_playwright() as p:
+                    browser = p.chromium.launch(headless=True)
+                    page = browser.new_page()
+                    page.goto(f"http://127.0.0.1:{port}/index.html")
+
+                    audit_states = []
+
+                    def _fake_vision(**kwargs):
+                        # \u0424\u0438\u043a\u0441\u0438\u0440\u0443\u0435\u043c \u0441\u043e\u0441\u0442\u043e\u044f\u043d\u0438\u0435 \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u044b \u0432 \u043c\u043e\u043c\u0435\u043d\u0442 \u0432\u044b\u0437\u043e\u0432\u0430 Vision-\u0430\u0443\u0434\u0438\u0442\u0430
+                        audit_states.append({
+                            "spinner_present": page.evaluate("() => Boolean(document.querySelector('.spinner'))"),
+                            "body_len": page.evaluate("() => document.body.innerText.length"),
+                        })
+                        return self._vision_resp({
+                            "checkbox_visible": True,
+                            "is_unread_checkbox_checked": True,
+                            "blocking_overlay": False,
+                            "confirmed": True,
+                            "reason": "\u0413\u0430\u043b\u043e\u0447\u043a\u0430 \u0422\u043e\u043b\u044c\u043a\u043e \u043d\u0435\u043f\u0440\u043e\u0447\u0438\u0442\u0430\u043d\u043d\u044b\u0435 \u043e\u0442\u043c\u0435\u0447\u0435\u043d\u0430",
+                        })
+
+                    with patch("captcha_solver.resolve_vision_model", return_value="test-vision"), \
+                         patch.object(vision_inspector, "safe_chat_completion", side_effect=_fake_vision):
+                        res = hh_chats_processor.set_chats_unread_filter(
+                            page=page, enable=True, llm_client=object(),
+                        )
+
+                    browser.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+
+        self.assertTrue(res["confirmed"], res)
+        self.assertTrue(res["dom_confirmed"])
+        self.assertTrue(res["vision_confirmed"])
+        self.assertTrue(audit_states)
+        for st in audit_states:
+            self.assertFalse(st["spinner_present"], "Vision-\u0430\u0443\u0434\u0438\u0442 \u0432\u044b\u0437\u0432\u0430\u043d \u0434\u043e \u043f\u043e\u043b\u043d\u043e\u0439 \u0437\u0430\u0433\u0440\u0443\u0437\u043a\u0438 \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u044b")
+            self.assertGreaterEqual(st["body_len"], 600)
 
     def test_hh_unread_phase_skips_chat_without_llm_when_input_unavailable(self):
         """Если поле ввода недоступно и готовых кнопок-ответов нет — диалог пропускается БЕЗ вызова LLM, статус нейтрален."""

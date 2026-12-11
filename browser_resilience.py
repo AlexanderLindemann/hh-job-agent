@@ -271,8 +271,8 @@ def wait_for_page_ready(
             _maybe_refresh_streamer_if_idle(page)
             return True, "ok"
         last_reason = reason
-        # На системной странице ошибки или HTTP 403/404 ждать гидратации бессмысленно
-        if any(k in reason.lower() for k in ["chrome-error", "http ошибка", "сетевая ошибка", "403 forbidden", "закрыта"]):
+        # На системной странице ошибки, HTTP 403/404 или пустой странице ждать гидратации бессмысленно
+        if any(k in reason.lower() for k in ["chrome-error", "http ошибка", "сетевая ошибка", "403 forbidden", "закрыта", "пустая страница"]):
             return False, reason
         try:
             page.wait_for_timeout(poll_interval_ms)
