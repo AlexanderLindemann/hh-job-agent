@@ -80,8 +80,8 @@ interface OnboardingWizardProps {
   onClose?: () => void
 }
 
-// Длительность одного цикла заполнения прогресс-шкалы поиска нейросетей (Шаг 2)
-const SCAN_FILL_CYCLE_SEC = 2.5
+// Оценка длительности поиска нейросетей (Шаг 2): полоса заполняется от 0 до 100% за это время и остаётся полной до ответа
+const SCAN_FILL_TOTAL_SEC = 8
 
 function detectBrowserOs(): 'macOS' | 'Windows' | 'Linux' {
   if (typeof navigator === 'undefined') return 'macOS'
@@ -261,8 +261,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     }
   }, [bridgeState, activeStep, scanData, isScanningLlm, runLlmScan])
 
-  // Прогресс-шкала Шага 2 привязана к реальному времени поиска: пока агент сканирует,
-  // полоса заполняется циклами; когда ответ приходит, панель заменяется списком моделей.
+  // Прогресс-шкала Шага 2 привязана к реальному времени поиска: полоса один раз заполняется
+  // от 0 до 100% за SCAN_FILL_TOTAL_SEC и остаётся полной до ответа; когда ответ приходит,
+  // панель заменяется списком моделей.
   useEffect(() => {
     if (!isScanningLlm || scanData) {
       setScanElapsedSec(0)
@@ -276,7 +277,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     return () => window.clearInterval(timer)
   }, [isScanningLlm, scanData])
 
-  const scanFillPct = ((scanElapsedSec % SCAN_FILL_CYCLE_SEC) / SCAN_FILL_CYCLE_SEC) * 100
+  const scanFillPct = Math.min((scanElapsedSec / SCAN_FILL_TOTAL_SEC) * 100, 100)
 
   // Ручной запуск агента через протокол hhagent:// (запасной путь, если автопробуждение не сработало)
   const handleLaunchAgent = () => {
@@ -804,7 +805,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                       Поиск нейросетей на этом компьютере
                     </span>
 
-                    {/* Полоса заполняется циклами, привязана к реальному времени поиска */}
+                    {/* Полоса один раз заполняется от 0 до 100%, привязана к реальному времени поиска */}
                     <div className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden">
                       <div
                         className="h-full rounded-full bg-white/60"
