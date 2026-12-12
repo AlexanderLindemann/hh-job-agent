@@ -152,6 +152,9 @@ def run_deferred_email(
                 details=f"Email ({res.get('to_email')}): {res.get('reason')}"
             )
             notify_user_macos("Отложенные ✅ Отклик отправлен (Email)!", f"{res['vacancy_title']} в {res['company']}")
+        elif res.get("skipped"):
+            if q_id:
+                db.mark_queue_item_status(q_id, "dismissed", str(res.get("reason", "Пропущено при отправке Email")))
         else:
             if q_id:
                 db.mark_queue_item_status(q_id, "failed", str(res.get("reason", "Ошибка отправки Email")))

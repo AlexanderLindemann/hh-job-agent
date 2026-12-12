@@ -726,7 +726,7 @@ def trigger_link_preview_ui(page):
         print(f"ℹ️ Интерактивный клик предпросмотра Gmail: {e}")
         return False
 
-def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company: str, cover_letter: str, cv_pdf_path: str = None) -> tuple[bool, str]:
+def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company: str, cover_letter: str, cv_pdf_path: str = None, outcome_meta: dict = None) -> tuple[bool, str]:
     """
     Выполняет составление и отправку отклика во вкладке Gmail:
     1. Переходит в Gmail Web.
@@ -734,6 +734,9 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
     3. Проверяет переписку за год.
     4. Создает письмо, тему, заполняет карточку предпросмотра с фото и прикрепляет резюме PDF.
     5. Отправляет письмо.
+
+    При корректном пропуске (переписка за последний год) ставит outcome_meta["skipped"] = True,
+    чтобы вызывающий код отличал плановый пропуск от сбоя.
     """
     if not page or page.is_closed():
         return False, "Страница Gmail закрыта или недоступна"
@@ -792,6 +795,8 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
         if hist_reason.startswith("Ошибка"):
             return False, f"Проверка истории завершилась ошибкой: {hist_reason}"
         if has_history:
+            if outcome_meta is not None:
+                outcome_meta["skipped"] = True
             return False, f"Пропущено: {hist_reason}"
 
         if not page or page.is_closed():
@@ -1030,6 +1035,7 @@ def batch_send_gmail_applications(
             sent_emails_in_batch = set()
             for idx, task in enumerate(tasks, 1):
                 try:
+                    task["skipped"] = False
                     to_email = task.get("to_email", "").strip()
                     title = task.get("vacancy_title", "")
                     company = task.get("company", "")
@@ -1048,6 +1054,7 @@ def batch_send_gmail_applications(
                     if em_low in sent_emails_in_batch:
                         print(f"⏭️ [Gmail Web] Адресат {to_email} уже получил письмо в текущей пачке. Пропуск дубля.")
                         task["success"] = False
+                        task["skipped"] = True
                         task["reason"] = "Пропущено: дубликат email в текущей пачке"
                         continue
 
@@ -1093,32 +1100,37 @@ def batch_send_gmail_applications(
                             title=f"{title} - {company}"
                         )
 
+                    outcome_meta = {}
                     success, reason = _execute_gmail_flow_on_page(
                         page=page,
                         to_email=to_email,
                         vacancy_title=title,
                         company=company,
                         cover_letter=letter,
-                        cv_pdf_path=cv_pdf
+                        cv_pdf_path=cv_pdf,
+                        outcome_meta=outcome_meta
                     )
 
                     # Автовосстановление и повторная попытка при сбое браузера во время составления/отправки
-                    if not success and ("closed" in str(reason).lower() or "target" in str(reason).lower() or not is_context_alive(ctx)):
+                    if not success and not outcome_meta.get("skipped") and ("closed" in str(reason).lower() or "target" in str(reason).lower() or not is_context_alive(ctx)):
                         print(f"🔄 [Gmail Web] Сбой сессии при отправке на {to_email}. Автовосстановление и повторная попытка...")
                         ctx, page = respawn_gmail_session(p, GMAIL_USER_DATA_DIR, is_headless, active_streamer, old_context=ctx)
                         if ctx and page:
+                            outcome_meta = {}
                             success, reason = _execute_gmail_flow_on_page(
                                 page=page,
                                 to_email=to_email,
                                 vacancy_title=title,
                                 company=company,
                                 cover_letter=letter,
-                                cv_pdf_path=cv_pdf
+                                cv_pdf_path=cv_pdf,
+                                outcome_meta=outcome_meta
                             )
                     task["success"] = success
                     task["reason"] = reason
-                    r_low = str(reason).lower()
-                    if success or any(k in r_low for k in ("уже была переписка", "уже отправлялось", "в gmail найдена", "в истории откликов", "пропущено:")):
+                    is_skipped = bool(outcome_meta.get("skipped"))
+                    task["skipped"] = is_skipped
+                    if success or is_skipped:
                         sent_emails_in_batch.add(em_low)
 
                     from logger import log_application
@@ -1129,7 +1141,7 @@ def batch_send_gmail_applications(
                         url=vac_url or f"mailto:{to_email}",
                         score=score,
                         lang=lang,
-                        status="Успешно" if success else "Ошибка",
+                        status="Успешно" if success else ("ПРОПУЩЕНО" if is_skipped else "Ошибка"),
                         reason=f"Email ({to_email}): {reason}"
                     )
                     try:

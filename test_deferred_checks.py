@@ -306,6 +306,97 @@ class TestGmailThreadHistoryCheck(unittest.TestCase):
         self.assertFalse(has_hist)
         self.assertIn("не препятствует", reason)
 
+    def test_email_skip_marks_outcome_meta_and_does_not_fail_queue(self):
+        import deferred_agent
+
+        outcome_meta = {}
+        fake_page_alive = MagicMock()
+        fake_page_alive.is_closed.return_value = False
+        with patch("email_sender.load_config", return_value={"lm_studio_url": "http://localhost:1234/v1", "model_name": "test"}), \
+             patch("email_sender.get_llm_client", return_value=MagicMock()), \
+             patch("db.check_applied_by_email", return_value=True):
+            ok, reason = email_sender._execute_gmail_flow_on_page(
+                page=fake_page_alive,
+                to_email="hr@oldcompany.ru",
+                vacancy_title="Senior Java Developer",
+                company="OldCompany",
+                cover_letter="Добрый день!",
+                outcome_meta=outcome_meta,
+            )
+        self.assertFalse(ok)
+        self.assertTrue(outcome_meta.get("skipped"))
+        self.assertIn("Пропущено:", reason)
+
+        fake_page = MagicMock()
+        fake_page.is_closed.return_value = False
+        fake_ctx = MagicMock()
+        fake_ctx.pages = [fake_page]
+        fake_p = MagicMock()
+        fake_p.chromium.launch_persistent_context.return_value = fake_ctx
+
+        tasks = [{
+            "queue_id": 301,
+            "to_email": "hr@oldcompany.ru",
+            "vacancy_title": "Senior Java Developer",
+            "company": "OldCompany",
+            "cover_letter": "Добрый день!",
+            "cv_pdf_path": "",
+            "vac_url": "https://example.com/job/1",
+            "score": 8,
+            "lang": "ru",
+            "platform": "Example (Email)",
+        }]
+
+        with patch("email_sender.auth_cleanup_lock"), \
+             patch("email_sender.launch_auth_browser", return_value=fake_ctx), \
+             patch("email_sender.inject_platform_cookies"), \
+             patch("email_sender.Stealth", return_value=MagicMock()), \
+             patch("email_sender.is_context_alive", return_value=True), \
+             patch("email_sender.ensure_gmail_page", return_value=fake_page), \
+             patch("email_sender.load_config", return_value={"lm_studio_url": "http://localhost:1234/v1", "model_name": "test"}), \
+             patch("email_sender.get_llm_client", return_value=MagicMock()), \
+             patch("db.check_applied_by_email", return_value=True), \
+             patch("logger.log_application") as mock_log, \
+             patch("error_reporter.report_failure_incident") as mock_report:
+            res_tasks = email_sender.batch_send_gmail_applications(
+                tasks=tasks,
+                streamer=MagicMock(),
+                playwright_instance=fake_p,
+            )
+
+        self.assertEqual(len(res_tasks), 1)
+        self.assertFalse(res_tasks[0]["success"])
+        self.assertTrue(res_tasks[0]["skipped"])
+        mock_log.assert_called_once()
+        self.assertEqual(mock_log.call_args.kwargs["status"], "ПРОПУЩЕНО")
+        mock_report.assert_not_called()
+
+        fake_queue_items = [{
+            "id": 301,
+            "source": "example",
+            "target": "hr@oldcompany.ru",
+            "title": "Senior Java Developer",
+            "company": "OldCompany",
+            "cover_letter": "Добрый день!",
+            "pdf_path": "",
+            "vac_url": "https://example.com/job/1",
+            "score": 8,
+            "lang": "ru",
+        }]
+        with patch("db.get_pending_queue_items", return_value=fake_queue_items), \
+             patch("email_sender.batch_send_gmail_applications", return_value=res_tasks), \
+             patch("db.mark_queue_item_status") as mock_mark, \
+             patch("error_reporter.report_failure_incident") as mock_report_deferred:
+            sent_cnt = deferred_agent.run_deferred_email(source="example")
+
+        self.assertEqual(sent_cnt, 0)
+        mock_mark.assert_called_once_with(
+            301,
+            "dismissed",
+            "Пропущено: В истории откликов за последний год уже зафиксирована успешная отправка на hr@oldcompany.ru",
+        )
+        mock_report_deferred.assert_not_called()
+
 
 class TestTelegramHistoryCheck(unittest.TestCase):
     def test_extract_chat_history_includes_dates_and_attachments(self):
