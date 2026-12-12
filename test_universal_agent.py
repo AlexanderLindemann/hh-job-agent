@@ -163,7 +163,8 @@ def test_perform_file_upload_guards_and_success():
                 ok_cv, msg_cv = universal_agent._perform_file_upload(
                     page, frame_map[cv_el["id"]], frame_map[cv_el["id"]].locator(f'[data-agent-id="{cv_el["id"]}"]').first, cv_el, pdf_path
                 )
-                assert ok_cv and msg_cv == "CV attached"
+                # Новый контракт execute_upload_cv: DOM-подтверждение → detail "CV attached: <имя файла> (...)"
+                assert ok_cv and msg_cv.startswith("CV attached:") and pdf_path.split("/")[-1] in msg_cv
             finally:
                 browser.close()
     finally:

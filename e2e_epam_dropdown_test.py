@@ -56,7 +56,7 @@ failures = []
 notes = []
 
 
-def find_el(items, needle_lower, tags=("button", "a", "input", "div", "span", "select")):
+def find_el(items, needle_lower, tags=("button", "a", "input", "div", "span", "select", "combobox", "label", "listbox")):
     for it in items:
         label = f"{it.get('label', '')} {it.get('text', '')}".lower()
         tag = (it.get("tag") or "").lower()
@@ -92,7 +92,9 @@ with sync_playwright() as p:
             print(f"   - {f}")
         sys.exit(1)
     apply_frame = frame_map[apply_el["id"]]
-    apply_frame.locator(f'[data-agent-id="{apply_el["id"]}"]').first.click(timeout=15000)
+    apply_loc = apply_frame.locator(f'[data-agent-id="{apply_el["id"]}"]').first
+    apply_loc.scroll_into_view_if_needed(timeout=10000)
+    apply_loc.click(timeout=15000)
     print(f"[3] APPLY нажат (id={apply_el['id']}, '{apply_el.get('label', '')[:40]}')")
 
     # [4] Ждём форму и ищем поле "Preferred work countries"
@@ -102,7 +104,8 @@ with sync_playwright() as p:
     while time.time() < deadline and not country_el:
         page.wait_for_timeout(3000)
         items, frame_map, _, _ = extract_semantic_state(page)
-        country_el = find_el(items, "work countries")
+        # приоритет — combobox (реальный триггер дропдауна), затем label
+        country_el = find_el(items, "work countries", tags=("combobox",)) or find_el(items, "work countries")
         if country_el:
             country_frame = frame_map[country_el["id"]]
     if not country_el:

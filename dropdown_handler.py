@@ -405,7 +405,8 @@ def select_dropdown_option(
                 // React-Select / custom wrapper chip: input.value часто пуст, а singleValue лежит на 1-3 уровня выше
                 // (.select__value-container / .select__control), а не внутри .select__input-container.
                 let hasChip = false;
-                const chipSel = '[class*="single-value" i], [class*="singleValue" i], [class*="selected-value" i], [class*="selectedValue" i], .iti__selected-dial-code, .selected-flag[title]';
+                // Multi-select (react-select): выбор рендерится чипами .multi-value / .multiValue, input.value остаётся пустым
+                const chipSel = '[class*="single-value" i], [class*="singleValue" i], [class*="selected-value" i], [class*="selectedValue" i], [class*="multi-value" i], [class*="multiValue" i], .iti__selected-dial-code, .selected-flag[title]';
                 const controlRoots = [];
                 const explicitCtrl = el.closest('[class*="value-container" i], [class*="control" i], .iti, .react-tel-input, .PhoneInput');
                 if (explicitCtrl) controlRoots.push(explicitCtrl);
@@ -416,14 +417,20 @@ def select_dropdown_option(
                 }
                 if (!txt) {
                     for (const root of controlRoots) {
-                        const chip = root.querySelector(chipSel);
-                        if (chip && isVis(chip)) {
+                        const seen = new Set();
+                        const chipTexts = [];
+                        for (const chip of root.querySelectorAll(chipSel)) {
+                            if (!isVis(chip)) continue;
                             const cTxt = (chip.innerText || chip.textContent || chip.getAttribute('title') || '').trim().replace(/\\s+/g, ' ');
-                            if (cTxt && !placeholderRe.test(cTxt)) {
-                                txt = cTxt;
-                                hasChip = true;
-                                break;
-                            }
+                            if (!cTxt || placeholderRe.test(cTxt) || seen.has(cTxt)) continue;
+                            seen.add(cTxt);
+                            chipTexts.push(cTxt);
+                        }
+                        if (chipTexts.length) {
+                            // Мульти-select: склеиваем все чипы выбранных значений
+                            txt = chipTexts.join(', ');
+                            hasChip = true;
+                            break;
                         }
                     }
                 }
@@ -1121,6 +1128,13 @@ def select_dropdown_option(
             chosen_text = raw_collected[chosen_raw_idx]
             ok_sel, after_st, used_strat = _click_and_verify_option(chosen_raw_idx, chosen_text)
             if ok_sel:
+                # Мульти-select оставляет список открытым после выбора — закрываем, чтобы не перекрывать форму
+                if (after_st or {}).get("expanded") or (after_st or {}).get("anyListboxVisible"):
+                    try:
+                        active_page.keyboard.press("Escape")
+                        active_page.wait_for_timeout(150)
+                    except Exception:
+                        pass
                 if isinstance(meta_out, dict):
                     meta_out.update({"strategy_id": used_strat, "in_progress": False, "opened_options": real_options[:15]})
                 return True, f"Selected '{chosen_text}'"
@@ -1132,6 +1146,12 @@ def select_dropdown_option(
             if retry_idx is not None:
                 ok_retry, after_st, used_strat_retry = _click_and_verify_option(retry_idx, retry_collected[retry_idx])
                 if ok_retry:
+                    if (after_st or {}).get("expanded") or (after_st or {}).get("anyListboxVisible"):
+                        try:
+                            active_page.keyboard.press("Escape")
+                            active_page.wait_for_timeout(150)
+                        except Exception:
+                            pass
                     if isinstance(meta_out, dict):
                         meta_out.update({"strategy_id": used_strat_retry, "in_progress": False, "opened_options": real_options[:15]})
                     return True, f"Selected '{retry_collected[retry_idx]}'"
