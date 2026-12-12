@@ -1824,8 +1824,10 @@ def build_default_vacancy_validation_prompt(scope: str = "ru", cfg: Optional[dic
                 "   - Грейд задач соответствует уровню кандидата (без стажёрских позиций и обучения с нуля).",
                 "2. ДИСКВАЛИФИЦИРУЮЩИЕ И НЕЦЕЛЕВЫЕ ВАКАНСИИ (is_target_stack = false, fit_score <= 4):",
                 "   - Позиции на чужой основной стек или роль (не соответствующие опыту и ограничениям стека в резюме), стажировки, реклама курсов или резюме соискателя.",
-                "3. ГРАНИЦЫ ПРОВЕРКИ ДЛЯ РФ:",
-                "   - НЕ снижай оценку за формат работы (офис / гибрид / удалёнка внутри РФ) — предпочтения по формату работы обрабатываются отдельно в блоке Вопросы и ответы.",
+                "3. ГРАФИК И ФОРМАТ РАБОТЫ (строго по ЯВНО указанному в тексте вакансии):",
+                "   - Проверяй, указан ли в тексте вакансии ЯВНО график работы (офис / гибрид / сменный / удалёнка).",
+                "   - Явно указанный график офис/гибрид/сменный при предпочтении кандидата только удалённой работой -> is_target_stack = false, fit_score <= 4, schedule_conflicts_with_profile = true.",
+                "   - График в тексте вакансии НЕ указан -> НЕ снижай оценку за формат работы (формат может обсуждаться); schedule_conflicts_with_profile = false.",
                 "   - НЕ применяй проверки зарубежного разрешения на работу, визового спонсорства и международного языкового барьера.",
             ] if p
         )
@@ -3124,7 +3126,7 @@ def _score_rf_domestic_vacancy(
     vac_lang: str,
     market_info: dict,
 ) -> dict:
-    """Шаг 2A (Подход А): валидация российской вакансии по готовому РФ-промпту без загран-визовых и форматных штрафов."""
+    """Шаг 2A (Подход А): валидация российской вакансии по готовому РФ-промпту; график, явно указанный в тексте вакансии, отбраковывается LLM по предпочтениям кандидата."""
     raw_text = f"{vacancy_title or ''} {vacancy_text or ''}".strip()
     eff_resume = get_structured_resume_context(lang=vac_lang, resume_text=resume_text)
     qa_context = build_qa_knowledge_context(load_qa_answers(), lang=vac_lang, max_items=None)
@@ -3133,6 +3135,12 @@ def _score_rf_domestic_vacancy(
     cand_name = str(cand.get("name") or cand.get("name_en") or "Соискатель").strip()
     cand_title = str(cand.get("title") or "").strip()
     cover_rules = _build_cover_letter_rules_block(is_international=False)
+    only_remote = bool(_load_config_cached().get("only_remote", False))
+    format_pref = (
+        "кандидат рассматривает ТОЛЬКО удалённый формат работы (Full Remote)"
+        if only_remote
+        else "кандидат готов рассмотреть любой формат работы"
+    )
 
     prompt = f"""Проведи строгую логическую оценку соответствия российской вакансии профилю соискателя и составь короткое сопроводительное письмо.
 
@@ -3154,6 +3162,11 @@ def _score_rf_domestic_vacancy(
 Полное описание и требования:
 {vacancy_text}
 
+ГРАФИК И ФОРМАТ РАБОТЫ (только по ЯВНО указанному в тексте вакансии):
+- Предпочтение кандидата: {format_pref}. Сверь также с блоком «Вопросы и ответы».
+- Определи график, который ЯВНО указан в тексте вакансии (поле schedule_in_text): "remote" / "office" / "hybrid" / "shift" / "not_specified". Значение "not_specified" — если в тексте вакансии прямо не упомянут конкретный график работы.
+- schedule_conflicts_with_profile = true ТОЛЬКО если в тексте вакансии ЯВНО указан график офис/гибрид/сменный при предпочтении кандидата только удалённой работой. Если график в тексте не указан или указан удалённый — schedule_conflicts_with_profile = false (оценку за формат не снижай, формат может обсуждаться).
+
 ВЕРНИ ТОЛЬКО JSON:
 {{
   "is_target_stack": <true/false>,
@@ -3161,6 +3174,8 @@ def _score_rf_domestic_vacancy(
   "has_ai_or_llm_component": <true/false>,
   "role_type": "<developer / llm_engineer / ai_backend / devops / qa / teacher / other_language / pm>",
   "language": "<ru / en>",
+  "schedule_in_text": "<remote / office / hybrid / shift / not_specified>",
+  "schedule_conflicts_with_profile": <true/false>,
   "fit_score": <число от 1 до 10>,
   "verdict": "<логический аргументированный вывод на русском языке>",
   "cover_letter": "<1-2 коротких живых предложения по делу на языке вакансии>"
@@ -3171,7 +3186,7 @@ def _score_rf_domestic_vacancy(
             client,
             model_name,
             [
-                {"role": "system", "content": "Ты экспертный технический рекрутер по рынку РФ. Всегда возвращай валидный JSON строго по структуре. Оценивай вакансии строго логически по стеку, роли и грейду из резюме, без штрафов за формат офис/удалёнка."},
+                {"role": "system", "content": "Ты экспертный технический рекрутер по рынку РФ. Всегда возвращай валидный JSON строго по структуре. Оценивай вакансии строго логически по стеку, роли и грейду из резюме; график работы проверяй только по явно указанному в тексте вакансии."},
                 {"role": "user", "content": prompt},
             ],
             extract_json_safely,
@@ -3202,6 +3217,14 @@ def _score_rf_domestic_vacancy(
         if is_target is False and int(data.get("fit_score") or 0) > 4:
             data["fit_score"] = 4
             data["verdict"] = "Вакансия не соответствует целевому профилю соискателя"
+
+        # Отбраковка по явно указанному в тексте вакансии графику: решение принимает LLM
+        # (schedule_conflicts_with_profile), код только жёстко капит оценку.
+        if data.get("schedule_conflicts_with_profile") is True:
+            if int(data.get("fit_score") or 0) > 4:
+                data["fit_score"] = 4
+            sched = str(data.get("schedule_in_text") or "").strip() or "явно указанный график"
+            data["verdict"] = f"Отклонено по формату: в тексте вакансии явно указан график «{sched}», несовместимый с предпочтениями кандидата по формату работы."
 
         eff_lang = _resolve_effective_language(data.get("language", ""), raw_text, vac_lang)
         data["language"] = eff_lang
@@ -3431,7 +3454,7 @@ def analyze_vacancy(client, model_name, vacancy_title, company_name, vacancy_tex
     Двухшаговая семантическая оценка соответствия вакансии (Подход А):
     1) classify_vacancy_market(): классифицирует юрисдикцию ("rf_domestic" vs "international_or_relocation") и язык.
     2) Направляет в соответствующий готовый промпт валидации:
-       - rf_domestic -> _score_rf_domestic_vacancy() (без проверок визы, релокации и формата офис/удалёнка).
+       - rf_domestic -> _score_rf_domestic_vacancy() (без проверок визы и релокации; график, явно указанный в тексте вакансии, отбраковывается по предпочтениям кандидата).
        - international_or_relocation -> _score_international_vacancy() (4 оси: стек, релокация/B2B, язык B2, русскоязычный фактор).
     При сбое LLM на любом этапе НЕ подменяет решение эвристиками: возвращает is_error=True и fit_score=None.
     """

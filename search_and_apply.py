@@ -170,8 +170,9 @@ def build_search_url(query, cfg, page_num=0, period="3"):
     # По умолчанию ищем по всей вакансии (название, стек, описание), как в ручном поиске
     if cfg.get("search_in_title_only", False):
         params["search_field"] = "name"
-    if cfg.get("only_remote", False):
-        params["schedule"] = "remote"
+    # Формат работы (удалёнка/офис) больше НЕ фильтруется на сайте hh.ru параметром schedule:
+    # анализируются все вакансии, а график, явно указанный в тексте вакансии,
+    # отбраковывается LLM-скорингом (_score_rf_domestic_vacancy) по предпочтениям кандидата.
     if cfg.get("min_salary"):
         params["salary"] = cfg.get("min_salary")
         params["only_with_salary"] = "true"
