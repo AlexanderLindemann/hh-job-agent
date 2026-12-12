@@ -1461,6 +1461,84 @@ def test_audit_submission_captures_top_of_page_when_scrolled_down():
     print("✓ test_audit_submission_captures_top_of_page_when_scrolled_down")
 
 
+def test_toggle_check_not_reverted_by_synthetic_change_blur():
+    """Регрессия Holyweb/Huntflow: синтетический 'change' после TOGGLE_CHECK не должен
+    диспатчиться на toggle-контролах — Vue-форма откатывала реально отмеченный чекбокс
+    обратно в unchecked (сабмит отклонялся с 'заполните все обязательные поля').
+    Проверяется через execute_toggle_check (реальная цепочка) + прямой вызов _safe_blur_element.
+    """
+    html = """
+    <html><body>
+      <form id="app">
+        <input id="consent" type="checkbox" value="false" data-agent-id="1" />
+        <label for="consent">Я даю согласие на обработку перс. данных</label>
+        <input id="txt" type="text" data-agent-id="2" />
+      </form>
+      <script>
+        window.__changeLog = [];
+        window.__blurCount = {consent: 0, txt: 0};
+        const cb = document.getElementById('consent');
+        // Эмуляция Huntflow (Vue): не-доверенный change расценивается как пользовательское
+        // действие и откатывает реально достигнутое состояние чекбокса
+        cb.addEventListener('change', (e) => {
+          window.__changeLog.push({field: 'consent', trusted: e.isTrusted, checked: cb.checked});
+          if (!e.isTrusted) cb.checked = false;
+        });
+        cb.addEventListener('blur', () => { window.__blurCount.consent++; });
+        document.getElementById('txt').addEventListener('change', (e) => {
+          window.__changeLog.push({field: 'txt', trusted: e.isTrusted});
+        });
+        document.getElementById('txt').addEventListener('blur', () => { window.__blurCount.txt++; });
+      </script>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        try:
+            page = b.new_page()
+            page.set_content(html)
+            elems, _, _, _ = universal_agent.extract_semantic_state(page)
+            cb_el = next(e for e in elems if e.get("type") == "checkbox")
+            txt_el = next(e for e in elems if e.get("type") == "text")
+            cb_eid, txt_eid = cb_el["id"], txt_el["id"]
+            from ats_action_skills import execute_toggle_check, _safe_blur_element
+            find_el_js = universal_agent._FIND_AGENT_EL_JS
+
+            # Реальная цепочка: TOGGLE_CHECK через продакшн-скилл
+            res = execute_toggle_check(
+                page,
+                page,
+                page.locator("#consent"),
+                cb_eid,
+                cb_el,
+                want_checked=True,
+                find_el_js=find_el_js,
+                force_retry=False,
+            )
+            assert res.status == "DONE", f"toggle failed: {res.status} {res.detail}"
+
+            # Состояние должно держаться после blur-обработки (1.5s — время на re-render фреймворка)
+            page.wait_for_timeout(1500)
+            assert page.locator("#consent").is_checked() is True, "checkbox state reverted (regression!)"
+            change_log = page.evaluate("() => window.__changeLog")
+            assert all(c["trusted"] for c in change_log), f"untrusted change dispatched: {change_log}"
+
+            # Прямая проверка _safe_blur_element: checkbox — только blur, без change
+            page.evaluate("() => { window.__changeLog = []; window.__blurCount = {consent: 0, txt: 0}; }")
+            _safe_blur_element(page.main_frame, cb_eid, find_el_js)
+            assert page.evaluate("() => window.__changeLog") == [], "change dispatched on checkbox!"
+            assert page.evaluate("() => window.__blurCount.consent") >= 1, "blur not fired on checkbox"
+            assert page.locator("#consent").is_checked() is True, "checkbox reverted after blur"
+
+            # Text input по-прежнему получает синтетический change (для форматтеров/валидации)
+            _safe_blur_element(page.main_frame, txt_eid, find_el_js)
+            txt_changes = page.evaluate("() => window.__changeLog")
+            assert len(txt_changes) == 1 and txt_changes[0]["field"] == "txt" and not txt_changes[0]["trusted"], txt_changes
+        finally:
+            b.close()
+    print("✓ test_toggle_check_not_reverted_by_synthetic_change_blur")
+
+
 if __name__ == "__main__":
     test_action_telemetry_sqlite_ranking()
     test_greenhouse_react_select_chip_and_keyboard_strategy()
@@ -1482,4 +1560,5 @@ if __name__ == "__main__":
     test_dropdown_selected_value_and_options_cache_prevents_loop()
     test_compute_focus_clip_clamped_fixed_modal_and_stream_isolation()
     test_audit_submission_captures_top_of_page_when_scrolled_down()
+    test_toggle_check_not_reverted_by_synthetic_change_blur()
     print("\n🎉 ALL ACTION SKILLS & MICROBATCH TESTS PASSED!")

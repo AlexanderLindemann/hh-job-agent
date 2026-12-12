@@ -253,7 +253,14 @@ def _read_text_value_in_dom(target_frame, eid: int, find_el_js: str) -> Optional
 
 
 def _safe_blur_element(target_frame, eid: int, find_el_js: str) -> None:
-    """Безопасно снимает фокус с поля (change + blur) без кликов по другим частям страницы."""
+    """Безопасно снимает фокус с поля (change + blur) без кликов по другим частям страницы.
+
+    Для toggle-контролов (checkbox/radio/switch) синтетический 'change' НЕ диспатчится:
+    ряд фреймворков (Vue/React) трактуют его как пользовательское действие и откатывают
+    реально достигнутое состояние чекбокса (gotcha: Holyweb/Huntflow consent — форма
+    отклонялась с 'заполните все обязательные поля', хотя el.checked=true сразу после клика).
+    Определение toggle — структурное (type/role атрибут), не по ключевым словам.
+    """
     try:
         target_frame.evaluate(
             """(id) => {
@@ -262,7 +269,14 @@ def _safe_blur_element(target_frame, eid: int, find_el_js: str) -> None:
             + """
             const el = _findAgentEl(id);
             if (!el) return;
-            el.dispatchEvent(new Event('change', {bubbles: true}));
+            const tag = (el.tagName || '').toLowerCase();
+            const type = (el.getAttribute('type') || '').toLowerCase();
+            const role = (el.getAttribute('role') || '').toLowerCase();
+            const isToggle = (tag === 'input' && (type === 'checkbox' || type === 'radio'))
+                || role === 'checkbox' || role === 'radio' || role === 'switch';
+            if (!isToggle) {
+                el.dispatchEvent(new Event('change', {bubbles: true}));
+            }
             if (typeof el.blur === 'function') el.blur();
             el.dispatchEvent(new FocusEvent('blur', {bubbles: true}));
         }""",
