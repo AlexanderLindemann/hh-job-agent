@@ -481,6 +481,193 @@ def is_any_captcha_on_page(page) -> tuple[bool, str]:
         pass
     return False, ""
 
+# ==================== DataDome slider (geo.captcha-delivery.com) ====================
+# SmartRecruiters (и десятки других ATS) при подаче отклика ставит перед собой DataDome:
+# вместо классической капчи «Я не робот» он показывает слайдер — ручку, которую нужно
+# протянуть влево→вправо (иногда в целещую клетку sliderTarget). Клик по «чекбоксу»
+# здесь бесполезен и вреден: в фрейме нет видимой галочки, а JS-клик по скрытому
+# элементу — прямой бот-сигнал, после которого сайт отвечает стеной «Доступ временно
+# ограничен» (restricted). Поэтому слайдер решается ОДНИМ человеком-подобным drag
+# реальными мышинными событиями (page.mouse → CDP Input): динамику жестов записывает
+# сам скрипт DataDome и собирает свой проверочный запрос — мы ничего не подделываем.
+
+DATADOME_SLIDER_HANDLE_SEL = "#captcha__element div.slider"
+DATADOME_SLIDER_TARGET_SEL = "#captcha__element div.sliderTarget"
+DATADOME_PASSED_SEL = "#analyticsCaptchaPassed[data-analytics-captcha-passed='true']"
+
+def find_datadome_challenge_frame(page):
+    """Возвращает активный фрейм челленджа DataDome (geo/ct.captcha-delivery.com) или None."""
+    try:
+        for frame in page.frames:
+            furl = (frame.url or "").lower()
+            if "captcha-delivery.com" in furl:
+                try:
+                    fe = frame.frame_element()
+                    if fe and fe.is_visible():
+                        return frame
+                except Exception:
+                    return frame
+    except Exception:
+        pass
+    return None
+
+def datadome_frame_state(frame) -> tuple[str, str]:
+    """
+    Состояние внутри DataDome-фрейма:
+    - 'passed' — проверка уже принята;
+    - 'restricted' — стена «Доступ временно ограничен» (повторный drag не поможет);
+    - 'slider' — виден слайдер с ручкой для протягивания;
+    - 'interstitial' — невидимая.device-проверка (без ввода пользователя, решается сама);
+    - 'unknown'.
+    """
+    try:
+        passed = frame.evaluate(
+            """() => Boolean(document.querySelector(%s))""" % repr(DATADOME_PASSED_SEL)
+        )
+        if passed:
+            return "passed", "DataDome: проверка уже принята"
+        body_txt = ""
+        try:
+            body_txt = frame.evaluate("() => document.body ? document.body.innerText : ''") or ""
+        except Exception:
+            pass
+        low = body_txt.lower()
+        if ("restricted" in low) or ("ограничен" in low):
+            return "restricted", f"DataDome: доступ временно ограничен ({body_txt.strip()[:60]})"
+        handle = frame.query_selector(DATADOME_SLIDER_HANDLE_SEL)
+        if handle:
+            return "slider", "DataDome: слайдер (протянуть ручку влево→вправо)"
+        if "interstitial" in (frame.url or "").lower():
+            return "interstitial", "DataDome: невидимая device-проверка (авто)"
+        return "unknown", "DataDome: фрейм челленджа (тип не распознан)"
+    except Exception:
+        return "unknown", "DataDome: ошибка определения состояния фрейма"
+
+def solve_datadome_slider(page, max_attempts: int = 3) -> bool:
+    """
+    Человекоподобное решение DataDome-слайдера:
+    1. Измеряем ручку (#captcha__element div.slider) и цель (#captcha__element div.sliderTarget);
+       если цели нет — тянем к правому краю фрейма (классический slide-to-right).
+    2. Курсор подъезжает к ручке с расстояния, жмётся в случайной точке внутри ручки.
+    3. Drag с человеческой кривой: ускорение→замедление (ease-out), микро-дрожание по Y,
+       пауза в середине, мини-овершут и поправка назад — всё реальными событиями page.mouse.
+    4. Ждём вердикт: фрейм исчезает (редирект) или появляется 'passed'.
+    'restricted'-стену не ретраим — сразу отдаём человеку.
+    """
+    import random as _rnd
+
+    for attempt in range(1, max_attempts + 1):
+        frame = find_datadome_challenge_frame(page)
+        if frame is None:
+            print(f"✅ [DataDome] Фрейм челленджа исчез до попытки {attempt} — проверка пройдена")
+            page.wait_for_timeout(800)
+            return True
+        state, desc = datadome_frame_state(frame)
+        if state == "passed":
+            print(f"✅ [DataDome] Проверка уже принята ({desc})")
+            page.wait_for_timeout(800)
+            return True
+        if state == "restricted":
+            print(f"🚫 [DataDome] {desc} — повторные попытки бесполезны")
+            return False
+        if state != "slider":
+            print(f"ℹ️ [DataDome] Попытка {attempt}: слайдер не найден (состояние: {state})")
+            return False
+
+        try:
+            hbox = frame.locator(DATADOME_SLIDER_HANDLE_SEL).first.bounding_box(timeout=3000)
+        except Exception:
+            hbox = None
+        if not hbox or hbox.get("width", 0) <= 0:
+            print(f"⚠️ [DataDome] Попытка {attempt}: не удалось измерить ручку слайдера")
+            page.wait_for_timeout(1000)
+            continue
+
+        # Цель перетаскивания: sliderTarget, иначе — правый край фрейма
+        travel = None
+        try:
+            tbox = frame.locator(DATADOME_SLIDER_TARGET_SEL).first.bounding_box(timeout=1500)
+            if tbox and tbox.get("width", 0) > 0:
+                travel = (tbox["x"] + tbox["width"] / 2.0) - (hbox["x"] + hbox["width"] / 2.0)
+        except Exception:
+            pass
+        if travel is None:
+            try:
+                fe = frame.frame_element()
+                fbox = fe.bounding_box() if fe else None
+                if fbox:
+                    travel = fbox["x"] + fbox["width"] - 30.0 - (hbox["x"] + hbox["width"] / 2.0)
+            except Exception:
+                pass
+        if not travel or travel <= 20:
+            travel = 250.0  # Фолбэк: обычный slide вправо
+
+        # Случайная точка захвата внутри ручки (не всегда центр) и подъезд с расстояния
+        grab_x = hbox["x"] + hbox["width"] * (0.35 + _rnd.random() * 0.3)
+        grab_y = hbox["y"] + hbox["height"] * (0.3 + _rnd.random() * 0.4)
+        origin_x = grab_x - (80 + _rnd.random() * 160)
+        origin_y = grab_y + (_rnd.random() * 2 - 1) * (30 + _rnd.random() * 70)
+        drop_x = grab_x + travel
+        drop_y = grab_y + (_rnd.random() - 0.5) * 6
+
+        print(f"🖱️ [DataDome] Попытка {attempt}: ручка ({hbox['x']:.0f},{hbox['y']:.0f}), путь {travel:.0f}px")
+        try:
+            page.mouse.move(origin_x, origin_y, steps=14)
+            page.wait_for_timeout(int(80 + _rnd.random() * 160))
+            page.mouse.move(grab_x, grab_y, steps=10)
+            page.wait_for_timeout(int(60 + _rnd.random() * 140))
+            page.mouse.down()
+            page.wait_for_timeout(int(120 + _rnd.random() * 200))
+
+            n_steps = max(18, int(travel / 8))
+            paused = False
+            for i in range(1, n_steps + 1):
+                t = i / n_steps
+                eased = 1 - (1 - t) ** 2  # ускорение → замедление, как у руки
+                cur_x = grab_x + travel * eased
+                cur_y = grab_y + (drop_y - grab_y) * eased + (_rnd.random() - 0.5) * 5
+                page.mouse.move(cur_x, cur_y, steps=2)
+                if not paused and t > 0.45 + _rnd.random() * 0.15:
+                    page.wait_for_timeout(int(60 + _rnd.random() * 180))  # микро-пауза в середине
+                    paused = True
+                page.wait_for_timeout(int(8 + _rnd.random() * 22))
+
+            # Мини-овершут и поправка назад — рука людей всегда чуть «доезжает» и corrections
+            page.mouse.move(drop_x + 6 + _rnd.random() * 10, drop_y, steps=3)
+            page.wait_for_timeout(int(60 + _rnd.random() * 120))
+            page.mouse.move(drop_x, drop_y + (_rnd.random() - 0.5) * 3, steps=3)
+            page.wait_for_timeout(int(100 + _rnd.random() * 250))
+            page.mouse.up()
+        except Exception as e_drag:
+            print(f"⚠️ [DataDome] Ошибка drag: {e_drag}")
+            try:
+                page.mouse.up()
+            except Exception:
+                pass
+            page.wait_for_timeout(800)
+            continue
+
+        # Ждём вердикт (до 6 сек): фрейм исчезает после редиректа или показывает 'passed'
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            page.wait_for_timeout(500)
+            new_frame = find_datadome_challenge_frame(page)
+            if new_frame is None:
+                print(f"✅ [DataDome] Слайдер принят с попытки {attempt} — фрейм челленджа исчез")
+                page.wait_for_timeout(1000)
+                return True
+            st, d = datadome_frame_state(new_frame)
+            if st == "passed":
+                print(f"✅ [DataDome] Слайдер принят с попытки {attempt} ({d})")
+                page.wait_for_timeout(1000)
+                return True
+            if st == "restricted":
+                print(f"🚫 [DataDome] {d} — сессия ограничена, нужен человек")
+                return False
+        print(f"⚠️ [DataDome] Попытка {attempt}: вердикт не пришёл за 6 сек")
+
+    return False
+
 def is_robot_verification_checkbox_checked(page) -> tuple[bool, str]:
     """
     Структурная проверка состояния чекбокса 'Я не робот' / 'I am human':
@@ -658,6 +845,13 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
         for frame in page.frames:
             try:
                 furl = frame.url.lower()
+
+                # DataDome (geo/ct.captcha-delivery.com): клик по скрытому «чекбоксу» здесь —
+                # прямой бот-сигнал и приводит к стене «Доступ временно ограничен».
+                # Слайдер DataDome решается отдельно (solve_datadome_slider — drag реальным мышью),
+                # поэтому чекбоксы внутри его фрейма пропускаем.
+                if "captcha-delivery.com" in furl:
+                    continue
 
                 # 1. Cloudflare Turnstile
                 if "challenges.cloudflare.com" in furl or "turnstile" in furl or "cloudflare" in furl:
@@ -1746,6 +1940,29 @@ def check_and_solve_captcha(page, context_msg: str = "", client=None, vision_mod
     is_img, img_desc = is_interactive_image_captcha_active(page)
     if is_img:
         return wait_for_user_captcha(page, img_desc)
+
+    # 2.5 DataDome-слайдер (SmartRecruiters/Miratech и др.): фрейм geo.captcha-delivery.com.
+    # Кликать «чекбокс» тут нечего — галочки нет, а клик по скрытому элементу внутри фрейма
+    # даёт стена «Доступ временно ограничен». Решаем человек-подобным drag (реальные mouse-события).
+    dd_frame = find_datadome_challenge_frame(page)
+    if dd_frame is not None:
+        dd_state, dd_desc = datadome_frame_state(dd_frame)
+        print(f"🛡️ [DataDome] Обнаружен челлендж: {dd_desc}")
+        if dd_state == "interstitial":
+            print("⏳ [DataDome] Невидимая device-проверка — ждём авторезультат (до 6 сек)...")
+            page.wait_for_timeout(6000)
+            still_cap, _ = is_any_captcha_on_page(page)
+            if not still_cap:
+                print("✅ [DataDome] Device-проверка пройдена автоматически")
+                return True
+            return wait_for_user_captcha(page, "DataDome: проверка не прошла автоматически — требуется ручное решение")
+        if dd_state == "restricted":
+            return wait_for_user_captcha(page, "DataDome: доступ временно ограничен — требуется ручное решение")
+        # slider / unknown: тянем ручку человек-подобным drag (до 3 попыток)
+        if solve_datadome_slider(page, max_attempts=3):
+            print("✅ [DataDome] Проверка принята — поток подачи продолжается!")
+            return True
+        return wait_for_user_captcha(page, "DataDome-слайдер: авто-drag не сработал за 3 попытки — требуется ручное решение")
 
     # 3. Чекбокс проверки человека (галочка «Я не робот» / SmartCaptcha / Turnstile / reCAPTCHA)
     print("🤖 [Чекбокс] На странице проверка 'Я не робот' (галочка). Выполняем автоклик...")
