@@ -686,6 +686,80 @@ def select_dropdown_option(
         except Exception:
             return False
 
+    def _detect_dropdown_profile() -> Dict[str, Any]:
+        """
+        Определяет тип открытого выпадающего меню по реальному DOM:
+        - 'scrollable_long_list': опции не влазят в отведённый экран — внутри контейнера есть
+          скроллящийся список (такие списки нужно прокручивать ВНУТРИ контейнера опций);
+        - 'searchable_combobox': список сопровождается поисковым полем (фильтр по вводу);
+        - 'short_static_list': все опции умещаются в контейнере, прокрутка не нужна.
+        Возвращает профиль для meta_out: тип, скроллящийся ли список, число опций и видимых опций.
+        """
+        try:
+            res = target_frame.evaluate(
+                """() => {
+""" + find_el_js + """
+                const isVis = (n) => {
+                    if (!n) return false;
+                    const r = n.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    const st = window.getComputedStyle(n);
+                    return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0.05;
+                };
+                const findScrollable = (root) => {
+                    if (!root) return null;
+                    if (root.scrollHeight > root.clientHeight + 4) {
+                        const ov = window.getComputedStyle(root).overflowY;
+                        if (ov === 'auto' || ov === 'scroll' || ov === 'overlay' || root.scrollTop > 0) return root;
+                    }
+                    return Array.from(root.querySelectorAll('*')).find(n => {
+                        if (n.scrollHeight <= n.clientHeight + 4) return false;
+                        const ov = window.getComputedStyle(n).overflowY;
+                        return ov === 'auto' || ov === 'scroll' || ov === 'overlay';
+                    }) || null;
+                };
+                let lb = _queryAllDeep('[data-agent-dd-active="1"]')[0];
+                if (!lb || !isVis(lb)) {
+                    const fb = _queryAllDeep('[role="listbox"], [data-radix-select-viewport], [role="menu"], .iti__country-list, .country-list').filter(isVis);
+                    lb = fb.length ? fb[fb.length - 1] : null;
+                }
+                if (!lb) return {type: 'unknown', scrollable: false, options_total: 0, visible_options: 0, has_search: false};
+                const scroller = findScrollable(lb);
+                const scrollable = !!scroller;
+                const optNodes = Array.from(lb.querySelectorAll('[role="option"], [role="menuitem"], li, [class*="option" i]')).filter(isVis);
+                const lbRect = lb.getBoundingClientRect();
+                const visibleOptions = optNodes.filter(n => {
+                    const r = n.getBoundingClientRect();
+                    return r.top >= lbRect.top - 4 && r.bottom <= lbRect.bottom + 4;
+                }).length;
+                const hasSearch = !!lb.querySelector('input:not([type="hidden"]), [role="searchbox"]');
+                let type = 'short_static_list';
+                if (scrollable) type = 'scrollable_long_list';
+                else if (hasSearch) type = 'searchable_combobox';
+                return {
+                    type,
+                    scrollable,
+                    options_total: optNodes.length,
+                    visible_options: visibleOptions,
+                    has_search: hasSearch,
+                    scroller_top: scroller ? Math.round(scroller.scrollTop || 0) : 0,
+                    scroller_height: scroller ? Math.round(scroller.scrollHeight || 0) : 0,
+                    viewport_height: scroller ? Math.round(scroller.clientHeight || 0) : 0,
+                };
+            }"""
+            )
+            return res if isinstance(res, dict) else {}
+        except Exception:
+            return {}
+
+    def _publish_profile_to_meta(profile: Dict[str, Any]) -> None:
+        if isinstance(meta_out, dict) and profile:
+            meta_out.update({
+                "dropdown_type": profile.get("type", "unknown"),
+                "dropdown_scrollable": bool(profile.get("scrollable")),
+                "dropdown_options_total": profile.get("options_total", 0),
+            })
+
     def _collect_options_from_active_dropdown() -> List[str]:
         try:
             res = target_frame.evaluate(
@@ -945,8 +1019,10 @@ def select_dropdown_option(
         return True, [], []
 
     try:
-        # Стадия 1: Открываем и изолируем контейнер выпадающего списка
+        # Стадия 1: Открываем и изолируем контейнер выпадающего списка + фиксируем его тип по DOM
         _open_and_isolate_dropdown(click_trigger=True)
+        dd_profile = _detect_dropdown_profile()
+        _publish_profile_to_meta(dd_profile)
 
         # Стадия 2: Сначала читаем реальные опции без поиска (чтобы не сломать короткие списки вроде English Level)
         raw_collected = _collect_options_from_active_dropdown()
@@ -1071,7 +1147,11 @@ def select_dropdown_option(
                         "opened_options": real_options[:20],
                     })
                 opts_hint = f" Available options ({len(real_options)}): {real_options[:20]}"
-                return False, f"Dropdown open with options, awaiting pick/confirm.{opts_hint}"
+                scroll_hint = (
+                    " [Scrollable option list: options do not fit the container — scroll INSIDE the dropdown options container (scope='dropdown'), never the page.]"
+                    if dd_profile.get("scrollable") else ""
+                )
+                return False, f"Dropdown open with options, awaiting pick/confirm.{opts_hint}{scroll_hint}"
 
             try:
                 active_page.keyboard.press("Escape")
@@ -1093,7 +1173,11 @@ def select_dropdown_option(
                     "opened_options": report_opts[:25],
                 })
             opts_hint = f" Available options ({len(report_opts)}): {report_opts[:25]}"
-            return False, f"Option '{val_str}' not matched directly, dropdown stays open.{opts_hint}"
+            scroll_hint = (
+                " [Scrollable option list: scroll INSIDE the dropdown options container (scope='dropdown'), never the page.]"
+                if dd_profile.get("scrollable") else ""
+            )
+            return False, f"Option '{val_str}' not matched directly, dropdown stays open.{opts_hint}{scroll_hint}"
         try:
             active_page.keyboard.press("Escape")
             active_page.wait_for_timeout(150)

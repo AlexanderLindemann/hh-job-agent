@@ -1391,8 +1391,21 @@ def compute_focus_clip_for_eids(
                 for (const id of ids) {
                     const el = findDeep(document, id);
                     if (!el) continue;
-                    const r = el.getBoundingClientRect();
-                    if (r.width <= 0 && r.height <= 0) continue;
+                    let r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) {
+                        // Скрытый элемент (например, input[type="file"]) — берём bounds ближайшего видимого виджета-родителя,
+                        // чтобы кадр центрировался на зоне загрузки резюме, а не игнорировал её.
+                        let anc = el.parentElement;
+                        let box = null;
+                        for (let i = 0; i < 6 && anc; i++) {
+                            const ar = anc.getBoundingClientRect();
+                            const cs = window.getComputedStyle(anc);
+                            if (ar.width > 0 && ar.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden') { box = ar; break; }
+                            anc = anc.parentElement;
+                        }
+                        if (!box) continue;
+                        r = box;
+                    }
                     found++;
                     const elFixed = isInsideFixed(el);
                     if (!elFixed) allFixed = false;
@@ -1716,6 +1729,8 @@ def verify_microbatch_visually(
             c_act["selected_value"] = str(a["selected_value"])[:95]
         if a.get("available_options"):
             c_act["available_options"] = [str(o)[:60] for o in list(a["available_options"])[:18]]
+        if (c_act["action"] and str(c_act["action"]).upper() == "UPLOAD_CV"):
+            c_act["expected_file"] = os.path.basename(str(a.get("intended_value") or ""))[:120]
         compact_actions.append(c_act)
 
     zoom_instruction = (
@@ -1725,6 +1740,14 @@ def verify_microbatch_visually(
         "ALWAYS inspect Image 2 carefully for small checkboxes, subtle/pale checkmarks (such as thin #FFC000 yellow ticks on white boxes), chips, and error borders! "
         "If a checkbox in Image 2 visibly changed vs BEFORE or shows a checkmark/color/shape difference compared to an UNCHECKED blank box, classify it as 'confirmed' even if the tick is faint or light-colored."
         if zoomed_strip_b64
+        else ""
+    )
+
+    upload_instruction = (
+        "\nUPLOAD_CV VERIFICATION RULE: <input type=file> is usually VISUALLY HIDDEN — never look for a visible input box for it. "
+        "Classify an UPLOAD_CV action as 'confirmed' ONLY if a file card/chip/label showing the expected_file name (e.g. 'Candidate_CV.pdf', often with a paperclip or remove/close icon) is visibly displayed near the Resume/Attach/Upload widget in the screenshot. "
+        "If the widget still shows an empty 'Attach'/'Browse'/'Upload resume' state or no file name chip, classify it as 'unconfirmed'."
+        if any(str(a.get("action") or "").upper() == "UPLOAD_CV" for a in compact_actions)
         else ""
     )
 
@@ -1749,7 +1772,7 @@ def verify_microbatch_visually(
     v_prompt = f"""You are a concise visual verification auditor for a web form automation agent.
 Look at the screenshot(s) and verify the results of the last micro-batch of actions:
 {json.dumps(compact_actions, ensure_ascii=False)}
-{zoom_instruction}{group_section}
+{zoom_instruction}{upload_instruction}{group_section}
 
 Check visually:
 1. "page_state":

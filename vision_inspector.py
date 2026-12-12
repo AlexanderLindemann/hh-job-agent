@@ -826,6 +826,61 @@ def advise_stuck_agent_visually(
     except Exception:
         return ""
 
+    # Синхронизация DOM-ошибок с Vision-советником: собираем видимые validation-ошибки
+    # (включая те, что вне текущего вьюпорта) и снимаем зону ошибки отдельным кадром.
+    alert_block = ""
+    err_b64_img: Optional[str] = None
+    try:
+        dom_meta = page.evaluate(
+            """() => {
+                const isVis = (el) => {
+                    const r = el.getBoundingClientRect();
+                    const cs = window.getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
+                };
+                const vh = window.innerHeight || 800;
+                const sy = window.scrollY || window.pageYOffset || 0;
+                const alerts = [];
+                let errScrollY = null;
+                document.querySelectorAll('[role="alert"], [aria-invalid="true"], [class*="error" i]').forEach(el => {
+                    if (!isVis(el)) return;
+                    const t = (el.innerText || '').trim();
+                    if (!t || t.length > 300) return;
+                    const r = el.getBoundingClientRect();
+                    if (!alerts.some(x => x.text === t.slice(0, 120))) alerts.push({text: t.slice(0, 120)});
+                    if (errScrollY === null && (r.top < 0 || r.top > vh - 50)) {
+                        errScrollY = Math.max(0, Math.round(sy + r.top - 120));
+                    }
+                });
+                return {alerts: alerts.slice(0, 6), errScrollY};
+            }"""
+        )
+        if isinstance(dom_meta, dict):
+            errs = dom_meta.get("alerts") or []
+            if errs:
+                alert_block = (
+                    "\n[VISIBLE VALIDATION ERRORS IN DOM]:\n" + "\n".join(f"- {e.get('text')}" for e in errs)
+                )
+            err_scroll_y = dom_meta.get("errScrollY")
+            if err_scroll_y is not None:
+                prev_scroll_y = page.evaluate("() => window.scrollY || window.pageYOffset || 0")
+                try:
+                    page.evaluate("(top) => window.scrollTo({top, behavior: 'auto'})", int(err_scroll_y))
+                    page.wait_for_timeout(200)
+                    err_bytes = capture_page_screenshot(page, type="png")
+                    if err_bytes:
+                        err_b64_img = prepare_high_quality_screenshot_b64(err_bytes)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        page.evaluate("(top) => window.scrollTo({top, behavior: 'auto'})", int(prev_scroll_y or 0))
+                        page.wait_for_timeout(120)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
     dom_truth_block = (
         f"\nDOM GROUND TRUTH (do NOT claim already-filled/checked fields are empty unless a visible validation error is shown on them):\n{dom_state_summary}\n"
         if dom_state_summary
@@ -844,6 +899,18 @@ Look closely at the screenshot and concisely diagnose:
 
 Reply with plain concise text (no markdown headers)."""
 
+    user_content: List[Dict[str, Any]] = [
+        {"type": "text", "text": v_prompt + alert_block},
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
+    ]
+    if err_b64_img:
+        user_content.append(
+            {"type": "text", "text": "Image 2 shows the area of the page with the visible validation error(s) from the DOM list (may be scrolled outside the main viewport)."}
+        )
+        user_content.append(
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{err_b64_img}"}}
+        )
+
     try:
         resp = safe_chat_completion(
             client=client,
@@ -852,10 +919,7 @@ Reply with plain concise text (no markdown headers)."""
                 {"role": "system", "content": "You are an objective visual web debugging co-pilot."},
                 {
                     "role": "user",
-                    "content": [
-                        {"type": "text", "text": v_prompt},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
-                    ],
+                    "content": user_content,
                 },
             ],
             temperature=0.1,

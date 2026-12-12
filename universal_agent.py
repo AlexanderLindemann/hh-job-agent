@@ -1329,7 +1329,8 @@ def format_elements_for_llm(
             f"[OPEN DROPDOWN DETECTED]: {dd_total} options in DOM | "
             f"has_search_input={dd_search} | scrollable_container={dd_scroll} "
             f"(not all options may fit in viewport — use 'select' on the combobox to auto-search/scroll, "
-            f"or type into the search input if present)."
+            f"type into the search input if present, or use action 'scroll' with \"scope\": \"dropdown\" "
+            f"to scroll INSIDE the options list when scrollable_container=true)."
         )
     seen_cb_groups: Set[str] = set()
     seen_radio_groups: Set[str] = set()
@@ -3469,6 +3470,8 @@ DECISION RULES:
 4. SCROLL ACTION:
    - If form fields, questions, or the submit button are located further down the page (check [y=...px] or Scroll Guidance):
      Use action "scroll" with "direction": "down" | "bottom" | "up" | "top" (or "element_id": <id>).
+   - Optional "scope" selects WHAT to scroll: "page" (the whole page — default fallback), "dropdown" (an open dropdown/options popup list), "element" (with element_id — a specific scrollable element), "container" (any scrollable container). "auto" (default) picks the most specific target automatically: with element_id → that element; otherwise an open dropdown, then a scrollable container, then the page.
+   - If an options popup is open ([OPEN DROPDOWN DETECTED] with scrollable_container=true) and you need to reach further options: use action "scroll" with "scope": "dropdown" — this scrolls INSIDE the options list and NEVER moves the page.
    - NEVER repeat "scroll" down/bottom when Scroll Position is already 100% scrolled (or when a previous scroll did not change position). If the target button is above the viewport, scroll "top" or "up".
 5. FIX VALIDATION ERRORS FIRST: Any field marked with 🚨 [ERROR: ...] or reported by Vision Observation must be fixed immediately!
 6. COMBOBOXES, DROPDOWNS & COUNTRY SELECTION (MULTI-STEP AWARE):
@@ -3515,6 +3518,7 @@ Respond strictly in valid JSON:
     {{"element_id": <int>, "value": "<val>", "action": "fill" | "upload" | "check" | "select"}}
   ],
   "direction": "down" | "bottom" | "up" | "top",
+  "scope": "auto" | "page" | "dropdown" | "element" | "container" (optional, for scroll actions),
   "is_advancing": false | true,
   "is_final_submit": false | true
 }}
@@ -3720,6 +3724,9 @@ Respond strictly in valid JSON:
         # ---------------------------------------------------------
         if action == "scroll":
             scroll_dir = str(decision.get("direction") or val or "down").lower().strip()
+            scroll_scope = str(decision.get("scope") or "auto").lower().strip()
+            if scroll_scope not in ("auto", "page", "dropdown", "element", "container"):
+                scroll_scope = "auto"
             s_frame = frame_map.get(eid) if (eid and eid in frame_map) else None
             s_loc = s_frame.locator(f'[data-agent-id="{eid}"]').first if s_frame else None
             s_el = next((e for e in elements if e["id"] == eid), None) if eid else None
@@ -3734,6 +3741,7 @@ Respond strictly in valid JSON:
                 find_el_js=_FIND_AGENT_EL_JS,
                 url=active_page.url,
                 session_failed_strategies=session_failed_strategies,
+                scroll_scope=scroll_scope,
             )
             print(scroll_res.format_log_line())
             if scroll_res.ok:

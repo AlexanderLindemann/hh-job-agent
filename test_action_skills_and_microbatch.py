@@ -564,7 +564,8 @@ def test_checkbox_group_clears_html5_valuemissing_when_one_checked():
     print("✓ test_checkbox_group_clears_html5_valuemissing_when_one_checked")
 
 
-def test_page_scroll_falls_back_to_inner_container_scroll():
+def test_page_scroll_targets_largest_inner_container_scroller():
+    """S0_target_container_scroll (scope=auto без eid) скроллит крупнейший overflow-y контейнер, а не страницу."""
     from ats_action_skills import execute_page_scroll
 
     html = """
@@ -587,11 +588,148 @@ def test_page_scroll_falls_back_to_inner_container_scroll():
             res = execute_page_scroll(page, direction="down", cur_y=0)
             after_top = page.evaluate("document.getElementById('scroll-pane').scrollTop")
             assert res.status == "DONE", f"Expected DONE scroll, got {res}"
-            assert res.strategy_id == "S3_inner_container_scroll", res
+            assert res.strategy_id == "S0_target_container_scroll", res
+            assert "container" in res.detail, res
             assert after_top > 100, f"Expected inner container to scroll, got {after_top}"
+            assert page.evaluate("window.scrollY") == 0
         finally:
             b.close()
-    print("✓ test_page_scroll_falls_back_to_inner_container_scroll")
+    print("✓ test_page_scroll_targets_largest_inner_container_scroller")
+
+
+def _build_open_dropdown_page(html_body: str, viewport=(800, 600)):
+    """Обёртка: короткая тестовая страница + playwright browser/page."""
+    html = f"<html><body style='margin:0;padding:0;'>{html_body}</body></html>"
+    p = sync_playwright().start()
+    b = p.chromium.launch(headless=True)
+    page = b.new_page(viewport={"width": viewport[0], "height": viewport[1]})
+    page.set_content(html)
+    return p, b, page
+
+
+def test_scroll_targets_open_dropdown_container_and_keeps_page_fixed():
+    """Открытый скроллящийся [role=listbox] + длинная страница:
+    scroll down (scope=auto) двигает именно список опций, window.scrollY остаётся 0."""
+    from ats_action_skills import execute_page_scroll
+
+    options_html = "".join(
+        f'<div role="option" style="height:40px;line-height:40px;">Country {i}</div>' for i in range(40)
+    )
+    body = f"""
+      <label for="cb">Preferred work countries*</label>
+      <input id="cb" role="combobox" aria-expanded="true" />
+      <div id="dd" role="listbox" style="height:200px;overflow-y:auto;border:1px solid #333;width:300px;">
+        {options_html}
+      </div>
+      <div style="height:3000px;">Длинная страница, которую нельзя скроллить при открытом дропдауне</div>
+    """
+    p, b, page = _build_open_dropdown_page(body)
+    try:
+        dd_top_before = page.evaluate("document.getElementById('dd').scrollTop")
+        assert dd_top_before == 0, dd_top_before
+
+        res = execute_page_scroll(page, direction="down", cur_y=0)
+        dd_top_after = page.evaluate("document.getElementById('dd').scrollTop")
+        assert res.status == "DONE", f"Expected DONE scroll, got {res}"
+        assert res.strategy_id == "S0_target_container_scroll", res
+        assert "dropdown" in res.detail, f"Expected dropdown scope in detail, got: {res.detail}"
+        assert dd_top_after > 100, f"Expected dropdown list to scroll, got {dd_top_after}"
+        assert page.evaluate("window.scrollY") == 0, "Page must NOT scroll while dropdown is open"
+    finally:
+        b.close()
+        p.stop()
+    print("✓ test_scroll_targets_open_dropdown_container_and_keeps_page_fixed")
+
+
+def test_scroll_scope_page_ignores_open_dropdown():
+    """scope='page' явно скроллит страницу даже при открытом скроллящемся дропдауне."""
+    from ats_action_skills import execute_page_scroll
+
+    options_html = "".join(
+        f'<div role="option" style="height:40px;line-height:40px;">Country {i}</div>' for i in range(40)
+    )
+    body = f"""
+      <input id="cb" role="combobox" aria-expanded="true" />
+      <div id="dd" role="listbox" style="height:200px;overflow-y:auto;border:1px solid #333;width:300px;">
+        {options_html}
+      </div>
+      <div style="height:3000px;">Page content to scroll</div>
+    """
+    p, b, page = _build_open_dropdown_page(body)
+    try:
+        res = execute_page_scroll(page, direction="down", cur_y=0, scroll_scope="page")
+        assert res.status == "DONE", f"Expected DONE page scroll, got {res}"
+        assert res.strategy_id == "S2_window_scroll", res
+        assert page.evaluate("window.scrollY") > 100, f"Page should scroll, got {page.evaluate('window.scrollY')}"
+        assert page.evaluate("document.getElementById('dd').scrollTop") == 0, "Dropdown must not scroll in page scope"
+    finally:
+        b.close()
+        p.stop()
+    print("✓ test_scroll_scope_page_ignores_open_dropdown")
+
+
+def test_dropdown_profile_detects_scrollable_long_list_and_searchable_combobox():
+    """select_dropdown_option фиксирует тип дропдауна по реальному DOM в meta_out:
+    scrollable_long_list (опции не влазят в контейнер) и searchable_combobox (короткий список + поиск)."""
+    from dropdown_handler import select_dropdown_option
+
+    long_opts = "".join(
+        f'<div role="option" data-agent-id="{200 + i}" style="height:40px;line-height:40px;">{c}</div>'
+        for i, c in enumerate(["Albania", "Argentina", "Serbia"] + [f"C{i}" for i in range(27)] + ["Zambia"])
+    )
+    html_long = f"""
+      <label for="cb">Preferred work countries*</label>
+      <input id="cb" role="combobox" aria-expanded="true" data-agent-id="101" />
+      <div id="dd" role="listbox" style="height:200px;overflow-y:auto;border:1px solid #333;width:300px;">
+        {long_opts}
+      </div>
+    """
+    html_search = """
+      <label for="cb2">Primary skill*</label>
+      <input id="cb2" role="combobox" aria-expanded="true" data-agent-id="102" />
+      <div id="dd2" role="listbox" style="border:1px solid #333;width:300px;">
+        <input id="dd-search" type="text" placeholder="Search..." style="width:100%;" />
+        <div role="option" data-agent-id="300" style="height:40px;line-height:40px;">Java</div>
+        <div role="option" data-agent-id="301" style="height:40px;line-height:40px;">Kotlin</div>
+        <div role="option" data-agent-id="302" style="height:40px;line-height:40px;">Python</div>
+      </div>
+    """
+
+    # Case 1: длинный скроллящийся список -> scrollable_long_list, точечная прокрутка собирает опции
+    p, b, page = _build_open_dropdown_page(html_long)
+    try:
+        target_el = {"id": 101, "label": "Preferred work countries*", "type": "combobox"}
+        loc = page.locator('[data-agent-id="101"]').first
+        meta_out = {}
+        ok, msg = select_dropdown_option(
+            page, page, loc, 101, target_el, "Serbia",
+            find_el_js=universal_agent._FIND_AGENT_EL_JS,
+            meta_out=meta_out,
+        )
+        assert meta_out.get("dropdown_type") == "scrollable_long_list", meta_out
+        assert meta_out.get("dropdown_scrollable") is True, meta_out
+        assert meta_out.get("dropdown_options_total", 0) > 20, meta_out
+    finally:
+        b.close()
+        p.stop()
+
+    # Case 2: короткий список с поисковым полем -> searchable_combobox
+    p, b, page = _build_open_dropdown_page(html_search)
+    try:
+        target_el = {"id": 102, "label": "Primary skill*", "type": "combobox"}
+        loc = page.locator('[data-agent-id="102"]').first
+        meta_out = {}
+        ok, msg = select_dropdown_option(
+            page, page, loc, 102, target_el, "Kotlin",
+            find_el_js=universal_agent._FIND_AGENT_EL_JS,
+            meta_out=meta_out,
+        )
+        assert meta_out.get("dropdown_type") == "searchable_combobox", meta_out
+        assert meta_out.get("dropdown_scrollable") is False, meta_out
+    finally:
+        b.close()
+        p.stop()
+    print("✓ test_dropdown_profile_detects_scrollable_long_list_and_searchable_combobox")
 
 
 def test_react_select_clear_selections_button_is_filtered():
@@ -1330,7 +1468,10 @@ if __name__ == "__main__":
     test_safe_blur_phone_formatting_and_greenhouse_phone_prefix_extraction()
     test_vision_confirmed_lock_prevents_phone_country_loop()
     test_checkbox_group_clears_html5_valuemissing_when_one_checked()
-    test_page_scroll_falls_back_to_inner_container_scroll()
+    test_page_scroll_targets_largest_inner_container_scroller()
+    test_scroll_targets_open_dropdown_container_and_keeps_page_fixed()
+    test_scroll_scope_page_ignores_open_dropdown()
+    test_dropdown_profile_detects_scrollable_long_list_and_searchable_combobox()
     test_react_select_clear_selections_button_is_filtered()
     test_vision_unconfirmed_forces_alternative_strategy_and_rechecks_vision()
     test_single_unconfirmed_toggle_retriggers_vision_in_react_loop()

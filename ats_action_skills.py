@@ -55,6 +55,7 @@ STRATEGY_DEFAULTS: Dict[str, List[str]] = {
         "S5_force_click",
     ],
     "PAGE_SCROLL": [
+        "S0_target_container_scroll",
         "S1_element_scroll",
         "S2_window_scroll",
         "S3_inner_container_scroll",
@@ -738,6 +739,10 @@ def execute_dropdown_or_autocomplete(
 
     _record_strategy_outcome(url, action_name, strat, sig, False, msg, session_failed_strategies)
     if meta_out.get("in_progress"):
+        dd_detail = msg
+        dd_type = str(meta_out.get("dropdown_type") or "")
+        if dd_type and dd_type not in ("unknown", "") and "Dropdown type" not in dd_detail:
+            dd_detail += f" [Dropdown type: {dd_type}]"
         return ActionResult(
             status="IN_PROGRESS",
             action_name=action_name,
@@ -745,7 +750,7 @@ def execute_dropdown_or_autocomplete(
             field_label=label,
             intended_value=str(value),
             strategy_id=strat,
-            detail=msg,
+            detail=dd_detail,
             opened_options=opened_opts,
         )
 
@@ -905,6 +910,96 @@ def execute_option_or_nav_click(
     )
 
 
+def _await_upload_dom_confirmation(page, input_locator, upload_path: str, timeout_ms: int = 9000, poll_ms: int = 300) -> Tuple[bool, str]:
+    """
+    Ожидание ЗАВЕРШЕНИЯ прикрепления резюме через poll-проверки DOM (структурные сигналы, без ключевых слов):
+    1) Структуральная: input.files содержит файл с ожидаемым именем — файл реально зарегистрирован в input;
+    2) UI-виджет: ожидаемое имя файла появляется в DOM вокруг виджета загрузки (карточка/чип файла).
+    Возвращает (confirmed, detail). Если файл не попал в input за timeout_ms — прикрепление не состоялось.
+    """
+    basename = os.path.basename(upload_path)
+    waited = 0
+    in_file_ok = False
+    while waited <= timeout_ms:
+        try:
+            file_state = input_locator.evaluate(
+                "el => ({ n: el.files ? el.files.length : 0, name: (el.files && el.files[0]) ? el.files[0].name : '' })"
+            )
+            if isinstance(file_state, dict) and int(file_state.get("n") or 0) > 0 \
+                    and str(file_state.get("name") or "") == basename:
+                in_file_ok = True
+                break
+        except Exception:
+            pass
+        try:
+            page.wait_for_timeout(poll_ms)
+        except Exception:
+            break
+        waited += poll_ms
+    if not in_file_ok:
+        return False, f"input.files пуст после {timeout_ms} мс ожидания — файл не зарегистрирован"
+    # Даём виджету время отобразить карточку/чип файла (асинхронный рендер React/Vue)
+    widget_waited = 0
+    while widget_waited <= 4000:
+        try:
+            widget_shows = input_locator.evaluate(
+                """(el, name) => {
+                    let node = el;
+                    for (let i = 0; i < 7 && node; i++) {
+                        node = node.parentElement;
+                        if (!node) break;
+                        if ((node.innerText || '').includes(name)) return true;
+                        const tag = node.tagName;
+                        if (tag === 'FORM' || tag === 'SECTION' || tag === 'MAIN') break;
+                    }
+                    return false;
+                }""",
+                basename,
+            )
+            if widget_shows:
+                return True, f"input.files подтверждён + имя файла видно в виджете загрузки"
+        except Exception:
+            pass
+        try:
+            page.wait_for_timeout(poll_ms)
+        except Exception:
+            break
+        widget_waited += poll_ms
+    return True, "input.files подтверждён (виджет без имени файла)"
+
+
+def _upload_result_after_set(active_page, input_locator, eid: int, label: str, upload_path: str, strategy_id: str) -> ActionResult:
+    """Вердикт UPLOAD_CV только после DOM-подтверждения прикрепления (или FAILED_RETRYABLE при отсутствии)."""
+    basename = os.path.basename(upload_path)
+    confirmed, confirm_detail = _await_upload_dom_confirmation(active_page, input_locator, upload_path)
+    if confirmed:
+        try:
+            from browser_streamer import update_stream
+            update_stream(action=f"📎 Резюме прикреплено: {basename}", url=active_page.url, page=active_page)
+        except Exception:
+            pass
+        return ActionResult(
+            status="DOM_CHANGED",
+            action_name="UPLOAD_CV",
+            element_id=eid,
+            field_label=label,
+            intended_value=upload_path,
+            strategy_id=strategy_id,
+            detail=f"CV attached: {basename} ({confirm_detail})",
+            dom_changed=True,
+        )
+    return ActionResult(
+        status="FAILED_RETRYABLE",
+        action_name="UPLOAD_CV",
+        element_id=eid,
+        field_label=label,
+        intended_value=upload_path,
+        strategy_id=strategy_id,
+        detail=f"set_input_files выполнен, но DOM НЕ подтвердил прикрепление: {confirm_detail}",
+        dom_changed=False,
+    )
+
+
 def execute_upload_cv(
     active_page,
     target_frame,
@@ -937,20 +1032,7 @@ def execute_upload_cv(
         except Exception:
             pass
         loc.set_input_files(upload_path, timeout=5000)
-        try:
-            active_page.wait_for_timeout(1200)
-        except Exception:
-            pass
-        return ActionResult(
-            status="DOM_CHANGED",
-            action_name="UPLOAD_CV",
-            element_id=eid,
-            field_label=label,
-            intended_value=upload_path,
-            strategy_id="S1_set_input_files",
-            detail="CV attached",
-            dom_changed=True,
-        )
+        return _upload_result_after_set(active_page, loc, eid, label, upload_path, "S1_set_input_files")
 
     if f_tag in ("input", "textarea", "select", "combobox"):
         return ActionResult(
@@ -986,20 +1068,7 @@ def execute_upload_cv(
     file_input = target_frame.locator('input[type="file"]')
     if file_input.count() == 1:
         file_input.first.set_input_files(upload_path, timeout=5000)
-        try:
-            active_page.wait_for_timeout(1200)
-        except Exception:
-            pass
-        return ActionResult(
-            status="DOM_CHANGED",
-            action_name="UPLOAD_CV",
-            element_id=eid,
-            field_label=label,
-            intended_value=upload_path,
-            strategy_id="S1_set_input_files",
-            detail="CV attached",
-            dom_changed=True,
-        )
+        return _upload_result_after_set(active_page, file_input.first, eid, label, upload_path, "S1_set_input_files")
 
     if file_input.count() > 1:
         for ancestor_depth in (1, 2, 3):
@@ -1007,20 +1076,7 @@ def execute_upload_cv(
                 scoped = loc.locator(f'xpath={"../" * ancestor_depth}input[@type="file"]').first
                 if scoped.count() > 0:
                     scoped.set_input_files(upload_path, timeout=5000)
-                    try:
-                        active_page.wait_for_timeout(1200)
-                    except Exception:
-                        pass
-                    return ActionResult(
-                        status="DOM_CHANGED",
-                        action_name="UPLOAD_CV",
-                        element_id=eid,
-                        field_label=label,
-                        intended_value=upload_path,
-                        strategy_id="S2_ancestor_input",
-                        detail="CV attached",
-                        dom_changed=True,
-                    )
+                    return _upload_result_after_set(active_page, scoped, eid, label, upload_path, "S2_ancestor_input")
             except Exception:
                 pass
 
@@ -1028,19 +1084,22 @@ def execute_upload_cv(
         loc.click(force=True)
     fc_info.value.set_files(upload_path)
     try:
-        active_page.wait_for_timeout(1200)
+        chooser_input = target_frame.locator('input[type="file"]').first
+        chooser_input.evaluate("el => el.files.length")
     except Exception:
-        pass
-    return ActionResult(
-        status="DOM_CHANGED",
-        action_name="UPLOAD_CV",
-        element_id=eid,
-        field_label=label,
-        intended_value=upload_path,
-        strategy_id="S3_file_chooser",
-        detail="CV attached",
-        dom_changed=True,
-    )
+        chooser_input = None
+    if chooser_input is None:
+        return ActionResult(
+            status="DOM_CHANGED",
+            action_name="UPLOAD_CV",
+            element_id=eid,
+            field_label=label,
+            intended_value=upload_path,
+            strategy_id="S3_file_chooser",
+            detail="CV attached (file chooser; DOM-верификация недоступна)",
+            dom_changed=True,
+        )
+    return _upload_result_after_set(active_page, chooser_input, eid, label, upload_path, "S3_file_chooser")
 
 
 def execute_page_scroll(
@@ -1055,22 +1114,44 @@ def execute_page_scroll(
     find_el_js: str = "",
     url: str = "",
     session_failed_strategies: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+    scroll_scope: str = "auto",
 ) -> ActionResult:
     """
-    Универсальный Action-модуль скролла с перебором стратегий и проверкой реального сдвига:
+    Универсальный Action-модуль скролла с динамически выбираемой тактикой (scroll_scope) и
+    перебором стратегий с проверкой реального сдвига:
+    - S0_target_container_scroll: точечная прокрутка целевого скроллящегося контейнера:
+      открытого списка выпадающего меню (опции не влазят в экран -> скроллим список, а не страницу),
+      ближайшего скроллящегося предка целевого элемента либо крупнейшего overflow-y контейнера;
     - S1_element_scroll: прокрутка к конкретному element_id (если задан);
     - S2_window_scroll: прокрутка window.scrollTo / window.scrollBy;
     - S3_inner_container_scroll: прокрутка крупнейшего overflow-y контейнера;
     - S4_wheel_or_page_key: колёсико мыши / PageDown / PageUp.
+
+    scroll_scope выбирает тактику S0:
+    - "auto" (по умолчанию): сначала открытый дропдаун (если есть скроллящийся список опций),
+      затем скроллящийся предок target element_id, затем крупнейший контейнер;
+    - "dropdown": только контейнер опций открытого выпадающего меню;
+    - "element": только скроллящийся предок целевого элемента (eid);
+    - "container": крупнейший overflow-y контейнер;
+    - "page": S0 исключается — прокручивается вся страница.
     """
     action_name = "PAGE_SCROLL"
     scroll_dir = str(direction or "down").lower().strip()
+    scope = str(scroll_scope or "auto").lower().strip()
+    if scope not in ("auto", "page", "dropdown", "element", "container"):
+        scope = "auto"
     label = (target_el.get("label") or target_el.get("text") or scroll_dir).strip() if isinstance(target_el, dict) else scroll_dir
-    sig = f"scroll:{scroll_dir}:{'el' if eid else 'page'}"
+    sig = f"scroll:{scroll_dir}:{scope if scope != 'auto' else ('el' if eid else 'auto')}"
 
     strategies = resolve_strategy_order(url, action_name, sig, session_failed_strategies)
+    if scope == "page":
+        strategies = [s for s in strategies if s != "S0_target_container_scroll"]
+    else:
+        strategies = ["S0_target_container_scroll"] + [s for s in strategies if s != "S0_target_container_scroll"]
     if eid is None or loc is None:
         strategies = [s for s in strategies if s != "S1_element_scroll"]
+        if scope == "element":
+            scope = "auto"
     elif "S1_element_scroll" in strategies:
         strategies = ["S1_element_scroll"] + [s for s in strategies if s != "S1_element_scroll"]
 
@@ -1093,7 +1174,92 @@ def execute_page_scroll(
     for sid in strategies:
         last_strat = sid
         try:
-            if sid == "S1_element_scroll" and eid is not None and loc is not None:
+            if sid == "S0_target_container_scroll":
+                # Порядок целей в auto: при заданном eid приоритет у предка целевого элемента,
+                # иначе сначала открытый список выпадающего меню, затем крупнейший контейнер.
+                js_scope_order = ("element", "dropdown", "container") if eid is not None else (
+                    ("dropdown", "element", "container") if scope == "auto" else (scope,)
+                )
+                container_scrolled = active_page.evaluate(
+                    """([dir, eid, scopeOrder]) => {
+                    const isVis = (n) => {
+                        if (!n) return false;
+                        const r = n.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) return false;
+                        const st = window.getComputedStyle(n);
+                        return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0.05;
+                    };
+                    const isScrollable = (n) => {
+                        if (n.scrollHeight <= n.clientHeight + 4) return false;
+                        const ov = window.getComputedStyle(n).overflowY;
+                        return ov === 'auto' || ov === 'scroll' || ov === 'overlay' || n.scrollTop > 0;
+                    };
+                    const findScrollable = (root) => {
+                        if (isScrollable(root)) return root;
+                        const inner = Array.from(root.querySelectorAll('*')).find(isScrollable);
+                        return inner || null;
+                    };
+                    const adjust = (box) => {
+                        const prev = box.scrollTop;
+                        if (dir === 'bottom' || dir === 'end') box.scrollTop = box.scrollHeight;
+                        else if (dir === 'top' || dir === 'start') box.scrollTop = 0;
+                        else if (dir === 'up') box.scrollTop -= Math.round(box.clientHeight * 0.75);
+                        else box.scrollTop += Math.round(box.clientHeight * 0.75);
+                        return Math.abs(box.scrollTop - prev) >= 10 ? {top: Math.round(box.scrollTop), max: Math.round(box.scrollHeight)} : null;
+                    };
+                    let box = null;
+                    let kind = '';
+                    for (const want of scopeOrder) {
+                        if (want === 'dropdown') {
+                            let dd = document.querySelector('[data-agent-dd-active="1"]');
+                            if (!dd || !isVis(dd)) {
+                                dd = Array.from(document.querySelectorAll('[role="listbox"], [role="menu"], [data-radix-select-viewport], [class*="dropdown" i], [class*="popover" i], [class*="popup" i], .iti__country-list'))
+                                    .filter(isVis)
+                                    .find(c => c.querySelector('[role="option"], [role="menuitem"], li, [class*="option" i]'));
+                            }
+                            if (dd) {
+                                const sc = findScrollable(dd);
+                                if (sc) { box = sc; kind = 'dropdown'; break; }
+                            }
+                        } else if (want === 'element' && eid != null) {
+                            const el = document.querySelector(`[data-agent-id="${eid}"]`);
+                            if (el) {
+                                let anc = el.parentElement;
+                                while (anc && anc !== document.body) {
+                                    if (isScrollable(anc)) { box = anc; kind = 'element'; break; }
+                                    anc = anc.parentElement;
+                                }
+                            }
+                            if (box) break;
+                        } else if (want === 'container') {
+                            const scrollers = Array.from(document.querySelectorAll('*')).filter(el => {
+                                if (el === document.body || el === document.documentElement) return false;
+                                if (el.scrollHeight <= el.clientHeight + 50) return false;
+                                const ov = window.getComputedStyle(el).overflowY;
+                                return ov === 'auto' || ov === 'scroll' || ov === 'overlay';
+                            }).sort((a, b) => (b.clientHeight * b.clientWidth) - (a.clientHeight * a.clientWidth));
+                            if (scrollers[0]) { box = scrollers[0]; kind = 'container'; break; }
+                        }
+                    }
+                    if (!box) return null;
+                    const r = adjust(box);
+                    return r ? Object.assign(r, {kind: kind}) : null;
+                }""",
+                    [scroll_dir, eid, list(js_scope_order)],
+                )
+                if container_scrolled:
+                    active_page.wait_for_timeout(300)
+                    _record_strategy_outcome(url, action_name, sid, sig, True, "", session_failed_strategies)
+                    return ActionResult(
+                        status="DONE",
+                        action_name=action_name,
+                        element_id=eid,
+                        field_label=label,
+                        intended_value=scroll_dir,
+                        strategy_id=sid,
+                        detail=f"{container_scrolled['kind']} container {container_scrolled['top']}/{container_scrolled['max']}px",
+                    )
+            elif sid == "S1_element_scroll" and eid is not None and loc is not None:
                 loc.scroll_into_view_if_needed(timeout=2000)
                 if target_frame and find_el_js:
                     try:
