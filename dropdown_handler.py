@@ -415,8 +415,15 @@ def select_dropdown_option(
                     controlRoots.push(anc);
                     anc = anc.parentElement;
                 }
-                if (!txt) {
+                // Чипы читаются ВСЕГДА: у multi-select (react-select) выбор виден только по чипам,
+                // а input.value и innerText триггера могут оставаться пустыми/плейсхолдером
+                {
                     for (const root of controlRoots) {
+                        // Корень с другими полями формы (несколько [data-agent-id]) — чипы в нём
+                        // принадлежат чужим полям: не читаем (защита от подмены текста триггера
+                        // чипами соседнего select, напр. у phone country-code picker)
+                        const otherIds = new Set(Array.from(root.querySelectorAll('[data-agent-id]')).map(n => n.getAttribute('data-agent-id')));
+                        if (otherIds.size > 1) continue;
                         const seen = new Set();
                         const chipTexts = [];
                         for (const chip of root.querySelectorAll(chipSel)) {
@@ -477,13 +484,14 @@ def select_dropdown_option(
             target_frame.evaluate(
                 """() => {
 """ + find_el_js + """
-                _queryAllDeep('[data-agent-dd-pre], [data-agent-dd-active], [data-agent-search-target], [data-agent-select-target], [data-agent-opt-idx]')
+                _queryAllDeep('[data-agent-dd-pre], [data-agent-dd-active], [data-agent-search-target], [data-agent-select-target], [data-agent-opt-idx], [data-agent-dd-scroller]')
                     .forEach(n => {
                         n.removeAttribute('data-agent-dd-pre');
                         n.removeAttribute('data-agent-dd-active');
                         n.removeAttribute('data-agent-search-target');
                         n.removeAttribute('data-agent-select-target');
                         n.removeAttribute('data-agent-opt-idx');
+                        n.removeAttribute('data-agent-dd-scroller');
                     });
             }"""
             )
@@ -713,17 +721,20 @@ def select_dropdown_option(
                     const st = window.getComputedStyle(n);
                     return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0.05;
                 };
+                // Скроллер может быть сам список, его потомок ИЛИ его предок-обёртка (например .dropdown__menu)
                 const findScrollable = (root) => {
                     if (!root) return null;
-                    if (root.scrollHeight > root.clientHeight + 4) {
-                        const ov = window.getComputedStyle(root).overflowY;
-                        if (ov === 'auto' || ov === 'scroll' || ov === 'overlay' || root.scrollTop > 0) return root;
-                    }
-                    return Array.from(root.querySelectorAll('*')).find(n => {
+                    const isScrollable = (n) => {
                         if (n.scrollHeight <= n.clientHeight + 4) return false;
                         const ov = window.getComputedStyle(n).overflowY;
-                        return ov === 'auto' || ov === 'scroll' || ov === 'overlay';
-                    }) || null;
+                        return ov === 'auto' || ov === 'scroll' || ov === 'overlay' || n.scrollTop > 0;
+                    };
+                    let cur = root;
+                    while (cur && cur !== document.body && cur.nodeType === 1 && cur.clientHeight <= window.innerHeight * 0.95) {
+                        if (isScrollable(cur)) return cur;
+                        cur = cur.parentElement;
+                    }
+                    return Array.from(root.querySelectorAll('*')).find(isScrollable) || null;
                 };
                 let lb = _queryAllDeep('[data-agent-dd-active="1"]')[0];
                 if (!lb || !isVis(lb)) {
@@ -768,11 +779,17 @@ def select_dropdown_option(
             })
 
     def _collect_options_from_active_dropdown() -> List[str]:
-        try:
-            res = target_frame.evaluate(
-                """() => {
+        """
+        Собирает опции открытого дропдауна итеративно на стороне Python: после каждого шага
+        скролла внутри контейнера ждём перерендер DOM (виртуализованные/async-списки,
+        напр. react-select на EPAM, рендерят новые опции медленно). Один синхронный
+        page.evaluate собирает только начальный видимый подсписок (4 из ~200 стран),
+        поэтому шаги скролла/сбора теперь чередуются с wait_for_timeout(150).
+        """
+        init_js = """() => {
 """ + find_el_js + """
                 _queryAllDeep('[data-agent-opt-idx]').forEach(n => n.removeAttribute('data-agent-opt-idx'));
+                _queryAllDeep('[data-agent-dd-scroller]').forEach(n => n.removeAttribute('data-agent-dd-scroller'));
                 const isVis = (n) => {
                     if (!n) return false;
                     const r = n.getBoundingClientRect();
@@ -780,63 +797,126 @@ def select_dropdown_option(
                     const st = window.getComputedStyle(n);
                     return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0.05;
                 };
-                const findScrollable = (root) => {
-                    if (!root) return root;
-                    if (root.scrollHeight > root.clientHeight + 4) {
-                        const ov = window.getComputedStyle(root).overflowY;
-                        if (ov === 'auto' || ov === 'scroll' || ov === 'overlay' || root.scrollTop > 0) return root;
-                    }
-                    const inner = Array.from(root.querySelectorAll('*')).find(n => {
-                        if (n.scrollHeight <= n.clientHeight + 4) return false;
-                        const ov = window.getComputedStyle(n).overflowY;
-                        return ov === 'auto' || ov === 'scroll' || ov === 'overlay';
-                    });
-                    return inner || root;
+                const isScrollable = (n) => {
+                    if (!n || n.scrollHeight <= n.clientHeight + 4) return false;
+                    const ov = window.getComputedStyle(n).overflowY;
+                    return ov === 'auto' || ov === 'scroll' || ov === 'overlay' || n.scrollTop > 0;
                 };
-
+                // Скроллер может быть сам список, его потомок ИЛИ его предок-обёртка (напр. .dropdown__menu)
+                const findScrollable = (root) => {
+                    if (!root) return null;
+                    if (isScrollable(root)) return root;
+                    let cur = root.parentElement;
+                    while (cur && cur !== document.body && cur.nodeType === 1 && cur.clientHeight <= window.innerHeight * 0.95) {
+                        if (isScrollable(cur)) return cur;
+                        cur = cur.parentElement;
+                    }
+                    return Array.from(root.querySelectorAll('*')).find(isScrollable) || null;
+                };
                 let lb = _queryAllDeep('[data-agent-dd-active="1"]')[0];
                 if (!lb || !isVis(lb)) {
                     const fallbacks = _queryAllDeep('[role="listbox"], [data-radix-select-viewport], .iti__country-list, .country-list').filter(isVis);
                     lb = fallbacks.length ? fallbacks[fallbacks.length - 1] : null;
                 }
-                if (!lb) return [];
-
+                if (!lb) return {options: [], has_scroller: false};
                 const scroller = findScrollable(lb);
-                if (scroller && scroller.scrollHeight > scroller.clientHeight + 4) {
+                if (scroller) {
+                    scroller.setAttribute('data-agent-dd-scroller', '1');
                     scroller.scrollTop = 0;
                 }
-
+                const optSel = '[role="option"], [role="menuitem"], li, button, [class*="option" i], [class*="country" i]';
+                const nodes = Array.from(lb.querySelectorAll(optSel)).filter(n => {
+                    if (!isVis(n)) return false;
+                    if (n.tagName.toLowerCase() === 'input') return false;
+                    // Исключаем обёртку, внутри которой лежат дочерние option-узлы
+                    if (n.querySelector('[role="option"], [class*="option" i], li')) return false;
+                    return true;
+                });
                 const options = [];
                 const seen = new Set();
-                const optSel = '[role="option"], [role="menuitem"], li, button, [class*="option" i], [class*="country" i]';
-                for (let step = 0; step < 60; step++) {
-                    const nodes = Array.from(lb.querySelectorAll(optSel)).filter(n => {
-                        if (!isVis(n)) return false;
-                        if (n.tagName.toLowerCase() === 'input') return false;
-                        // Исключаем обёртку, внутри которой лежат дочерние option-узлы
-                        if (n.querySelector('[role="option"], [class*="option" i], li')) return false;
-                        return true;
-                    });
-                    for (const node of nodes) {
-                        const txt = (node.innerText || node.textContent || '').trim().replace(/\\s+/g, ' ');
-                        if (!txt || txt.length > 120) continue;
-                        if (!seen.has(txt)) {
-                            seen.add(txt);
-                            node.setAttribute('data-agent-opt-idx', String(options.length));
-                            options.push(txt);
-                            if (options.length >= 80) return options;
-                        }
-                    }
-                    if (!scroller || scroller.scrollHeight <= scroller.clientHeight + 4) break;
-                    const prevTop = scroller.scrollTop;
-                    const stepPx = Math.max(200, Math.floor((scroller.clientHeight || 250) * 0.8));
-                    scroller.scrollTop = prevTop + stepPx;
-                    if (scroller.scrollTop === prevTop) break;
+                for (const node of nodes) {
+                    const txt = (node.innerText || node.textContent || '').trim().replace(/\\s+/g, ' ');
+                    if (!txt || txt.length > 120 || seen.has(txt)) continue;
+                    seen.add(txt);
+                    node.setAttribute('data-agent-opt-idx', String(options.length));
+                    options.push(txt);
                 }
-                return options;
+                return {
+                    options,
+                    has_scroller: !!scroller,
+                    scroll_top: scroller ? Math.round(scroller.scrollTop || 0) : 0,
+                    scroll_height: scroller ? Math.round(scroller.scrollHeight || 0) : 0,
+                    client_height: scroller ? Math.round(scroller.clientHeight || 0) : 0,
+                };
             }"""
-            )
-            return res if isinstance(res, list) else []
+        step_js = """([seenArr, startIdx]) => {
+            const activeBox = document.querySelector('[data-agent-dd-active="1"]');
+            if (!activeBox) return null;
+            const isVis = (n) => {
+                if (!n) return false;
+                const r = n.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return false;
+                const st = window.getComputedStyle(n);
+                return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0.05;
+            };
+            const optSel = '[role="option"], [role="menuitem"], li, button, [class*="option" i], [class*="country" i]';
+            const seen = new Set(seenArr);
+            const fresh = [];
+            const nodes = Array.from(activeBox.querySelectorAll(optSel));
+            for (const node of nodes) {
+                if (!isVis(node)) continue;
+                if (node.tagName.toLowerCase() === 'input') continue;
+                if (node.querySelector('[role="option"], [class*="option" i], li')) continue;
+                const txt = (node.innerText || node.textContent || '').trim().replace(/\\s+/g, ' ');
+                if (!txt || txt.length > 120 || seen.has(txt)) continue;
+                seen.add(txt);
+                node.setAttribute('data-agent-opt-idx', String(startIdx + fresh.length));
+                fresh.push(txt);
+            }
+            const sc = document.querySelector('[data-agent-dd-scroller]');
+            return {
+                options: fresh,
+                has_scroller: !!sc,
+                scroll_top: sc ? Math.round(sc.scrollTop || 0) : 0,
+                scroll_height: sc ? Math.round(sc.scrollHeight || 0) : 0,
+                client_height: sc ? Math.round(sc.clientHeight || 0) : 0,
+            };
+        }"""
+        scroll_js = """() => {
+            const sc = document.querySelector('[data-agent-dd-scroller]');
+            if (!sc) return false;
+            const prev = sc.scrollTop;
+            const stepPx = Math.max(200, Math.floor((sc.clientHeight || 250) * 0.8));
+            sc.scrollTop = prev + stepPx;
+            return sc.scrollTop !== prev;
+        }"""
+        try:
+            init = target_frame.evaluate(init_js)
+            if not isinstance(init, dict):
+                return []
+            collected: List[str] = list(init.get("options") or [])
+            seen = set(collected)
+            # Нет скроллера или список влазит в контейнер — опции уже собраны полностью
+            if not init.get("has_scroller") or (init.get("scroll_height", 0) - init.get("client_height", 0) <= 4):
+                return collected
+            for _ in range(60):
+                if not target_frame.evaluate(scroll_js):
+                    break
+                active_page.wait_for_timeout(150)
+                res = target_frame.evaluate(step_js, [sorted(seen), len(collected)])
+                if not isinstance(res, dict):
+                    break
+                for t in (res.get("options") or []):
+                    if t not in seen:
+                        seen.add(t)
+                        collected.append(t)
+                        if len(collected) >= 80:
+                            return collected
+                if not res.get("has_scroller"):
+                    break
+                if res.get("scroll_top", 0) + res.get("client_height", 0) >= res.get("scroll_height", 0) - 4:
+                    break
+            return collected
         except Exception:
             return []
 
@@ -866,6 +946,62 @@ def select_dropdown_option(
             return True
         return False
 
+    def _scroll_option_into_view(chosen_text: str) -> bool:
+        """
+        Виртуализованные списки размонтируют узлы опций при прокрутке, поэтому вместо поиска
+        по data-agent-opt-idx итеративно скроллим контейнер опций ([data-agent-dd-scroller]),
+        пока не появится узел с текстом выбранной опции; находим — скроллим его в центр
+        и помечаем data-agent-select-target для клика.
+        """
+        target_norm = " ".join(_norm_tokens(chosen_text)).strip()
+        if not target_norm:
+            return False
+        for _ in range(40):
+            found = target_frame.evaluate(
+                """([targetNorm]) => {
+""" + find_el_js + """
+                const activeBox = _queryAllDeep('[data-agent-dd-active="1"]')[0];
+                if (!activeBox) return false;
+                _queryAllDeep('[data-agent-select-target]').forEach(n => n.removeAttribute('data-agent-select-target'));
+                const isVis = (n) => {
+                    if (!n) return false;
+                    const r = n.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    const st = window.getComputedStyle(n);
+                    return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0.05;
+                };
+                const norm = (t) => (t || '').toLowerCase().replace(/[()]+/g, ' ').replace(/[^a-z0-9а-яё+]+/gi, ' ').replace(/\\s+/g, ' ').trim();
+                const nodes = Array.from(activeBox.querySelectorAll('[role="option"], [role="menuitem"], li, [class*="option" i], [class*="country" i]')).filter(isVis);
+                let node = nodes.find(n => norm(n.innerText || n.textContent || '') === targetNorm);
+                if (!node) {
+                    node = nodes.find(n => {
+                        const txt = norm(n.innerText || n.textContent || '');
+                        return txt && txt.startsWith(targetNorm) && txt.length <= targetNorm.length + 40;
+                    });
+                }
+                if (!node) return false;
+                node.scrollIntoView({block: 'center'});
+                node.setAttribute('data-agent-select-target', '1');
+                return true;
+            }""",
+                [target_norm],
+            )
+            if found:
+                return True
+            moved = target_frame.evaluate(
+                """() => {
+                    const sc = document.querySelector('[data-agent-dd-scroller]');
+                    if (!sc) return false;
+                    const prev = sc.scrollTop;
+                    sc.scrollTop = prev + Math.max(200, Math.floor((sc.clientHeight || 250) * 0.8));
+                    return sc.scrollTop !== prev;
+                }"""
+            )
+            if not moved:
+                return False
+            active_page.wait_for_timeout(150)
+        return False
+
     def _click_and_verify_option(opt_idx: int, chosen_text: str) -> Tuple[bool, dict, str]:
         marked = target_frame.evaluate(
             """(idx) => {
@@ -879,6 +1015,10 @@ def select_dropdown_option(
         }""",
             opt_idx,
         )
+        if not marked:
+            # Виртуализация: помеченный ранее узел мог быть размонтирован — ищем по тексту со скроллом контейнера
+            if _scroll_option_into_view(chosen_text):
+                marked = True
         if not marked:
             return False, {}, "S1_click_option"
 

@@ -60,6 +60,7 @@ STRATEGY_DEFAULTS: Dict[str, List[str]] = {
         "S2_window_scroll",
         "S3_inner_container_scroll",
         "S4_wheel_or_page_key",
+        "S5_hover_wheel_scroll",
     ],
 }
 
@@ -766,6 +767,30 @@ def execute_dropdown_or_autocomplete(
     )
 
 
+def human_mouse_approach(page, loc) -> None:
+    """
+    Подводит курсор к элементу «как человек» перед кликом: подъезд с расстояния 40–100px
+    шагами с микро-паузами. DataDome и другие антиботы записывают динамику мыши: мгновенный
+    телепорт курсора к кнопке Apply сразу после загрузки страницы — типичный бот-сигнал.
+    Любые ошибки проглатывает: лучше пропустить подъезд, чем сломать сам клик.
+    """
+    import random as _rnd
+    try:
+        bbox = loc.bounding_box()
+        if not bbox or bbox.get("width", 0) <= 0:
+            return
+        target_x = bbox["x"] + bbox["width"] * (0.35 + _rnd.random() * 0.3)
+        target_y = bbox["y"] + bbox["height"] * (0.35 + _rnd.random() * 0.3)
+        origin_x = target_x - (40 + _rnd.random() * 60)
+        origin_y = target_y + (_rnd.random() * 2 - 1) * (30 + _rnd.random() * 60)
+        page.mouse.move(origin_x, origin_y, steps=8)
+        page.wait_for_timeout(int(60 + _rnd.random() * 150))
+        page.mouse.move(target_x, target_y, steps=12)
+        page.wait_for_timeout(int(40 + _rnd.random() * 120))
+    except Exception:
+        pass
+
+
 def execute_option_or_nav_click(
     active_page,
     target_frame,
@@ -803,6 +828,7 @@ def execute_option_or_nav_click(
         last_strat = sid
         try:
             if sid == "S1_playwright_click":
+                human_mouse_approach(active_page, loc)
                 loc.click(timeout=3000)
             elif sid in ("S2_force_click", "S5_force_click"):
                 loc.click(timeout=2000, force=True)
@@ -1125,15 +1151,19 @@ def execute_page_scroll(
     - S1_element_scroll: прокрутка к конкретному element_id (если задан);
     - S2_window_scroll: прокрутка window.scrollTo / window.scrollBy;
     - S3_inner_container_scroll: прокрутка крупнейшего overflow-y контейнера;
-    - S4_wheel_or_page_key: колёсико мыши / PageDown / PageUp.
+    - S4_wheel_or_page_key: колёсико мыши / PageDown / PageUp;
+    - S5_hover_wheel_scroll: наведение мыши на открытый выпадающий список + mouse.wheel —
+      единственный тактикой скроллит именно контейнер опций (колёсико под курсором);
+      контейнер помечается [data-agent-dd-scroller], дельта scrollTop проверяется по тегу.
 
-    scroll_scope выбирает тактику S0:
-    - "auto" (по умолчанию): сначала открытый дропдаун (если есть скроллящийся список опций),
-      затем скроллящийся предок target element_id, затем крупнейший контейнер;
-    - "dropdown": только контейнер опций открытого выпадающего меню;
+    scroll_scope выбирает тактики:
+    - "auto" (по умолчанию): сначала контейнерные (S0: открытый дропдаун -> скроллящийся
+      предок target element_id -> крупнейший контейнер; S5: hover-wheel), затем page-тактики;
+    - "dropdown": ТОЛЬКО контейнерные тактики (S0 + S5); page-тактики исключены —
+      страница не должна скроллиться под открытым дропдауном;
     - "element": только скроллящийся предок целевого элемента (eid);
     - "container": крупнейший overflow-y контейнер;
-    - "page": S0 исключается — прокручивается вся страница.
+    - "page": S0 и S5 исключаются — прокручивается вся страница.
     """
     action_name = "PAGE_SCROLL"
     scroll_dir = str(direction or "down").lower().strip()
@@ -1144,10 +1174,15 @@ def execute_page_scroll(
     sig = f"scroll:{scroll_dir}:{scope if scope != 'auto' else ('el' if eid else 'auto')}"
 
     strategies = resolve_strategy_order(url, action_name, sig, session_failed_strategies)
-    if scope == "page":
-        strategies = [s for s in strategies if s != "S0_target_container_scroll"]
+    container_first = ["S0_target_container_scroll", "S5_hover_wheel_scroll"]
+    if scope == "dropdown":
+        # Под открытым дропдауном страница НЕ скроллится: только контейнерные тактики
+        strategies = list(container_first)
+    elif scope == "page":
+        strategies = [s for s in strategies if s not in container_first]
     else:
-        strategies = ["S0_target_container_scroll"] + [s for s in strategies if s != "S0_target_container_scroll"]
+        head = container_first if scope == "auto" else ["S0_target_container_scroll"]
+        strategies = head + [s for s in strategies if s not in head]
     if eid is None or loc is None:
         strategies = [s for s in strategies if s != "S1_element_scroll"]
         if scope == "element":
@@ -1194,10 +1229,15 @@ def execute_page_scroll(
                         const ov = window.getComputedStyle(n).overflowY;
                         return ov === 'auto' || ov === 'scroll' || ov === 'overlay' || n.scrollTop > 0;
                     };
+                    // Скроллер может быть сам список, его потомок ИЛИ его предок-обёртка
                     const findScrollable = (root) => {
                         if (isScrollable(root)) return root;
-                        const inner = Array.from(root.querySelectorAll('*')).find(isScrollable);
-                        return inner || null;
+                        let cur = root.parentElement;
+                        while (cur && cur !== document.body && cur.nodeType === 1 && cur.clientHeight <= window.innerHeight * 0.95) {
+                            if (isScrollable(cur)) return cur;
+                            cur = cur.parentElement;
+                        }
+                        return Array.from(root.querySelectorAll('*')).find(isScrollable) || null;
                     };
                     const adjust = (box) => {
                         const prev = box.scrollTop;
@@ -1363,10 +1403,86 @@ def execute_page_scroll(
                         strategy_id=sid,
                         detail=f"{new_y}/{new_max or max_y}px",
                     )
+            elif sid == "S5_hover_wheel_scroll":
+                # Колёсико под курсором над открытым дропдауном: браузер скроллит именно контейнер опций
+                center = active_page.evaluate(
+                    """(dir) => {
+                    const isVis = (n) => {
+                        if (!n) return false;
+                        const r = n.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) return false;
+                        const st = window.getComputedStyle(n);
+                        return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0.05;
+                    };
+                    const isScrollable = (n) => {
+                        if (n.scrollHeight <= n.clientHeight + 4) return false;
+                        const ov = window.getComputedStyle(n).overflowY;
+                        return ov === 'auto' || ov === 'scroll' || ov === 'overlay' || n.scrollTop > 0;
+                    };
+                    const findScrollable = (root) => {
+                        if (isScrollable(root)) return root;
+                        let cur = root.parentElement;
+                        while (cur && cur !== document.body && cur.nodeType === 1 && cur.clientHeight <= window.innerHeight * 0.95) {
+                            if (isScrollable(cur)) return cur;
+                            cur = cur.parentElement;
+                        }
+                        return Array.from(root.querySelectorAll('*')).find(isScrollable) || null;
+                    };
+                    let dd = document.querySelector('[data-agent-dd-active="1"]');
+                    if (!dd || !isVis(dd)) {
+                        dd = Array.from(document.querySelectorAll('[role="listbox"], [role="menu"], [data-radix-select-viewport], [class*="dropdown" i], [class*="popover" i], [class*="popup" i], .iti__country-list'))
+                            .filter(isVis)
+                            .find(c => c.querySelector('[role="option"], [role="menuitem"], li, [class*="option" i]'));
+                    }
+                    if (!dd) return null;
+                    const sc = findScrollable(dd);
+                    if (!sc) return null;
+                    document.querySelectorAll('[data-agent-dd-scroller]').forEach(n => n.removeAttribute('data-agent-dd-scroller'));
+                    sc.setAttribute('data-agent-dd-scroller', '1');
+                    const r = sc.getBoundingClientRect();
+                    return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), top: Math.round(sc.scrollTop || 0), max: Math.round(sc.scrollHeight || 0)};
+                }""",
+                    scroll_dir,
+                )
+                if center:
+                    active_page.mouse.move(int(center["x"]), int(center["y"]))
+                    active_page.wait_for_timeout(80)
+                    if scroll_dir in ("top", "start"):
+                        dy = -3000
+                    elif scroll_dir in ("bottom", "end"):
+                        dy = 3000
+                    elif scroll_dir == "up":
+                        dy = -400
+                    else:
+                        dy = 400
+                    active_page.mouse.wheel(0, dy)
+                    active_page.wait_for_timeout(350)
+                    new_top = active_page.evaluate(
+                        """() => {
+                        const sc = document.querySelector('[data-agent-dd-scroller]');
+                        return sc ? Math.round(sc.scrollTop || 0) : -1;
+                    }"""
+                    )
+                    if int(new_top) >= 0 and abs(int(new_top) - int(center["top"])) >= 10:
+                        _record_strategy_outcome(url, action_name, sid, sig, True, "", session_failed_strategies)
+                        return ActionResult(
+                            status="DONE",
+                            action_name=action_name,
+                            element_id=eid,
+                            field_label=label,
+                            intended_value=scroll_dir,
+                            strategy_id=sid,
+                            detail=f"hover-wheel dropdown list {new_top}/{center['max']}px",
+                        )
         except Exception:
             pass
         _record_strategy_outcome(url, action_name, sid, sig, False, "no scroll delta", session_failed_strategies)
 
+    fail_detail = (
+        f"scroll {scroll_dir}: no scrollable dropdown container found — page scroll excluded for scope='dropdown'"
+        if scope == "dropdown"
+        else f"scroll {scroll_dir} did not change position ({start_y}/{max_y}px)"
+    )
     return ActionResult(
         status="FAILED_RETRYABLE",
         action_name=action_name,
@@ -1374,5 +1490,5 @@ def execute_page_scroll(
         field_label=label,
         intended_value=scroll_dir,
         strategy_id=last_strat,
-        detail=f"scroll {scroll_dir} did not change position ({start_y}/{max_y}px)",
+        detail=fail_detail,
     )
