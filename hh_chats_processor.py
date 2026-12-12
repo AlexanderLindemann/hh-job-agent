@@ -1142,7 +1142,9 @@ def get_chat_input_element(page):
 def check_chat_input_available(page) -> tuple[bool, str]:
     """
     Единая проверка доступности поля ввода активного чата hh.ru (видимость + атрибут disabled).
-    Переиспользуется на всех этапах: предпроверка до анализа LLM, отправка ответа и follow-up напоминания.
+    Влияет ТОЛЬКО на отправку текста (ответ, follow-up напоминание) и НЕ блокирует анализ LLM:
+    семантика входящего сообщения (отказ, интервью, контакты, ссылки) классифицируется нейросетью
+    независимо от доступности поля ввода (AGENTS.md §1).
     Возвращает (доступно, причина недоступности).
     """
     dismiss_cookies_banner(page)
@@ -1632,9 +1634,8 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                 print(f"   ℹ️ [{co}] Ранее зафиксирован статус: {curr_state.get('status')}. Пропускаем.")
                 continue
 
-            # Предпроверка доступности поля ввода ДО анализа нейросетью (единый инструмент check_chat_input_available):
-            # если поле недоступно и нет готовых кнопок-ответов — диалог пропускается без вызова LLM,
-            # статус остаётся нейтральным для повторной проверки в следующем запуске.
+            # Доступность поля ввода влияет ТОЛЬКО на отправку текста: смысл входящего сообщения всегда
+            # анализируется нейросетью (в переписке могут быть контакты, ссылки, отказ, приглашение на интервью).
             input_ok, input_reason = check_chat_input_available(page)
             if not input_ok:
                 try:
@@ -1645,9 +1646,9 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
             if not input_ok:
                 pre_options = extract_chat_options(page)
                 if not pre_options:
-                    print(f"   ⚠️ [{co}] {input_reason} — диалог пропущен без анализа нейросетью (повторная проверка в следующий запуск).")
-                    continue
-                print(f"   ℹ️ [{co}] {input_reason}, но обнаружены готовые варианты ответов ({len(pre_options)}) — обработка продолжается через кнопки.")
+                    print(f"   ℹ️ [{co}] {input_reason} — сообщение будет проанализировано нейросетью; при необходимости текстового ответа отправка повторится в следующий запуск.")
+                else:
+                    print(f"   ℹ️ [{co}] {input_reason}, но обнаружены готовые варианты ответов ({len(pre_options)}) — обработка продолжается через кнопки.")
 
             # Цикл последовательной обработки вопросов диалога (анкета / бот до 4 шагов подряд)
             prev_turn_hash = None
@@ -1838,6 +1839,14 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                         print(f"   💡 Нейросеть выбрала вариант: \"{chosen_val}\" (из доступных: {avail_options_texts})")
                     else:
                         print(f"   💡 Сформулирован ответ: \"{reply_text}\"")
+
+                    # Поле ввода перепроверяется заново ТОЛЬКО перед отправкой текста (LLM-анализ уже выполнен).
+                    # Если ответ требует текста и ввод недоступен — отправка откладывается без prompting пользователя,
+                    # статус остаётся нейтральным для повторной попытки в следующий запуск.
+                    send_input_ok, send_input_reason = check_chat_input_available(page)
+                    if not send_input_ok and not is_option_choice:
+                        print(f"   ⚠️ [{co}] {send_input_reason} — текстовый ответ не отправлен (сообщение проанализировано LLM; повторная отправка в следующий запуск).")
+                        break
 
                     should_send, final_reply_text = confirm_or_edit_chat_reply(
                         reply_text=chosen_val,
@@ -2221,8 +2230,8 @@ def _process_single_reminder_chat(
             if avail_options_texts:
                 print(f"   🔘 Обнаружены готовые варианты ответов в чате ({len(avail_options_texts)}): {avail_options_texts}")
 
-            # Предпроверка доступности поля ввода ДО анализа нейросетью (единый инструмент check_chat_input_available):
-            # если поле недоступно и нет готовых кнопок-ответов — анализ пропускается, статус нейтрален для повтора.
+            # Доступность поля ввода влияет ТОЛЬКО на отправку текста: смысл входящего сообщения всегда
+            # анализируется нейросетью (в переписке могут быть контакты, ссылки, отказ, приглашение на интервью).
             input_ok, input_reason = check_chat_input_available(page)
             if not input_ok:
                 try:
@@ -2230,11 +2239,8 @@ def _process_single_reminder_chat(
                 except Exception:
                     pass
                 input_ok, input_reason = check_chat_input_available(page)
-            if not input_ok and not avail_options_texts:
-                print(f"   ⚠️ [{co}] {input_reason} — анализ пропущен (повторная проверка в следующий запуск).")
-                return answered_delta, reminded_delta, page
             if not input_ok:
-                print(f"   ℹ️ [{co}] {input_reason}, но обнаружены готовые варианты ответов — обработка продолжается через кнопки.")
+                print(f"   ℹ️ [{co}] {input_reason} — сообщение будет проанализировано нейросетью; ответ через готовые кнопки, текстовый ответ — повтор в следующий запуск.")
 
             print(f"   📩 [{co} | {vt}] Входящее сообщение в истории: \"{incoming_text.replace(chr(10), ' ')[:140]}...\"")
             print("   🧠 Анализируем сообщение через нейросеть...")
@@ -2355,6 +2361,14 @@ def _process_single_reminder_chat(
                     print(f"   💡 Нейросеть выбрала вариант: \"{chosen_val}\" (из доступных: {avail_options_texts})")
                 else:
                     print(f"   💡 Сформулирован ответ: \"{reply_text}\"")
+
+                # Поле ввода перепроверяется заново ТОЛЬКО перед отправкой текста (LLM-анализ уже выполнен).
+                # Если ответ требует текста и ввод недоступен — отправка откладывается без prompting пользователя,
+                # статус остаётся нейтральным для повторной попытки в следующий запуск.
+                send_input_ok, send_input_reason = check_chat_input_available(page)
+                if not send_input_ok and not is_option_choice:
+                    print(f"   ⚠️ [{co}] {send_input_reason} — текстовый ответ не отправлен (сообщение проанализировано LLM; повторная отправка в следующий запуск).")
+                    return answered_delta, reminded_delta, page
 
                 should_send, final_reply_text = confirm_or_edit_chat_reply(
                     reply_text=chosen_val,

@@ -1593,8 +1593,9 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
             self.assertFalse(st["spinner_present"], "Vision-\u0430\u0443\u0434\u0438\u0442 \u0432\u044b\u0437\u0432\u0430\u043d \u0434\u043e \u043f\u043e\u043b\u043d\u043e\u0439 \u0437\u0430\u0433\u0440\u0443\u0437\u043a\u0438 \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u044b")
             self.assertGreaterEqual(st["body_len"], 600)
 
-    def test_hh_unread_phase_skips_chat_without_llm_when_input_unavailable(self):
-        """Если поле ввода недоступно и готовых кнопок-ответов нет — диалог пропускается БЕЗ вызова LLM, статус нейтрален."""
+    def test_hh_unread_phase_analyzes_chat_even_when_input_unavailable(self):
+        """Если поле ввода недоступно и готовых кнопок нет — сообщение ВСЁ РАВНО анализируется LLM;
+        откладывается только текстовая отправка (без prompting пользователя), статус нейтрален для ретрая."""
         html = """
         <html><body>
           <label class="magritte-cell" data-qa="cell">
@@ -1641,8 +1642,23 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
             ), \
                  patch.object(hh_chats_processor, "update_stream"), \
                  patch.object(hh_chats_processor, "notify_user_macos"), \
-                 patch.object(hh_chats_processor, "analyze_and_reply_hh_chat") as mock_analyze, \
-                 patch.object(hh_chats_processor, "confirm_or_edit_chat_reply", return_value=(True, "Java и Kotlin.")):
+                 patch.object(
+                     hh_chats_processor,
+                     "analyze_and_reply_hh_chat",
+                     return_value={
+                         "is_rejection": False,
+                         "is_canned_ack": False,
+                         "is_interview_or_meeting": False,
+                         "is_unknown_question": False,
+                         "has_question": True,
+                         "question_summary": "Какой стек?",
+                         "needs_reply": True,
+                         "action_type": "send_text",
+                         "selected_option": None,
+                         "reply_text": "Java и Kotlin.",
+                     },
+                 ) as mock_analyze, \
+                 patch.object(hh_chats_processor, "confirm_or_edit_chat_reply", return_value=(True, "Java и Kotlin.")) as mock_confirm:
                 answered, page = hh_chats_processor.process_unread_chats_phase(
                     page=page,
                     llm_client=object(),
@@ -1659,14 +1675,18 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
             opened = page.evaluate("() => window.__opened")
             browser.close()
 
-        # Чат открыт, но анализ нейросетью НЕ вызывался (предпроверка поля ввода сработала до LLM)
+        # Сообщение проанализировано нейросетью, но текстовый ответ НЕ отправлен (ввод недоступен):
+        # пользователя не спрашивали, статус нейтрален для повторной отправки в следующий запуск
         self.assertEqual(opened, ["101"])
-        mock_analyze.assert_not_called()
+        self.assertEqual(mock_analyze.call_count, 1)
         self.assertEqual(answered, 0)
-        # Статус остаётся нейтральным для повторной проверки в следующий запуск
+        mock_confirm.assert_not_called()
         states = db.get_chat_states()
         self.assertFalse(
             any(s.get("status") in ("rejected", "interview", "forgotten") for s in states.values())
+        )
+        self.assertFalse(
+            any(s.get("company") == "NoInputCo" and s.get("last_incoming_hash") for s in states.values())
         )
 
     def test_hh_unread_phase_continues_when_input_unavailable_but_option_buttons_exist(self):
