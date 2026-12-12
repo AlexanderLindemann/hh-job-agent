@@ -353,6 +353,12 @@ def init_db():
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE error_incidents ADD COLUMN {col_name} {col_def}")
 
+        # Счётчик сбоев обработки элемента очереди «Отложенные сообщения»:
+        # первый сбой оставляет элемент в очереди (pending), failed ставится только при повторном сбое.
+        existing_q_cols = {row["name"] for row in conn.execute("PRAGMA table_info(multichannel_queue)").fetchall()}
+        if "fail_count" not in existing_q_cols:
+            conn.execute("ALTER TABLE multichannel_queue ADD COLUMN fail_count INTEGER DEFAULT 0")
+
 # --- Helper functions for Vacancies ---
 
 def row_to_vacancy_dict(row: sqlite3.Row) -> Dict[str, Any]:
@@ -1311,6 +1317,22 @@ def mark_queue_item_status(item_id: int, status: str, error_msg: Optional[str] =
             )
         except Exception:
             pass
+
+def bump_queue_item_fail_count(item_id: int) -> int:
+    """Инкрементирует счётчик сбоев обработки элемента очереди и возвращает новое значение.
+
+    Используется для правила «первый сбой открывает/обрабатывает страницу — элемент
+    остаётся в очереди pending; failed ставится только при повторном сбое».
+    """
+    now_iso = datetime.now().isoformat()
+    with get_connection() as conn:
+        conn.execute("""
+            UPDATE multichannel_queue
+            SET fail_count = COALESCE(fail_count, 0) + 1, updated_at = ?
+            WHERE id = ?
+        """, (now_iso, item_id))
+        row = conn.execute("SELECT fail_count FROM multichannel_queue WHERE id = ?", (item_id,)).fetchone()
+        return int(row["fail_count"] or 0) if row else 0
 
 def get_queue_counts(source: Optional[str] = None, period: Optional[str] = None, status: str = "pending") -> Dict[str, int]:
     """Возвращает количество контактов в очереди по типам каналов для указанного статуса."""

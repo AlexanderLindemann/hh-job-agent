@@ -6,6 +6,8 @@ Unit-тесты для проверки отложенных отправок:
 2. SQLite-проверки переписки/откликов за последний год (Email + Telegram, включая кириллический статус).
 3. Проверка цепочек писем в Gmail Web (открытие треда, parse_general_json, безопасный фолбэк при сбое LLM).
 4. Проверка истории диалогов Telegram Web (даты, вложения, пропуск при переписке за последний год).
+5. Правило очереди «Отложенные сообщения»: первый сбой открытия страницы оставляет элемент
+   в очереди (pending), статус failed ставится только при повторном сбое.
 """
 
 import os
@@ -847,6 +849,84 @@ class TestGmailComposeLifecycle(unittest.TestCase):
         self.assertEqual(state["compose_clicks"], 2)
         self.assertGreaterEqual(state["discard_clicks"], 1)
         self.assertEqual(state["send_clicks"], 1)
+
+
+class TestAtsQueueFirstFailureStaysPending(unittest.TestCase):
+    """Сбой загрузки страницы (например, ERR_CONNECTION_CLOSED на LinkedIn) не должен убирать
+    элемент из очереди при первом обращении — только при повторном сбое."""
+
+    def setUp(self):
+        db.close_thread_connection()
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        self.orig_db_path = db.DB_PATH
+        db.DB_PATH = db.Path(self.tmp.name)
+        db.init_db()
+
+    def tearDown(self):
+        db.close_thread_connection()
+        db.DB_PATH = self.orig_db_path
+        try:
+            os.unlink(self.tmp.name)
+        except Exception:
+            pass
+
+    def _insert_pending_item(self):
+        now_iso = datetime.now().isoformat()
+        with db.get_connection() as conn:
+            conn.execute("""
+                INSERT INTO multichannel_queue
+                    (source, channel_type, target, vac_url, title, company, cover_letter, pdf_path, score, lang, status, created_at, updated_at)
+                VALUES ('hirify', 'ats', 'https://www.linkedin.com/jobs/view/4493897510/', 'https://hirify.me/jobs/123',
+                        'Full-Stack Software Engineer', 'Syberry CIS', '', '', 9, 'en', 'pending', ?, ?)
+            """, (now_iso, now_iso))
+            return conn.execute("SELECT id FROM multichannel_queue").fetchone()["id"]
+
+    def test_first_load_failure_keeps_pending_and_second_failure_marks_failed(self):
+        import ats_handler
+        from platform_router import RouteOutcome
+
+        q_id = self._insert_pending_item()
+        failed_outcome = RouteOutcome(
+            success=False, status="failed", platform_key="linkedin", platform_label="LinkedIn",
+            reason="Не удалось загрузить сайт (https://www.linkedin.com/jobs/view/4493897510/): Page.goto: net::ERR_CONNECTION_CLOSED",
+            title="Full-Stack Software Engineer", company="Syberry CIS",
+            final_url="https://www.linkedin.com/jobs/view/4493897510/", score=9, lang="en",
+        )
+        cfg_stub = {"min_fit_score": 7, "cv_files": {"en": "/tmp/cv_en.pdf"}, "cover_letters": {"en": "Hello!"}}
+
+        def run_queue_once():
+            with patch("ats_handler.load_config", return_value=cfg_stub), \
+                 patch("platform_router.BrowserContextManager"), \
+                 patch("platform_router.route_and_apply", return_value=failed_outcome), \
+                 patch("ats_handler.update_stream"), \
+                 patch("error_reporter.report_failure_incident") as mock_rep:
+                sent = ats_handler._run_ats_queue_internal(
+                    streamer=MagicMock(),
+                    playwright_instance=MagicMock(),
+                    is_headless=True,
+                    candidate_cfg={},
+                    qa_cfg={"answers": {}},
+                    source=None,
+                )
+            return sent, mock_rep
+
+        # Первый сбой: элемент остаётся в очереди (pending), инцидент не фиксируется
+        sent, mock_rep = run_queue_once()
+        self.assertEqual(sent, 0)
+        item = db.get_queue_item_by_id(q_id)
+        self.assertEqual(item["status"], "pending")
+        self.assertEqual(item["fail_count"], 1)
+        self.assertIn("ERR_CONNECTION_CLOSED", item["error_msg"] or "")
+        mock_rep.assert_not_called()
+
+        # Повторное обращение — второй сбой убирает элемент из очереди (failed) и фиксирует инцидент
+        sent, mock_rep = run_queue_once()
+        self.assertEqual(sent, 0)
+        item = db.get_queue_item_by_id(q_id)
+        self.assertEqual(item["status"], "failed")
+        self.assertEqual(item["fail_count"], 2)
+        mock_rep.assert_called_once()
 
 
 if __name__ == "__main__":
