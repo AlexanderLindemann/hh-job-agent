@@ -115,7 +115,6 @@ def get_lmstudio_metadata(base_url="http://127.0.0.1:1235", server_up: bool = Tr
     """
     meta = {}
     lms_ok = False
-    # 1. Запрос к HTTP endpoint LM Studio /api/v0/models (только если API-сервер поднят)
     if server_up:
         try:
             root_url = base_url.replace("/v1", "").rstrip("/") + "/api/v0/models"
@@ -138,7 +137,6 @@ def get_lmstudio_metadata(base_url="http://127.0.0.1:1235", server_up: bool = Tr
         except Exception:
             pass
 
-    # 2. Напрямую опрашиваем Bionic / LM Studio через lms ps --json (работает даже когда HTTP-сервер остановлен)
     if os.path.exists(LMS_BIN):
         try:
             res = subprocess.run([LMS_BIN, "ps", "--json"], capture_output=True, text=True, timeout=1.5)
@@ -176,14 +174,14 @@ def get_lmstudio_metadata(base_url="http://127.0.0.1:1235", server_up: bool = Tr
 def try_autostart_server(port=1235):
     if not os.path.exists(LMS_BIN):
         return False
-    print(f"🔄 [LM Studio] Попытка автозапуска сервера на порту {port} через lms CLI...")
+    print(f"[LM Studio] Попытка автозапуска сервера на порту {port} через lms CLI...")
     try:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         subprocess.run([LMS_BIN, "server", "start", "--port", str(port), "--cors"], check=True, capture_output=True, text=True, timeout=15, creationflags=creationflags)
         time.sleep(2)
         return True
     except Exception as e:
-        print(f"⚠️ Не удалось автоматически запустить сервер: {e}")
+        print(f"Не удалось автоматически запустить сервер: {e}")
         return False
 
 def _clean_lms_error(raw_text: str) -> str:
@@ -200,7 +198,6 @@ def _clean_lms_error(raw_text: str) -> str:
     if not lines:
         return ""
     joined = " ".join(lines)
-    # Выделяем блок CAUSE, если он есть в выводе Bionic/oMLX
     if "CAUSE" in joined:
         idx = joined.find("CAUSE")
         joined = joined[idx:]
@@ -270,7 +267,6 @@ def _is_model_loaded_in_metadata(
         if model_id in mid or mid in model_id:
             if mdata.get("state") == "loaded" or mdata.get("status") in ("idle", "busy", "ready"):
                 return True
-    # /v1/models возвращает все скачанные модели, поэтому используем его ТОЛЬКО если metadata пуста
     if is_up and not metadata:
         return any(model_id in mid or mid in model_id for mid in loaded_ids)
     return False
@@ -284,12 +280,12 @@ def try_autoload_model_with_reason(model_name: str, unload_others: bool = True) 
     if unload_others:
         unloaded = _unload_other_llms(keep_model_key=model_name)
         if unloaded > 0:
-            print(f"🧹 [LM Studio] Выгружено конкурирующих моделей из памяти: {unloaded}")
+            print(f"[LM Studio] Выгружено конкурирующих моделей из памяти: {unloaded}")
 
     if _verify_model_loaded_in_lms(model_name):
         return True, ""
 
-    print(f"🔄 [LM Studio] Модель '{model_name}' не загружена в память. Загружаем через Metal/Apple Silicon...")
+    print(f"[LM Studio] Модель '{model_name}' не загружена в память. Загружаем через Metal/Apple Silicon...")
     try:
         cmd = [LMS_BIN, "load", model_name, "--identifier", model_name, "-y"]
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
@@ -298,23 +294,23 @@ def try_autoload_model_with_reason(model_name: str, unload_others: bool = True) 
         clean_err = _clean_lms_error(raw_err)
         if p.returncode != 0:
             reason = clean_err or f"lms load завершился с кодом {p.returncode}"
-            print(f"❌ [LM Studio] Ошибка загрузки '{model_name}': {reason}")
+            print(f"[LM Studio] Ошибка загрузки '{model_name}': {reason}")
             return False, reason
         if not _verify_model_loaded_in_lms(model_name):
             reason = clean_err or (
                 f"Модель '{model_name}' не появилась в `lms ps --json` "
                 "(вероятно, не хватает свободной RAM под лимитом oMLX/Memory Guard)"
             )
-            print(f"❌ [LM Studio] Не удалось загрузить '{model_name}': {reason}")
+            print(f"[LM Studio] Не удалось загрузить '{model_name}': {reason}")
             return False, reason
         return True, ""
     except subprocess.TimeoutExpired:
         reason = f"Таймаут загрузки модели '{model_name}' (> 4 минут)"
-        print(f"⚠️ {reason}")
+        print(f"{reason}")
         return False, reason
     except Exception as e:
         reason = str(e)
-        print(f"⚠️ Не удалось автоматически загрузить модель: {reason}")
+        print(f"Не удалось автоматически загрузить модель: {reason}")
         return False, reason
 
 
@@ -386,11 +382,9 @@ def switch_active_model(target_key: str, progress_cb: Optional[Callable[[str, st
             except Exception:
                 pass
 
-    # 1. Выгружаем все загруженные LLM из памяти (кроме эмбеддинга)
     emit("unloading", "Выгружаем старую нейросеть из памяти...")
     _unload_other_llms(keep_model_key=None)
 
-    # 2. Загружаем новую модель (крупные модели могут грузиться несколько минут)
     emit("loading", f"Загружаем {target['display_name']}...")
     try:
         p = subprocess.run(
@@ -405,8 +399,6 @@ def switch_active_model(target_key: str, progress_cb: Optional[Callable[[str, st
         return False, f"Загрузка модели '{target_key}' заняла больше 4 минут"
     time.sleep(2)
 
-    # 2b. Проверяем, что модель реально в памяти: `lms load` иногда падает с ошибкой,
-    # но всё равно возвращает код 0 (например, при нехватке RAM)
     if not _verify_model_loaded_in_lms(target_key):
         detail = f": {clean_out[:220]}" if clean_out else ""
         return False, (
@@ -414,7 +406,6 @@ def switch_active_model(target_key: str, progress_cb: Optional[Callable[[str, st
             "(возможно, не хватает свободной RAM — проверьте, что старая нейросеть выгружена)"
         )
 
-    # 3. Обновляем config.json, чтобы агенты использовали новую модель
     emit("config", "Обновляем config.json...")
     try:
         cfg_path = _get_config_path()
@@ -467,7 +458,6 @@ def run_test_inference(base_url, model_name, model_type: Optional[str] = None):
         content = (msg.content or "").strip()
         reasoning = (getattr(msg, "reasoning_content", "") or "").strip()
         final_ans = content
-        # Резервное удаление regex-ов (оставлено на случай нестандартного вывода без <think>)
         if not final_ans:
             cleaned = re.sub(r'<think>.*?</think>', '', reasoning, flags=re.DOTALL).strip()
             final_ans = cleaned or (reasoning.split('\n')[-1].strip() if reasoning else "OK")
@@ -631,7 +621,6 @@ def get_llm_detailed_status(
     loaded_ids = [m.get("id") for m in models_list if isinstance(m, dict)]
 
     emit("loading", "Проверка модели...")
-    # Системные метаданные из LM Studio API и Bionic lms CLI (работает даже при выключенном API-сервере)
     metadata, lms_ok = get_lmstudio_metadata(lm_url, server_up=is_up)
     bionic_online = bool(is_up or lms_ok)
 
@@ -821,9 +810,9 @@ def check_llm_health(auto_fix=True, prompt_on_fail=False, run_inference=True):
     model_name = cfg.get("model_name", "qwen/qwen3.5-9b")
 
     print("\n" + "=" * 70)
-    print("🧠 ПРОВЕРКА СОСТОЯНИЯ ЛОКАЛЬНОЙ НЕЙРОСЕТИ (LM STUDIO)...")
-    print(f"📍 Эндпоинт: {lm_url}")
-    print(f"🤖 Целевая модель: {model_name}")
+    print("ПРОВЕРКА СОСТОЯНИЯ ЛОКАЛЬНОЙ НЕЙРОСЕТИ (LM STUDIO)...")
+    print(f"Эндпоинт: {lm_url}")
+    print(f"Целевая модель: {model_name}")
     print("=" * 70)
 
     is_up, models_list = is_server_responding(lm_url)
@@ -840,14 +829,13 @@ def check_llm_health(auto_fix=True, prompt_on_fail=False, run_inference=True):
             is_up, models_list = is_server_responding(lm_url)
 
     if not is_up:
-        print("\n❌ [ОШИБКА] Локальный сервер LM Studio НЕ отвечает!")
+        print("\n [ОШИБКА] Локальный сервер LM Studio НЕ отвечает!")
         return False
 
     loaded_model_ids = [m.get("id") for m in models_list if isinstance(m, dict)]
     metadata, lms_ok = get_lmstudio_metadata(lm_url, server_up=is_up)
     bionic_online = bool(is_up or lms_ok)
 
-    # Проверяем реальную загрузку в память через /api/v0/models + lms ps (а не по списку /v1/models)
     is_loaded = _is_model_loaded_in_metadata(model_name, metadata, is_up, loaded_model_ids, bionic_online)
 
     autoload_err = ""
@@ -885,19 +873,19 @@ def check_llm_health(auto_fix=True, prompt_on_fail=False, run_inference=True):
 
     if not is_loaded:
         err_suffix = f" Причина: {autoload_err}" if autoload_err else ""
-        print(f"\n❌ Модель '{model_name}' НЕ загружена в память LM Studio.{err_suffix}")
+        print(f"\n Модель '{model_name}' НЕ загружена в память LM Studio.{err_suffix}")
         return False
 
     if not run_inference:
-        print(f"\n✅ Модель '{model_name}' загружена в память и готова к работе.")
+        print(f"\n Модель '{model_name}' загружена в память и готова к работе.")
         return True
 
     ok, res = run_test_inference(lm_url, model_name, model_type="text")
     if not ok:
-        print(f"❌ Ошибка тестового ответа нейросети: {res}")
+        print(f"Ошибка тестового ответа нейросети: {res}")
         return False
 
-    print("\n✅ НЕЙРОСЕТИ АКТИВНЫ И ГОТОВЫ К РАБОТЕ!")
+    print("\n НЕЙРОСЕТИ АКТИВНЫ И ГОТОВЫ К РАБОТЕ!")
     print(f"   • {model_name} (Текст): {res.get('speed_tok_s')} ток/сек ({res.get('elapsed_sec')}с)")
     if is_vision_loaded:
         print(f"   • {vision_model} (Vision): Готова к визуальному аудиту и капче")
@@ -912,7 +900,7 @@ def ensure_llm_ready_or_exit(stage_name: str = "") -> bool:
     ready = check_llm_health(auto_fix=True, run_inference=not already_verified)
     if not ready:
         prefix = f"[{stage_name}] " if stage_name else ""
-        print(f"\n🛑 {prefix}Запуск остановлен: локальная нейросеть недоступна или не загрузилась в память. Работа без LLM невозможна.")
+        print(f"\n {prefix}Запуск остановлен: локальная нейросеть недоступна или не загрузилась в память. Работа без LLM невозможна.")
         sys.exit(2)
     return True
 

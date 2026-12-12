@@ -56,7 +56,7 @@ def ensure_active_page(context, page=None):
                 pass
             return new_p
     except Exception as e:
-        print(f"⚠️ [ensure_active_page] Ошибка восстановления страницы: {e}")
+        print(f"[ensure_active_page] Ошибка восстановления страницы: {e}")
     return None
 
 def cleanup_stale_singleton_lock(data_dir):
@@ -175,7 +175,6 @@ def is_within_24_hours(
             return True, f"{years} г. ({days} дн. <= {int(max_days)}д)"
         return False, f"{years} г. ({days} дн. > {int(max_days)}д)"
 
-    # Фолбэк для коротких дат формата '27 ноя' / '15 окт'
     m_date = re.search(r'\b(\d{1,2})\s+(янв|фев|мар|апр|май|мая|июн|июл|авг|сен|окт|ноя|дек)[а-яё]*\b', t)
     if m_date:
         day_num = int(m_date.group(1))
@@ -200,7 +199,6 @@ def is_paid_or_blurred(card_element) -> bool:
     Проверяет, является ли вакансия платной (заблюренная компания / Company hidden).
     """
     try:
-        # Проверяем наличие блюр-элементов
         blur_el = card_element.query_selector('.blurred-company, [class*="blurred"], [style*="blur"]')
         if blur_el:
             return True
@@ -263,7 +261,7 @@ def _safe_fill_textarea(textarea_el, text: str) -> bool:
         textarea_el.dispatch_event("change")
         return True
     except Exception as e_fill:
-        print(f"ℹ️ [Hirify Form] Стандартный fill заблокирован ({str(e_fill).splitlines()[0]}), применяем прямой JS-ввод...")
+        print(f"[Hirify Form] Стандартный fill заблокирован ({str(e_fill).splitlines()[0]}), применяем прямой JS-ввод...")
         try:
             textarea_el.evaluate(
                 """(el, val) => {
@@ -280,7 +278,7 @@ def _safe_fill_textarea(textarea_el, text: str) -> bool:
             )
             return True
         except Exception as e_js:
-            print(f"⚠️ Ошибка при JS-заполнении поля мотивации: {e_js}")
+            print(f"Ошибка при JS-заполнении поля мотивации: {e_js}")
             return False
 
 
@@ -298,12 +296,12 @@ def _safe_click_button(btn_el, timeout_ms: int = 5000) -> bool:
         btn_el.click(timeout=timeout_ms)
         return True
     except Exception as e_clk:
-        print(f"ℹ️ [Hirify Form] Обычный клик перехвачен ({str(e_clk).splitlines()[0]}), пробуем JS-клик...")
+        print(f"[Hirify Form] Обычный клик перехвачен ({str(e_clk).splitlines()[0]}), пробуем JS-клик...")
         try:
             btn_el.evaluate("el => el.click()")
             return True
         except Exception as e_js:
-            print(f"⚠️ Ошибка при клике по кнопке: {e_js}")
+            print(f"Ошибка при клике по кнопке: {e_js}")
             return False
 
 
@@ -440,7 +438,6 @@ def _extract_redirect_target_from_html(html_text: str, base_url: str) -> str:
     if not html_text:
         return ""
 
-    # 1. <meta http-equiv="refresh" content="2;url=https://...">
     for meta_m in re.finditer(r"<meta\b[^>]*>", html_text, flags=re.IGNORECASE):
         tag = meta_m.group(0)
         if not re.search(r'http-equiv\s*=\s*["\']?refresh["\']?', tag, flags=re.IGNORECASE):
@@ -456,7 +453,6 @@ def _extract_redirect_target_from_html(html_text: str, base_url: str) -> str:
             if norm and norm != base_url and "hirify.me/" not in norm.lower():
                 return norm
 
-    # 2. JS window.location.href / location.replace / location.assign в <script>
     for script_m in re.finditer(r"<script\b[^>]*>(.*?)</script>", html_text, flags=re.IGNORECASE | re.DOTALL):
         script_body = script_m.group(1) or ""
         for pat in (
@@ -470,7 +466,6 @@ def _extract_redirect_target_from_html(html_text: str, base_url: str) -> str:
                 if norm and norm != base_url and "hirify.me/" not in norm.lower():
                     return norm
 
-    # 3. Fallback <a href="..."> для страниц-прокладок редиректа
     head_low = html_text[:2500].lower()
     if is_hirify_redirect_url(base_url) or "redirecting" in head_low or "redirect didn't work" in head_low:
         for am in re.finditer(r'<a\b[^>]*href\s*=\s*(?:"([^"]+)"|\'([^\']+)\')', html_text, flags=re.IGNORECASE):
@@ -505,7 +500,6 @@ def _http_fetch_single_hop(context, url: str, timeout_ms: int = 8000):
                         body = ""
             return status, headers, body
 
-    # Fallback на urllib (когда context=None или context — мок без реального APIRequestContext)
     opener = urllib.request.build_opener(_NoRedirectHandler)
     req = urllib.request.Request(
         url,
@@ -592,7 +586,6 @@ def resolve_hirify_redirect_url(context, raw_url: str) -> str:
     if "/go/" not in url_low and "api.hirify.me" not in url_low:
         return raw_url
 
-    # 1. Быстрое HTTP/HTML-раскрытие (не ждёт загрузки тяжелых целевых страниц и не падает на их таймауте)
     http_resolved = _resolve_redirect_via_http(context, raw_url)
     if http_resolved and not _is_redirector_or_shortener_url(http_resolved):
         return http_resolved
@@ -601,7 +594,6 @@ def resolve_hirify_redirect_url(context, raw_url: str) -> str:
     if not context or not callable(getattr(context, "new_page", None)):
         return http_resolved or raw_url
 
-    # 2. Фоновая вкладка Playwright для динамических JS-редиректов / Cloudflare / коротких ссылок
     r_page = None
     captured_urls = []
     html_extracted_urls = []
@@ -660,7 +652,6 @@ def resolve_hirify_redirect_url(context, raw_url: str) -> str:
         except Exception as e_goto:
             goto_err = e_goto
 
-        # В фоне ждём завершения JS/meta-редиректов (до ~10с), не отбрасывая перехваченные URL при сбое цели
         settled_once = False
         for _ in range(20):
             try:
@@ -682,7 +673,6 @@ def resolve_hirify_redirect_url(context, raw_url: str) -> str:
                         return cur
                     continue
 
-            # Проверяем <meta refresh> и fallback-ссылку прямо в DOM прокладки
             try:
                 dom_link = r_page.evaluate("""() => {
                     const meta = document.querySelector('meta[http-equiv="refresh" i]');
@@ -703,7 +693,6 @@ def resolve_hirify_redirect_url(context, raw_url: str) -> str:
             except Exception:
                 pass
 
-            # Если целевая ссылка уже перехвачена (например, до таймаута соединения с LinkedIn)
             for cand in reversed(captured_urls):
                 if cand != raw_url and not _is_redirector_or_shortener_url(cand) and "hirify.me/" not in cand.lower():
                     if goto_err is not None:
@@ -728,10 +717,10 @@ def resolve_hirify_redirect_url(context, raw_url: str) -> str:
                 return cand
 
         if goto_err is not None:
-            print(f"ℹ️ [Redirect Resolver] Не удалось раскрыть {raw_url}: {goto_err}")
+            print(f"[Redirect Resolver] Не удалось раскрыть {raw_url}: {goto_err}")
         return http_resolved or raw_url
     except Exception as e:
-        print(f"ℹ️ [Redirect Resolver] Не удалось раскрыть {raw_url}: {e}")
+        print(f"[Redirect Resolver] Не удалось раскрыть {raw_url}: {e}")
         return http_resolved or raw_url
     finally:
         if r_page:
@@ -786,7 +775,7 @@ def route_and_dedupe_contacts(context, tg_list: list, email_list: list, url_list
         if isinstance(tg, str) and tg.lower().startswith("http") and ("/go/" in tg.lower() or "api.hirify.me" in tg.lower()):
             resolved = resolve_hirify_redirect_url(context, tg)
             if resolved and resolved != tg:
-                print(f"🔀 [Redirect Resolver] {tg} -> {resolved}")
+                print(f"[Redirect Resolver] {tg} -> {resolved}")
             url_list = list(url_list or []) + [resolved]
         else:
             add_tg(tg)
@@ -801,7 +790,7 @@ def route_and_dedupe_contacts(context, tg_list: list, email_list: list, url_list
         if "/go/" in u.lower() or "api.hirify.me" in u.lower():
             resolved = resolve_hirify_redirect_url(context, u)
             if resolved and resolved != u:
-                print(f"🔀 [Redirect Resolver] {u} -> {resolved}")
+                print(f"[Redirect Resolver] {u} -> {resolved}")
             u = resolved or u
 
         u_low = u.lower()
@@ -813,7 +802,6 @@ def route_and_dedupe_contacts(context, tg_list: list, email_list: list, url_list
         if any(w in u_low for w in ["t.me/", "telegram.me/", "tg://"]):
             add_tg(u)
             continue
-        # Игнорируем нераскрывшиеся ссылки на сам hirify.me (кроме /go/ если сеть упала)
         if "hirify.me/" in u_low and "/go/" not in u_low:
             continue
         if u.startswith("http") and u not in seen_urls:
@@ -841,7 +829,7 @@ def run_hirify_agent():
             pass
 
     print("=" * 70)
-    print(f"🚀 ЗАПУСК АГЕНТА ОТКЛИКОВ HIRIFY.ME (Java Developer, период: {hirify_period}, Бесплатные)")
+    print(f"ЗАПУСК АГЕНТА ОТКЛИКОВ HIRIFY.ME (Java Developer, период: {hirify_period}, Бесплатные)")
     print("=" * 70)
 
     cfg = load_json(CONFIG_PATH)
@@ -948,9 +936,9 @@ def run_hirify_agent():
                         streamer.attach(page, context)
                     return page
             except Exception as e:
-                print(f"⚠️ Сессия или контекст браузера недоступны: {e}")
+                print(f"Сессия или контекст браузера недоступны: {e}")
 
-            print("🔄 Автоматическое восстановление сессии браузера...")
+            print("Автоматическое восстановление сессии браузера...")
             try:
                 cleanup_stale_singleton_lock(HIRIFY_USER_DATA_DIR)
                 context = open_browser_context()
@@ -960,17 +948,17 @@ def run_hirify_agent():
                     streamer.attach(page, context)
                 return page
             except Exception as e_rec:
-                print(f"⚠️ Не удалось восстановить сессию браузера: {e_rec}")
+                print(f"Не удалось восстановить сессию браузера: {e_rec}")
                 return None
 
         queries = cfg.get("hirify", {}).get("search_queries") or cfg.get("search_queries", ["Java", "Kotlin"])
         if isinstance(queries, str):
             queries = [queries]
-        print(f"🎯 Поисковые запросы на Hirify: {queries}")
+        print(f"Поисковые запросы на Hirify: {queries}")
 
         for query in queries:
             print(f"\n" + "=" * 60)
-            print(f"🔍 [Hirify.me] Поиск по ключевому слову: {query}")
+            print(f"[Hirify.me] Поиск по ключевому слову: {query}")
             print("=" * 60)
             page_num = 1
             stop_all_pages = False
@@ -980,10 +968,10 @@ def run_hirify_agent():
             while not stop_all_pages:
                 encoded_query = urllib.parse.quote_plus(str(query).strip())
                 search_url = f"https://hirify.me/?params=title,company&search={encoded_query}&page={page_num}"
-                print(f"\n📄 [Hirify.me] Загрузка страницы {page_num}: {search_url}")
+                print(f"\n [Hirify.me] Загрузка страницы {page_num}: {search_url}")
                 page = get_valid_page()
                 if not page:
-                    print("❌ Браузер недоступен. Прерываем сбор.")
+                    print("Браузер недоступен. Прерываем сбор.")
                     break
 
                 update_stream(action=f"Поиск: {query} (стр. {page_num})", url=search_url, title=f"Hirify - {query}", page=page)
@@ -992,7 +980,7 @@ def run_hirify_agent():
                     get_valid_page, search_url, label="страницы поиска", max_attempts=3
                 )
                 if not nav_ok:
-                    print(f"⚠️ Не удалось загрузить страницу поиска {search_url}: {nav_reason}")
+                    print(f"Не удалось загрузить страницу поиска {search_url}: {nav_reason}")
                     break
     
                 check_and_solve_captcha(page, context_msg=f"Страница поиска Hirify {page_num}")
@@ -1002,16 +990,13 @@ def run_hirify_agent():
                 except Exception:
                     pass
     
-                # Собираем карточки вакансий
                 cards = page.query_selector_all('a[href^="/jobs/"]')
                 if not cards:
-                    print("🏁 Вакансии больше не найдены на текущей странице.")
+                    print("Вакансии больше не найдены на текущей странице.")
                     break
     
-                print(f"🔎 Найдено {len(cards)} карточек вакансий на странице {page_num}.")
+                print(f"Найдено {len(cards)} карточек вакансий на странице {page_num}.")
     
-                # Извлекаем ссылки и метаинформацию: сначала проверяем дату на ВСЕХ карточках (включая платные и из истории),
-                # чтобы сквозной счётчик старых вакансий не сбрасывался на каждой странице.
                 valid_vacancies = []
                 seen_on_page = set()
                 seen_in_history_on_page = 0
@@ -1026,29 +1011,26 @@ def run_hirify_agent():
                     full_url = f"https://hirify.me{href}" if href.startswith("/") else href
                     canon_url = db.canonical_url(full_url)
 
-                    # 1. Проверяем время публикации по заданному периоду для каждой карточки
                     time_str = extract_time_str(card)
                     is_fresh, time_reason = is_within_24_hours(time_str, period=hirify_period)
                     if not is_fresh:
-                        print(f"⏳ Старше {hirify_period} дн. ({time_str}): {href}")
+                        print(f"Старше {hirify_period} дн. ({time_str}): {href}")
                         skipped_count += 1
                         old_on_page += 1
                         old_vacancies_streak += 1
                         if old_vacancies_streak >= 5:
-                            print(f"⏳ 5 вакансий подряд старше {hirify_period} дн. Завершаем '{query}'.")
+                            print(f"5 вакансий подряд старше {hirify_period} дн. Завершаем '{query}'.")
                             stop_all_pages = True
                             break
                         continue
                     elif time_str:
                         old_vacancies_streak = 0
 
-                    # 2. Проверяем историю откликов и очередь multichannel_queue
                     if full_url in applied_urls or href in applied_urls or (canon_url and canon_url in applied_urls):
                         skipped_count += 1
                         seen_in_history_on_page += 1
                         continue
 
-                    # 3. Проверяем блюр компании (платная вакансия)
                     if is_paid_or_blurred(card):
                         applied_urls.add(full_url)
                         applied_urls.add(href)
@@ -1063,7 +1045,7 @@ def run_hirify_agent():
                     })
 
                 print(
-                    f"📋 Отобрано свежих бесплатных: {len(valid_vacancies)} "
+                    f"Отобрано свежих бесплатных: {len(valid_vacancies)} "
                     f"(в истории/очереди: {seen_in_history_on_page}, платных: {paid_on_page}, устаревших: {old_on_page})"
                 )
 
@@ -1071,7 +1053,7 @@ def run_hirify_agent():
                     if seen_in_history_on_page > 0 or old_on_page > 0:
                         consecutive_history_pages += 1
                         if consecutive_history_pages >= 3:
-                            print(f"🏁 3 страницы подряд без новых свежих вакансий по запросу '{query}'. Завершаем сбор.")
+                            print(f"3 страницы подряд без новых свежих вакансий по запросу '{query}'. Завершаем сбор.")
                             stop_all_pages = True
                     else:
                         consecutive_history_pages = 0
@@ -1083,12 +1065,12 @@ def run_hirify_agent():
                     processed_count += 1
     
                     print("\n" + "-" * 60)
-                    print(f"[{processed_count}] 🎯 Обработка вакансии: {vac_url}")
-                    print(f"⏰ Опубликовано: {item['time_str']}")
+                    print(f"[{processed_count}] Обработка вакансии: {vac_url}")
+                    print(f"Опубликовано: {item['time_str']}")
     
                     page = get_valid_page()
                     if not page:
-                        print("⚠️ Страница браузера недоступна для открытия вакансии.")
+                        print("Страница браузера недоступна для открытия вакансии.")
                         continue
 
                     update_stream(action=f"Открытие: {item.get('href', vac_url)[:40]}", url=vac_url, title="Hirify Вакансия", page=page)
@@ -1102,8 +1084,6 @@ def run_hirify_agent():
                     check_and_solve_captcha(page, context_msg="Страница вакансии Hirify")
                     page.wait_for_timeout(2000)
     
-                    # Извлекаем данные о вакансии
-                    # Приоритет h1, чтобы не захватить бейдж hirify '.score-title' ("Хорошая вакансия")
                     title_el = page.query_selector('h1') or page.query_selector('[class*="title"]:not([class*="score"]):not([class*="badge"])')
                     title = title_el.inner_text().strip() if title_el else "Java Developer"
     
@@ -1112,17 +1092,15 @@ def run_hirify_agent():
                     comp_lines = [l.strip() for l in company_raw.split('\n') if len(l.strip()) > 1 and "ваканси" not in l.lower() and "открытых" not in l.lower()]
                     company = comp_lines[0] if comp_lines else company_raw.split('\n')[0].strip()
     
-                    # Приоритет именно описания вакансии (.description), а не контейнера страницы .main-content
                     desc_el = page.query_selector('.description, [class*="description"], article, main')
                     body_text = desc_el.inner_text().strip() if desc_el else page.inner_text("body")[:3000]
                     lang = detect_language(body_text)
     
-                    print(f"🏢 Компания: {company} | Вакансия: {title} | Язык: {lang}")
+                    print(f"Компания: {company} | Вакансия: {title} | Язык: {lang}")
     
-                    # Оценка соответствия через локальную LLM
-                    print(f"⚡ Оценка соответствия через локальную {model_name}...")
+                    print(f"Оценка соответствия через локальную {model_name}...")
                     if streamer:
-                        streamer.update(action=f"🧠 Оценка вакансии ({model_name.split('/')[-1]})...", url=vac_url, title=title)
+                        streamer.update(action=f"Оценка вакансии ({model_name.split('/')[-1]})...", url=vac_url, title=title)
                     analysis = analyze_vacancy(llm_client, model_name, title, company, body_text, resume_text)
                     page = get_valid_page() or page
                     score = analysis.get("fit_score")
@@ -1130,21 +1108,21 @@ def run_hirify_agent():
                     stats = analysis.get("llm_stats", {})
 
                     if streamer:
-                        streamer.update(action=f"⭐ Оценка: {score}/10 | {match_reason[:40]}...", url=vac_url, title=title, score=score)
+                        streamer.update(action=f"Оценка: {score}/10 | {match_reason[:40]}...", url=vac_url, title=title, score=score)
 
                     if analysis.get("is_error") or score is None:
-                        print(f"🛑 [Сбой нейросети] Вакансия '{title}' не была проанализирована моделью: {match_reason}")
-                        print("ℹ️ Отбраковка без участия LLM запрещена — вакансия пропущена без записи в историю отказов. Повторные попытки и инцидент в реестре ошибок уже выполнены.")
+                        print(f"[Сбой нейросети] Вакансия '{title}' не была проанализирована моделью: {match_reason}")
+                        print("Отбраковка без участия LLM запрещена — вакансия пропущена без записи в историю отказов. Повторные попытки и инцидент в реестре ошибок уже выполнены.")
                         continue
 
-                    print(f"⭐ Оценка: {score}/10 | Вердикт: {match_reason}")
+                    print(f"Оценка: {score}/10 | Вердикт: {match_reason}")
                     if stats:
-                        print(f"📊 Метрики LLM: {stats.get('completion_tokens', 0)} токенов за {stats.get('time_sec', 0)}с ({stats.get('speed_tok_s', 0)} т/с)")
+                        print(f"Метрики LLM: {stats.get('completion_tokens', 0)} токенов за {stats.get('time_sec', 0)}с ({stats.get('speed_tok_s', 0)} т/с)")
     
                     min_score = cfg.get("min_fit_score", 7)
     
                     if score < min_score:
-                        print(f"⏭️ Пропуск: оценка {score} < {min_score}. Причина: {match_reason}")
+                        print(f"Пропуск: оценка {score} < {min_score}. Причина: {match_reason}")
                         applied_urls.add(vac_url)
                         log_application(
                             platform="Hirify.me",
@@ -1160,17 +1138,15 @@ def run_hirify_agent():
                         skipped_count += 1
                         continue
     
-                    print(f"✅ Оценка {score} >= {min_score}! Переходим к отклику...")
+                    print(f"Оценка {score} >= {min_score}! Переходим к отклику...")
                     update_stream(action=f"Отклик: {title[:35]} ({score}/10)", url=vac_url, title=title, score=score, page=page)
     
-                    # Формируем сопроводительное письмо
                     ai_letter = analysis.get("cover_letter", "").strip()
                     if ai_letter and len(ai_letter) > 25:
                         chosen_letter = ai_letter
-                        print(f"📝 [Нейро-письмо] Сгенерировано персональное письмо под вакансию")
+                        print(f"[Нейро-письмо] Сгенерировано персональное письмо под вакансию")
                     else:
                         base_letter = cfg.get("cover_letters", {}).get(lang, cfg.get("cover_letters", {}).get("ru", ""))
-                        # Формируем лаконичное приветствие без упоминания сайта-источника
                         clean_base = re.sub(r'^(добрый день!|hello!|здравствуйте!)\s*', '', base_letter, flags=re.IGNORECASE).strip()
                         if lang == "en":
                             chosen_letter = f"Hello!\nApplying for the {title} position at {company}.\n\n" + clean_base
@@ -1179,7 +1155,6 @@ def run_hirify_agent():
     
                     pdf_path = default_pdf_en if lang == "en" else default_pdf_ru
     
-                    # Проверяем, не был ли отклик уже отправлен ранее через Hirify
                     already_applied_el = (
                         page.query_selector(
                             'button:has-text("Отклик отправлен"), button:has-text("Вы откликнулись"), '
@@ -1192,7 +1167,7 @@ def run_hirify_agent():
                         page.query_selector('a[href*="/applications/"]')
                     )
                     if already_applied_el and already_applied_el.is_visible():
-                        print(f"ℹ️ На странице вакансии уже статус: '{already_applied_el.inner_text().strip()}'.")
+                        print(f"На странице вакансии уже статус: '{already_applied_el.inner_text().strip()}'.")
                         applied_urls.add(vac_url)
                         log_application(
                             platform="Hirify.me",
@@ -1206,7 +1181,6 @@ def run_hirify_agent():
                         )
                         continue
     
-                    # Ищем кнопку "Откликнуться" или "Контакты" (включая английскую локализацию и дата-атрибуты)
                     contact_btn = (
                         page.query_selector('button:has-text("Откликнуться"), a:has-text("Откликнуться"), button:has-text("Контакты"), a:has-text("Контакты")') or
                         page.query_selector('button:has-text("Показать контакты"), a:has-text("Показать контакты")') or
@@ -1214,10 +1188,8 @@ def run_hirify_agent():
                         page.query_selector('[data-qa*="apply" i], [data-qa*="contact" i], [aria-label*="Откликнуться" i], [aria-label*="Apply" i], [aria-label*="Контакты" i]')
                     )
                     if not contact_btn:
-                        # Проверяем, может форма уже открыта на странице
                         form_already_open = page.query_selector('.apply-modal, #vacancy-application-cover-letter, textarea.apply-textarea')
                         if not form_already_open:
-                            # Пробуем через LLM найти элемент открытия контактов
                             try:
                                 from ats_handler import extract_interactive_dom_elements
                                 dom_items = extract_interactive_dom_elements(page)
@@ -1234,12 +1206,12 @@ def run_hirify_agent():
                                     if matched and matched.get("selector"):
                                         contact_btn = page.query_selector(matched["selector"])
                                         if contact_btn:
-                                            print(f"🧠 [LLM Навигатор] Найдена кнопка контактов #{tid}: '{matched.get('text')}'")
+                                            print(f"[LLM Навигатор] Найдена кнопка контактов #{tid}: '{matched.get('text')}'")
                             except Exception as e_btn_llm:
-                                print(f"ℹ️ Ошибка LLM поиска кнопки контактов: {e_btn_llm}")
+                                print(f"Ошибка LLM поиска кнопки контактов: {e_btn_llm}")
 
                         if not contact_btn and not form_already_open:
-                            print("⚠️ Кнопка 'Откликнуться' / 'Контакты' не найдена на странице.")
+                            print("Кнопка 'Откликнуться' / 'Контакты' не найдена на странице.")
                             applied_urls.add(vac_url)
                             log_application(
                                 platform="Hirify.me",
@@ -1258,14 +1230,14 @@ def run_hirify_agent():
     
                     dialog_el = page.query_selector('[role="dialog"], [data-state="open"], .apply-modal, .modal')
                     if not (dialog_el and dialog_el.is_visible()) and contact_btn:
-                        print(f"👉 Нажимаем кнопку '{contact_btn.inner_text().strip()}'...")
+                        print(f"Нажимаем кнопку '{contact_btn.inner_text().strip()}'...")
                         try:
                             with page.expect_popup(timeout=2500) as popup_info:
                                 contact_btn.click(timeout=4000)
                             target_page = popup_info.value
                             target_page.wait_for_load_state("domcontentloaded")
                             is_external_tab = True
-                            print(f"🌐 Открылась внешняя вкладка: {target_page.url}")
+                            print(f"Открылась внешняя вкладка: {target_page.url}")
                         except Exception:
                             try:
                                 contact_btn.click(timeout=4000)
@@ -1276,7 +1248,6 @@ def run_hirify_agent():
                                     pass
                             page.wait_for_timeout(2000)
     
-                    # Ожидаем появления диалогового окна контактов
                     from ats_handler import find_visible_dialog, dismiss_hirify_scam_warning
                     dialog_el = None
                     for _ in range(6):
@@ -1285,10 +1256,8 @@ def run_hirify_agent():
                             break
                         page.wait_for_timeout(500)
 
-                    # 0. Быстрое закрытие известного окна предупреждения о мошенниках Hirify
                     dismiss_hirify_scam_warning(page)
 
-                    # Если открыто окно контактов, ждем пока завершится асинхронная подгрузка контактов ("Загружаем контакты...")
                     dialog_el = find_visible_dialog(page)
                     if dialog_el:
                         for _ in range(8):
@@ -1297,11 +1266,9 @@ def run_hirify_agent():
                                 break
                             page.wait_for_timeout(1000)
 
-                    # Если открыто окно контактов ("Ссылки для отклика", "Скопировать", "Загружаем контакты"), то никакой авторизации не требуется!
                     d_txt_check = dialog_el.inner_text().lower() if dialog_el else ""
                     is_contacts_modal = any(w in d_txt_check for w in ["ссылки для отклика", "скопировать", "загружаем контакт", "email:", "telegram:", "url:"])
 
-                    # Проверяем строго модальное окно требования входа только если окно контактов НЕ открылось
                     auth_dialog = None
                     if not is_contacts_modal:
                         auth_dialog = page.query_selector('[role="dialog"]:has-text("нужен аккаунт"), [role="dialog"]:has-text("Введите email и пароль"), .modal:has-text("Введите email и пароль")')
@@ -1309,18 +1276,18 @@ def run_hirify_agent():
                             auth_dialog = None
 
                     if auth_dialog and auth_dialog.is_visible():
-                        print("\n" + "⚠️ " * 25)
-                        print("🚨 ДЛЯ ПРОСМОТРА КОНТАКТОВ ТРЕБУЕТСЯ БЕСПЛАТНЫЙ ВХОД НА HIRIFY.ME!")
-                        print("👉 Пожалуйста, войдите в аккаунт через Google или email в открытом браузере!")
-                        print("⏳ Агент ожидает авторизации (до 3 минут)...")
-                        print("⚠️ " * 25 + "\n")
-                        notify_user_macos("Hirify.me 🚨 Вход", "Выполните бесплатный вход в открытом окне Chrome!")
+                        print("\n" + "" * 25)
+                        print("ДЛЯ ПРОСМОТРА КОНТАКТОВ ТРЕБУЕТСЯ БЕСПЛАТНЫЙ ВХОД НА HIRIFY.ME!")
+                        print("Пожалуйста, войдите в аккаунт через Google или email в открытом браузере!")
+                        print("Агент ожидает авторизации (до 3 минут)...")
+                        print("" * 25 + "\n")
+                        notify_user_macos("Hirify.me Вход", "Выполните бесплатный вход в открытом окне Chrome!")
 
                         start_auth_wait = time.time()
                         while time.time() - start_auth_wait < 180:
                             modal_active = page.query_selector('[role="dialog"]:has-text("нужен аккаунт"), [role="dialog"]:has-text("Введите email и пароль"), [role="dialog"]:has-text("Войдите в аккаунт")')
                             if not modal_active or not modal_active.is_visible():
-                                print("🎉 Авторизация на Hirify обнаружена!")
+                                print("Авторизация на Hirify обнаружена!")
                                 page.wait_for_timeout(1500)
                                 cur_dialog = page.query_selector('[role="dialog"], [data-state="open"]')
                                 if not (cur_dialog and cur_dialog.is_visible()):
@@ -1340,9 +1307,6 @@ def run_hirify_agent():
                     applied_successfully = False
                     apply_details = ""
 
-                    # =====================================================================
-                    # 1. Внутренняя форма отклика Hirify.me (модальное окно / инлайн-форма)
-                    # =====================================================================
                     hirify_modal = _find_visible_apply_dialog(page)
                     motivation_ta = (
                         (hirify_modal and hirify_modal.query_selector('#vacancy-application-cover-letter, textarea.apply-textarea, textarea')) or
@@ -1368,13 +1332,12 @@ def run_hirify_agent():
                         has_internal_form = True
 
                     if has_internal_form:
-                        print("📋 Обнаружена внутренняя форма отклика Hirify.me!")
+                        print("Обнаружена внутренняя форма отклика Hirify.me!")
     
-                        # Проверяем выбранный профиль кандидата
                         profile_btn = page.query_selector('[data-testid="profile-trigger"], .profile-trigger')
                         if profile_btn and profile_btn.is_visible():
                             prof_text = profile_btn.inner_text().strip().replace('\n', ' ')
-                            print(f"👤 Выбранный профиль Hirify: {prof_text}")
+                            print(f"Выбранный профиль Hirify: {prof_text}")
                             if "java" not in prof_text.lower():
                                 try:
                                     _safe_click_button(profile_btn, timeout_ms=4000)
@@ -1383,28 +1346,25 @@ def run_hirify_agent():
                                     if java_opt:
                                         _safe_click_button(java_opt, timeout_ms=4000)
                                         page.wait_for_timeout(600)
-                                        print(f"✅ Переключен на профиль: {java_opt.inner_text().strip().replace(chr(10), ' ')}")
+                                        print(f"Переключен на профиль: {java_opt.inner_text().strip().replace(chr(10), ' ')}")
                                 except Exception as e_prof:
-                                    print(f"ℹ️ Переключение профиля: {e_prof}")
+                                    print(f"Переключение профиля: {e_prof}")
     
-                        # Заполняем поле мотивации (сопроводительное письмо)
                         if motivation_ta:
-                            print("✍️ Заполняем поле 'Мотивация' сопроводительным письмом...")
+                            print("Заполняем поле 'Мотивация' сопроводительным письмом...")
                             if _safe_fill_textarea(motivation_ta, chosen_letter):
                                 page.wait_for_timeout(600)
-                                print(f"✅ Сопроводительное письмо добавлено ({len(chosen_letter)} симв.)")
+                                print(f"Сопроводительное письмо добавлено ({len(chosen_letter)} симв.)")
     
-                        # Проверяем поле загрузки резюме (если присутствует)
                         file_input = page.query_selector('input[type="file"]')
                         if file_input and pdf_path and os.path.exists(pdf_path):
                             try:
-                                print(f"📎 Прикрепляем файл резюме: {os.path.basename(pdf_path)}")
+                                print(f"Прикрепляем файл резюме: {os.path.basename(pdf_path)}")
                                 file_input.set_input_files(pdf_path)
                                 page.wait_for_timeout(1000)
                             except Exception as e_file:
-                                print(f"ℹ️ Не удалось прикрепить файл: {e_file}")
+                                print(f"Не удалось прикрепить файл: {e_file}")
     
-                        # Нажимаем кнопку отправки отклика
                         sub_btn = (
                             (hirify_modal and (
                                 hirify_modal.query_selector('button:has-text("Отправить отклик")') or
@@ -1415,10 +1375,9 @@ def run_hirify_agent():
                             page.query_selector('button:has-text("Отправить заявку")')
                         )
                         if sub_btn:
-                            print(f"🚀 Нажимаем кнопку '{sub_btn.inner_text().strip()}'...")
+                            print(f"Нажимаем кнопку '{sub_btn.inner_text().strip()}'...")
                             _safe_click_button(sub_btn, timeout_ms=5000)
                             page.wait_for_timeout(3000)
-                            # Если модалка отклика закрылась, поднимаем страницу вверх, чтобы верхняя плашка статуса ('Открыть/Посмотреть отклик') точно попала в скриншот
                             if not _find_visible_apply_dialog(page):
                                 try:
                                     page.evaluate("window.scrollTo(0, 0)")
@@ -1426,8 +1385,7 @@ def run_hirify_agent():
                                 except Exception:
                                     pass
     
-                            # Нейросетевая проверка подтверждения отправки
-                            print("⏳ [Фиксация отклика] Зафиксировано нажатие отправки формы Hirify. Отправлено на подтверждение нейросети...")
+                            print("[Фиксация отклика] Зафиксировано нажатие отправки формы Hirify. Отправлено на подтверждение нейросети...")
                             is_sub, proof_quote, audit_reason = audit_submission_visual_proof(
                                 page=page,
                                 client=llm_client,
@@ -1437,15 +1395,15 @@ def run_hirify_agent():
                             if is_sub:
                                 applied_successfully = True
                                 apply_details = f"Подтверждено нейросетью: {proof_quote}"
-                                print(f"✅ Отклик на Hirify подтверждён: '{proof_quote}'")
+                                print(f"Отклик на Hirify подтверждён: '{proof_quote}'")
                             else:
-                                print(f"⚠️ [Нейропроверка] Отклик на Hirify не подтвержден нейросетью: {audit_reason}")
+                                print(f"[Нейропроверка] Отклик на Hirify не подтвержден нейросетью: {audit_reason}")
                                 err_el = page.query_selector('.error, [class*="error"], [role="alert"]')
                                 if err_el and err_el.is_visible():
-                                    print(f"⚠️ Ошибка валидации в форме Hirify: {err_el.inner_text().strip()}")
+                                    print(f"Ошибка валидации в форме Hirify: {err_el.inner_text().strip()}")
                                 try:
                                     if sub_btn and sub_btn.is_visible() and not sub_btn.is_disabled():
-                                        print("🔄 Повторная попытка клика отправки...")
+                                        print("Повторная попытка клика отправки...")
                                         if _safe_click_button(sub_btn, timeout_ms=5000):
                                             page.wait_for_timeout(2500)
                                             if not _find_visible_apply_dialog(page):
@@ -1463,14 +1421,10 @@ def run_hirify_agent():
                                             if is_sub2:
                                                 applied_successfully = True
                                                 apply_details = f"Подтверждено нейросетью: {proof_quote2}"
-                                                print(f"🎉 [Нейросеть подтвердила] Отклик на Hirify успешно подтвержден со второго клика!")
+                                                print(f"[Нейросеть подтвердила] Отклик на Hirify успешно подтвержден со второго клика!")
                                 except Exception as e_retry:
-                                    print(f"⚠️ Ошибка при повторной попытке отправки: {e_retry}")
+                                    print(f"Ошибка при повторной попытке отправки: {e_retry}")
     
-                    # =====================================================================
-                    # 2. Нейросетевой мультиканальный отклик по контактам рекрутера
-                    # (LLM точно определяет тип сети и аккаунты: Telegram, Email, ATS)
-                    # =====================================================================
                     diagnosed_reason = ""
                     is_confirmed_paywall = False
                     contacts_data = {}
@@ -1480,9 +1434,9 @@ def run_hirify_agent():
                             collect_hirify_dialog_channels,
                             resolve_hirify_modal_with_llm,
                         )
-                        print(f"\n🧠 [Нейросеть контактов] Анализируем вакансию '{title}' через LLM ({model_name})...")
+                        print(f"\n [Нейросеть контактов] Анализируем вакансию '{title}' через LLM ({model_name})...")
                         if streamer:
-                            streamer.update(action=f"🧠 Поиск контактов ({model_name.split('/')[-1]})...", url=vac_url, title=title, score=score)
+                            streamer.update(action=f"Поиск контактов ({model_name.split('/')[-1]})...", url=vac_url, title=title, score=score)
 
                         contacts_data = extract_contacts_from_page(
                             page=page,
@@ -1503,7 +1457,6 @@ def run_hirify_agent():
                         has_contacts = bool(all_external_urls or all_email_contacts or all_tg_contacts)
 
                         if not has_contacts:
-                            # Проверяем через LLM открытое модальное окно (дисклеймер о мошенниках, 'Показать контакты' или реальный пейволл)
                             contacts_retry, confirmed_paywall = resolve_hirify_modal_with_llm(
                                 page=page,
                                 vacancy_title=title,
@@ -1527,10 +1480,10 @@ def run_hirify_agent():
                             if not has_contacts and confirmed_paywall:
                                 is_confirmed_paywall = True
                                 diagnosed_reason = confirmed_paywall
-                                print(f"🔒 [Нейросеть: Пейволл] {diagnosed_reason}. Пропускаем.")
+                                print(f"[Нейросеть: Пейволл] {diagnosed_reason}. Пропускаем.")
 
                         if has_contacts:
-                            print(f"📋 [Нейросеть контактов] Извлечены каналы для связи: Telegram={all_tg_contacts}, Email={all_email_contacts}, Ссылки={all_external_urls}")
+                            print(f"[Нейросеть контактов] Извлечены каналы для связи: Telegram={all_tg_contacts}, Email={all_email_contacts}, Ссылки={all_external_urls}")
                             queued_item = {
                                 "vac_url": vac_url,
                                 "title": title,
@@ -1547,11 +1500,10 @@ def run_hirify_agent():
                             pending_external_queue.append(queued_item)
                             db.enqueue_multichannel_items([queued_item], source="hirify")
                             applied_urls.add(vac_url)
-                            print(f"📥 [Очередь откликов] Вакансия '{title}' ({company}) сохранена в очередь: ATS={len(all_external_urls)}, Email={len(all_email_contacts)}, Telegram={len(all_tg_contacts)}")
+                            print(f"[Очередь откликов] Вакансия '{title}' ({company}) сохранена в очередь: ATS={len(all_external_urls)}, Email={len(all_email_contacts)}, Telegram={len(all_tg_contacts)}")
                         elif not diagnosed_reason:
                             diagnosed_reason = "Контакты рекрутера не найдены на странице вакансии"
 
-                    # Фиксация результатов текущей вакансии
                     if applied_successfully:
                         applied_count += 1
                         applied_urls.add(vac_url)
@@ -1567,9 +1519,9 @@ def run_hirify_agent():
                             verdict=match_reason,
                             cover_letter=chosen_letter
                         )
-                        notify_user_macos("Hirify.me ✅ Отклик отправлен!", f"{title} в {company}")
+                        notify_user_macos("Hirify.me Отклик отправлен!", f"{title} в {company}")
                     elif any(q["vac_url"] == vac_url for q in pending_external_queue):
-                        print(f"⏳ Вакансия '{title}' ({company}) ожидает отправки в пакетном конвейере.")
+                        print(f"Вакансия '{title}' ({company}) ожидает отправки в пакетном конвейере.")
                     else:
                         fail_reason = diagnosed_reason or "Контакты не найдены или форма не распознана"
                         applied_urls.add(vac_url)
@@ -1592,9 +1544,8 @@ def run_hirify_agent():
                             reason=fail_reason,
                             verdict=match_reason
                         )
-                        print(f"⏭️ Вакансия пропущена: {fail_reason}")
+                        print(f"Вакансия пропущена: {fail_reason}")
     
-                    # Закрываем модальное окно контактов Hirify перед переходом к следующей вакансии
                     try:
                         if page and not page.is_closed():
                             close_btn = page.query_selector(
@@ -1611,7 +1562,6 @@ def run_hirify_agent():
                     except Exception:
                         pass
 
-                    # Закрываем дополнительные вкладки только в боевом режиме (сохраняя основную страницу page)
                     is_dry = cfg.get("dry_run", False)
                     if not is_dry:
                         try:
@@ -1623,20 +1573,19 @@ def run_hirify_agent():
                         except Exception:
                             pass
                     else:
-                        print("👁️ [DRY RUN] Вкладки сохранены открытыми для вашего анализа.")
+                        print("[DRY RUN] Вкладки сохранены открытыми для вашего анализа.")
 
-                    # Пауза между откликами
                     time.sleep(3)
     
                 page_num += 1
-                if page_num > 10:  # Защита от бесконечного цикла
+                if page_num > 10:
                     break
 
         if cfg.get("dry_run", False) and "--headless" not in sys.argv and sys.stdin.isatty():
-            print("\n" + "🛑 " * 25)
-            print("👁️ [DRY RUN] Браузер и все открытые вкладки сохранены для проверки!")
-            print("👉 Нажмите [Enter] для закрытия браузера...")
-            print("🛑 " * 25 + "\n")
+            print("\n" + "" * 25)
+            print("[DRY RUN] Браузер и все открытые вкладки сохранены для проверки!")
+            print("Нажмите [Enter] для закрытия браузера...")
+            print("" * 25 + "\n")
             try:
                 input("Нажмите [Enter] для закрытия браузера...")
             except (EOFError, KeyboardInterrupt):
@@ -1644,22 +1593,20 @@ def run_hirify_agent():
         try:
             if context and not context.is_closed():
                 context.close()
-                print("\n🏁 [Hirify] Поиск по страницам завершен. Контекст браузера закрыт.")
+                print("\n [Hirify] Поиск по страницам завершен. Контекст браузера закрыт.")
         except Exception:
             pass
 
-        # Контакты и сгенерированные письма сохранены в multichannel_queue
-        # для последующей отправки через этап «Отложенные сообщения» (deferred_agent.py).
         counts_hirify = db.get_queue_counts("hirify")
         print(
-            f"\n📥 [Hirify] Поиск и сбор завершены. В этой сессии добавлено вакансий в очередь: {len(pending_external_queue)}."
-            f"\n📦 [Отложенные сообщения] Всего ожидает отправки по источнику Hirify: "
+            f"\n [Hirify] Поиск и сбор завершены. В этой сессии добавлено вакансий в очередь: {len(pending_external_queue)}."
+            f"\n [Отложенные сообщения] Всего ожидает отправки по источнику Hirify: "
             f"Telegram={counts_hirify.get('telegram', 0)}, Email={counts_hirify.get('email', 0)}, ATS={counts_hirify.get('ats', 0)}."
         )
 
     print("\n" + "=" * 70)
-    print(f"🏁 ЗАВЕРШЕН СБОР ВАКАНСИЙ И КОНТАКТОВ НА HIRIFY.ME")
-    print(f"📊 Всего проверено: {processed_count} | Прямых откликов: {applied_count} | В очередь: {len(pending_external_queue)} | Пропущено: {skipped_count}")
+    print(f"ЗАВЕРШЕН СБОР ВАКАНСИЙ И КОНТАКТОВ НА HIRIFY.ME")
+    print(f"Всего проверено: {processed_count} | Прямых откликов: {applied_count} | В очередь: {len(pending_external_queue)} | Пропущено: {skipped_count}")
     print("=" * 70)
 
 if __name__ == "__main__":

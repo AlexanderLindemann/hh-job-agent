@@ -231,8 +231,6 @@ def main():
         print(f"Registered hhagent:// handler: {res}")
 
     if args.uri.startswith("hhagent://"):
-        # Вызов через protocol-handler: пользователь уже на странице Web UI,
-        # только будим мост — повторное открытие браузера вызывало бы перезагрузку страницы.
         ok = ensure_bridge_running(port=args.port)
         print("Bridge running" if ok else f"Failed to start bridge: {_bridge_failure_reason(args.port)}")
     elif args.open:

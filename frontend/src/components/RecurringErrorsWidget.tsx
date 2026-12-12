@@ -69,7 +69,6 @@ async function copyTextSafely(text: string): Promise<boolean> {
       return true
     }
   } catch {
-    // Fallback below
   }
   try {
     const ta = document.createElement('textarea')
@@ -108,7 +107,6 @@ export const RecurringErrorsWidget: React.FC<{ isRunning?: boolean }> = ({ isRun
         setData(json)
       }
     } catch {
-      // Игнорируем сетевые ошибки опроса
     } finally {
       setIsLoading(false)
     }
@@ -152,7 +150,6 @@ export const RecurringErrorsWidget: React.FC<{ isRunning?: boolean }> = ({ isRun
     }
   }, [selectedItem])
 
-  // Fallback light-dismiss для WebKit/браузеров без native closedby="any"
   useEffect(() => {
     const dlg = dialogRef.current
     if (!dlg || 'closedBy' in HTMLDialogElement.prototype) return
@@ -237,7 +234,6 @@ export const RecurringErrorsWidget: React.FC<{ isRunning?: boolean }> = ({ isRun
         setData(json)
       }
     } catch {
-      // ignore
     }
   }
 
@@ -245,7 +241,6 @@ export const RecurringErrorsWidget: React.FC<{ isRunning?: boolean }> = ({ isRun
 
   return (
     <div className={`relative shrink-0 ${isOpen ? 'z-50' : ''}`} ref={containerRef}>
-      {/* Красная кнопка с треугольником с восклицательным знаком левее "Завершить" */}
       <button
         type="button"
         onClick={() => setIsOpen((prev) => !prev)}
@@ -269,7 +264,6 @@ export const RecurringErrorsWidget: React.FC<{ isRunning?: boolean }> = ({ isRun
         {count > 0 && <span className="leading-none">{count}</span>}
       </button>
 
-      {/* Выпадающее меню (стиль как у плашек "Нейронная сеть") */}
       <div
         className={`absolute top-full right-0 w-[420px] max-w-[92vw] mt-0 bg-white text-neutral-950 p-3 pt-2.5 z-50 text-xs font-mono rounded-none shadow-2xl border border-neutral-200 transition-[opacity,transform] duration-150 ease-out ${
           isOpen
@@ -369,7 +363,6 @@ export const RecurringErrorsWidget: React.FC<{ isRunning?: boolean }> = ({ isRun
             })
           )}
 
-          {/* Блок контроля уже исправленных инцидентов */}
           {verifyingItems.length > 0 && (
             <div className="pt-2 border-t border-neutral-200 space-y-1.5">
               <div className="text-[10px] uppercase font-bold text-neutral-400 tracking-wider">
@@ -459,7 +452,6 @@ export const RecurringErrorsWidget: React.FC<{ isRunning?: boolean }> = ({ isRun
         )}
       </div>
 
-      {/* Нативное модальное окно полного промпта и диагностики сбоя */}
       <dialog
         ref={dialogRef}
         {...({ closedby: 'any' } as Record<string, string>)}
@@ -469,7 +461,6 @@ export const RecurringErrorsWidget: React.FC<{ isRunning?: boolean }> = ({ isRun
       >
         {selectedItem && (
           <div className="flex flex-col max-h-[88vh]">
-            {/* Шапка модалки */}
             <div className="p-4 border-b border-neutral-200 flex items-start justify-between gap-3 shrink-0 bg-neutral-50">
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
@@ -503,7 +494,6 @@ export const RecurringErrorsWidget: React.FC<{ isRunning?: boolean }> = ({ isRun
               </button>
             </div>
 
-            {/* Метаданные и ссылки */}
             <div className="px-4 py-3 border-b border-neutral-200 space-y-2 text-xs shrink-0">
               {selectedItem.human_summary && (
                 <div className="p-2 bg-neutral-100 border border-neutral-200 text-neutral-950 font-semibold leading-snug">
@@ -544,14 +534,12 @@ export const RecurringErrorsWidget: React.FC<{ isRunning?: boolean }> = ({ isRun
               </div>
             </div>
 
-            {/* Текст промпта для копирования */}
             <div className="p-4 flex-1 min-h-0 overflow-y-auto scroll-light bg-neutral-950 text-neutral-100">
               <pre className="text-[11px] leading-relaxed whitespace-pre-wrap break-words font-mono">
                 {activePrompt}
               </pre>
             </div>
 
-            {/* Панель действий */}
             <div className="p-3 border-t border-neutral-200 bg-white space-y-2 shrink-0">
               <div className="space-y-1">
                 <label

@@ -122,7 +122,6 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
             with open(qa_path, "w", encoding="utf-8") as f:
                 json.dump(initial, f, ensure_ascii=False, indent=2)
 
-            # 1) Merge into existing salary entry without overwriting verified answer
             merge_resp = _make_resp(json.dumps({
                 "should_save": True,
                 "action": "merge",
@@ -140,7 +139,6 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
                 )
             self.assertTrue(ok_merge)
 
-            # 2) Create new entry with auto_learned=True and source_questions
             create_resp = _make_resp(json.dumps({
                 "should_save": True,
                 "action": "create",
@@ -159,7 +157,6 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
                 )
             self.assertTrue(ok_create)
 
-            # 3) Skip GDPR consent
             skip_resp = _make_resp(json.dumps({
                 "should_save": False,
                 "action": "create",
@@ -241,7 +238,6 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
             "Готов(а) обсудить детали на собеседовании",
             "Нет, рассматриваю только полностью удаленную работу",
         ]
-        # 1) Модель возвращает JSON с индексом
         with patch("llm.safe_chat_completion", return_value=_make_resp(json.dumps({
             "selected_index": 2,
             "selected_option": "Нет, рассматриваю только полностью удаленную работу",
@@ -257,7 +253,6 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
             )
         self.assertEqual(ans_json, options[2])
 
-        # 2) Модель скопировала длинный ответ из Q&A -> срабатывает LLM-ремап по индексам
         call_prompts = []
 
         def fake_remap_flow(client, **kwargs):
@@ -284,7 +279,6 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
         self.assertEqual(len(call_prompts), 2)
         self.assertIn("Позиция соискателя:", call_prompts[1])
 
-        # 3) Явный null в JSON -> пустая строка без гадания и без ремапа
         with patch("llm.safe_chat_completion", return_value=_make_resp(json.dumps({
             "selected_index": None,
             "selected_option": None,
@@ -328,7 +322,6 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
         self.assertEqual(picks_arr, ["Kotlin"])
 
     def test_match_option_text_avoids_substring_false_positive_inside_words(self):
-        # "да" содержится внутри "удаленный", но не должно ложно выбирать "Да" вместо LLM-ремапа
         self.assertIsNone(
             llm._match_option_text(
                 "Рассматриваю только удаленный формат работы",

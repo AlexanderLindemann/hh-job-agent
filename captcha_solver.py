@@ -103,7 +103,6 @@ def is_text_image_captcha_active(page) -> tuple[bool, str]:
         return False, ""
 
     try:
-        # 1. Быстрая структурная проверка через find_text_captcha_elements
         ctx, inp, btn = find_text_captcha_elements(page)
         if inp:
             try:
@@ -112,7 +111,6 @@ def is_text_image_captcha_active(page) -> tuple[bool, str]:
             except Exception:
                 pass
 
-        # 2. Проверка через evaluate на странице (overlay + inputs + AdvancedCaptcha)
         res = page.evaluate("""() => {
             // Проверяем наличие .AdvancedCaptcha (SmartCaptcha челлендж со словами)
             const adv = document.querySelector('.AdvancedCaptcha, .smart-captcha-popup, div[class*="AdvancedCaptcha" i]');
@@ -172,7 +170,6 @@ def is_text_image_captcha_active(page) -> tuple[bool, str]:
         if res and res.get("active"):
             return True, res.get("desc", "Текстовая капча (ввод двух слов с картинки)")
 
-        # 3. Проверяем фреймы на наличие текстовой капчи
         for frame in page.frames:
             try:
                 furl = frame.url.lower()
@@ -203,7 +200,6 @@ def is_interactive_image_captcha_active(page) -> tuple[bool, str]:
     это НЕ интерактивный выбор картинок!
     """
     try:
-        # Если обнаружена текстовая капча (ввод слов с картинки), это НЕ интерактивный выбор картинок
         is_txt, _ = is_text_image_captcha_active(page)
         if is_txt:
             return False, ""
@@ -211,11 +207,9 @@ def is_interactive_image_captcha_active(page) -> tuple[bool, str]:
         pass
 
     try:
-        # 1. Проверяем фреймы интерактивного задания (reCAPTCHA bframe, hCaptcha challenge)
         for frame in page.frames:
             try:
                 furl = frame.url.lower()
-                # Google reCAPTCHA bframe (окно с выбором картинок)
                 if "recaptcha" in furl and ("bframe" in furl or "challenge" in furl):
                     fe = frame.frame_element()
                     if fe and fe.is_visible():
@@ -227,7 +221,6 @@ def is_interactive_image_captcha_active(page) -> tuple[bool, str]:
                             except Exception:
                                 return True, "Google reCAPTCHA (окно с выбором картинок)"
 
-                # hCaptcha challenge
                 if "hcaptcha" in furl and "challenge" in furl:
                     fe = frame.frame_element()
                     if fe and fe.is_visible():
@@ -241,7 +234,6 @@ def is_interactive_image_captcha_active(page) -> tuple[bool, str]:
             except Exception:
                 pass
 
-        # 2. Селекторы фреймов и контейнеров капчи с картинками на основной странице
         img_selectors = [
             'iframe[src*="bframe"]',
             'iframe[title*="recaptcha challenge" i]',
@@ -261,8 +253,6 @@ def is_interactive_image_captcha_active(page) -> tuple[bool, str]:
             except Exception:
                 pass
 
-        # 3. Анализ элементов капчи с явными инструкциями задания картинок
-        # ВНИМАНИЕ: Проверяем ТОЛЬКО специализированные капча-контейнеры (НЕ обычные модалки вакансий)
         captcha_challenge_instruction = re.compile(
             r'(выберите\s+все\s+(изображен|квадрат|картинк|фото)|'
             r'нажмите\s+на\s+все\s+(изображен|квадрат|картинк|фото)|'
@@ -309,17 +299,14 @@ def is_any_captcha_on_page(page) -> tuple[bool, str]:
     - Блокирующие страницы (/blocked, /captcha)
     """
     try:
-        # Сначала проверяем текстовую капчу (ввод слов с картинки)
         is_txt, txt_desc = is_text_image_captcha_active(page)
         if is_txt:
             return True, f"Текстовая капча ({txt_desc})"
 
-        # Затем интерактивные картинки
         is_img, img_desc = is_interactive_image_captcha_active(page)
         if is_img:
             return True, f"Интерактивная капча с картинками ({img_desc})"
 
-        # 1. Проверяем специализированные URL блокировки (/blocked, /checkcaptcha, /account/captcha)
         current_url = page.url.lower()
         if any(w in current_url for w in ["/blocked", "/checkcaptcha", "/account/captcha"]):
             is_job = page.query_selector('.vacancy-description, [data-qa="vacancy-description"], .vacancy-title, [data-qa="vacancy-title"]')
@@ -328,7 +315,6 @@ def is_any_captcha_on_page(page) -> tuple[bool, str]:
                 if is_vis_blocked:
                     return True, f"URL блокировки ({v_desc or current_url})"
 
-        # 2. Проверяем iframe капчи
         for frame in page.frames:
             furl = frame.url.lower()
             if any(w in furl for w in ["smartcaptcha", "checkboxcaptcha", "turnstile", "captcha", "hcaptcha", "recaptcha", "cloudflare"]):
@@ -337,7 +323,6 @@ def is_any_captcha_on_page(page) -> tuple[bool, str]:
                     if not fe or not fe.is_visible():
                         continue
 
-                    # Проверяем, не является ли это невидимым бейджем reCAPTCHA v3 / invisible
                     is_invisible_badge = fe.evaluate("""el => {
                         if (el.closest('.grecaptcha-badge') || el.classList.contains('grecaptcha-badge')) return true;
                         const rect = el.getBoundingClientRect();
@@ -349,7 +334,6 @@ def is_any_captcha_on_page(page) -> tuple[bool, str]:
                     if is_invisible_badge:
                         continue
 
-                    # Проверяем, не решена ли уже капча reCAPTCHA (галочка уже стоит)
                     if "recaptcha" in furl:
                         is_solved_rc = frame.evaluate("""() => {
                             const anchor = document.querySelector('#recaptcha-anchor, .recaptcha-checkbox');
@@ -361,7 +345,6 @@ def is_any_captcha_on_page(page) -> tuple[bool, str]:
                         if is_solved_rc:
                             continue
 
-                    # Проверяем, не решена ли уже Cloudflare Turnstile
                     if "turnstile" in furl or "cloudflare" in furl:
                         is_solved_cf = page.evaluate("""() => {
                             const resp = document.querySelector('[name="cf-turnstile-response"]');
@@ -370,7 +353,6 @@ def is_any_captcha_on_page(page) -> tuple[bool, str]:
                         if is_solved_cf:
                             continue
 
-                    # Проверяем, не решена ли SmartCaptcha
                     if "smartcaptcha" in furl or "checkboxcaptcha" in furl:
                         is_solved_sc = frame.evaluate("""() => {
                             const btn = document.querySelector('.CheckboxCaptcha-Button');
@@ -383,18 +365,14 @@ def is_any_captcha_on_page(page) -> tuple[bool, str]:
                 except Exception:
                     pass
 
-        # 3. Проверяем модальные окна
         modals = page.query_selector_all('.bloko-modal, [role="dialog"], .modal, div[class*="modal"]')
         for m in modals:
             try:
                 if m.is_visible():
-                    # Пропускаем модальные окна отклика на вакансию HH и подачи резюме
                     if is_vacancy_response_container(m):
                         continue
                     txt = m.inner_text().lower()
                     if any(w in txt for w in ["не робот", "smartcaptcha", "recaptcha", "turnstile", "введите код с картинки", "символы с картинки", "подтвердите, что вы человек", "not a robot"]):
-                        # Gotcha: текст 'I am not a robot' остаётся в модалке и после успешного клика.
-                        # Структурно проверяем состояние чекбокса — если галочка уже отмечена, капча не активна.
                         cb_checked, _ = is_robot_verification_checkbox_checked(m)
                         if cb_checked:
                             continue
@@ -402,7 +380,6 @@ def is_any_captcha_on_page(page) -> tuple[bool, str]:
             except Exception:
                 pass
 
-        # 4. Проверяем известные CSS-селекторы капчи
         captcha_selectors = [
             ".smart-captcha",
             ".CheckboxCaptcha",
@@ -419,7 +396,6 @@ def is_any_captcha_on_page(page) -> tuple[bool, str]:
         for sel in captcha_selectors:
             el = page.query_selector(sel)
             if el and el.is_visible():
-                # Проверяем, не решена ли уже эта капча
                 try:
                     is_already_solved = el.evaluate("""el => {
                         if (el.classList.contains('CheckboxCaptcha-Button_checked')) return true;
@@ -435,7 +411,6 @@ def is_any_captcha_on_page(page) -> tuple[bool, str]:
                     pass
                 return True, f"Виджет капчи ({sel})"
 
-        # Отдельная строгая проверка iframe reCAPTCHA (исключаем невидимые бейджи ar=1 и скрытые bframe)
         rc_active = page.evaluate("""() => {
             const iframes = Array.from(document.querySelectorAll('iframe[src*="recaptcha"], iframe[src*="hcaptcha"]'));
             for (const ifr of iframes) {
@@ -467,8 +442,6 @@ def is_any_captcha_on_page(page) -> tuple[bool, str]:
         if rc_active and rc_active.get("active"):
             return True, f"Виджет капчи ({rc_active.get('desc')})"
 
-        # 5. Проверка специализированных URL блокировок через компьютерное зрение Qwen2.5-VL
-        # (Полный отказ от ненадежных подстрочных эвристик и списков ключевых слов в заголовках!)
         current_url = page.url.lower()
         if any(w in current_url for w in ["/blocked", "/checkcaptcha", "/account/captcha"]):
             is_job = page.query_selector('.vacancy-description, [data-qa="vacancy-description"], .vacancy-title, [data-qa="vacancy-title"]')
@@ -481,15 +454,6 @@ def is_any_captcha_on_page(page) -> tuple[bool, str]:
         pass
     return False, ""
 
-# ==================== DataDome slider (geo.captcha-delivery.com) ====================
-# SmartRecruiters (и десятки других ATS) при подаче отклика ставит перед собой DataDome:
-# вместо классической капчи «Я не робот» он показывает слайдер — ручку, которую нужно
-# протянуть влево→вправо (иногда в целещую клетку sliderTarget). Клик по «чекбоксу»
-# здесь бесполезен и вреден: в фрейме нет видимой галочки, а JS-клик по скрытому
-# элементу — прямой бот-сигнал, после которого сайт отвечает стеной «Доступ временно
-# ограничен» (restricted). Поэтому слайдер решается ОДНИМ человеком-подобным drag
-# реальными мышинными событиями (page.mouse → CDP Input): динамику жестов записывает
-# сам скрипт DataDome и собирает свой проверочный запрос — мы ничего не подделываем.
 
 DATADOME_SLIDER_HANDLE_SEL = "#captcha__element div.slider"
 DATADOME_SLIDER_TARGET_SEL = "#captcha__element div.sliderTarget"
@@ -559,19 +523,19 @@ def solve_datadome_slider(page, max_attempts: int = 3) -> bool:
     for attempt in range(1, max_attempts + 1):
         frame = find_datadome_challenge_frame(page)
         if frame is None:
-            print(f"✅ [DataDome] Фрейм челленджа исчез до попытки {attempt} — проверка пройдена")
+            print(f"[DataDome] Фрейм челленджа исчез до попытки {attempt} — проверка пройдена")
             page.wait_for_timeout(800)
             return True
         state, desc = datadome_frame_state(frame)
         if state == "passed":
-            print(f"✅ [DataDome] Проверка уже принята ({desc})")
+            print(f"[DataDome] Проверка уже принята ({desc})")
             page.wait_for_timeout(800)
             return True
         if state == "restricted":
-            print(f"🚫 [DataDome] {desc} — повторные попытки бесполезны")
+            print(f"[DataDome] {desc} — повторные попытки бесполезны")
             return False
         if state != "slider":
-            print(f"ℹ️ [DataDome] Попытка {attempt}: слайдер не найден (состояние: {state})")
+            print(f"[DataDome] Попытка {attempt}: слайдер не найден (состояние: {state})")
             return False
 
         try:
@@ -579,11 +543,10 @@ def solve_datadome_slider(page, max_attempts: int = 3) -> bool:
         except Exception:
             hbox = None
         if not hbox or hbox.get("width", 0) <= 0:
-            print(f"⚠️ [DataDome] Попытка {attempt}: не удалось измерить ручку слайдера")
+            print(f"[DataDome] Попытка {attempt}: не удалось измерить ручку слайдера")
             page.wait_for_timeout(1000)
             continue
 
-        # Цель перетаскивания: sliderTarget, иначе — правый край фрейма
         travel = None
         try:
             tbox = frame.locator(DATADOME_SLIDER_TARGET_SEL).first.bounding_box(timeout=1500)
@@ -600,9 +563,8 @@ def solve_datadome_slider(page, max_attempts: int = 3) -> bool:
             except Exception:
                 pass
         if not travel or travel <= 20:
-            travel = 250.0  # Фолбэк: обычный slide вправо
+            travel = 250.0
 
-        # Случайная точка захвата внутри ручки (не всегда центр) и подъезд с расстояния
         grab_x = hbox["x"] + hbox["width"] * (0.35 + _rnd.random() * 0.3)
         grab_y = hbox["y"] + hbox["height"] * (0.3 + _rnd.random() * 0.4)
         origin_x = grab_x - (80 + _rnd.random() * 160)
@@ -610,7 +572,7 @@ def solve_datadome_slider(page, max_attempts: int = 3) -> bool:
         drop_x = grab_x + travel
         drop_y = grab_y + (_rnd.random() - 0.5) * 6
 
-        print(f"🖱️ [DataDome] Попытка {attempt}: ручка ({hbox['x']:.0f},{hbox['y']:.0f}), путь {travel:.0f}px")
+        print(f"[DataDome] Попытка {attempt}: ручка ({hbox['x']:.0f},{hbox['y']:.0f}), путь {travel:.0f}px")
         try:
             page.mouse.move(origin_x, origin_y, steps=14)
             page.wait_for_timeout(int(80 + _rnd.random() * 160))
@@ -623,23 +585,22 @@ def solve_datadome_slider(page, max_attempts: int = 3) -> bool:
             paused = False
             for i in range(1, n_steps + 1):
                 t = i / n_steps
-                eased = 1 - (1 - t) ** 2  # ускорение → замедление, как у руки
+                eased = 1 - (1 - t) ** 2
                 cur_x = grab_x + travel * eased
                 cur_y = grab_y + (drop_y - grab_y) * eased + (_rnd.random() - 0.5) * 5
                 page.mouse.move(cur_x, cur_y, steps=2)
                 if not paused and t > 0.45 + _rnd.random() * 0.15:
-                    page.wait_for_timeout(int(60 + _rnd.random() * 180))  # микро-пауза в середине
+                    page.wait_for_timeout(int(60 + _rnd.random() * 180))
                     paused = True
                 page.wait_for_timeout(int(8 + _rnd.random() * 22))
 
-            # Мини-овершут и поправка назад — рука людей всегда чуть «доезжает» и corrections
             page.mouse.move(drop_x + 6 + _rnd.random() * 10, drop_y, steps=3)
             page.wait_for_timeout(int(60 + _rnd.random() * 120))
             page.mouse.move(drop_x, drop_y + (_rnd.random() - 0.5) * 3, steps=3)
             page.wait_for_timeout(int(100 + _rnd.random() * 250))
             page.mouse.up()
         except Exception as e_drag:
-            print(f"⚠️ [DataDome] Ошибка drag: {e_drag}")
+            print(f"[DataDome] Ошибка drag: {e_drag}")
             try:
                 page.mouse.up()
             except Exception:
@@ -647,24 +608,23 @@ def solve_datadome_slider(page, max_attempts: int = 3) -> bool:
             page.wait_for_timeout(800)
             continue
 
-        # Ждём вердикт (до 6 сек): фрейм исчезает после редиректа или показывает 'passed'
         deadline = time.time() + 6
         while time.time() < deadline:
             page.wait_for_timeout(500)
             new_frame = find_datadome_challenge_frame(page)
             if new_frame is None:
-                print(f"✅ [DataDome] Слайдер принят с попытки {attempt} — фрейм челленджа исчез")
+                print(f"[DataDome] Слайдер принят с попытки {attempt} — фрейм челленджа исчез")
                 page.wait_for_timeout(1000)
                 return True
             st, d = datadome_frame_state(new_frame)
             if st == "passed":
-                print(f"✅ [DataDome] Слайдер принят с попытки {attempt} ({d})")
+                print(f"[DataDome] Слайдер принят с попытки {attempt} ({d})")
                 page.wait_for_timeout(1000)
                 return True
             if st == "restricted":
-                print(f"🚫 [DataDome] {d} — сессия ограничена, нужен человек")
+                print(f"[DataDome] {d} — сессия ограничена, нужен человек")
                 return False
-        print(f"⚠️ [DataDome] Попытка {attempt}: вердикт не пришёл за 6 сек")
+        print(f"[DataDome] Попытка {attempt}: вердикт не пришёл за 6 сек")
 
     return False
 
@@ -719,7 +679,6 @@ def is_robot_verification_checkbox_checked(page) -> tuple[bool, str]:
 
     for ctx in contexts:
         try:
-            # 1. Нативные input[type=checkbox] и [role=checkbox] с робот-меткой
             for sel in ('input[type="checkbox"]', '[role="checkbox"]'):
                 try:
                     cbs = ctx.query_selector_all(sel)
@@ -745,7 +704,6 @@ def is_robot_verification_checkbox_checked(page) -> tuple[bool, str]:
                     except Exception:
                         pass
 
-            # 2. Кастомные обёртки (label/div) с робот-меткой и внутренним чекбоксом или aria-checked
             try:
                 wrappers = ctx.query_selector_all('label, div[class*="captcha" i], div[class*="robot" i], div[class*="checkbox" i], span[class*="checkbox" i]')
             except Exception:
@@ -776,8 +734,6 @@ def is_robot_verification_checkbox_checked(page) -> tuple[bool, str]:
             pass
     return False, ""
 
-# Структурный JS-сигнал: контейнер содержит видимые, активные и пустые заполняемые поля.
-# Используется стратегией капчи: перед кликом чекбокса 'Я не робот' форма должна быть заполнена.
 _UNFILLED_FIELDS_JS = """(el) => {
     const fields = el.querySelectorAll(
         'input[type="text"], input[type="email"], input[type="tel"], input[type="url"], input[type="password"], input[type="search"], textarea, select'
@@ -841,21 +797,14 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
     Возвращает (успешно_кликнуто, описание_виджета).
     """
     try:
-        # A. Проверка всех фреймов страницы (Cloudflare Turnstile, reCAPTCHA, hCaptcha, SmartCaptcha)
         for frame in page.frames:
             try:
                 furl = frame.url.lower()
 
-                # DataDome (geo/ct.captcha-delivery.com): клик по скрытому «чекбоксу» здесь —
-                # прямой бот-сигнал и приводит к стене «Доступ временно ограничен».
-                # Слайдер DataDome решается отдельно (solve_datadome_slider — drag реальным мышью),
-                # поэтому чекбоксы внутри его фрейма пропускаем.
                 if "captcha-delivery.com" in furl:
                     continue
 
-                # 1. Cloudflare Turnstile
                 if "challenges.cloudflare.com" in furl or "turnstile" in furl or "cloudflare" in furl:
-                    # Проверяем, не решена ли уже Turnstile
                     try:
                         is_already_solved = page.evaluate("""() => {
                             const resp = document.querySelector('[name="cf-turnstile-response"]');
@@ -881,7 +830,7 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
                         try:
                             el = frame.query_selector(sel)
                             if el and el.is_visible():
-                                print(f"🤖 [Turnstile] Найден чекбокс Turnstile ('{sel}'). Кликаем...")
+                                print(f"[Turnstile] Найден чекбокс Turnstile ('{sel}'). Кликаем...")
                                 try:
                                     el.scroll_into_view_if_needed(timeout=1500)
                                 except Exception:
@@ -896,34 +845,30 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
                             pass
 
                     if not clicked:
-                        # Fallback: скроллим фрейм Turnstile в область видимости и кликаем
                         try:
                             fe = frame.frame_element()
                             if fe and fe.is_visible():
                                 fe.scroll_into_view_if_needed(timeout=2500)
                                 page.wait_for_timeout(400)
-                                # 1) Попытка нативного клика элемента фрейма по координатам чекбокса
                                 try:
                                     fe.click(position={"x": 35, "y": 32}, timeout=2500)
-                                    print("🤖 [Turnstile] Нажат чекбокс Turnstile через fe.click(position={x:35, y:32})...")
+                                    print("[Turnstile] Нажат чекбокс Turnstile через fe.click(position={x:35, y:32})...")
                                     clicked = True
                                 except Exception:
                                     pass
 
-                                # 2) Если fe.click не сработал — кликаем через вьюпорт-координаты getBoundingClientRect
                                 if not clicked:
                                     rect = fe.evaluate("el => el.getBoundingClientRect().toJSON()")
                                     if rect and rect.get('width', 0) > 0 and rect.get('height', 0) > 0:
                                         click_x = rect['x'] + min(rect['width'] * 0.12, 35.0)
                                         click_y = rect['y'] + (rect['height'] / 2.0)
-                                        print(f"🤖 [Turnstile] Кликаем по вьюпорт-координатам фрейма ({click_x:.1f}, {click_y:.1f})...")
+                                        print(f"[Turnstile] Кликаем по вьюпорт-координатам фрейма ({click_x:.1f}, {click_y:.1f})...")
                                         page.mouse.click(click_x, click_y)
                                         clicked = True
                         except Exception as e_ts:
-                            print(f"⚠️ [Turnstile] Ошибка взаимодействия с фреймом: {e_ts}")
+                            print(f"[Turnstile] Ошибка взаимодействия с фреймом: {e_ts}")
 
                     if clicked:
-                        # Ждем реакцию и генерацию токена cf-turnstile-response (до 4 сек)
                         for _ in range(8):
                             page.wait_for_timeout(500)
                             cf_solved = page.evaluate("""() => {
@@ -931,11 +876,10 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
                                 return Boolean(resp && resp.value && resp.value.length > 10);
                             }""")
                             if cf_solved:
-                                print("✅ [Turnstile] Токен подтверждения человека 'I am human' успешно получен!")
+                                print("[Turnstile] Токен подтверждения человека 'I am human' успешно получен!")
                                 return True, "Cloudflare Turnstile (токен получен)"
                         return True, "Cloudflare Turnstile (клик выполнен)"
 
-                # 2. Google reCAPTCHA
                 if "recaptcha" in furl and any(k in furl for k in ["anchor", "api2", "enterprise"]):
                     rc_selectors = [
                         '#recaptcha-anchor',
@@ -951,9 +895,9 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
                             if el and el.is_visible():
                                 is_checked = el.get_attribute("aria-checked") == "true" or "recaptcha-checkbox-checked" in (el.get_attribute("class") or "")
                                 if is_checked:
-                                    print("🤖 [reCAPTCHA] Чекбокс уже отмечен галочкой. Повторный клик не требуется.")
+                                    print("[reCAPTCHA] Чекбокс уже отмечен галочкой. Повторный клик не требуется.")
                                     return True, "Google reCAPTCHA (уже подтверждена)"
-                                print(f"🤖 [reCAPTCHA] Найден чекбокс reCAPTCHA ('{sel}'). Кликаем...")
+                                print(f"[reCAPTCHA] Найден чекбокс reCAPTCHA ('{sel}'). Кликаем...")
                                 try:
                                     el.click(timeout=2500)
                                 except Exception:
@@ -971,7 +915,7 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
                                 if box and box['width'] > 0 and box['height'] > 0:
                                     click_x = box['x'] + min(box['width'] * 0.15, 28.0)
                                     click_y = box['y'] + (box['height'] / 2.0)
-                                    print(f"🤖 [reCAPTCHA] Кликаем по координатам фрейма ({click_x:.1f}, {click_y:.1f})...")
+                                    print(f"[reCAPTCHA] Кликаем по координатам фрейма ({click_x:.1f}, {click_y:.1f})...")
                                     page.mouse.click(click_x, click_y)
                                     clicked = True
                         except Exception:
@@ -981,14 +925,13 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
                         page.wait_for_timeout(3000)
                         return True, "Google reCAPTCHA"
 
-                # 3. hCaptcha
                 if "hcaptcha.com" in furl:
                     hc_selectors = ['#checkbox', '[role="checkbox"]', '#anchor']
                     for sel in hc_selectors:
                         try:
                             el = frame.query_selector(sel)
                             if el and el.is_visible():
-                                print(f"🤖 [hCaptcha] Найден чекбокс hCaptcha ('{sel}'). Кликаем...")
+                                print(f"[hCaptcha] Найден чекбокс hCaptcha ('{sel}'). Кликаем...")
                                 try:
                                     el.click(timeout=2500)
                                 except Exception:
@@ -998,7 +941,6 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
                         except Exception:
                             pass
 
-                # 4. SmartCaptcha во фрейме
                 if "smartcaptcha" in furl or "checkboxcaptcha" in furl:
                     sc_selectors = [
                         '.CheckboxCaptcha-Button',
@@ -1010,7 +952,7 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
                         try:
                             el = frame.query_selector(sel)
                             if el and el.is_visible():
-                                print(f"🤖 [SmartCaptcha] Найден чекбокс во фрейме ('{sel}'). Кликаем...")
+                                print(f"[SmartCaptcha] Найден чекбокс во фрейме ('{sel}'). Кликаем...")
                                 try:
                                     el.click(timeout=2500)
                                 except Exception:
@@ -1023,7 +965,6 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
             except Exception:
                 pass
 
-        # B. Проверка нативной страницы и фреймов на SmartCaptcha селекторы
         sc_main_selectors = [
             '.smart-captcha-checkbox',
             '.CheckboxCaptcha-Button',
@@ -1034,7 +975,7 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
             try:
                 el = page.query_selector(sel)
                 if el and el.is_visible():
-                    print(f"🤖 [SmartCaptcha] Найден виджет на странице ('{sel}'). Кликаем...")
+                    print(f"[SmartCaptcha] Найден виджет на странице ('{sel}'). Кликаем...")
                     try:
                         el.click(timeout=2500)
                     except Exception:
@@ -1044,7 +985,6 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
             except Exception:
                 pass
 
-        # C. Поиск текстовых чекбоксов и меток 'Я не робот' / 'Not a robot' / 'Я человек'
         robot_pattern = re.compile(
             r'(я\s+не\s+робот|не\s+робот|not\s+a\s+robot|i\'m\s+not\s+a\s+robot|подтвердите.*человек|я\s+человек|i\s+am\s+human)',
             re.IGNORECASE
@@ -1068,12 +1008,11 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
                             continue
 
                         if robot_pattern.search(combined_txt):
-                            # Проверяем, есть ли чекбокс внутри
                             inner_cb = cand.query_selector('input[type="checkbox"]')
                             if inner_cb:
                                 if hasattr(inner_cb, "is_checked") and inner_cb.is_checked():
                                     continue
-                                print(f"👉 [Робот-проверка] Нажимаем чекбокс внутри '{combined_txt[:40]}'...")
+                                print(f"[Робот-проверка] Нажимаем чекбокс внутри '{combined_txt[:40]}'...")
                                 try:
                                     inner_cb.click(timeout=2500)
                                 except Exception:
@@ -1081,13 +1020,12 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
                                 page.wait_for_timeout(2500)
                                 return True, f"Чекбокс 'Я не робот' ({combined_txt[:30]})"
 
-                            # Проверяем атрибут for у label
                             for_id = cand.get_attribute("for")
                             if for_id:
                                 try:
                                     inp_target = ctx.query_selector(f'#{for_id}')
                                     if inp_target:
-                                        print(f"👉 [Робот-проверка] Нажимаем связанный инпут for={for_id}...")
+                                        print(f"[Робот-проверка] Нажимаем связанный инпут for={for_id}...")
                                         try:
                                             inp_target.click(timeout=2500)
                                         except Exception:
@@ -1097,8 +1035,7 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
                                 except Exception:
                                     pass
 
-                            # Кликаем сам элемент
-                            print(f"👉 [Робот-проверка] Кликаем элемент подтверждения: '{combined_txt[:40]}'...")
+                            print(f"[Робот-проверка] Кликаем элемент подтверждения: '{combined_txt[:40]}'...")
                             try:
                                 cand.click(timeout=2500)
                             except Exception:
@@ -1108,7 +1045,6 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
                     except Exception:
                         pass
 
-                # Также проверяем чекбоксы с атрибутами robot / captcha
                 attr_cbs = ctx.query_selector_all('input[type="checkbox"], [role="checkbox"]')
                 for cb in attr_cbs:
                     try:
@@ -1121,7 +1057,7 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
                         if any(k in comb for k in ["robot", "робот", "captcha", "капч", "turnstile", "human"]):
                             if cb.get_attribute("aria-checked") == "true" or (hasattr(cb, "is_checked") and cb.is_checked()):
                                 continue
-                            print(f"👉 [Робот-проверка] Кликаем чекбокс по атрибутам '{comb[:40]}'...")
+                            print(f"[Робот-проверка] Кликаем чекбокс по атрибутам '{comb[:40]}'...")
                             try:
                                 cb.click(timeout=2500)
                             except Exception:
@@ -1134,7 +1070,7 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
                 pass
 
     except Exception as e_solve:
-        print(f"⚠️ Ошибка проверки робот-виджетов: {e_solve}")
+        print(f"Ошибка проверки робот-виджетов: {e_solve}")
 
     return False, ""
 
@@ -1144,35 +1080,31 @@ def attempt_solve_smart_captcha(page, attempt_num: int = 1) -> bool:
     Возвращает True, только если капча действительно исчезла / решилась.
     Если клик по чекбоксу раскрыл текстовую капчу со словами, возвращает False.
     """
-    print(f"🤖 [Капча/Проверка] Запуск попытки {attempt_num} автопрохождения чекбокса...")
+    print(f"[Капча/Проверка] Запуск попытки {attempt_num} автопрохождения чекбокса...")
 
     solved, desc = solve_robot_verification_or_captcha(page)
     if not solved:
-        print(f"⚠️ [Капча/Проверка] Попытка {attempt_num}: не удалось найти или нажать чекбокс.")
+        print(f"[Капча/Проверка] Попытка {attempt_num}: не удалось найти или нажать чекбокс.")
         return False
 
-    # Ждем реакцию страницы (2.5 сек)
     page.wait_for_timeout(2500)
 
-    # Проверяем: не вылезла ли после клика по чекбоксу текстовая капча (два слова с картинки)?
     is_txt, _ = is_text_image_captcha_active(page)
     if is_txt:
-        print(f"💡 [Капча/Проверка] Нажатие галочки раскрыло текстовую капчу (два слова с картинки).")
+        print(f"[Капча/Проверка] Нажатие галочки раскрыло текстовую капчу (два слова с картинки).")
         return False
 
-    # Проверяем, не открылись ли картинки
     is_img, _ = is_interactive_image_captcha_active(page)
     if is_img:
-        print(f"💡 [Капча/Проверка] Нажатие галочки раскрыло интерактивные картинки.")
+        print(f"[Капча/Проверка] Нажатие галочки раскрыло интерактивные картинки.")
         return False
 
-    # Проверяем, осталась ли капча
     has_cap, _ = is_any_captcha_on_page(page)
     if not has_cap:
-        print(f"✅ [Капча/Проверка] Попытка {attempt_num} успешна! Капча решена нажатием галочки: {desc}")
+        print(f"[Капча/Проверка] Попытка {attempt_num} успешна! Капча решена нажатием галочки: {desc}")
         return True
 
-    print(f"⚠️ [Капча/Проверка] После попытки {attempt_num} капча все еще активна.")
+    print(f"[Капча/Проверка] После попытки {attempt_num} капча все еще активна.")
     return False
 
 def find_text_captcha_elements(page):
@@ -1186,7 +1118,6 @@ def find_text_captcha_elements(page):
     if not page:
         return None, None, None
 
-    # 1. Проверяем frames (SmartCaptcha, reCAPTCHA challenge, и т.д.)
     try:
         for frame in page.frames:
             try:
@@ -1219,17 +1150,14 @@ def find_text_captcha_elements(page):
     except Exception:
         pass
 
-    # 2. Проверяем модальные оверлеи на основной странице
     try:
         overlays = page.query_selector_all(
             '[data-qa="modal-overlay"], [class*="magritte-modal"], .bloko-modal, [role="dialog"], div[class*="modal" i], div[class*="popup" i], .smart-captcha-popup, .AdvancedCaptcha, div[class*="AdvancedCaptcha" i]'
         )
-        # Итерируем с конца (самые верхние/поздние оверлеи в DOM)
         for c in reversed(overlays):
             try:
                 if not c.is_visible():
                     continue
-                # СТРОГО исключаем модальное окно подачи резюме / форму отклика
                 if is_vacancy_response_container(c):
                     continue
 
@@ -1288,7 +1216,6 @@ def find_text_captcha_elements(page):
     except Exception:
         pass
 
-    # 3. Fallback: специфичные селекторы поля ввода капчи по атрибутам
     specific_selectors = [
         'input[data-qa*="captcha-input" i]',
         'input[data-qa*="captcha" i]',
@@ -1343,11 +1270,11 @@ def fill_and_submit_text_captcha(page, captcha_text: str) -> bool:
 
     ctx, inp, btn = find_text_captcha_elements(page)
     if not inp:
-        print("⚠️ [Капча] Поле ввода текста с картинки не найдено на странице или во фреймах.")
+        print("[Капча] Поле ввода текста с картинки не найдено на странице или во фреймах.")
         return False
 
     try:
-        print(f"⌨️ [Капча] Вводим текст '{captcha_text}' в поле капчи...")
+        print(f"[Капча] Вводим текст '{captcha_text}' в поле капчи...")
         inp.click(timeout=1500)
         inp.fill("")
         inp.fill(captcha_text)
@@ -1362,7 +1289,7 @@ def fill_and_submit_text_captcha(page, captcha_text: str) -> bool:
         clicked = False
         if btn and btn.is_visible():
             btn_txt = (btn.inner_text() or "").strip()
-            print(f"👉 [Капча] Нажимаем кнопку подтверждения капчи: '{btn_txt}'...")
+            print(f"[Капча] Нажимаем кнопку подтверждения капчи: '{btn_txt}'...")
             try:
                 btn.click(timeout=2000)
                 clicked = True
@@ -1373,7 +1300,6 @@ def fill_and_submit_text_captcha(page, captcha_text: str) -> bool:
                 except Exception:
                     pass
 
-        # Дополнительно нажимаем Enter непосредственно в поле ввода капчи
         try:
             inp.press("Enter")
         except Exception:
@@ -1387,7 +1313,7 @@ def fill_and_submit_text_captcha(page, captcha_text: str) -> bool:
             s.snap_and_send(page, f"Ввод капчи: {captcha_text}")
         return True
     except Exception as e:
-        print(f"⚠️ [Капча] Ошибка при заполнении капчи: {e}")
+        print(f"[Капча] Ошибка при заполнении капчи: {e}")
         return False
 
 def resolve_vision_model(client=None, cfg_model: str = "", lm_studio_url: str = "") -> str:
@@ -1407,7 +1333,6 @@ def resolve_vision_model(client=None, cfg_model: str = "", lm_studio_url: str = 
     if target and target.lower() != "auto":
         return target
 
-    # Если "auto" или не задано — пытаемся найти через API моделей LM Studio
     try:
         from llm import get_llm_client, is_vision_model
         c = client or get_llm_client(lm_studio_url or "http://127.0.0.1:1235/v1")
@@ -1449,13 +1374,10 @@ def clean_recognized_captcha_text(text: str) -> str:
     if not text:
         return ""
     s = str(text).strip()
-    # Убираем CoT / think блоки
     s = re.sub(r'<think>.*?</think>', '', s, flags=re.DOTALL)
     s = re.sub(r'<think>.*', '', s, flags=re.DOTALL)
-    # Убираем markdown блоки кода
     s = re.sub(r'```(?:[a-zA-Z0-9_\-]+)?\s*(.*?)\s*```', r'\1', s, flags=re.DOTALL)
     s = re.sub(r'`(.*?)`', r'\1', s)
-    # Убираем типичные вступления моделей
     s = re.sub(r'^(?:The\s+)?(?:two\s+)?(?:text|words|captcha|answer|image)(?:\s+(?:is|are|shows|contains|in\s+the\s+image\s+(?:is|are)|shown\s+(?:is|are)))?[:\s\-]*', '', s, flags=re.IGNORECASE).strip()
     s = re.sub(r'^(?:I\s+see|I\s+can\s+see|The\s+image\s+shows)[:\s\-]*', '', s, flags=re.IGNORECASE).strip()
     s = re.sub(r'^(?:(?:Слова|Текст)(?:\s+на\s+картинке|\s+в\s+капче|\s+капчи)?|Words|Text|Captcha|Ответ|Распознано|На\s+картинке(?:\s+(?:написано|изображено))?)[:\s\-]*', '', s, flags=re.IGNORECASE).strip()
@@ -1486,7 +1408,6 @@ def verify_page_blocked_with_vision(page, client=None, vision_model=None) -> tup
         return False, ""
 
     try:
-        # Если виден заголовок или описание вакансии — это 100% не блокирующий экран
         is_job = page.query_selector('.vacancy-description, [data-qa="vacancy-description"], .vacancy-title, [data-qa="vacancy-title"]')
         if is_job and is_job.is_visible():
             return False, ""
@@ -1583,7 +1504,6 @@ def solve_text_captcha_with_vision(page, attempt_num: int = 1, client=None, visi
     if not inp:
         return False, "Поле ввода капчи не найдено"
 
-    # Ищем картинку капчи
     img_el = None
     search_contexts = [ctx] if ctx else [page]
     for sc in search_contexts:
@@ -1668,7 +1588,7 @@ def solve_text_captcha_with_vision(page, attempt_num: int = 1, client=None, visi
 Слова:"""
 
     try:
-        print(f"👁️ [Vision AI] Отправляем изображение капчи в нейросеть ({vision_model})...")
+        print(f"[Vision AI] Отправляем изображение капчи в нейросеть ({vision_model})...")
         resp = safe_chat_completion(
             client=client,
             model=vision_model,
@@ -1692,16 +1612,14 @@ def solve_text_captcha_with_vision(page, attempt_num: int = 1, client=None, visi
         if not recognized or len(recognized) < 2:
             return False, f"Vision модель вернула пустой результат ('{raw_words}')"
 
-        print(f"🧠 [Vision AI] Нейросеть распознала слова капчи: \"{recognized}\"")
+        print(f"[Vision AI] Нейросеть распознала слова капчи: \"{recognized}\"")
 
         filled = fill_and_submit_text_captcha(page, recognized)
         if not filled:
             return False, "Не удалось ввести текст в поле капчи"
 
-        # Ждем реакции сервера (2.5 сек)
         page.wait_for_timeout(2500)
 
-        # Проверяем, исчезла ли капча
         is_txt_now, _ = is_text_image_captcha_active(page)
         has_cap_now, _ = is_any_captcha_on_page(page)
         if not is_txt_now and not has_cap_now:
@@ -1726,13 +1644,13 @@ def wait_for_user_captcha(page, reason_desc: str = "") -> bool:
     is_img, img_desc = is_interactive_image_captcha_active(page)
 
     if is_txt:
-        title = "🚨 ВВЕДИТЕ ДВА СЛОВА С КАРТИНКИ (КАПЧА)!"
+        title = "ВВЕДИТЕ ДВА СЛОВА С КАРТИНКИ (КАПЧА)!"
         subtext = "На сайте появилась капча с вводом текста/слов. Введите их в окне Chrome!"
     elif is_img:
-        title = "🚨 ВЫБЕРИТЕ КАРТИНКИ В КАПЧЕ!"
+        title = "ВЫБЕРИТЕ КАРТИНКИ В КАПЧЕ!"
         subtext = "На сайте появилась капча (гидранты/переходы/светофоры). Решите её в Chrome!"
     else:
-        title = "👉 ПОДТВЕРДИТЕ ЧЕКБОКС ЧЕЛОВЕКА"
+        title = "ПОДТВЕРДИТЕ ЧЕКБОКС ЧЕЛОВЕКА"
         subtext = "На сайте появилась проверка ('I am human / Я человек'). Нажмите чекбокс в окне Chrome!"
 
     notify_macos(title, subtext)
@@ -1750,27 +1668,25 @@ def wait_for_user_captcha(page, reason_desc: str = "") -> bool:
         except Exception:
             pass
 
-    print("\n" + "🛑 " * 32)
+    print("\n" + "" * 32)
     if is_txt:
-        print("🚨 ТРЕБУЕТСЯ ВВОД ТЕКСТА / ДВУХ СЛОВ С КАРТИНКИ (КАПЧА)!")
-        print(f"📌 Тип проверки: {txt_desc or reason_desc or 'Ввод двух слов/символов с картинки'}")
-        print("👉 Введите два слова с картинки прямо в строку ввода терминала внизу (или в окне Chrome) и нажмите [Enter].")
+        print("ТРЕБУЕТСЯ ВВОД ТЕКСТА / ДВУХ СЛОВ С КАРТИНКИ (КАПЧА)!")
+        print(f"Тип проверки: {txt_desc or reason_desc or 'Ввод двух слов/символов с картинки'}")
+        print("Введите два слова с картинки прямо в строку ввода терминала внизу (или в окне Chrome) и нажмите [Enter].")
     elif is_img:
-        print("🚨 ТРЕБУЕТСЯ ПОМОЩЬ ПОЛЬЗОВАТЕЛЯ: КАПЧА С ВЫБОРОМ КАРТИНОК!")
-        print(f"📌 Тип проверки: {img_desc or reason_desc or 'Интерактивное задание с изображениями'}")
-        print("👉 Пожалуйста, решите капчу кликами в окне Chrome или в трансляции экрана справа.")
+        print("ТРЕБУЕТСЯ ПОМОЩЬ ПОЛЬЗОВАТЕЛЯ: КАПЧА С ВЫБОРОМ КАРТИНОК!")
+        print(f"Тип проверки: {img_desc or reason_desc or 'Интерактивное задание с изображениями'}")
+        print("Пожалуйста, решите капчу кликами в окне Chrome или в трансляции экрана справа.")
     else:
-        print("🚨 ТРЕБУЕТСЯ ПОДТВЕРЖДЕНИЕ ЧЕЛОВЕКА: ЧЕКБОКС 'I AM HUMAN' / 'Я НЕ РОБОТ'!")
-        print(f"📌 Тип проверки: {reason_desc or 'Проверка человека (чекбокс)'}")
-        print("👉 Нажмите чекбокс в окне Chrome или кликом в трансляции экрана.")
-    print("⏳ Агент ожидает вашего решения (ввод в терминал или клик)...")
-    print("🛑 " * 32 + "\n")
+        print("ТРЕБУЕТСЯ ПОДТВЕРЖДЕНИЕ ЧЕЛОВЕКА: ЧЕКБОКС 'I AM HUMAN' / 'Я НЕ РОБОТ'!")
+        print(f"Тип проверки: {reason_desc or 'Проверка человека (чекбокс)'}")
+        print("Нажмите чекбокс в окне Chrome или кликом в трансляции экрана.")
+    print("Агент ожидает вашего решения (ввод в терминал или клик)...")
+    print("" * 32 + "\n")
 
     start_wait = time.time()
-    print("👉 Вы можете решить капчу прямо кликами в правом окне Studio или текстом в терминале внизу.")
+    print("Вы можете решить капчу прямо кликами в правом окне Studio или текстом в терминале внизу.")
 
-    # Принудительно обновляем кадр в Studio перед ожиданием пользователя,
-    # чтобы даже при статичном popup/iframe капча гарантированно отображалась на экране.
     try:
         import base64
         from browser_streamer import capture_page_screenshot
@@ -1781,7 +1697,7 @@ def wait_for_user_captcha(page, reason_desc: str = "") -> bool:
                 b64_snap = base64.b64encode(snap_bytes).decode("ascii")
                 with streamer_init.lock:
                     streamer_init.latest_frame = b64_snap
-                    streamer_init.current_action = "🛑 Ожидание решения капчи пользователем"
+                    streamer_init.current_action = "Ожидание решения капчи пользователем"
                     streamer_init.has_new_data = True
     except Exception:
         pass
@@ -1792,9 +1708,7 @@ def wait_for_user_captcha(page, reason_desc: str = "") -> bool:
             streamer = get_active_streamer()
             if streamer:
                 try:
-                    # Обрабатываем клики и ввод текста от пользователя в реальном времени
                     streamer.process_interactions(page)
-                    # Если CDP Screencast недоступен, делаем фолбэк-снимок
                     if not streamer.cdp_session:
                         now = time.time()
                         if now - last_snap_time > 1.2:
@@ -1803,7 +1717,6 @@ def wait_for_user_captcha(page, reason_desc: str = "") -> bool:
                 except Exception:
                     pass
 
-            # Проверяем ввод из веб-терминала со стандартного ввода (stdin)
             try:
                 if sys.stdin and not getattr(sys.stdin, "closed", True):
                     rlist, _, _ = select.select([sys.stdin], [], [], 0)
@@ -1812,15 +1725,14 @@ def wait_for_user_captcha(page, reason_desc: str = "") -> bool:
                         if line is not None:
                             typed_text = line.strip()
                             if typed_text:
-                                print(f"\n⌨️ [Терминал] Получен ввод капчи: '{typed_text}'. Вводим в форму на странице...")
+                                print(f"\n [Терминал] Получен ввод капчи: '{typed_text}'. Вводим в форму на странице...")
                                 filled = fill_and_submit_text_captcha(page, typed_text)
                                 if filled:
-                                    print("✅ Текст введен и отправлен. Ожидаем проверки страницы...")
+                                    print("Текст введен и отправлен. Ожидаем проверки страницы...")
                                     time.sleep(1.5)
                                 else:
-                                    print("⚠️ Поле ввода капчи не найдено на странице. Проверьте правое окно браузера.")
+                                    print("Поле ввода капчи не найдено на странице. Проверьте правое окно браузера.")
                             else:
-                                # Нажатие Enter без текста: отправляем Enter только в поле капчи или кликаем кнопку капчи!
                                 ctx, inp_cap, btn_cap = find_text_captcha_elements(page)
                                 if inp_cap and inp_cap.is_visible():
                                     try:
@@ -1839,9 +1751,9 @@ def wait_for_user_captcha(page, reason_desc: str = "") -> bool:
             is_img_now, _ = is_interactive_image_captcha_active(page)
             has_cap, _ = is_any_captcha_on_page(page)
             if not is_txt_now and not is_img_now and not has_cap:
-                print("\n🎉 КАПЧА УСПЕШНО РЕШЕНА! Продолжаем процесс отклика...\n")
+                print("\n КАПЧА УСПЕШНО РЕШЕНА! Продолжаем процесс отклика...\n")
                 alert_sound(min_interval_sec=0)
-                notify_macos("✅ Капча решена", "Продолжаем отклик на вакансии...", min_interval_sec=5.0)
+                notify_macos("Капча решена", "Продолжаем отклик на вакансии...", min_interval_sec=5.0)
                 if streamer:
                     try:
                         streamer.snap_and_send(page, "Капча успешно пройдена")
@@ -1851,7 +1763,7 @@ def wait_for_user_captcha(page, reason_desc: str = "") -> bool:
                 return True
 
             if time.time() - start_wait > 300:
-                print("❌ Ожидание решения капчи пользователем превысило 5 минут. Прерываем отклик.")
+                print("Ожидание решения капчи пользователем превысило 5 минут. Прерываем отклик.")
                 return False
 
             time.sleep(0.25)
@@ -1881,12 +1793,12 @@ def check_and_solve_captcha(page, context_msg: str = "", client=None, vision_mod
     if not has_cap:
         return True
 
-    print("\n" + "🛑 " * 28)
-    print("🚨 ОБНАРУЖЕНА КАПЧА / ПРОВЕРКА РОБОТА!")
-    print(f"📌 Причина: {reason}")
+    print("\n" + "" * 28)
+    print("ОБНАРУЖЕНА КАПЧА / ПРОВЕРКА РОБОТА!")
+    print(f"Причина: {reason}")
     if context_msg:
-        print(f"ℹ️ Контекст: {context_msg}")
-    print("🛑 " * 28 + "\n")
+        print(f"Контекст: {context_msg}")
+    print("" * 28 + "\n")
 
     def run_two_vision_attempts(trigger_reason: str = "") -> bool:
         """Вспомогательная функция: ровно 2 попытки ввода двух слов через Vision AI"""
@@ -1894,141 +1806,116 @@ def check_and_solve_captcha(page, context_msg: str = "", client=None, vision_mod
         active_client = client or c
         active_v_model = vision_model or v
 
-        print("\n" + "🧠 " * 28)
-        print("🤖 [Vision AI] Обнаружена текстовая капча (ввод двух слов с картинки на HeadHunter).")
+        print("\n" + "" * 28)
+        print("[Vision AI] Обнаружена текстовая капча (ввод двух слов с картинки на HeadHunter).")
         if trigger_reason:
-            print(f"ℹ️ Причина вызова: {trigger_reason}")
-        print(f"🤖 [Vision AI] Запускаем автоматическое распознавание через {active_v_model} (ровно 2 попытки)...")
-        print("🧠 " * 28 + "\n")
+            print(f"Причина вызова: {trigger_reason}")
+        print(f"[Vision AI] Запускаем автоматическое распознавание через {active_v_model} (ровно 2 попытки)...")
+        print("" * 28 + "\n")
 
-        # Попытка 1
-        print(f"🤖 [Vision AI] Запуск попытки 1 решения капчи нейросетью ({active_v_model})...")
+        print(f"[Vision AI] Запуск попытки 1 решения капчи нейросетью ({active_v_model})...")
         ok_v1, res_v1 = solve_text_captcha_with_vision(page, attempt_num=1, client=active_client, vision_model=active_v_model)
         if ok_v1:
-            print(f"🎉 [Vision AI] УСПЕХ! Текстовая капча решена нейросетью с 1-й попытки: {res_v1}")
+            print(f"[Vision AI] УСПЕХ! Текстовая капча решена нейросетью с 1-й попытки: {res_v1}")
             page.wait_for_timeout(1500)
             return True
 
-        print(f"⚠️ [Vision AI] Попытка 1 не подошла ({res_v1}). Ждем обновления картинки...")
+        print(f"[Vision AI] Попытка 1 не подошла ({res_v1}). Ждем обновления картинки...")
         page.wait_for_timeout(2000)
 
-        # Проверяем, осталась ли текстовая капча после 1-й попытки
         is_txt_after1, _ = is_text_image_captcha_active(page)
         has_cap_after1, _ = is_any_captcha_on_page(page)
         if not is_txt_after1 and not has_cap_after1:
-            print("✅ Капча более не активна после 1-й попытки!")
+            print("Капча более не активна после 1-й попытки!")
             return True
 
-        # Попытка 2
-        print(f"🤖 [Vision AI] Запуск попытки 2 решения капчи нейросетью ({active_v_model})...")
+        print(f"[Vision AI] Запуск попытки 2 решения капчи нейросетью ({active_v_model})...")
         ok_v2, res_v2 = solve_text_captcha_with_vision(page, attempt_num=2, client=active_client, vision_model=active_v_model)
         if ok_v2:
-            print(f"🎉 [Vision AI] УСПЕХ! Текстовая капча решена нейросетью со 2-й попытки: {res_v2}")
+            print(f"[Vision AI] УСПЕХ! Текстовая капча решена нейросетью со 2-й попытки: {res_v2}")
             page.wait_for_timeout(1500)
             return True
 
-        print(f"⚠️ [Vision AI] Обе попытки авторешения капчи нейросетью не увенчались успехом ({res_v2}).")
-        # Обе попытки Vision не сработали -> зовем человека
+        print(f"[Vision AI] Обе попытки авторешения капчи нейросетью не увенчались успехом ({res_v2}).")
         return wait_for_user_captcha(page, f"Две попытки Vision AI ({active_v_model}) не подошли (требуется ручной ввод двух слов)")
 
-    # 1. Текстовая капча (ввод двух слов с картинки) -> Решаем через мультимодальное зрение Vision AI!
     is_txt, txt_desc = is_text_image_captcha_active(page)
     if is_txt:
         return run_two_vision_attempts(txt_desc)
 
-    # 2. Если уже открыто задание с картинками (гидранты, светофоры без поля ввода)
     is_img, img_desc = is_interactive_image_captcha_active(page)
     if is_img:
         return wait_for_user_captcha(page, img_desc)
 
-    # 2.5 DataDome-слайдер (SmartRecruiters/Miratech и др.): фрейм geo.captcha-delivery.com.
-    # Кликать «чекбокс» тут нечего — галочки нет, а клик по скрытому элементу внутри фрейма
-    # даёт стена «Доступ временно ограничен». Решаем человек-подобным drag (реальные mouse-события).
     dd_frame = find_datadome_challenge_frame(page)
     if dd_frame is not None:
         dd_state, dd_desc = datadome_frame_state(dd_frame)
-        print(f"🛡️ [DataDome] Обнаружен челлендж: {dd_desc}")
+        print(f"[DataDome] Обнаружен челлендж: {dd_desc}")
         if dd_state == "interstitial":
-            print("⏳ [DataDome] Невидимая device-проверка — ждём авторезультат (до 6 сек)...")
+            print("[DataDome] Невидимая device-проверка — ждём авторезультат (до 6 сек)...")
             page.wait_for_timeout(6000)
             still_cap, _ = is_any_captcha_on_page(page)
             if not still_cap:
-                print("✅ [DataDome] Device-проверка пройдена автоматически")
+                print("[DataDome] Device-проверка пройдена автоматически")
                 return True
             return wait_for_user_captcha(page, "DataDome: проверка не прошла автоматически — требуется ручное решение")
         if dd_state == "restricted":
             return wait_for_user_captcha(page, "DataDome: доступ временно ограничен — требуется ручное решение")
-        # slider / unknown: тянем ручку человек-подобным drag (до 3 попыток)
         if solve_datadome_slider(page, max_attempts=3):
-            print("✅ [DataDome] Проверка принята — поток подачи продолжается!")
+            print("[DataDome] Проверка принята — поток подачи продолжается!")
             return True
         return wait_for_user_captcha(page, "DataDome-слайдер: авто-drag не сработал за 3 попытки — требуется ручное решение")
 
-    # 3. Чекбокс проверки человека (галочка «Я не робот» / SmartCaptcha / Turnstile / reCAPTCHA)
-    print("🤖 [Чекбокс] На странице проверка 'Я не робот' (галочка). Выполняем автоклик...")
+    print("[Чекбокс] На странице проверка 'Я не робот' (галочка). Выполняем автоклик...")
 
-    # Структурная проверка: вдруг галочка уже отмечена (текстовый детектор модалки её не видит)
     cb_checked_pre, cb_desc_pre = is_robot_verification_checkbox_checked(page)
     if cb_checked_pre:
-        print(f"✅ [Чекбокс] Проверка 'Я не робот' уже пройдена ({cb_desc_pre})!")
+        print(f"[Чекбокс] Проверка 'Я не робот' уже пройдена ({cb_desc_pre})!")
         page.wait_for_timeout(500)
         return True
 
-    # Стратегия «поля сначала»: в форме рядом с капчей есть незаполненные поля — клик галочки
-    # до заполнения формы не срабатывает. Агент заполнит поля и вернётся к чекбоксу.
-    # Gotcha recruitgarden.com: чекбокс согласия 'I am not a robot' — часть формы, которую нужно заполнить.
     if has_unfilled_form_fields_near_captcha(page):
-        print("📝 [Чекбокс] В форме рядом с капчей есть незаполненные поля — агент сначала заполнит поля, затем галочку")
+        print("[Чекбокс] В форме рядом с капчей есть незаполненные поля — агент сначала заполнит поля, затем галочку")
         return False
 
     for cb_attempt in [1, 2]:
-        print(f"👉 [Чекбокс] Попытка {cb_attempt} нажатия на галочку 'Я не робот'...")
+        print(f"[Чекбокс] Попытка {cb_attempt} нажатия на галочку 'Я не робот'...")
         clicked, cb_desc = solve_robot_verification_or_captcha(page)
         if not clicked and cb_attempt == 1:
             page.wait_for_timeout(1000)
             continue
 
-        # Ждем реакции страницы после клика по чекбоксу (2.5 сек)
         page.wait_for_timeout(2500)
 
-        # Проверяем: не вылезла ли после нажатия на галочку текстовая капча (два слова с картинки)!
         is_txt_now, txt_now_desc = is_text_image_captcha_active(page)
         if is_txt_now:
-            print("💡 [SmartCaptcha] Нажатие галочки раскрыло текстовую капчу (ввод двух слов с картинки).")
+            print("[SmartCaptcha] Нажатие галочки раскрыло текстовую капчу (ввод двух слов с картинки).")
             return run_two_vision_attempts("Раскрылась после нажатия галочки")
 
-        # Проверяем, не открылись ли интерактивные картинки (светофоры/гидранты)
         is_img_now, img_now_desc = is_interactive_image_captcha_active(page)
         if is_img_now:
             return wait_for_user_captcha(page, img_now_desc)
 
-        # Структурная проверка состояния галочки (надёжнее текстового детектора модалки)
         cb_checked, cb_desc = is_robot_verification_checkbox_checked(page)
         if cb_checked:
-            print(f"✅ [Чекбокс] Галочка принята ({cb_desc}) — проверка человека пройдена!")
+            print(f"[Чекбокс] Галочка принята ({cb_desc}) — проверка человека пройдена!")
             page.wait_for_timeout(1000)
             return True
 
-        # Проверяем, исчезла ли капча полностью
         has_cap_now, _ = is_any_captcha_on_page(page)
         if not has_cap_now:
-            print(f"✅ [Чекбокс] Капча успешно решена с попытки {cb_attempt} (галочка принята)!")
+            print(f"[Чекбокс] Капча успешно решена с попытки {cb_attempt} (галочка принята)!")
             page.wait_for_timeout(1000)
             return True
 
-    # Финальная проверка: вдруг текстовая капча появилась с задержкой анимации
     is_txt_final, _ = is_text_image_captcha_active(page)
     if is_txt_final:
         return run_two_vision_attempts("Раскрылась с задержкой анимации")
 
-    # Обе попытки клика по чекбоксу не увенчались успехом. Если в форме рядом с капчей есть
-    # незаполненные поля — другая стратегия: агент заполнит поля и повторит клик по галочке
-    # (пользователя не зовём prematurely — форма ещё не заполнена).
     if has_unfilled_form_fields_near_captcha(page):
-        print("📝 [Чекбокс] Галочка не сработала, но в форме есть незаполненные поля — агент заполнит поля и повторит")
+        print("[Чекбокс] Галочка не сработала, но в форме есть незаполненные поля — агент заполнит поля и повторит")
         return False
 
-    # Обе попытки клика по чекбоксу не увенчались успехом — зовем пользователя
     return wait_for_user_captcha(page, "Чекбокс 'Я не робот' не сработал за 2 попытки (требуется ручное решение)")
 
 if __name__ == "__main__":

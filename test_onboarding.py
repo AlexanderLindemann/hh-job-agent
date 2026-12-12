@@ -95,8 +95,6 @@ class TestOnboardingFlow(unittest.TestCase):
         self.assertIsNone(res["auto_loaded_previous_model"])
 
     def test_scan_llm_autostarts_provider_and_autoloads_previous_model(self):
-        # После перезагрузки: сервер LM Studio офлайн, но программа установлена,
-        # а в config.json сохранена ранее активная модель — скан должен всё подхватить сам.
         cfg_path = self.project_dir / "config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
         cfg["lm_studio_url"] = "http://127.0.0.1:1235/v1"
@@ -112,7 +110,7 @@ class TestOnboardingFlow(unittest.TestCase):
             if url == "http://127.0.0.1:1235/v1/models":
                 lm_probe_calls["n"] += 1
                 if lm_probe_calls["n"] == 1:
-                    return None  # сервер ещё не поднят
+                    return None
                 return {"data": [{"id": "qwen2.5vl:7b"}]}
             return None
 
@@ -151,7 +149,6 @@ class TestOnboardingFlow(unittest.TestCase):
         cfg["vision_model"] = "qwen2.5vl:7b"
         cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
 
-        # Генерируем реальный DOCX-файл резюме
         doc_ru = docx.Document()
         doc_ru.add_paragraph("Иван Петров — Senior Java / Kotlin Backend Developer, 6 лет опыта, Москва.")
         doc_ru.add_paragraph("Стек: Java 21, Spring Boot, Kafka, PostgreSQL, Docker. Email: ivan@example.com")
@@ -176,7 +173,6 @@ class TestOnboardingFlow(unittest.TestCase):
                 "cover_letter_tone": "Уверенный инженерный стиль",
                 "candidate": {"name": "Иван Петров", "email": "ivan@example.com", "city_ru": "Москва"},
             }),
-            # qa_hr chunk 1/2
             _make_fake_llm_response({
                 "items": [
                     {
@@ -187,9 +183,7 @@ class TestOnboardingFlow(unittest.TestCase):
                     },
                 ]
             }),
-            # qa_hr chunk 2/2
             _make_fake_llm_response({"items": []}),
-            # qa_exp
             _make_fake_llm_response({
                 "items": [
                     {
@@ -200,7 +194,6 @@ class TestOnboardingFlow(unittest.TestCase):
                     },
                 ]
             }),
-            # qa_tech
             _make_fake_llm_response({"items": []}),
             _make_fake_llm_response({
                 "target_query": "Java",
@@ -221,7 +214,6 @@ class TestOnboardingFlow(unittest.TestCase):
                 "cover_letter_tone": "Concise senior backend style",
                 "candidate": {"name_en": "Ivan Petrov"},
             }),
-            # qa_hr chunk 1/2
             _make_fake_llm_response({
                 "items": [
                     {
@@ -232,9 +224,7 @@ class TestOnboardingFlow(unittest.TestCase):
                     },
                 ]
             }),
-            # qa_hr chunk 2/2
             _make_fake_llm_response({"items": []}),
-            # qa_exp (дубль по 'java experience' не должен задублироваться)
             _make_fake_llm_response({
                 "items": [
                     {
@@ -245,7 +235,6 @@ class TestOnboardingFlow(unittest.TestCase):
                     },
                 ]
             }),
-            # qa_tech
             _make_fake_llm_response({"items": []}),
             _make_fake_llm_response({
                 "target_query": "Java",
@@ -266,7 +255,6 @@ class TestOnboardingFlow(unittest.TestCase):
 
             client = TestClient(app_server.app)
 
-            # 1. Загрузка RU DOCX
             res_ru = client.post(
                 "/api/onboarding/upload_resume",
                 json={"lang": "ru", "filename": "cv_ru.docx", "content_base64": ru_b64},
@@ -276,7 +264,6 @@ class TestOnboardingFlow(unittest.TestCase):
             self.assertEqual(events_ru[-1]["type"], "result")
             self.assertTrue((self.project_dir / "cv" / "CV_ru.docx").exists())
 
-            # 2. Загрузка EN DOCX — обогащение без дублирования
             res_en = client.post(
                 "/api/onboarding/upload_resume",
                 json={"lang": "en", "filename": "cv_en.docx", "content_base64": en_b64},
@@ -287,11 +274,9 @@ class TestOnboardingFlow(unittest.TestCase):
             self.assertTrue((self.project_dir / "cv" / "CV_en.docx").exists())
 
             qa_saved = json.loads((self.project_dir / "qa_answers.json").read_text(encoding="utf-8"))
-            # Должно быть ровно 3 записи (зарплата, java, виза), без дубля java
             self.assertEqual(len(qa_saved["answers"]), 3)
             self.assertTrue(qa_saved["answers"][0]["needs_review"])
 
-            # 3. Пользователь заполняет ответ с needs_review через /api/qa/update
             upd = client.post(
                 "/api/qa/update",
                 json={
@@ -308,7 +293,6 @@ class TestOnboardingFlow(unittest.TestCase):
             self.assertFalse(qa_after["answers"][0]["needs_review"])
             self.assertEqual(qa_after["answers"][0]["answer"], "От 400 000 руб на руки")
 
-            # 4. Подтверждение поисковых запросов
             q_save = client.post(
                 "/api/onboarding/search_settings",
                 json={"search_queries": ["Java", "Kotlin", "AI Backend"], "city": "Москва", "only_remote": True},
@@ -327,7 +311,6 @@ class TestOnboardingFlow(unittest.TestCase):
             )
 
     def test_profile_switching_preserves_profile1_and_isolates_profile2_cold_start(self):
-        # Настраиваем Профиль 1 в корне временного каталога с уникальными данными
         p1_cfg = {
             "target_query": "Rust",
             "search_queries": ["Rust", "Systems"],
@@ -350,13 +333,11 @@ class TestOnboardingFlow(unittest.TestCase):
             app_server._sync_profile_paths()
             client = TestClient(app_server.app)
 
-            # Проверяем сводку резюме на Профиле 1
             sum1 = client.get("/api/resume_summary")
             self.assertEqual(sum1.status_code, 200)
             self.assertTrue(sum1.json()["has_ru"])
             self.assertEqual(sum1.json()["search_queries"], ["Rust", "Systems"])
 
-            # Переключаемся на Профиль 2 (холодный старт)
             sw2 = client.post("/api/profiles/switch", json={"profile_id": "profile_2"})
             self.assertEqual(sw2.status_code, 200)
             d2 = sw2.json()
@@ -374,14 +355,12 @@ class TestOnboardingFlow(unittest.TestCase):
             self.assertEqual(sum2["vacancy_validation_prompt_ru"], "")
             self.assertEqual(sum2["vacancy_validation_prompt_en"], "")
 
-            # Сброс Профиля 2 не трогает Профиль 1
             rst = client.post("/api/profiles/reset_sandbox")
             self.assertEqual(rst.status_code, 200)
             sum2_after = client.get("/api/resume_summary").json()
             self.assertEqual(sum2_after["cover_letter_tone"], "")
             self.assertEqual(sum2_after["candidate"], {})
 
-            # Возвращаемся на Профиль 1 — все данные без потерь
             sw1 = client.post("/api/profiles/switch", json={"profile_id": "profile_1"})
             self.assertEqual(sw1.status_code, 200)
             self.assertEqual(sw1.json()["active_profile"], "profile_1")
@@ -391,9 +370,6 @@ class TestOnboardingFlow(unittest.TestCase):
             self.assertEqual(p1_qa["answers"][0]["answer"], "5 лет")
 
     def test_onboarding_llm_call_uses_real_safe_chat_completion_without_deadlock(self):
-        # Проверяем реальную цепочку _call_onboarding_llm_json -> llm.safe_chat_completion -> hardware_inference_lock
-        # без подмены safe_chat_completion, мокаем только сам сетевой вызов OpenAI client.
-        # Изолируем lock-файл и cooldown-файл в self.project_dir, чтобы не зависеть от внешнего процесса в $TMPDIR.
         fake_client = SimpleNamespace(
             chat=SimpleNamespace(
                 completions=SimpleNamespace(
@@ -514,7 +490,6 @@ class TestOnboardingFlow(unittest.TestCase):
             self.assertEqual(body["vacancy_validation_prompt_en"], "МОЙ_ЕН_ПРОМПТ: проверяй визу, релокацию и B2 English.")
             self.assertEqual(body["candidate"]["phone"], "+79991112233")
 
-            # Проверяем, что телефон и новые поля появились в qa_answers.json
             qa_after = json.loads((self.project_dir / "qa_answers.json").read_text(encoding="utf-8"))
             answers = qa_after["answers"]
             phone_entry = next(a for a in answers if "номер телефона" in a["keywords"])
@@ -522,7 +497,6 @@ class TestOnboardingFlow(unittest.TestCase):
             email_entry = next(a for a in answers if a.get("candidate_field") == "email")
             self.assertEqual(email_entry["answer"], "new@example.com")
 
-            # Проверяем обратную синхронизацию: правка в /api/qa/update обновляет candidate в config.json
             email_idx = answers.index(email_entry)
             qa_upd = client.post(
                 "/api/qa/update",
@@ -532,7 +506,6 @@ class TestOnboardingFlow(unittest.TestCase):
             cfg_after = json.loads((self.project_dir / "config.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg_after["candidate"]["email"], "synced@example.com")
 
-            # 1) РФ-вакансия: Подход А классифицирует как rf_domestic и подставляет RU-промпт валидации + тон + шаблон
             res = llm.analyze_vacancy(
                 fake_client,
                 "gemma-4",
@@ -551,8 +524,6 @@ class TestOnboardingFlow(unittest.TestCase):
             self.assertIn("https://t.me/new_tg", res["cover_letter"])
             self.assertIn("synced@example.com", res["cover_letter"])
 
-            # 2) Русскоязычная команда на Кипре без визового спонсорства: классифицируется как international_or_relocation,
-            #    использует EN-промпт валидации и режет score до 4 из-за has_visa_or_citizenship_barrier=True
             captured_prompts.clear()
             market_mode.update({"scope": "international_or_relocation", "lang": "ru", "reason": "Команда на Кипре, нужна релокация"})
             scoring_payload["current"] = {
@@ -646,7 +617,6 @@ class TestOnboardingFlow(unittest.TestCase):
 
         with patch("llm.tempfile.gettempdir", return_value=str(self.project_dir)), \
              patch("llm.LAST_VISION_TS_FILE", str(self.project_dir / "last_vision.time")):
-            # 1) Сбой классификатора (битый JSON) не подменяется эвристикой — возвращается is_error=True
             bad_client = SimpleNamespace(
                 chat=SimpleNamespace(
                     completions=SimpleNamespace(
@@ -667,7 +637,6 @@ class TestOnboardingFlow(unittest.TestCase):
             self.assertTrue(err_res["is_error"])
             self.assertIsNone(err_res["fit_score"])
 
-            # 2) Российская компания на LinkedIn классифицируется как rf_domestic и получает корректные поля LinkedIn
             def li_rf_create(**kwargs):
                 user_prompt = kwargs["messages"][1]["content"]
                 if '"market_scope": "<rf_domestic | international_or_relocation>"' in user_prompt:

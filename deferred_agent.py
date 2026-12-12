@@ -38,7 +38,7 @@ def run_deferred_telegram(
     if not items:
         label = f" (источник: {src_filter})" if src_filter else ""
         period_label = f", за {period} дн." if str(period).isdigit() else ""
-        print(f"ℹ️ [Отложенные Telegram] В очереди Telegram{label}{period_label} нет ожидающих контактов.")
+        print(f"[Отложенные Telegram] В очереди Telegram{label}{period_label} нет ожидающих контактов.")
         return 0
 
     tg_tasks = []
@@ -58,7 +58,7 @@ def run_deferred_telegram(
         })
 
     from telegram_sender import batch_send_telegram_applications
-    print(f"\n💬 [Отложенные Telegram] Запуск пакетной отправки {len(tg_tasks)} сообщений через веб-версию Telegram...")
+    print(f"\n [Отложенные Telegram] Запуск пакетной отправки {len(tg_tasks)} сообщений через веб-версию Telegram...")
     results_tg = batch_send_telegram_applications(
         tasks=tg_tasks,
         streamer=streamer,
@@ -83,14 +83,14 @@ def run_deferred_telegram(
                 cover_letter=res.get("message_text", ""),
                 details=f"Telegram ({res.get('target')}): {res.get('reason')}"
             )
-            notify_user_macos("Отложенные ✅ Отклик отправлен (Telegram)!", f"{res['vacancy_title']} в {res['company']}")
+            notify_user_macos("Отложенные Отклик отправлен (Telegram)!", f"{res['vacancy_title']} в {res['company']}")
         elif res.get("skipped"):
             if q_id:
                 db.mark_queue_item_status(q_id, "dismissed", str(res.get("reason", "Пропущено при отправке в Telegram")))
         else:
             if q_id:
                 db.mark_queue_item_status(q_id, "failed", str(res.get("reason", "Ошибка отправки в Telegram")))
-    print(f"🏁 [Отложенные Telegram] Завершено: успешно {sent_count} из {len(tg_tasks)}")
+    print(f"[Отложенные Telegram] Завершено: успешно {sent_count} из {len(tg_tasks)}")
     return sent_count
 
 def run_deferred_email(
@@ -106,7 +106,7 @@ def run_deferred_email(
     if not items:
         label = f" (источник: {src_filter})" if src_filter else ""
         period_label = f", за {period} дн." if str(period).isdigit() else ""
-        print(f"📧 [Отложенные Email] В очереди Email{label}{period_label} нет ожидающих адресов.")
+        print(f"[Отложенные Email] В очереди Email{label}{period_label} нет ожидающих адресов.")
         return 0
 
     email_tasks = []
@@ -126,7 +126,7 @@ def run_deferred_email(
         })
 
     from email_sender import batch_send_gmail_applications
-    print(f"\n📧 [Отложенные Email] Запуск пакетной отправки {len(email_tasks)} писем через веб-версию Gmail...")
+    print(f"\n [Отложенные Email] Запуск пакетной отправки {len(email_tasks)} писем через веб-версию Gmail...")
     results_emails = batch_send_gmail_applications(
         tasks=email_tasks,
         streamer=streamer,
@@ -151,14 +151,14 @@ def run_deferred_email(
                 cover_letter=res.get("cover_letter", ""),
                 details=f"Email ({res.get('to_email')}): {res.get('reason')}"
             )
-            notify_user_macos("Отложенные ✅ Отклик отправлен (Email)!", f"{res['vacancy_title']} в {res['company']}")
+            notify_user_macos("Отложенные Отклик отправлен (Email)!", f"{res['vacancy_title']} в {res['company']}")
         elif res.get("skipped"):
             if q_id:
                 db.mark_queue_item_status(q_id, "dismissed", str(res.get("reason", "Пропущено при отправке Email")))
         else:
             if q_id:
                 db.mark_queue_item_status(q_id, "failed", str(res.get("reason", "Ошибка отправки Email")))
-    print(f"🏁 [Отложенные Email] Завершено: успешно {sent_count} из {len(email_tasks)}")
+    print(f"[Отложенные Email] Завершено: успешно {sent_count} из {len(email_tasks)}")
     return sent_count
 
 def run_deferred_ats(
@@ -217,15 +217,15 @@ def run_deferred_all(
     order, sub_cfg = get_deferred_substages_config()
     period_label = f" [период: {period} дн.]" if str(period).isdigit() else f" [период: {period}]"
     print("\n" + "=" * 70)
-    print(f"🚀 [Отложенные сообщения] НАЧАЛО ЦИКЛА ОТПРАВКИ НАКОПЛЕННЫХ ОТКЛИКОВ{period_label}")
-    print(f"📋 Порядок подэтапов: {' -> '.join(order)}")
+    print(f"[Отложенные сообщения] НАЧАЛО ЦИКЛА ОТПРАВКИ НАКОПЛЕННЫХ ОТКЛИКОВ{period_label}")
+    print(f"Порядок подэтапов: {' -> '.join(order)}")
     print("=" * 70)
 
     for st in order:
         st_lower = st.lower().strip()
         is_enabled = sub_cfg.get(st_lower, True)
         if not is_enabled:
-            print(f"⏭️ [Отложенные сообщения] Подэтап '{st_lower}' отключен в настройках. Пропуск.")
+            print(f"[Отложенные сообщения] Подэтап '{st_lower}' отключен в настройках. Пропуск.")
             continue
 
         if st_lower == "telegram":
@@ -252,7 +252,7 @@ def run_deferred_all(
             )
 
     print("\n" + "=" * 70)
-    print(f"🏁 [Отложенные сообщения] ЦИКЛ ЗАВЕРШЕН. Всего отправлено: {total_sent}")
+    print(f"[Отложенные сообщения] ЦИКЛ ЗАВЕРШЕН. Всего отправлено: {total_sent}")
     print("=" * 70)
     return total_sent
 

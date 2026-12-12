@@ -28,7 +28,6 @@ export const InterviewsModal: React.FC<InterviewsModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85">
       <div className="relative w-full max-w-2xl max-h-[80vh] flex flex-col bg-neutral-900 rounded-none overflow-hidden">
-        {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 bg-neutral-950">
           <div>
             <h3 className="font-semibold text-neutral-100 text-sm">
@@ -46,7 +45,6 @@ export const InterviewsModal: React.FC<InterviewsModalProps> = ({
           </button>
         </div>
 
-        {/* List */}
         <div className="flex-1 overflow-y-auto p-5 space-y-2.5">
           {interviews.length === 0 ? (
             <div className="text-center py-12 text-neutral-500 text-xs">
@@ -88,7 +86,6 @@ export const InterviewsModal: React.FC<InterviewsModalProps> = ({
           )}
         </div>
 
-        {/* Footer */}
         <div className="px-5 py-3 bg-neutral-950 text-right">
           <button
             onClick={onClose}

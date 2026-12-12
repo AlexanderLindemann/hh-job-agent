@@ -131,7 +131,7 @@ Respond strictly in valid JSON:
                 "reasoning": parsed.get("reasoning", ""),
             }
     except Exception as e_llm:
-        print(f"⚠️ [Dropdown LLM] Ошибка семантического подбора опции: {e_llm}")
+        print(f"[Dropdown LLM] Ошибка семантического подбора опции: {e_llm}")
 
     return {"matched_index": None, "search_hint": None, "reasoning": "LLM parse failed"}
 
@@ -190,7 +190,7 @@ Respond strictly in valid JSON:
             if hint and hint.lower() != failed_query.strip().lower():
                 return hint
     except Exception as e_llm:
-        print(f"⚠️ [Dropdown LLM] Ошибка подбора поискового запроса autocomplete: {e_llm}")
+        print(f"[Dropdown LLM] Ошибка подбора поискового запроса autocomplete: {e_llm}")
     return None
 
 
@@ -896,7 +896,6 @@ def select_dropdown_option(
                 return []
             collected: List[str] = list(init.get("options") or [])
             seen = set(collected)
-            # Нет скроллера или список влазит в контейнер — опции уже собраны полностью
             if not init.get("has_scroller") or (init.get("scroll_height", 0) - init.get("client_height", 0) <= 4):
                 return collected
             for _ in range(60):
@@ -932,8 +931,6 @@ def select_dropdown_option(
         matches_chosen = bool(chosen_tokens and all(t in after_tokens for t in chosen_tokens)) or bool(
             val_tokens and all(t in after_tokens for t in val_tokens)
         )
-        # Защита от ложного подтверждения (напр. выбор '+212' вместо 'Vietnam +84'):
-        # при наличии непустого текста требуем пересечение хотя бы по одному токену выбранной опции.
         overlap_pool = set(chosen_tokens) | set(val_tokens)
         has_token_overlap = bool(overlap_pool and (after_tokens & overlap_pool))
         closed_cleanly = (not st_after.get("expanded")) or (not st_after.get("anyListboxVisible"))
@@ -1016,7 +1013,6 @@ def select_dropdown_option(
             opt_idx,
         )
         if not marked:
-            # Виртуализация: помеченный ранее узел мог быть размонтирован — ищем по тексту со скроллом контейнера
             if _scroll_option_into_view(chosen_text):
                 marked = True
         if not marked:
@@ -1070,7 +1066,6 @@ def select_dropdown_option(
                     except Exception:
                         pass
 
-                # Наводим мышь на целевую опцию, чтобы React-Select/ARIA перевёл фокус прямо на неё
                 try:
                     opt_loc.hover(timeout=800)
                     active_page.wait_for_timeout(60)
@@ -1166,12 +1161,10 @@ def select_dropdown_option(
         return True, [], []
 
     try:
-        # Стадия 1: Открываем и изолируем контейнер выпадающего списка + фиксируем его тип по DOM
         _open_and_isolate_dropdown(click_trigger=True)
         dd_profile = _detect_dropdown_profile()
         _publish_profile_to_meta(dd_profile)
 
-        # Стадия 2: Сначала читаем реальные опции без поиска (чтобы не сломать короткие списки вроде English Level)
         raw_collected = _collect_options_from_active_dropdown()
         real_options = [o for o in raw_collected if not _is_placeholder_or_empty_marker(o)]
         had_initial_options = bool(real_options)
@@ -1179,14 +1172,12 @@ def select_dropdown_option(
         search_used = False
         exact_idx = _find_exact_match_index(raw_collected, val_str) if real_options else None
 
-        # Если точного совпадения нет и список пуст либо очень длинный (>= 15, например Country / Phone code), пробуем поиск
         if exact_idx is None and (not real_options or len(real_options) >= 15):
             typed_ok, filtered_collected, filtered_real = _search_and_collect(val_str)
             if not typed_ok:
                 filtered_collected, filtered_real = [], []
             else:
                 search_used = True
-            # Если запрос вида "Vietnam +84" не нашёл опций при поиске (сайт ищет только по названию страны), пробуем без "+84"
             if not filtered_real and typed_ok:
                 clean_q = re.sub(r"\s*\(?\+\d+\)?\s*$", "", val_str).strip()
                 if clean_q and clean_q.lower() != val_str.lower():
@@ -1198,15 +1189,12 @@ def select_dropdown_option(
                 real_options = filtered_real
                 exact_idx = _find_exact_match_index(raw_collected, val_str)
             elif typed_ok:
-                # Поиск дал 'No options' — сбрасываем React-safe способом, чтобы увидеть полный список (или попробовать city-хинт)
                 _clear_search_input_react_safe()
                 _isolate_dropdown_container()
                 raw_collected = _collect_options_from_active_dropdown()
                 real_options = [o for o in raw_collected if not _is_placeholder_or_empty_marker(o)]
                 exact_idx = _find_exact_match_index(raw_collected, val_str)
 
-                # Если поле — асинхронный autocomplete (изначально пустое) и по запросу (например, страна вместо города) 0 опций —
-                # просим LLM предложить альтернативный поисковый запрос (например, город из профиля кандидата).
                 if not real_options and before_st.get("isTextInput") and llm_client is not None:
                     alt_hint = _llm_suggest_autocomplete_query(
                         client=llm_client,
@@ -1223,7 +1211,6 @@ def select_dropdown_option(
                             real_options = hint_real
                             exact_idx = _find_exact_match_index(raw_collected, alt_hint)
 
-        # Стадия 3: Семантический подбор опции (точное совпадение -> LLM -> оффлайн-фолбэк)
         chosen_raw_idx: Optional[int] = exact_idx
         if chosen_raw_idx is None and real_options:
             if llm_client is not None:
@@ -1263,12 +1250,10 @@ def select_dropdown_option(
                 if fb_idx is not None:
                     chosen_raw_idx = raw_collected.index(real_options[fb_idx])
 
-        # Стадия 4: Клик и двухфазная анти-сброс верификация
         if chosen_raw_idx is not None and 0 <= chosen_raw_idx < len(raw_collected):
             chosen_text = raw_collected[chosen_raw_idx]
             ok_sel, after_st, used_strat = _click_and_verify_option(chosen_raw_idx, chosen_text)
             if ok_sel:
-                # Мульти-select оставляет список открытым после выбора — закрываем, чтобы не перекрывать форму
                 if (after_st or {}).get("expanded") or (after_st or {}).get("anyListboxVisible"):
                     try:
                         active_page.keyboard.press("Escape")
@@ -1279,7 +1264,6 @@ def select_dropdown_option(
                     meta_out.update({"strategy_id": used_strat, "in_progress": False, "opened_options": real_options[:15]})
                 return True, f"Selected '{chosen_text}'"
 
-            # Если выбор сбросился — одна повторная попытка переоткрыть и выбрать
             _open_and_isolate_dropdown(click_trigger=True)
             retry_collected = _collect_options_from_active_dropdown()
             retry_idx = _find_exact_match_index(retry_collected, chosen_text)
@@ -1297,7 +1281,6 @@ def select_dropdown_option(
                     return True, f"Selected '{retry_collected[retry_idx]}'"
                 used_strat = used_strat_retry
 
-            # Если список остался открытым и включён режим промежуточного состояния — оставляем для Vision / следующего шага
             still_open = bool((after_st or {}).get("anyListboxVisible") or (after_st or {}).get("expanded"))
             if keep_open_on_in_progress and still_open and real_options:
                 if isinstance(meta_out, dict):
@@ -1323,7 +1306,6 @@ def select_dropdown_option(
             opts_hint = f" Available options ({len(real_options)}): {real_options[:20]}" if real_options else ""
             return False, f"Clicked '{chosen_text}' but selection did not stick (field still shows '{after_st.get('text', '')}').{opts_hint}"
 
-        # Опция не найдена
         report_opts = real_options if real_options else raw_collected
         if keep_open_on_in_progress and report_opts:
             if isinstance(meta_out, dict):

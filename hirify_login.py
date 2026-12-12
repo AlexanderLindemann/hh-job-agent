@@ -13,12 +13,11 @@ HIRIFY_USER_DATA_DIR = os.path.abspath("./hirify_browser_data")
 
 def main():
     print("=" * 70)
-    print("🚀 Открываем Hirify.me в Chrome для авторизации")
-    print(f"📁 Папка профиля: {HIRIFY_USER_DATA_DIR}")
+    print("Открываем Hirify.me в Chrome для авторизации")
+    print(f"Папка профиля: {HIRIFY_USER_DATA_DIR}")
     print("=" * 70)
 
     cleanup_stale_singleton_lock(HIRIFY_USER_DATA_DIR)
-    # Окно авторизации Hirify по умолчанию ВСЕГДА открывается в отдельном видимом окне (headful)
     is_headless = False
     if "--headless" in sys.argv:
         is_headless = True
@@ -39,11 +38,10 @@ def main():
             page.goto("https://hirify.me/", wait_until="commit", timeout=4000)
         except Exception as e:
             if "Timeout" in str(e):
-                print("ℹ️ Страница входа загружается в окне Chrome...")
+                print("Страница входа загружается в окне Chrome...")
             else:
-                print(f"⚠️ Загрузка: {e}")
+                print(f"Загрузка: {e}")
 
-        # Запускаем интеллектуальный надзор за авторизацией
         success = smart_auth_login_watcher(
             page=page,
             context=context,

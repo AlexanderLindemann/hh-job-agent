@@ -148,7 +148,7 @@ def test_perform_file_upload_guards_and_success():
                     page, frame_map[nav_el["id"]], frame_map[nav_el["id"]].locator(f'[data-agent-id="{nav_el["id"]}"]').first, nav_el, pdf_path
                 )
                 assert not ok_nav and "navigation link" in msg_nav
-                assert page.url == "about:blank"  # did NOT click navigation link
+                assert page.url == "about:blank"
 
                 ok_txt, msg_txt = universal_agent._perform_file_upload(
                     page, frame_map[txt_el["id"]], frame_map[txt_el["id"]].locator(f'[data-agent-id="{txt_el["id"]}"]').first, txt_el, pdf_path
@@ -163,7 +163,6 @@ def test_perform_file_upload_guards_and_success():
                 ok_cv, msg_cv = universal_agent._perform_file_upload(
                     page, frame_map[cv_el["id"]], frame_map[cv_el["id"]].locator(f'[data-agent-id="{cv_el["id"]}"]').first, cv_el, pdf_path
                 )
-                # Новый контракт execute_upload_cv: DOM-подтверждение → detail "CV attached: <имя файла> (...)"
                 assert ok_cv and msg_cv.startswith("CV attached:") and pdf_path.split("/")[-1] in msg_cv
             finally:
                 browser.close()
@@ -282,7 +281,6 @@ def test_post_submit_audit_runs_with_redirect_callback_and_ajax_form():
                 sub_el = next(e for e in elements if e["tag"] == "button")
 
                 llm_decisions = [
-                    # Step 1: batch fill
                     _make_llm_response({
                         "thought": "Fill Name and Email in one batch.",
                         "action": "batch_fill",
@@ -291,7 +289,6 @@ def test_post_submit_audit_runs_with_redirect_callback_and_ajax_form():
                             {"element_id": email_el["id"], "value": "contact.lindemann@gmail.com", "action": "fill"},
                         ],
                     }),
-                    # Step 2: submit
                     _make_llm_response({
                         "thought": "Click Submit.",
                         "action": "click",
@@ -382,26 +379,22 @@ def test_sr_only_checkbox_portal_listbox_and_stagnation_vision():
             page.set_content(html_uzum_like)
             elements, frame_map, _, _ = universal_agent.extract_semantic_state(page)
 
-            # 1. CSS dropdown-controller checkboxes must be skipped, only #consent kept
             checkboxes = [e for e in elements if e["type"] == "checkbox"]
             assert len(checkboxes) == 1, f"Expected only #consent checkbox, got: {checkboxes}"
             consent_el = checkboxes[0]
 
-            # 2. _perform_check handles 1x1 off-screen sr-only checkbox cleanly without clicking <a href="#terms">
             c_loc = frame_map[consent_el["id"]].locator(f'[data-agent-id="{consent_el["id"]}"]').first
             ok_chk, msg_chk = universal_agent._perform_check(frame_map[consent_el["id"]], c_loc, consent_el["id"], consent_el, True)
             assert ok_chk and msg_chk == "checked", (ok_chk, msg_chk)
             assert page.locator("#consent").is_checked() is True
             assert "#terms" not in page.url
 
-            # 3. _perform_select ignores hidden header dropdown and picks 'Russia +7' when given 'Russia (+7)'
             country_el = next(e for e in elements if e["isCombobox"] and "+998" in (e.get("label") or ""))
             s_loc = frame_map[country_el["id"]].locator(f'[data-agent-id="{country_el["id"]}"]').first
             ok_sel, msg_sel = universal_agent._perform_select(page, frame_map[country_el["id"]], s_loc, country_el["id"], country_el, "Russia (+7)")
             assert ok_sel, msg_sel
             assert page.locator("#country-btn").inner_text().strip() == "Russia +7"
 
-            # 4. Stagnation detector triggers advise_stuck_agent_visually & injects STAGNATION ALERT
             page.set_content("""
             <html><body>
               <input id="cb" class="sr-cb" type="checkbox" style="position:absolute;left:-9999px;width:1px;height:1px;" required>
@@ -415,10 +408,8 @@ def test_sr_only_checkbox_portal_listbox_and_stagnation_vision():
                 captured_prompts.append(messages[0]["content"])
                 idx = len(captured_prompts)
                 if idx in (1, 2):
-                    # Two consecutive empty batch_fill calls -> stagnation_streak == 2
                     return _make_llm_response({"thought": "bad batch", "action": "batch_fill", "fields": []})
                 if idx == 3:
-                    # Now batch_fill with element_id only -> inferred as check!
                     elems_now, _, _, _ = universal_agent.extract_semantic_state(page)
                     cb_now = next(e for e in elems_now if e["type"] == "checkbox")
                     return _make_llm_response({"thought": "check consent", "action": "batch_fill", "element_id": cb_now["id"], "fields": []})
@@ -557,7 +548,6 @@ def test_audit_does_not_false_positive_on_negated_reason_and_nav_links():
     from unittest.mock import MagicMock
     import vision_inspector
 
-    # 1. Negated phrase "no application was submitted" with is_genuinely_submitted=false MUST stay False!
     mock_page = MagicMock()
     mock_page.url = "https://dcloud.tech/ru/about"
     mock_page.title.return_value = "About Us"
@@ -591,7 +581,6 @@ def test_audit_does_not_false_positive_on_negated_reason_and_nav_links():
     assert res.is_confirmed is False, res
     assert res.proof_quote == "None", res
 
-    # 2. Clicking <a href="..."> navigation link must NOT trigger verify_submission_with_neural_proof
     html_nav = """
     <html><body>
       <h1>Карьера</h1>
@@ -814,7 +803,6 @@ def test_scrollable_searchable_combobox_and_missing_option_reporting():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
-            # 1. Nested scrollable viewport finds Vietnam at the bottom & updates trigger
             page = browser.new_page()
             page.set_content(html_scrollable)
             elems, frame_map, _, _ = universal_agent.extract_semantic_state(page)
@@ -827,7 +815,6 @@ def test_scrollable_searchable_combobox_and_missing_option_reporting():
             cb_after = next(e for e in elems_after if e.get("isCombobox"))
             assert cb_after["value"] == "Vietnam", cb_after
 
-            # 2. Searchable EU-only dropdown: missing Vietnam reports Available options, then fallback selects Germany
             page2 = browser.new_page()
             page2.set_content(html_searchable)
             elems2, fm2, _, _ = universal_agent.extract_semantic_state(page2)
@@ -837,7 +824,6 @@ def test_scrollable_searchable_combobox_and_missing_option_reporting():
             assert not ok_miss
             assert "Germany" in msg_miss and "Poland" in msg_miss, msg_miss
 
-            # Re-extract and pick available option via searchable input
             elems2b, fm2b, _, _ = universal_agent.extract_semantic_state(page2)
             cb2b = next(e for e in elems2b if e.get("isCombobox"))
             loc2b = fm2b[cb2b["id"]].locator(f'[data-agent-id="{cb2b["id"]}"]').first
@@ -1023,7 +1009,6 @@ def test_consent_checkboxes_and_static_data_placeholder_combobox():
             formatted = universal_agent.format_elements_for_llm(elements)
             assert "[UNCHECKED] *REQUIRED_EMPTY*" in formatted, formatted
 
-            # Check hidden & role checkboxes via _perform_check
             ok_hid, msg_hid = universal_agent._perform_check(
                 frame_map[hid_cb["id"]],
                 frame_map[hid_cb["id"]].locator(f'[data-agent-id="{hid_cb["id"]}"]').first,
@@ -1040,7 +1025,6 @@ def test_consent_checkboxes_and_static_data_placeholder_combobox():
             assert ok_role is True, msg_role
             assert universal_agent._is_toggle_checked_in_dom(frame_map[role_cb["id"]], role_cb["id"]) is True
 
-            # Vision filter must preserve unchecked consent checkbox error (req-consent is still unchecked)
             with patch("browser_streamer.capture_page_screenshot", return_value=b"fake-png"), \
                  patch.object(form_auditor, "prepare_high_quality_screenshot_b64", return_value="ZmFrZQ=="), \
                  patch.object(form_auditor, "safe_chat_completion", return_value=vis_resp):
@@ -1082,15 +1066,12 @@ def test_radix_companion_checkbox_wrapper_div_and_submit_stagnation():
             page = browser.new_page()
             page.set_content(html_radix)
             elems, fmap, _, _ = universal_agent.extract_semantic_state(page)
-            # Hidden companion <input aria-hidden="true"> must NOT be exposed, and <button role="checkbox"> gets real label
             cbs = [e for e in elems if e.get("type") == "checkbox" or e.get("role") == "checkbox"]
             assert len(cbs) == 1, cbs
             assert cbs[0]["role"] == "checkbox", cbs[0]
             assert "terms and conditions" in cbs[0]["label"].lower(), cbs[0]
-            # Wrapper div[data-testid=""] must NOT be in required empty elements
             assert not any(e["tag"] == "div" and e.get("required") for e in elems), elems
 
-            # Checking <button role="checkbox"> toggles aria-checked to true
             ok_chk, msg_chk = universal_agent._perform_check(
                 fmap[cbs[0]["id"]],
                 fmap[cbs[0]["id"]].locator(f'[data-agent-id="{cbs[0]["id"]}"]').first,
@@ -1255,7 +1236,6 @@ def test_dropdown_handler_llm_semantic_match_react_chip_and_phone_code():
             page.set_content(html_syberry_like)
             elems, fmap, _, _ = universal_agent.extract_semantic_state(page)
 
-            # 1. Country: React-Select chip обновляется, even though <input>.value == ''
             c_el = next(e for e in elems if "Country of residence" in (e.get("label") or ""))
             c_loc = fmap[c_el["id"]].locator(f'[data-agent-id="{c_el["id"]}"]').first
             with patch("dropdown_handler.safe_chat_completion", side_effect=fake_dropdown_llm):
@@ -1265,7 +1245,6 @@ def test_dropdown_handler_llm_semantic_match_react_chip_and_phone_code():
                 )
             assert ok_c, msg_c
 
-            # 2. English level: запрос 'B2' семантически матчится через LLM в 'Upper-Intermediate'
             e_el = next(e for e in elems if "English level" in (e.get("label") or ""))
             e_loc = fmap[e_el["id"]].locator(f'[data-agent-id="{e_el["id"]}"]').first
             with patch("dropdown_handler.safe_chat_completion", side_effect=fake_dropdown_llm):
@@ -1276,7 +1255,6 @@ def test_dropdown_handler_llm_semantic_match_react_chip_and_phone_code():
                 )
             assert ok_e and "Upper-Intermediate" in msg_e, (ok_e, msg_e)
 
-            # 3. Phone country code picker распознан как combobox и выбирает 'Viet Nam (+84)' через LLM
             p_el = next(e for e in elems if e.get("isCombobox") and "Phone country code" in (e.get("label") or ""))
             p_loc = fmap[p_el["id"]].locator(f'[data-agent-id="{p_el["id"]}"]').first
             with patch("dropdown_handler.safe_chat_completion", side_effect=fake_dropdown_llm):
@@ -1287,7 +1265,6 @@ def test_dropdown_handler_llm_semantic_match_react_chip_and_phone_code():
                 )
             assert ok_p and "Viet Nam (+84)" in msg_p, (ok_p, msg_p)
 
-            # 4. Проверяем, что EXTRACT_DOM_JS считывает выбранные chip-значения
             elems_after, _, _, _ = universal_agent.extract_semantic_state(page)
             c_after = next(e for e in elems_after if "Country of residence" in (e.get("label") or ""))
             e_after = next(e for e in elems_after if "English level" in (e.get("label") or ""))
@@ -1457,7 +1434,6 @@ def test_shadow_dom_disabled_submit_guard_and_async_autocomplete_dropdown():
                 assert loc_el["isCombobox"] is True, loc_el
                 assert sub_el["disabled"] is True, sub_el
 
-                # Verify openDropdown + li label isolation when floating ul appears
                 loc_loc = frame_map[loc_el["id"]].locator(f'[data-agent-id="{loc_el["id"]}"]').first
                 loc_loc.type("Da Nang", delay=10)
                 page.wait_for_timeout(300)
@@ -1467,7 +1443,6 @@ def test_shadow_dom_disabled_submit_guard_and_async_autocomplete_dropdown():
                 assert len(li_opts) == 2, elems_open
                 assert li_opts[0]["label"] == li_opts[0]["text"], li_opts[0]
 
-                # Reset location input before running full ReAct loop
                 loc_loc.fill("")
                 page.wait_for_timeout(150)
 
@@ -1491,7 +1466,6 @@ def test_shadow_dom_disabled_submit_guard_and_async_autocomplete_dropdown():
                     cur_sub = next(e for e in cur_elems if e.get("tag") == "button" and "apply now" in (e.get("label") or "").lower())
 
                     if step_counter["n"] == 1:
-                        # Fill name, email, consent first (leaving location unselected -> Apply now stays DISABLED)
                         return _make_llm_response({
                             "thought": "Fill name, email and check consent",
                             "action": "batch_fill",
@@ -1502,7 +1476,6 @@ def test_shadow_dom_disabled_submit_guard_and_async_autocomplete_dropdown():
                             ],
                         })
                     if step_counter["n"] == 2:
-                        # Attempt clicking DISABLED Apply now even with all required text inputs filled -> must hit disabled guard!
                         return _make_llm_response({
                             "thought": "Try clicking Apply now while disabled",
                             "action": "click",
@@ -1573,7 +1546,6 @@ def test_shadow_dom_disabled_submit_guard_and_async_autocomplete_dropdown():
                     )
                 assert ok is True, reason
                 assert "Thank you for your application!" in reason, reason
-                # Proof was called only once (after step 3 enabled submit, NOT after blocked step 1)
                 assert mock_proof.call_count == 1, mock_proof.call_count
             finally:
                 browser.close()
@@ -1672,7 +1644,6 @@ def test_ashby_yes_no_button_groups_cover_letter_and_na_skip():
                 page.set_content(html_ashby)
 
                 elements, _, _, _ = universal_agent.extract_semantic_state(page)
-                # Decorative cursor:pointer span inside radio wrapper must NOT be extracted
                 assert not any(e["tag"] == "span" for e in elements), elements
                 q1_no = next(e for e in elements if e.get("text") == "No" and "legal right to work" in (e.get("label") or "").lower())
                 q2_yes = next(e for e in elements if e.get("text") == "Yes" and "sponsor a visa" in (e.get("label") or "").lower())
@@ -1685,7 +1656,6 @@ def test_ashby_yes_no_button_groups_cover_letter_and_na_skip():
                 formatted = universal_agent.format_elements_for_llm(elements)
                 assert "*REQUIRED_CHOICE_UNSELECTED*" in formatted, formatted
 
-                # Vision filter must NOT discard unselected required Yes/No button-group error
                 vis_err_resp = _make_llm_response({
                     "is_visually_ready": False,
                     "has_visual_errors": True,
@@ -1714,7 +1684,6 @@ def test_ashby_yes_no_button_groups_cover_letter_and_na_skip():
                     el_sub = next(e for e in cur_els if e.get("tag") == "button" and e.get("text") == "Submit Application")
 
                     if step_n["n"] == 1:
-                        # Pass single-brace {COVER_LETTER}, N/A on optional field, and LinkedIn radio
                         return _make_llm_response({
                             "thought": "Fill form with {COVER_LETTER} and N/A",
                             "action": "batch_fill",
@@ -1725,7 +1694,6 @@ def test_ashby_yes_no_button_groups_cover_letter_and_na_skip():
                             ],
                         })
                     if step_n["n"] == 2:
-                        # Premature submit proceeds to the site; site ignores submit -> post-submit proof returns False
                         return _make_llm_response({
                             "thought": "Try submitting early",
                             "action": "click",
@@ -1735,7 +1703,6 @@ def test_ashby_yes_no_button_groups_cover_letter_and_na_skip():
                             "is_final_submit": True,
                         })
                     if step_n["n"] == 3:
-                        # Click Q1 No even with hallucinated is_final_submit=True -> guard must strip is_final_submit!
                         return _make_llm_response({
                             "thought": "Click No for legal right to work, then submit",
                             "action": "click",
@@ -1745,7 +1712,6 @@ def test_ashby_yes_no_button_groups_cover_letter_and_na_skip():
                             "is_final_submit": True,
                         })
                     if step_n["n"] == 4:
-                        # Test batch_fill clicking an option button even with default action='fill'
                         return _make_llm_response({
                             "thought": "Click Yes for visa sponsorship via batch_fill",
                             "action": "batch_fill",
@@ -1796,13 +1762,11 @@ def test_ashby_yes_no_button_groups_cover_letter_and_na_skip():
                     )
 
                 assert ok is True, reason
-                # Prompt itself must contain double-braced {{COVER_LETTER}}, never unescaped single braces
                 assert "{{COVER_LETTER}}" in prompts_seen[0], prompts_seen[0]
                 assert page.locator("#opt-note").input_value() == "", "Optional field must not receive N/A"
                 assert page.locator("#req-cover").input_value() == "Experienced Senior Java Engineer."
                 assert page.locator("#q1-no").get_attribute("aria-pressed") == "true"
                 assert page.locator("#q2-yes").get_attribute("aria-pressed") == "true"
-                # Pre-flight audit_step_visually must NOT be called; Proof called on step 2 & step 5 (NOT step 3 option button!)
                 assert mock_pre_vis.call_count == 0, mock_pre_vis.call_count
                 assert mock_proof.call_count == 2, mock_proof.call_count
             finally:
@@ -1900,7 +1864,6 @@ def test_submit_bypasses_preflight_vision_and_resets_cache_on_site_validation_er
                             "is_final_submit": True,
                         })
                     if step_n["n"] == 3:
-                        # After site rejected submit, fix email via batch_fill — must NOT be skipped by S0_vision_confirmed!
                         return _make_llm_response({
                             "thought": "Fix email per site error banner",
                             "action": "batch_fill",
@@ -2278,7 +2241,6 @@ def test_rejected_submit_blocks_redundant_resubmit_and_surfaces_vision_feedback(
                     )
                 assert ok is True, reason
                 assert "Заявка принята" in reason, reason
-                # Step 2 redundant submit was blocked locally -> proof only called on step 1 (reject) and step 4 (success)
                 assert mock_proof.call_count == 2, mock_proof.call_count
                 assert mock_advise.call_count == 1, mock_advise.call_count
                 assert "PREVIOUS SUBMIT WAS REJECTED" in prompts_seen[2]
@@ -2388,7 +2350,6 @@ def test_vision_confirmed_allows_updating_text_and_captcha_enables_submit():
                             ],
                         })
                     if step_n["n"] == 2:
-                        # Shorten motivation text — must NOT be blocked by S0_vision_confirmed!
                         return _make_llm_response({
                             "thought": "Shorten motivation text to <= 255 chars",
                             "action": "batch_fill",
@@ -2439,7 +2400,6 @@ def test_vision_confirmed_allows_updating_text_and_captcha_enables_submit():
                 call_idx = {"i": 0}
                 def fake_has_captcha_gated(pg):
                     call_idx["i"] += 1
-                    # Keep captcha unsolved until step 3 click attempt!
                     if step_n["n"] < 3:
                         return (False, "")
                     return fake_has_captcha(pg)
@@ -3019,7 +2979,6 @@ def test_cross_domain_apply_button_triggers_external_site_handoff():
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
-    # 1. Юнит-проверки сравнения сайтов по корневому домену
     assert universal_agent._extract_site_root_domain("https://www.codingjobboard.com/job/123") == "codingjobboard.com"
     assert universal_agent._extract_site_root_domain("https://wrshealth.applytojob.com/apply/abc") == "applytojob.com"
     assert universal_agent._extract_site_root_domain("https://auth.my.games/login") == "my.games"
@@ -3348,7 +3307,6 @@ def test_ashby_radio_questions_unique_signatures_and_portal_vacancy_relevance():
                 no_rel = next(r for r in radios if "relatives" in r["label"].lower() and r["label"].endswith(": No"))
                 assert universal_agent._resolve_want_checked(no_rel, "No") is True
 
-                # Part B: Portal navigation (/ -> /job/sf-backend) detects low-score vacancy before filling form
                 page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
                 out_portal = {}
                 portal_llm_calls = {"n": 0}
@@ -3418,7 +3376,6 @@ def test_ashby_radio_questions_unique_signatures_and_portal_vacancy_relevance():
                 assert out_portal.get("score") == 4, out_portal
                 assert portal_llm_calls["n"] == 1, "Form ReAct LLM must not run after low-score check"
 
-                # Part C: Direct form fill confirms 'No' on Q1 does NOT block 'Yes' or 'Yes' on Q2/Q3 via S0_vision_confirmed
                 page.goto(f"http://127.0.0.1:{port}/job/sf-backend", wait_until="domcontentloaded")
                 step_c = {"n": 0}
 
@@ -3547,7 +3504,6 @@ def test_active_modal_isolates_background_apply_buttons_and_prioritizes_form():
                 "is_final_submit": False,
             })
         if step_num == 2:
-            # Verify Step 2 prompt isolated modal elements and hid background buttons in INTERACTIVE ELEMENTS
             assert "Active Modal Dialog: OPEN" in prompt, prompt[:600]
             inter_sec = prompt.split("INTERACTIVE ELEMENTS:")[1].split("DECISION RULES:")[0]
             assert "Откликнуться (низ)" not in inter_sec, f"Background apply button must be hidden: {inter_sec}"
@@ -3627,7 +3583,6 @@ def test_active_modal_isolates_background_apply_buttons_and_prioritizes_form():
 
 
 def test_corner_chat_widget_not_treated_as_blocking_modal_and_modal_iframe_preserved():
-    # 1) Угловой чат-виджет (role="dialog" без aria-modal) НЕ должен прятать форму на странице
     chat_html = """
     <html><body>
       <form id="app_form">
@@ -3640,7 +3595,6 @@ def test_corner_chat_widget_not_treated_as_blocking_modal_and_modal_iframe_prese
       </div>
     </body></html>
     """
-    # 2) Модалка с iframe внутри: activeModalHasIframe=True, элементы дочернего iframe сохраняются
     iframe_modal_html = """
     <html><body>
       <button id="bg_btn">Apply Background</button>
@@ -3831,16 +3785,12 @@ def test_captcha_deferred_until_form_filled_then_solved_before_submit():
 
                 assert ok is True, reason
                 assert "Application submitted successfully" in reason, reason
-                # Ядро фикса бага: капча НЕ решалась на шагах 2/3 (дефerral до Submit)
                 assert not any("Step 2" in c or "Step 3" in c for c in solve_contexts), f"Captcha must be deferred at steps 2/3: {solve_contexts}"
-                # Решена ровно один раз — непосредственно перед кликом Submit
                 assert len(solve_contexts) == 1, f"Expected exactly one captcha solve before Submit: {solve_contexts}"
                 assert solve_contexts[0].startswith("Перед нажатием кнопки отправки"), solve_contexts[0]
-                # Промпты шагов 2 и 3 содержат PRESENT-статус и запрет кликать чекбокс самому
                 assert "Captcha Status: PRESENT" in prompts_seen[1], prompts_seen[1][:800]
                 assert "DO NOT click the captcha" in prompts_seen[1]
                 assert "Captcha Status: PRESENT" in prompts_seen[2], prompts_seen[2][:800]
-                # Чекбокс отмечен реальным solver'ом, Submit прошёл
                 assert page.evaluate("() => document.getElementById('robot_cb').checked") is True
                 assert page.evaluate("() => document.getElementById('done_msg').style.display") == "block"
             finally:
@@ -4000,14 +3950,10 @@ def test_captcha_deferred_on_site_without_required_attrs():
 
                 assert ok is True, reason
                 assert "Application submitted successfully" in reason, reason
-                # Ядро фикса: на шаге 2 (пустая форма без required) капча НЕ решалась сразу — дефerral
                 assert not any("Step 2" in c for c in solve_contexts), f"Captcha must be deferred at step 2: {solve_contexts}"
-                # Капча решена реальной цепочкой (на шаге 3 или перед Submit) — не менее одного вызова
                 assert len(solve_contexts) >= 1, f"Expected captcha solve via real chain: {solve_contexts}"
-                # Промпт шага 2 содержит PRESENT-статус и запрет кликать чекбокс самому
                 assert "Captcha Status: PRESENT" in prompts_seen[1], prompts_seen[1][:800]
                 assert "DO NOT click the captcha" in prompts_seen[1]
-                # Чекбокс отмечен реальным solver'ом, Submit прошёл
                 assert page.evaluate("() => document.getElementById('robot_cb').checked") is True
                 assert page.evaluate("() => document.getElementById('done_msg').style.display") == "block"
             finally:
@@ -4111,7 +4057,6 @@ def test_captcha_deferred_when_submit_disabled_until_form_filled():
                             "is_final_submit": False,
                         })
                     if step_n["n"] == 2:
-                        # Gotcha-сценарий: Submit disabled до заполнения полей
                         state_seen["submit_disabled_at_step2"] = page.evaluate(
                             "() => document.getElementById('sub_btn').disabled")
                         el_n = next(e for e in cur_els if "full name" in (e.get("label") or "").lower())
@@ -4177,16 +4122,11 @@ def test_captcha_deferred_when_submit_disabled_until_form_filled():
 
                 assert ok is True, reason
                 assert "Application submitted successfully" in reason, reason
-                # Gotcha-сценарий подтверждён: Submit был disabled до заполнения полей
                 assert state_seen.get("submit_disabled_at_step2") is True, state_seen
-                # Ядро фикса (Fix A): на шаге 2 (пустая форма + disabled Submit) капча НЕ решалась — дефerral
                 assert not any("Step 2" in c for c in solve_contexts), f"Captcha must be deferred at step 2: {solve_contexts}"
-                # Капча решена реальной цепочкой (на старте шага 3 или перед Submit)
                 assert len(solve_contexts) >= 1, f"Expected captcha solve via real chain: {solve_contexts}"
-                # Промпт шага 2 содержит PRESENT-статус и запрет кликать чекбокс самому
                 assert "Captcha Status: PRESENT" in prompts_seen[1], prompts_seen[1][:800]
                 assert "DO NOT click the captcha" in prompts_seen[1]
-                # Чекбокс отмечен реальным solver'ом, разблокированный Submit прошёл
                 assert page.evaluate("() => document.getElementById('robot_cb').checked") is True
                 assert page.evaluate("() => document.getElementById('done_msg').style.display") == "block"
             finally:
@@ -4239,19 +4179,16 @@ def test_captcha_solver_defers_click_until_form_fields_filled():
                 return False
 
             with patch("captcha_solver.wait_for_user_captcha", side_effect=spy_wait):
-                # До заполнения: незаполненные поля — чекбокс НЕ кликается, пользователя НЕ зовём
                 assert captcha_solver.has_unfilled_form_fields_near_captcha(page) is True
                 ok_before = captcha_solver.check_and_solve_captcha(page, "Unit test before fill")
                 assert ok_before is False, "Captcha must be deferred until form is filled"
                 assert not user_calls, f"User must not be called prematurely: {user_calls}"
                 assert page.evaluate("() => document.getElementById('robot_cb').checked") is False
 
-                # Заполняем поля
                 page.fill("#fname", "Aleksandr Lindemann")
                 page.fill("#femail", "contact.lindemann@gmail.com")
                 assert captcha_solver.has_unfilled_form_fields_near_captcha(page) is False
 
-                # После заполнения: чекбокс кликается реальной цепочкой — успех
                 ok_after = captcha_solver.check_and_solve_captcha(page, "Unit test after fill")
                 assert ok_after is True, "Checkbox must be clicked after form is filled"
                 assert page.evaluate("() => document.getElementById('robot_cb').checked") is True
@@ -4320,7 +4257,6 @@ def test_vision_checkpoint_feedback_structured_in_next_step_prompt():
                             ],
                         })
                     if step_n["n"] == 2:
-                        # Vision не подтвердил email — исправляем его следующей цепочкой
                         return _make_llm_response({
                             "thought": "Re-fill email per Vision feedback",
                             "action": "batch_fill",
@@ -4431,4 +4367,4 @@ if __name__ == "__main__":
     test_captcha_deferred_when_submit_disabled_until_form_filled()
     test_captcha_solver_defers_click_until_form_fields_filled()
     test_vision_checkpoint_feedback_structured_in_next_step_prompt()
-    print("\n🎉 ALL UNIVERSAL AGENT TESTS PASSED!")
+    print("\n ALL UNIVERSAL AGENT TESTS PASSED!")

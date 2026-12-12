@@ -73,7 +73,6 @@ def _should_skip_recent_duplicate(url: str, source_file: str, dedupe_seconds: fl
         return False
     now = time.monotonic()
     with _DEDUP_LOCK:
-        # Чистим устаревшие записи
         stale = [k for k, ts in _RECENT_REPORTED_KEYS.items() if now - ts > max(dedupe_seconds, 120.0)]
         for k in stale:
             _RECENT_REPORTED_KEYS.pop(k, None)
@@ -100,7 +99,6 @@ def normalize_error_signature(
         return f"{plat}:{fn}:{code}"[:220]
 
     msg = (error_message or "").strip()
-    # Убираем URL, числовые ID, кавычки с динамическим текстом, миллисекунды/счётчики
     msg = re.sub(r"https?://\S+", "<URL>", msg)
     msg = re.sub(r"\b\d{4,}\b", "<ID>", msg)
     msg = re.sub(r"'[^']{1,120}'", "'<TEXT>'", msg)
@@ -289,7 +287,6 @@ def _compact_dom_snapshot(
             if cleaned:
                 compact[key] = cleaned
 
-    # Гарантируем валидный JSON в пределах бюджета символов за счёт плавного сокращения хвоста списков
     while len(json.dumps(compact, ensure_ascii=False, indent=2)) > max_chars:
         if isinstance(compact.get("fields"), list) and len(compact["fields"]) > 5:
             compact["fields"] = compact["fields"][:-2]
@@ -678,7 +675,7 @@ def report_failure_incident(
 
         if not is_actionable:
             print(
-                f"ℹ️ [Error Reporter] Не инцидент (внешний ресурс недоступен): "
+                f"[Error Reporter] Не инцидент (внешний ресурс недоступен): "
                 f"{human_summary or error_message[:140]}"
             )
             return {
@@ -708,17 +705,17 @@ def report_failure_incident(
             )
             tag = f"РЕГРЕССИЯ #{reg}" if reg > 0 else f"#{occ}"
             print(
-                f"📝 [Error Reporter] Зафиксирована ошибка ({tag}): {sig} -> "
+                f"[Error Reporter] Зафиксирована ошибка ({tag}): {sig} -> "
                 f"отчёт для облачной LLM обновлён: {out_file}"
             )
         else:
             print(
-                f"📌 [Error Reporter] Инцидент зафиксирован (#{occ}/{min_occurrences_for_report}): {sig} "
+                f"[Error Reporter] Инцидент зафиксирован (#{occ}/{min_occurrences_for_report}): {sig} "
                 f"(попадёт в красную панель и отчёт при повторении)"
             )
         return rec
     except Exception as e_rep:
-        print(f"⚠️ [Error Reporter] Не удалось записать инцидент: {e_rep}")
+        print(f"[Error Reporter] Не удалось записать инцидент: {e_rep}")
         return {}
 
 
@@ -733,10 +730,10 @@ if __name__ == "__main__":
 
     if args.resolve:
         ok = db.resolve_error_incident(args.resolve, resolution_note=args.note)
-        print(f"{'✅ Переведено на проверку (verifying):' if ok else '⚠️ Сигнатура не найдена:'} {args.resolve}")
+        print(f"{'Переведено на проверку (verifying):' if ok else 'Сигнатура не найдена:'} {args.resolve}")
     if args.dismiss:
         ok = db.dismiss_error_incident(args.dismiss)
-        print(f"{'✅ Скрыто (dismissed):' if ok else '⚠️ Сигнатура не найдена:'} {args.dismiss}")
+        print(f"{'Скрыто (dismissed):' if ok else 'Сигнатура не найдена:'} {args.dismiss}")
 
     path = generate_recurring_error_report(out_path=Path(args.out), min_occurrences=args.min_count)
-    print(f"📄 Отчёт сформирован: {path}")
+    print(f"Отчёт сформирован: {path}")

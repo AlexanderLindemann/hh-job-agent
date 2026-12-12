@@ -52,7 +52,6 @@ class TestLlmHealthAndRecovery(unittest.TestCase):
         def fake_subprocess_run(cmd, **kwargs):
             calls.append(cmd)
             if cmd[1] == "ps":
-                # До загрузки в памяти висит только qwen4, после load — только gemma
                 if any(c[1] == "load" for c in calls):
                     payload = [{"type": "llm", "modelKey": "google/gemma-4-26b-a4b-qat", "identifier": "google/gemma-4-26b-a4b-qat"}]
                 else:

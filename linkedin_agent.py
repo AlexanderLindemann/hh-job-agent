@@ -46,7 +46,6 @@ def cleanup_stale_singleton_lock(data_dir):
             if len(parts) >= 2 and parts[-1].isdigit():
                 pid = int(parts[-1])
                 os.kill(pid, 0)
-                # Процесс еще активен, не трогаем блокировку
                 return
         except OSError:
             pass
@@ -67,7 +66,7 @@ def load_json(path, default=None):
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
     except Exception as e:
-        print(f"⚠️ Ошибка чтения {path}: {e}")
+        print(f"Ошибка чтения {path}: {e}")
         return default
 
 def save_json(path, data):
@@ -75,7 +74,7 @@ def save_json(path, data):
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        print(f"⚠️ Ошибка сохранения {path}: {e}")
+        print(f"Ошибка сохранения {path}: {e}")
 
 def notify_user_macos(title, message):
     try:
@@ -483,7 +482,6 @@ def _open_sdui_job_card_and_wait(page, card_item):
             and (not card_company or not cur_company or card_company in cur_company or cur_company in card_company)
         )
 
-        # Ждём реальной загрузки описания (и стабилизации DOM), а не только смены URL
         if has_desc and (pane_link_matches or preselected_first_matches or (cur_sig and cur_sig != prev_sig)):
             browser_resilience.wait_for_visual_settle(page, min_quiet_ms=200, max_wait_ms=1500, poll_ms=150)
             _reset_right_pane_scroll(page)
@@ -595,7 +593,7 @@ def _expand_right_pane_description(page, llm_client, model_name):
             candidates=candidates,
         )
         if decision is None:
-            print("⚠️ [LLM] Не удалось определить кнопку раскрытия описания — продолжаем без эвристик.")
+            print("[LLM] Не удалось определить кнопку раскрытия описания — продолжаем без эвристик.")
             return False
 
         if not decision.get("should_click"):
@@ -635,7 +633,6 @@ def _expand_right_pane_description(page, llm_client, model_name):
             }""", target_id_int))
 
         if clicked:
-            # Ждём реального раскрытия текста (увеличения длины описания или исчезновения/переключения кнопки)
             for _ in range(12):
                 try:
                     page.wait_for_timeout(250)
@@ -654,7 +651,7 @@ def _expand_right_pane_description(page, llm_client, model_name):
                     break
         return clicked
     except Exception as e:
-        print(f"⚠️ Ошибка раскрытия описания LinkedIn: {e}")
+        print(f"Ошибка раскрытия описания LinkedIn: {e}")
         return False
 
 
@@ -1021,12 +1018,11 @@ def _extract_linkedin_external_apply_url(page, context, external_apply_btn, llm_
         _dismiss_linkedin_dialog(page)
         return ""
 
-    # 1. Сначала включаем тумблер "Поделиться профилем", если LLM увидел его выключенным
     share_tid = decision.get("share_toggle_id")
     if share_tid is not None:
         try:
             share_tid_int = int(share_tid)
-            print("🤝 [LLM] Включаем согласие 'Share your profile'...")
+            print("[LLM] Включаем согласие 'Share your profile'...")
             loc_toggle = page.locator(f'[data-agent-li-modal-id="{share_tid_int}"]').first
             if loc_toggle.count() > 0:
                 loc_toggle.click(timeout=1500)
@@ -1039,7 +1035,6 @@ def _extract_linkedin_external_apply_url(page, context, external_apply_btn, llm_
         except Exception:
             pass
 
-    # 2. Проверяем кнопку продолжения ('Continue' и т.п.)
     cont_tid = decision.get("continue_target_id")
     if cont_tid is None:
         _dismiss_linkedin_dialog(page)
@@ -1051,7 +1046,6 @@ def _extract_linkedin_external_apply_url(page, context, external_apply_btn, llm_
         _dismiss_linkedin_dialog(page)
         return ""
 
-    # Если после соглашения ссылка для отклика уже есть прямо на кнопке Continue — сохраняем её
     btn_href = page.evaluate("""(tid) => {
         const el = document.querySelector(`[data-agent-li-modal-id="${tid}"]`);
         if (!el) return '';
@@ -1066,7 +1060,6 @@ def _extract_linkedin_external_apply_url(page, context, external_apply_btn, llm_
         _dismiss_linkedin_dialog(page)
         return unwrapped_btn_href
 
-    # Иначе нажимаем Continue и ловим открывшуюся вкладку или редирект
     pages_before = list(context.pages)
     try:
         loc_cont = page.locator(f'[data-agent-li-modal-id="{cont_tid_int}"]').first
@@ -1110,7 +1103,6 @@ def discard_easy_apply_modal(page):
                 time.sleep(1)
                 break
 
-        # Подтверждение отмены
         discard_btns = [
             'button[data-control-name="discard_application"]',
             'button:has-text("Discard")',
@@ -1144,7 +1136,6 @@ def ensure_linkedin_contact_phone(page, modal, lang="en", candidate_cfg=None):
     forbidden_prefixes = ["+7", "950", "7950"] if is_en else ["+84", "83", "8483"]
 
     try:
-        # 1. Поиск и настройка выпадающего списка кода страны
         country_select = (
             modal.query_selector('select[id*="phoneNumber-country" i]') or
             modal.query_selector('select[name*="country" i]') or
@@ -1190,9 +1181,8 @@ def ensure_linkedin_contact_phone(page, modal, lang="en", candidate_cfg=None):
                     except Exception:
                         country_select.select_option(value=chosen_val)
                     page.wait_for_timeout(300)
-                    print(f"  📞 [LinkedIn Phone] Установлен код страны ({lang.upper()}): '{chosen_lbl}'")
+                    print(f"  [LinkedIn Phone] Установлен код страны ({lang.upper()}): '{chosen_lbl}'")
 
-        # 2. Поиск и настройка поля ввода номера телефона
         phone_input = (
             modal.query_selector('input[id*="phoneNumber-nationalNumber" i]') or
             modal.query_selector('input[type="tel"]')
@@ -1230,9 +1220,9 @@ def ensure_linkedin_contact_phone(page, modal, lang="en", candidate_cfg=None):
                 phone_input.fill("")
                 phone_input.fill(target_number)
                 page.wait_for_timeout(200)
-                print(f"  📞 [LinkedIn Phone] Заполнен номер телефона ({lang.upper()}): '{target_number}'")
+                print(f"  [LinkedIn Phone] Заполнен номер телефона ({lang.upper()}): '{target_number}'")
     except Exception as e:
-        print(f"⚠️ [LinkedIn Phone] Ошибка проверки телефона: {e}")
+        print(f"[LinkedIn Phone] Ошибка проверки телефона: {e}")
 
 def solve_field_answer(question_text: str, qa_cfg: dict, candidate_cfg: dict, llm_client, model_name: str, resume_text: str, options: list = None, input_type: str = "text", lang: str = "en") -> str:
     """
@@ -1268,12 +1258,11 @@ def handle_linkedin_easy_apply(page, candidate_cfg, qa_cfg, llm_client, model_na
     pdf_path = candidate_cfg.get("cv_files", {}).get(lang, candidate_cfg.get("cv_files", {}).get("en", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_en.pdf"))
     step_logs = []
 
-    print(f"🚀 [Easy Apply] Начинаем пошаговое прохождение формы для {company} - {vacancy_title} (Язык: {lang.upper()})...")
+    print(f"[Easy Apply] Начинаем пошаговое прохождение формы для {company} - {vacancy_title} (Язык: {lang.upper()})...")
 
     for step_num in range(1, max_steps + 1):
         time.sleep(1.2)
 
-        # Проверяем, открыто ли модальное окно (HTML5 <dialog>, [role="dialog"], или класс modal)
         modal = (
             page.query_selector('dialog[open]') or
             page.query_selector('dialog') or
@@ -1283,20 +1272,18 @@ def handle_linkedin_easy_apply(page, candidate_cfg, qa_cfg, llm_client, model_na
             page.query_selector('div[class*="modal" i]')
         )
         if not modal or not modal.is_visible():
-            # Возможно, форма уже отправлена
             success_text = page.query_selector('*:has-text("Application submitted"), *:has-text("Your application was sent")')
             if success_text and success_text.is_visible():
-                print("🎉 [Easy Apply] Обнаружено сообщение об успешной отправке отклика!")
+                print("[Easy Apply] Обнаружено сообщение об успешной отправке отклика!")
                 discard_easy_apply_modal(page)
-                step_logs.append("🎉 Обнаружено сообщение об успешной отправке отклика.")
+                step_logs.append("Обнаружено сообщение об успешной отправке отклика.")
                 return True, "Отклик успешно отправлен через LinkedIn Easy Apply", step_logs
-            step_logs.append("⚠️ Модальное окно Easy Apply закрылось неожиданно.")
+            step_logs.append("Модальное окно Easy Apply закрылось неожиданно.")
             return False, "Модальное окно Easy Apply закрылось неожиданно", step_logs
 
-        print(f"📋 [Easy Apply] Шаг {step_num}...")
+        print(f"[Easy Apply] Шаг {step_num}...")
         step_logs.append(f"• Шаг {step_num}: открыта страница формы Easy Apply")
 
-        # 1. Интеллектуальная верификация шага резюме (Resume Step)
         resume_check = page.evaluate("""(root) => {
             const radios = Array.from(root.querySelectorAll('input[type="radio"]'));
             const cards = Array.from(root.querySelectorAll('[data-test-document-upload-card], .jobs-document-upload-redesign, .jobs-document-upload'));
@@ -1314,9 +1301,9 @@ def handle_linkedin_easy_apply(page, candidate_cfg, qa_cfg, llm_client, model_na
 
         if resume_check.get("has_existing"):
             if resume_check.get("is_selected"):
-                print(f"  📎 [Easy Apply] В аккаунте доступно {resume_check.get('count')} резюме. Резюме уже выбрано по умолчанию.")
+                print(f"  [Easy Apply] В аккаунте доступно {resume_check.get('count')} резюме. Резюме уже выбрано по умолчанию.")
             else:
-                print(f"  📎 [Easy Apply] Выбираем верхнее резюме из {resume_check.get('count')} доступных...")
+                print(f"  [Easy Apply] Выбираем верхнее резюме из {resume_check.get('count')} доступных...")
                 page.evaluate("""(root) => {
                     const firstRadio = root.querySelector('input[type="radio"]');
                     if (firstRadio) {
@@ -1330,22 +1317,16 @@ def handle_linkedin_easy_apply(page, candidate_cfg, qa_cfg, llm_client, model_na
                 }""", modal)
                 page.wait_for_timeout(300)
         else:
-            # Только если в профиле нет ни одного резюме — загружаем файл
             file_inputs = modal.query_selector_all('input[type="file"]')
             for finp in file_inputs:
                 if os.path.exists(pdf_path):
                     try:
                         finp.set_input_files(pdf_path)
-                        print(f"  📎 [Easy Apply] Загружен файл резюме: {pdf_path}")
+                        print(f"  [Easy Apply] Загружен файл резюме: {pdf_path}")
                         page.wait_for_timeout(1000)
                     except Exception as e_file:
-                        print(f"  ⚠️ [Easy Apply] Ошибка прикрепления резюме: {e_file}")
+                        print(f"  [Easy Apply] Ошибка прикрепления резюме: {e_file}")
 
-        # 3. ЕДИНЫЙ НЕЙРОСЕТЕВОЙ ШАГОВЫЙ ПРОЦЕССОР (100% AI-First: Semantic LLM + Playwright + Computer Vision)
-        # 0% эвристик, 0% ключевых слов:
-        # Нейросеть (Qwen 3.5 9B) оценивает весь экран целиком в контексте резюме и базы Q&A,
-        # Playwright применяет решения в строгом порядке зависимостей (Select -> Radio -> Input -> Textarea -> Checkbox),
-        # а Компьютерное зрение (Qwen2.5-VL) подтверждает отсутствие ошибок перед переходом.
         cfg_local = load_json(CONFIG_PATH, {})
         v_model = cfg_local.get("vision_model", "qwen2.5-vl-7b-instruct")
         from form_auditor import process_and_fill_step_neural
@@ -1365,16 +1346,15 @@ def handle_linkedin_easy_apply(page, candidate_cfg, qa_cfg, llm_client, model_na
         step_logs.extend(audit_step_logs)
 
         if not is_step_valid:
-            print(f"⛔ [Easy Apply] Переход заблокирован! На шаге {step_num} остались нерешенные противоречия или ошибки: {audit_msg}")
-            step_logs.append(f"⛔ Переход заблокирован аудитором: {audit_msg}")
+            print(f"[Easy Apply] Переход заблокирован! На шаге {step_num} остались нерешенные противоречия или ошибки: {audit_msg}")
+            step_logs.append(f"Переход заблокирован аудитором: {audit_msg}")
             discard_easy_apply_modal(page)
             return False, f"Шаг {step_num} заблокирован аудитором: {audit_msg}", step_logs
 
         if page.is_closed():
-            step_logs.append("⚠️ Страница была закрыта.")
+            step_logs.append("Страница была закрыта.")
             return False, "Страница была закрыта во время обработки формы", step_logs
 
-        # Обновляем активный диалог перед выбором действия
         modal = (
             page.query_selector('dialog[open]') or
             page.query_selector('dialog') or
@@ -1393,60 +1373,56 @@ def handle_linkedin_easy_apply(page, candidate_cfg, qa_cfg, llm_client, model_na
         )
 
         if not action_btn:
-            print(f"⚠️ [Easy Apply] Не найдена кнопка перехода на шаге {step_num}: {act_reason}")
+            print(f"[Easy Apply] Не найдена кнопка перехода на шаге {step_num}: {act_reason}")
             discard_easy_apply_modal(page)
-            step_logs.append(f"⚠️ Не найдена кнопка перехода: {act_reason}")
+            step_logs.append(f"Не найдена кнопка перехода: {act_reason}")
             return False, f"Не удалось найти кнопку перехода: {act_reason}", step_logs
 
         btn_txt = action_btn.inner_text().strip() or action_btn.get_attribute("aria-label") or action_type
-        print(f"🎯 [Easy Apply] Нейросеть выбрала действие: '{btn_txt}' -> {action_type} ({act_reason})")
+        print(f"[Easy Apply] Нейросеть выбрала действие: '{btn_txt}' -> {action_type} ({act_reason})")
 
-        # 4. Если достигнут финальный шаг отправки (Submit)
         if action_type == "submit":
-            print("📝 [Easy Apply] Достигнут финальный шаг Submit. Отправляем заявку...")
-            step_logs.append(f"📝 Нажимаем '{btn_txt}' (финальная отправка заявки)...")
+            print("[Easy Apply] Достигнут финальный шаг Submit. Отправляем заявку...")
+            step_logs.append(f"Нажимаем '{btn_txt}' (финальная отправка заявки)...")
             try:
                 action_btn.click(timeout=3000)
             except Exception:
                 action_btn.evaluate("e => e.click()")
             time.sleep(2.5)
 
-            # Проверяем подтверждение через DOM и мультимодальный Vision аудит
             success_text = page.query_selector('*:has-text("Application submitted"), *:has-text("Your application was sent")')
             if success_text and success_text.is_visible():
-                print("🎉 [Easy Apply] Вакансия успешно отправлена (подтверждено текстом на странице)!")
+                print("[Easy Apply] Вакансия успешно отправлена (подтверждено текстом на странице)!")
                 discard_easy_apply_modal(page)
-                step_logs.append("🎉 Вакансия успешно отправлена (Application submitted).")
+                step_logs.append("Вакансия успешно отправлена (Application submitted).")
                 return True, "Отклик успешно отправлен через LinkedIn Easy Apply", step_logs
 
-            # Визуальный аудит с защитой от ложных срабатываний
             cfg_local = load_json(CONFIG_PATH, {})
             v_model = cfg_local.get("vision_model", "qwen2.5-vl-7b-instruct")
             is_sub, proof, reason = audit_submission_visual_proof(page, llm_client, vision_model=v_model, text_model=model_name)
             if is_sub and proof.lower() != "none":
-                print(f"🎉 [Easy Apply] Вакансия успешно отправлена (подтверждено Vision: '{proof}')!")
+                print(f"[Easy Apply] Вакансия успешно отправлена (подтверждено Vision: '{proof}')!")
                 discard_easy_apply_modal(page)
-                step_logs.append(f"🎉 Вакансия успешно отправлена (Vision proof: {proof}).")
+                step_logs.append(f"Вакансия успешно отправлена (Vision proof: {proof}).")
                 return True, f"Отклик успешно отправлен через LinkedIn Easy Apply ({proof})", step_logs
 
             if "validation error" in reason.lower() or "ошибк" in reason.lower():
-                print(f"⚠️ [Easy Apply] Ошибка отправки: {reason}")
-                step_logs.append(f"⚠️ Ошибка отправки: {reason}")
+                print(f"[Easy Apply] Ошибка отправки: {reason}")
+                step_logs.append(f"Ошибка отправки: {reason}")
                 return False, f"Ошибка валидации при отправке в LinkedIn: {reason}", step_logs
 
             done_btn = page.query_selector('button:has-text("Done"), button[aria-label="Dismiss"]')
             if done_btn and done_btn.is_visible():
                 done_btn.click()
                 time.sleep(1)
-                step_logs.append("🎉 Кнопка Done подтверждена.")
+                step_logs.append("Кнопка Done подтверждена.")
                 return True, "Отклик отправлен (кнопка Done подтверждена)", step_logs
 
-            step_logs.append(f"⚠️ Отправка не подтверждена аудитором ({reason}).")
+            step_logs.append(f"Отправка не подтверждена аудитором ({reason}).")
             return False, f"Отправка не подтверждена аудитором ({reason})", step_logs
 
-        # 5. Переход к следующему шагу (Next / Review)
-        print(f"  ➡️ Нажимаем кнопку '{btn_txt}' (переход к шагу {step_num + 1})...")
-        step_logs.append(f"  ➡️ Нажата кнопка '{btn_txt}' ({action_type})")
+        print(f"  Нажимаем кнопку '{btn_txt}' (переход к шагу {step_num + 1})...")
+        step_logs.append(f"  Нажата кнопка '{btn_txt}' ({action_type})")
         try:
             action_btn.click(timeout=3000)
         except Exception:
@@ -1457,7 +1433,7 @@ def handle_linkedin_easy_apply(page, candidate_cfg, qa_cfg, llm_client, model_na
         time.sleep(2.0)
 
     discard_easy_apply_modal(page)
-    step_logs.append(f"🛑 Превышено максимальное число шагов ({max_steps}). Форма не перешла к шагу отправки.")
+    step_logs.append(f"Превышено максимальное число шагов ({max_steps}). Форма не перешла к шагу отправки.")
     return False, f"Превышено максимальное число шагов ({max_steps}) в Easy Apply", step_logs
 
 def run_linkedin_agent():
@@ -1486,7 +1462,7 @@ def run_linkedin_agent():
 
     if args.substage == "ats":
         print("\n" + "=" * 80)
-        print("🌐 [LinkedIn Substage] Запуск пакетных откликов на сторонних сайтах компании (ATS)...")
+        print("[LinkedIn Substage] Запуск пакетных откликов на сторонних сайтах компании (ATS)...")
         print("=" * 80)
         from ats_handler import process_ats_queue
         streamer = BrowserStreamer(stage_name="LinkedIn ATS")
@@ -1499,7 +1475,7 @@ def run_linkedin_agent():
                 qa_cfg=qa_cfg,
                 source="linkedin"
             )
-        print(f"🏁 [LinkedIn ATS] Обработка завершена. Успешно отправлено: {sent}")
+        print(f"[LinkedIn ATS] Обработка завершена. Успешно отправлено: {sent}")
         return
 
     history = db.get_all_vacancies()
@@ -1570,13 +1546,13 @@ def run_linkedin_agent():
     pdf_path_en = cfg.get("cv_files", {}).get("en", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_en.pdf")
 
     print("\n" + "=" * 80)
-    print("🚀 ЗАПУСК ИНТЕЛЛЕКТУАЛЬНОГО АГЕНТА LINKEDIN ДЛЯ JAVA / KOTLIN РАЗРАБОТЧИКА")
-    print(f"👤 Кандидат: {candidate_cfg.get('name_en', 'Aleksandr Lindemann')}")
-    print(f"🎯 Запросы: {search_queries}")
-    print(f"🌍 Локации: {locations}")
-    print(f"🏠 Только удаленка: {'Да' if remote_only else 'Нет (Удаленка + Релокация)'}")
-    print(f"⚡ Только Easy Apply: {'Да' if easy_apply_only else 'Нет (Easy Apply + ATS Handler)'}")
-    print(f"📊 Минимальный скор: {min_score}/10 | Лимит откликов: {max_apps}")
+    print("ЗАПУСК ИНТЕЛЛЕКТУАЛЬНОГО АГЕНТА LINKEDIN ДЛЯ JAVA / KOTLIN РАЗРАБОТЧИКА")
+    print(f"Кандидат: {candidate_cfg.get('name_en', 'Aleksandr Lindemann')}")
+    print(f"Запросы: {search_queries}")
+    print(f"Локации: {locations}")
+    print(f"Только удаленка: {'Да' if remote_only else 'Нет (Удаленка + Релокация)'}")
+    print(f"Только Easy Apply: {'Да' if easy_apply_only else 'Нет (Easy Apply + ATS Handler)'}")
+    print(f"Минимальный скор: {min_score}/10 | Лимит откликов: {max_apps}")
     print("=" * 80 + "\n")
 
     cleanup_stale_singleton_lock(LINKEDIN_USER_DATA_DIR)
@@ -1609,7 +1585,6 @@ def run_linkedin_agent():
         except Exception:
             pass
 
-        # Восстановление сохраненной сессии LinkedIn из auth_state
         auth_file = os.path.abspath("./linkedin_auth_state.json")
         if os.path.exists(auth_file):
             try:
@@ -1617,9 +1592,9 @@ def run_linkedin_agent():
                     saved_st = json.load(f_st)
                     if "cookies" in saved_st and saved_st["cookies"]:
                         context.add_cookies(saved_st["cookies"])
-                        print(f"🔑 [LINKEDIN] Авторизационные куки LinkedIn загружены ({len(saved_st['cookies'])} шт.)")
+                        print(f"[LINKEDIN] Авторизационные куки LinkedIn загружены ({len(saved_st['cookies'])} шт.)")
             except Exception as e_cook:
-                print(f"⚠️ [LINKEDIN] Ошибка загрузки cookies LinkedIn: {e_cook}")
+                print(f"[LINKEDIN] Ошибка загрузки cookies LinkedIn: {e_cook}")
 
         streamer = BrowserStreamer(stage_name="LinkedIn")
         streamer.attach(page, context)
@@ -1631,8 +1606,7 @@ def run_linkedin_agent():
                 streamer.attach(page, context)
             return page
 
-        # 1. Проверяем авторизацию
-        print("🌐 Открываем LinkedIn Jobs для проверки сессии...")
+        print("Открываем LinkedIn Jobs для проверки сессии...")
         nav_ok, page, nav_reason = browser_resilience.navigate_and_verify(
             get_valid_page,
             "https://www.linkedin.com/jobs",
@@ -1651,10 +1625,10 @@ def run_linkedin_agent():
 
         cur_url = (getattr(page, "url", "") or "").lower() if page else ""
         if not nav_ok or not page or cur_url.startswith("chrome-error://") or not cur_url or cur_url == "about:blank":
-            print("\n" + "⚠️ " * 20)
-            print(f"🌐 Не удалось подключиться к LinkedIn ({nav_reason}).")
-            print("👉 Если LinkedIn заблокирован в вашей сети, включите VPN и повторите попытку.")
-            print("⚠️ " * 20 + "\n")
+            print("\n" + "" * 20)
+            print(f"Не удалось подключиться к LinkedIn ({nav_reason}).")
+            print("Если LinkedIn заблокирован в вашей сети, включите VPN и повторите попытку.")
+            print("" * 20 + "\n")
             try:
                 context.close()
             except Exception:
@@ -1671,21 +1645,21 @@ def run_linkedin_agent():
 
         if not logged_in:
             print("[AUTH_REQUIRED] linkedin")
-            print("\n" + "❌ " * 20)
-            print("⚠️ ВЫ НЕ АВТОРИЗОВАНЫ В LINKEDIN!")
-            print("👉 Нажмите кнопку «Логин» рядом с этапом LinkedIn или запустите: ./run_linkedin_login.sh")
-            print("❌ " * 20 + "\n")
+            print("\n" + "" * 20)
+            print("ВЫ НЕ АВТОРИЗОВАНЫ В LINKEDIN!")
+            print("Нажмите кнопку «Логин» рядом с этапом LinkedIn или запустите: ./run_linkedin_login.sh")
+            print("" * 20 + "\n")
             try:
                 context.close()
             except Exception:
                 pass
             sys.exit(3)
 
-        print("✅ Сессия LinkedIn активна. Начинаем поиск вакансий...\n")
+        print("Сессия LinkedIn активна. Начинаем поиск вакансий...\n")
 
         search_targets = []
         if args.job_url:
-            print(f"🎯 Точечный режим: отклик на конкретную вакансию: {args.job_url}")
+            print(f"Точечный режим: отклик на конкретную вакансию: {args.job_url}")
             t_id = extract_job_id_from_url(args.job_url)
             applied_urls.discard(args.job_url)
             skipped_urls.discard(args.job_url)
@@ -1725,8 +1699,8 @@ def run_linkedin_agent():
                 pending_cards = list(static_cards)
             else:
                 print("\n" + "=" * 70)
-                print(f"🔍 Поиск: '{query}' | Локация: '{loc}'")
-                print(f"🔗 URL: {search_url}")
+                print(f"Поиск: '{query}' | Локация: '{loc}'")
+                print(f"URL: {search_url}")
                 print("=" * 70)
 
                 nav_ok_search, page, nav_reason_search = browser_resilience.navigate_and_verify(
@@ -1741,7 +1715,7 @@ def run_linkedin_agent():
                     label="поисковой выдачи LinkedIn",
                 )
                 if not nav_ok_search or not page:
-                    print(f"⚠️ Ошибка открытия поискового URL: {nav_reason_search}")
+                    print(f"Ошибка открытия поискового URL: {nav_reason_search}")
                     page = get_valid_page()
                     continue
                 browser_resilience.wait_for_visual_settle(page, min_quiet_ms=250, max_wait_ms=4000, poll_ms=200)
@@ -1750,14 +1724,14 @@ def run_linkedin_agent():
                 dismiss_cookie_banners(page)
 
                 pending_cards = _collect_linkedin_job_cards(page)
-                print(f"📋 Найдено вакансий в выдаче: {len(pending_cards)}")
+                print(f"Найдено вакансий в выдаче: {len(pending_cards)}")
 
             seen_page_keys = set()
             lazy_scroll_attempts = 0
 
             while pending_cards:
                 if applied_count >= max_apps:
-                    print(f"🛑 Достигнут лимит откликов за сессию ({max_apps}). Завершаем.")
+                    print(f"Достигнут лимит откликов за сессию ({max_apps}). Завершаем.")
                     break
 
                 j_item = pending_cards.pop(0)
@@ -1775,17 +1749,16 @@ def run_linkedin_agent():
                 fallback_company = j_item.get("company", "LinkedIn Employer")
                 fallback_ea = j_item.get("has_easy_apply", False)
 
-                # 1. Быстрая проверка истории откликов ДО клика
                 skip_reason_log = None
                 if mode != "direct":
                     if (vac_url and vac_url in applied_urls) or (job_id and job_id in applied_urls):
-                        skip_reason_log = f"⏩ Уже откликались ранее: {vac_url}"
+                        skip_reason_log = f"Уже откликались ранее: {vac_url}"
                     elif (vac_url and vac_url in queued_urls) or (job_id and job_id in queued_urls):
-                        skip_reason_log = f"⏩ Ссылка уже сохранена в отложенные сообщения: {vac_url}"
+                        skip_reason_log = f"Ссылка уже сохранена в отложенные сообщения: {vac_url}"
                     elif (vac_url and vac_url in skipped_urls) or (job_id and job_id in skipped_urls):
-                        skip_reason_log = f"⏩ Пропущена ранее по скору: {vac_url}"
+                        skip_reason_log = f"Пропущена ранее по скору: {vac_url}"
                     elif job_id and job_id in seen_session_job_ids:
-                        skip_reason_log = f"⏩ Уже просмотрена в этой сессии: {vac_url}"
+                        skip_reason_log = f"Уже просмотрена в этой сессии: {vac_url}"
 
                 if skip_reason_log:
                     print(skip_reason_log)
@@ -1796,7 +1769,7 @@ def run_linkedin_agent():
                         seen_session_job_ids.add(job_id)
 
                     print("\n" + "-" * 65)
-                    print(f"🎯 Анализируем вакансию: {vac_url}")
+                    print(f"Анализируем вакансию: {vac_url}")
 
                     opened_ok = True
                     if mode == "sdui_button":
@@ -1814,10 +1787,10 @@ def run_linkedin_agent():
                                 )
                                 opened_ok = bool(nav_ok_vac and page)
                                 if not opened_ok:
-                                    print(f"⚠️ Ошибка загрузки вакансии: {nav_reason_vac}")
+                                    print(f"Ошибка загрузки вакансии: {nav_reason_vac}")
                                     page = get_valid_page()
                             else:
-                                print(f"⚠️ Не удалось найти элемент карточки {card_idx} ({comp_key})")
+                                print(f"Не удалось найти элемент карточки {card_idx} ({comp_key})")
                     else:
                         nav_ok_vac, page, nav_reason_vac = browser_resilience.navigate_and_verify(
                             get_valid_page,
@@ -1831,30 +1804,27 @@ def run_linkedin_agent():
                             label="вакансии LinkedIn",
                         )
                         if not nav_ok_vac or not page:
-                            print(f"⚠️ Ошибка загрузки вакансии: {nav_reason_vac}")
+                            print(f"Ошибка загрузки вакансии: {nav_reason_vac}")
                             page = get_valid_page()
                             opened_ok = False
                         else:
                             _wait_for_right_pane_description(page, max_wait_ms=10000)
 
                     if opened_ok:
-                        # 2. Быстрая проверка статуса 'Applied' в шапке правой панели до вызова LLM
                         pane_data = _extract_linkedin_right_pane_data(page)
                         if not pane_data.get("description") and not pane_data.get("isApplied"):
                             _wait_for_right_pane_description(page, max_wait_ms=10000)
                             pane_data = _extract_linkedin_right_pane_data(page)
 
                         if mode != "direct" and pane_data.get("isApplied"):
-                            print("ℹ️ На LinkedIn уже стоит статус 'Applied' (уже откликались ранее).")
+                            print("На LinkedIn уже стоит статус 'Applied' (уже откликались ранее).")
                             applied_urls.add(vac_url)
                             if job_id:
                                 applied_urls.add(job_id)
                         else:
-                            # 3. Через LLM находим и нажимаем кнопку 'more' для раскрытия полного описания
                             if _expand_right_pane_description(page, llm_client, model_name):
                                 pane_data = _extract_linkedin_right_pane_data(page)
 
-                            # 4. Имитируем чтение описания вакансии: плавный скролл вниз только правой панели
                             _smooth_scroll_right_pane_description(page)
 
                             title = pane_data.get("title") or fallback_title
@@ -1867,12 +1837,11 @@ def run_linkedin_agent():
                             desc_el = page.query_selector('#job-details, .jobs-description__content, article.jobs-description__container')
                             description = pane_data.get("description") or (desc_el.inner_text().strip() if desc_el else "")
                             if not description:
-                                print("⚠️ Не удалось загрузить описание вакансии из правой панели — пропускаем без записи в историю.")
+                                print("Не удалось загрузить описание вакансии из правой панели — пропускаем без записи в историю.")
                             else:
-                                print(f"🏢 Компания: {company} | Вакансия: {title}")
+                                print(f"Компания: {company} | Вакансия: {title}")
 
-                                # 4. Интеллектуальная оценка вакансии через LLM
-                                print(f"⚡ Оценка соответствия ({model_name})...")
+                                print(f"Оценка соответствия ({model_name})...")
                                 analysis = analyze_linkedin_vacancy(
                                     client=llm_client,
                                     model_name=model_name,
@@ -1889,10 +1858,10 @@ def run_linkedin_agent():
                                     vac_lang = "en"
 
                                 if analysis.get("is_error") or score is None:
-                                    print(f"🛑 [Сбой нейросети] Вакансия '{title}' не проанализирована: {verdict}. Пропускаем без записи в историю; инцидент зарегистрирован в реестре ошибок.")
+                                    print(f"[Сбой нейросети] Вакансия '{title}' не проанализирована: {verdict}. Пропускаем без записи в историю; инцидент зарегистрирован в реестре ошибок.")
                                 else:
                                     if score < min_score:
-                                        print(f"⏭️ Пропуск ({score}/{min_score}): {verdict}")
+                                        print(f"Пропуск ({score}/{min_score}): {verdict}")
                                         skipped_urls.add(vac_url)
                                         if job_id:
                                             skipped_urls.add(job_id)
@@ -1909,9 +1878,8 @@ def run_linkedin_agent():
                                         )
                                         skipped_count += 1
                                     else:
-                                        print(f"✅ Подходит ({score}/{min_score}) — переходим к отклику: {verdict}")
+                                        print(f"Подходит ({score}/{min_score}) — переходим к отклику: {verdict}")
 
-                                        # 5. Определяем метод отклика: Easy Apply или внешний ATS (строго из правого блока)
                                         easy_apply_btn = page.query_selector('[data-agent-apply-type="easy"]')
                                         external_apply_btn = page.query_selector('[data-agent-apply-type="external"]')
 
@@ -1923,7 +1891,7 @@ def run_linkedin_agent():
 
                                         if easy_apply_btn and easy_apply_btn.is_visible():
                                             apply_type = "Easy Apply"
-                                            print("⚡ Обнаружена кнопка 'Easy Apply'. Открываем модальное окно...")
+                                            print("Обнаружена кнопка 'Easy Apply'. Открываем модальное окно...")
                                             try:
                                                 easy_apply_btn.scroll_into_view_if_needed(timeout=2000)
                                             except Exception:
@@ -1953,7 +1921,7 @@ def run_linkedin_agent():
 
                                         elif external_apply_btn and external_apply_btn.is_visible() and not easy_apply_only:
                                             apply_type = "External ATS"
-                                            print("🌐 Кнопки Easy Apply нет. Обнаружена кнопка внешнего перехода 'Apply'...")
+                                            print("Кнопки Easy Apply нет. Обнаружена кнопка внешнего перехода 'Apply'...")
                                             ext_href = _extract_linkedin_external_apply_url(
                                                 page=page,
                                                 context=context,
@@ -1986,7 +1954,7 @@ def run_linkedin_agent():
                                                         queued_urls.add(job_id)
                                                     is_deferred_external = True
                                                     apply_reason = def_reason
-                                                    print(f"🔀 [LinkedIn -> Отложенные] Вакансия '{title}' ({company}) — {def_reason}")
+                                                    print(f"[LinkedIn -> Отложенные] Вакансия '{title}' ({company}) — {def_reason}")
                                                 else:
                                                     success = False
                                                     apply_reason = def_reason
@@ -1995,11 +1963,10 @@ def run_linkedin_agent():
                                                 apply_reason = "Не удалось извлечь адрес стороннего сайта"
 
                                         else:
-                                            print("⚠️ Не найдена активная кнопка отклика (Easy Apply или Apply).")
+                                            print("Не найдена активная кнопка отклика (Easy Apply или Apply).")
                                             success = False
                                             apply_reason = "Кнопка отклика отсутствует или неактивна"
 
-                                        # 6. Фиксация результатов: сохранение сторонней ссылки не является отправленным откликом
                                         if is_deferred_external:
                                             deferred_count += 1
                                         else:
@@ -2008,7 +1975,6 @@ def run_linkedin_agent():
                                                 if job_id:
                                                     applied_urls.add(job_id)
                                             else:
-                                                # Если модалка осталась открытой при ошибке, принудительно закрываем её
                                                 discard_easy_apply_modal(page)
 
                                             status_log = "ОТПРАВЛЕНО" if success else "Ошибка"
@@ -2029,19 +1995,17 @@ def run_linkedin_agent():
                                             if success:
                                                 applied_count += 1
                                                 notify_user_macos("LinkedIn Отклик отправлен!", f"{company} - {title} ({score}/10)")
-                                                print(f"🎉 УСПЕШНО ОТПРАВЛЕНО ({applied_count}/{max_apps}): {company} - {title}!")
+                                                print(f"УСПЕШНО ОТПРАВЛЕНО ({applied_count}/{max_apps}): {company} - {title}!")
                                             else:
-                                                print(f"⚠️ Отклик не завершен: {apply_reason}")
+                                                print(f"Отклик не завершен: {apply_reason}")
 
-                                        # Человеческая пауза между откликами (от 3 до 7 секунд)
                                         pause_sec = random.uniform(3.5, 7.0)
-                                        print(f"⏳ Пауза перед следующей вакансией: {pause_sec:.1f} сек...")
+                                        print(f"Пауза перед следующей вакансией: {pause_sec:.1f} сек...")
                                         try:
                                             page.wait_for_timeout(int(pause_sec * 1000))
                                         except Exception:
                                             time.sleep(pause_sec)
 
-                # Если текущая порция карточек закончилась, но страница SDUI могла подгрузить еще при переходе вниз:
                 if (
                     not pending_cards
                     and not is_direct_mode
@@ -2069,19 +2033,17 @@ def run_linkedin_agent():
                     if new_cards:
                         pending_cards.extend(new_cards)
 
-        # Внешние ссылки сохранены в «Отложенные сообщения» (multichannel_queue)
-        # Отправка по сторонним сайтам ATS запускается пользователем отдельно из «Отложенных сообщений»
         pending_li = db.get_pending_queue_items(channel_type="ats", source="linkedin")
         if pending_li:
-            print(f"\n🔗 [Отложенные сообщения] Сохранено сторонних ссылок с LinkedIn: {len(pending_li)} (раздел «Сторонние сайты (ATS)»).")
+            print(f"\n [Отложенные сообщения] Сохранено сторонних ссылок с LinkedIn: {len(pending_li)} (раздел «Сторонние сайты (ATS)»).")
 
         if cfg.get("dry_run", False) and not args.headless:
-            print("\n" + "🛑 " * 25)
-            print("👁️ [DRY RUN РЕЖИМ] ВСЕ ВКЛАДКИ И БРАУЗЕР ОСТАВЛЕНЫ ОТКРЫТЫМИ!")
-            print("👉 Вы можете спокойно просмотреть в браузере, какие поля были заполнены.")
-            print("👉 Браузер НЕ закроется автоматически.")
-            print("👉 Когда закончите проверку, нажмите [Enter] в этом терминале:")
-            print("🛑 " * 25 + "\n")
+            print("\n" + "" * 25)
+            print("[DRY RUN РЕЖИМ] ВСЕ ВКЛАДКИ И БРАУЗЕР ОСТАВЛЕНЫ ОТКРЫТЫМИ!")
+            print("Вы можете спокойно просмотреть в браузере, какие поля были заполнены.")
+            print("Браузер НЕ закроется автоматически.")
+            print("Когда закончите проверку, нажмите [Enter] в этом терминале:")
+            print("" * 25 + "\n")
             try:
                 input("Нажмите [Enter] для закрытия браузера...")
             except (EOFError, KeyboardInterrupt):
@@ -2089,10 +2051,10 @@ def run_linkedin_agent():
         context.close()
 
     print("\n" + "=" * 80)
-    print("🏁 РАБОТА АГЕНТА LINKEDIN ЗАВЕРШЕНА")
-    print(f"📊 Отправлено успешных откликов: {applied_count}")
-    print(f"🔗 Сохранено сторонних ссылок в отложенные сообщения: {deferred_count}")
-    print(f"⏭️ Пропущено вакансий: {skipped_count}")
+    print("РАБОТА АГЕНТА LINKEDIN ЗАВЕРШЕНА")
+    print(f"Отправлено успешных откликов: {applied_count}")
+    print(f"Сохранено сторонних ссылок в отложенные сообщения: {deferred_count}")
+    print(f"Пропущено вакансий: {skipped_count}")
     print("=" * 80 + "\n")
 
 if __name__ == "__main__":

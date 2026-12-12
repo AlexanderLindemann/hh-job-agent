@@ -16,7 +16,7 @@ Vue-форма Huntflow трактует синтетический change ка�
   после blur-обработки (не откатывается фреймворком), повторный toggle -> SKIPPED;
 - сабмит проходит валидацию (без «заполните все обязательные поля»).
 
-⚠️ ВНИМАНИЕ: по умолчанию тест отправляет РЕАЛЬНЫЙ отклик на Holyweb
+ВНИМАНИЕ: по умолчанию тест отправляет РЕАЛЬНЫЙ отклик на Holyweb
 (каждый прогон создаёт новый отклик). Для безопасного dry-run без сабмита:
     .venv/bin/python e2e_holyweb_consent_test.py --no-submit
 
@@ -49,9 +49,9 @@ failures = []
 
 def check(cond, msg):
     if cond:
-        print(f"  ✅ {msg}")
+        print(f"  {msg}")
     else:
-        print(f"  ❌ {msg}")
+        print(f"  {msg}")
         failures.append(msg)
 
 
@@ -102,9 +102,9 @@ def fill_field(page, selector, eid, value, action_name="TEXT_FILL"):
 
 def run():
     print("=" * 70)
-    print("🧪 E2E: Holyweb/Huntflow — consent чекбокс не откатывается, сабмит проходит")
-    print(f"🔗 {URL}")
-    print(f"⚠️  Режим: {'DRY-RUN (сабмит НЕ кликается)' if NO_SUBMIT else 'LIVE — уйдёт РЕАЛЬНЫЙ отклик!'}")
+    print("E2E: Holyweb/Huntflow — consent чекбокс не откатывается, сабмит проходит")
+    print(f"{URL}")
+    print(f" Режим: {'DRY-RUN (сабмит НЕ кликается)' if NO_SUBMIT else 'LIVE — уйдёт РЕАЛЬНЫЙ отклик!'}")
     print("=" * 70)
 
     with sync_playwright() as p:
@@ -116,7 +116,6 @@ def run():
         page.locator("text=Откликнуться").first.click(timeout=5000)
         page.wait_for_timeout(2500)
 
-        # Аннотация элементов формы (структурные селекторы name/type)
         fields = [
             ('input[name="name"]', 1),
             ('input[name="surname"]', 2),
@@ -141,7 +140,6 @@ def run():
         print("\n[2] UPLOAD_CV резюме через продакшн-скилл")
         d_file = el_dict(page, 'input[type="file"]')
         res = execute_upload_cv(page, page.main_frame, page.locator('input[type="file"]').first, 7, d_file, CV)
-        # ATS после загрузки файла часто мутирует DOM -> продакшн-скилл штатно отдаёт DOM_CHANGED
         check(res.status in ("DONE", "DOM_CHANGED"), f"UPLOAD_CV -> {res.status} ({res.strategy_id})")
         page.wait_for_timeout(500)
 
@@ -155,12 +153,10 @@ def run():
         )
         check(res.status == "DONE", f"TOGGLE_CHECK -> {res.status} ({res.strategy_id})")
 
-        # Состояние НЕ должно откатиться синтетическим change после blur-обработки
         page.wait_for_timeout(1500)
         st = _is_toggle_checked_in_dom(page.main_frame, 16, _FIND_AGENT_EL_JS)
         check(st is True, "состояние чекбокса держится 1.5s после toggle (нет отката фреймворком)")
 
-        # Повторный toggle на отмеченный чекбокс -> SKIPPED (уже отмечен)
         res2 = execute_toggle_check(
             page, page.main_frame, loc, 16, d_cb, want_checked=True,
             find_el_js=_FIND_AGENT_EL_JS, url=URL,
@@ -192,8 +188,8 @@ if __name__ == "__main__":
     t0 = time.time()
     run()
     if failures:
-        print(f"\n💥 E2E FAIL ({len(failures)} проверок провалено за {time.time()-t0:.0f}s):")
+        print(f"\n E2E FAIL ({len(failures)} проверок провалено за {time.time()-t0:.0f}s):")
         for f in failures:
             print(f"  - {f}")
         sys.exit(1)
-    print(f"\n🎉 E2E PASS за {time.time()-t0:.0f}s")
+    print(f"\n E2E PASS за {time.time()-t0:.0f}s")

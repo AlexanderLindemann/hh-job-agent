@@ -191,4 +191,4 @@ if __name__ == "__main__":
     test_generic_starter_chip_rejected_for_technical_question()
     test_analyze_and_reply_hh_chat_includes_full_chat_history_in_prompt()
     test_build_chat_context_splits_prior_history_and_incoming_block()
-    print("✅ All HH chat option selection tests passed!")
+    print("All HH chat option selection tests passed!")

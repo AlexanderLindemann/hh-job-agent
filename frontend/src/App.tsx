@@ -67,8 +67,6 @@ export default function App() {
 
   const wsRef = useRef<WebSocket | null>(null)
   const layoutRef = useRef<HorizontalWorkspaceLayoutHandle | null>(null)
-  // Последний просмотренный seq лога: позволяет при HTTP-опросе отличать новые записи
-  // от скользящего окна /api/logs (иначе при буфере > 200 записей новые логи не отображаются).
   const lastLogSeqRef = useRef<number>(0)
 
   const fetchOnboardingStatus = async (): Promise<OnboardingStatusPayload | null> => {
@@ -117,8 +115,6 @@ export default function App() {
     }
   }, [])
 
-  // Автоподключение: пока мост офлайн, страница сама пробуждает его каждые 3 секунды,
-  // поэтому запуск агента (hhagent://start или клик по плашке ОФЛАЙН) подхватывается без перезагрузки.
   useEffect(() => {
     if (isLocalOrigin() || bridgeState === 'online') return
     const timer = window.setInterval(() => {
@@ -129,9 +125,6 @@ export default function App() {
 
   const autoWakeAttemptedRef = useRef(false)
 
-  // Автопробуждение агента: при открытии страницы и офлайн-мосте страница сама отправляет
-  // команду hhagent://start установленному агенту (браузер лишь один раз спросит подтверждение).
-  // Автозапуск на ОС не требуется; попытка — одна за загрузку страницы.
   useEffect(() => {
     if (isLocalOrigin() || bridgeState !== 'offline' || autoWakeAttemptedRef.current) return
     autoWakeAttemptedRef.current = true
@@ -141,8 +134,6 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [bridgeState])
 
-  // Клик по плашке ОФЛАЙН будит установленного агента через протокол hhagent://.
-  // Обработчик только запускает мост и НЕ открывает браузер заново — страница не перезагружается.
   const handleReconnectClick = () => {
     if (isLocalOrigin()) {
       window.location.reload()
@@ -360,8 +351,6 @@ export default function App() {
     }
   }, [bridgeState, bridgeGeneration])
 
-  // Fallback: если WebSocket заблокирован браузером (Chrome LNA-ограничение на локальную сеть),
-  // логи и статус пайплайна обновляются HTTP-опросом каждые 4 секунды.
   useEffect(() => {
     if (bridgeState !== 'online' || isConnected) return
     let cancelled = false
@@ -374,19 +363,14 @@ export default function App() {
         if (!cancelled && Array.isArray(data.logs)) {
           const serverLogs: LogEntry[] = data.logs
           if (serverLogs.length === 0) {
-            // Буфер на мосту пуст (логи очищены) — синхронизируемся
             setLogs([])
             lastLogSeqRef.current = 0
           } else {
             const lastSeq = serverLogs[serverLogs.length - 1].seq ?? serverLogs.length
             if (lastSeq < lastLogSeqRef.current) {
-              // Буфер на мосту был сброшен (очистка из другой вкладки) — полная замена
               setLogs(serverLogs)
               lastLogSeqRef.current = lastSeq
             } else {
-              // Добираем только записи с seq больше последнего просмотренного:
-              // скользящее окно /api/logs может возвращать постоянную длину массива,
-              // поэтому сравнение по длине не работает.
               const fresh = serverLogs.filter((l) => (l.seq ?? 0) > lastLogSeqRef.current)
               if (fresh.length > 0) {
                 setLogs((prev) => [...prev, ...fresh])
@@ -396,7 +380,6 @@ export default function App() {
           }
         }
       } catch {
-        // Игнорируем сетевые ошибки опроса
       }
       try {
         const res = await apiFetch('/api/status')
@@ -408,7 +391,6 @@ export default function App() {
         setStageStatuses(data.stage_statuses || {})
         setTotalApplied(data.total_applications || 0)
       } catch {
-        // Игнорируем сетевые ошибки опроса
       }
     }
 
@@ -455,7 +437,6 @@ export default function App() {
                   }
                 }
               } catch {
-                // ignore malformed chunk
               }
             }
           }
@@ -578,7 +559,6 @@ export default function App() {
         alert(`Не удалось добавить этап: ${err.detail || 'Ошибка сервера'}`)
       }
     } catch (e) {
-      // Offline fallback: create local stage
       const localId = `custom_url_${Date.now()}`
       const localStage: Stage = {
         id: localId,
@@ -596,7 +576,6 @@ export default function App() {
   }
 
   const handleSendTerminalInput = (text: string) => {
-    // 1. Отправка через активный WebSocket
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       try {
         wsRef.current.send(JSON.stringify({ type: 'input', text }))
@@ -605,7 +584,6 @@ export default function App() {
       }
     }
 
-    // 2. Отправка через HTTP POST (сервер выполняет дедупликацию по таймстампу)
     apiFetch('/api/terminal/input', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -742,7 +720,6 @@ export default function App() {
     try {
       await apiFetch('/api/shutdown', { method: 'POST' })
     } catch {
-      // Игнорируем сетевую ошибку, так как сервер завершается немедленно
     }
     setIsShutdownComplete(true)
     setShowShutdownConfirm(false)
@@ -818,21 +795,18 @@ export default function App() {
     <div className="h-[100dvh] w-screen bg-[#09090b] text-neutral-100 font-sans p-2.5 sm:p-4 lg:p-6 flex flex-col overflow-hidden">
       {showMainApp && (
         <Fragment key={bridgeGeneration}>
-      {/* Header Bar (Sharp, Grayscale, No Borders, No Icons) */}
       <header className="relative z-40 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 lg:gap-3 pb-3 lg:pb-4 border-b border-neutral-900 shrink-0 min-w-0">
         <h1 className="order-1 font-bold text-base lg:text-lg tracking-tight text-white uppercase shrink-0 whitespace-nowrap">
           JOB AGENT
         </h1>
 
         <div className="order-3 lg:order-2 flex flex-nowrap items-center gap-1.5 lg:gap-3 min-w-0 lg:overflow-x-clip w-full lg:w-auto lg:flex-1">
-          {/* Connection Status Dropdown Widget */}
           <ConnectionStatusWidget
             isConnected={isConnected}
             online={bridgeState === 'online'}
             onReconnect={handleReconnectClick}
           />
 
-          {/* LLM Dual-Network Status & Real-Time Activity Widget */}
           <LlmStatusWidget
             status={llmStatus}
             activity={llmActivity}
@@ -842,7 +816,6 @@ export default function App() {
           />
         </div>
 
-        {/* Правая группа: QR -> Резюме -> Инциденты -> Профиль -> Завершить */}
         <div className="order-2 lg:order-3 flex flex-wrap items-center justify-end gap-1 sm:gap-2 max-w-full min-w-0 lg:shrink-0 ml-auto lg:ml-2">
           <LanQrWidget />
           <ResumeSummaryWidget
@@ -862,7 +835,6 @@ export default function App() {
                   }
                 }
               } catch {
-                // ignore
               }
             }}
           />
@@ -889,7 +861,6 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Sharp Single-Plane Workspace with Dynamic Resizer */}
       <main className="w-full flex-1 min-h-0 pt-2.5 lg:pt-4 overflow-hidden">
         <HorizontalWorkspaceLayout
           ref={layoutRef}
@@ -899,7 +870,6 @@ export default function App() {
           isBrowserActive={isRunning || Boolean(browserState?.url) || Boolean(browserState?.frame)}
           statsPanel={
             <div className="w-full h-full flex flex-col min-h-0 overflow-hidden gap-3">
-              {/* Daily Stats Swipeable Carousel */}
               <div className="shrink-0">
                 <DailyStatsCarousel
                   stats={dailyStats}
@@ -909,7 +879,6 @@ export default function App() {
                 />
               </div>
 
-              {/* Main Run / Stop Pipeline Button */}
               <div className="shrink-0">
                 {isRunning ? (
                   <button
@@ -930,14 +899,12 @@ export default function App() {
                 )}
               </div>
 
-              {/* Pipeline Stages Flip Container (Front: Stages, Back: White Deferred Details) */}
               <div className="flex-1 min-h-0 perspective-1400">
                 <div
                   className={`relative w-full h-full transition-transform duration-500 transform-style-3d flip-card-motion ${
                     isStagesFlipped ? 'rotate-y-180' : 'rotate-y-0'
                   }`}
                 >
-                  {/* Front Side: Этапы выполнения */}
                   <div
                     className={`absolute inset-0 backface-hidden rotate-y-0 ${
                       isStagesFlipped ? 'pointer-events-none' : 'pointer-events-auto'
@@ -968,7 +935,6 @@ export default function App() {
                     />
                   </div>
 
-                  {/* Back Side: Белая панель отложенных сообщений */}
                   <div
                     className={`absolute inset-0 backface-hidden rotate-y-180 ${
                       isStagesFlipped ? 'pointer-events-auto' : 'pointer-events-none'
@@ -1001,7 +967,6 @@ export default function App() {
           }
           logsPanel={
             <div className="w-full flex flex-col h-full min-h-0 space-y-1.5 overflow-hidden">
-              {/* Dynamic Right Side View Switcher directly above console/terminal */}
               <div className="w-full flex items-center justify-center bg-neutral-900 px-1 py-0.5 shrink-0 min-h-[34px] h-[34px]">
                 <div className="flex items-center gap-1">
                   <button
@@ -1051,14 +1016,12 @@ export default function App() {
                 </div>
               </div>
 
-              {/* View Content */}
               <div className="w-full flex-1 min-h-0 h-full overflow-hidden">
                 {rightView === 'logs' ? (
                   <LiveTerminal
                     logs={logs}
                     stages={stages}
                     onClear={() => {
-                      // Очищаем буфер на мосту, иначе логи вернутся при следующем опросе/переподключении
                       void apiFetch('/api/logs/clear', { method: 'POST' }).catch(() => {})
                       setLogs([])
                       lastLogSeqRef.current = 0
@@ -1093,14 +1056,12 @@ export default function App() {
         </Fragment>
       )}
 
-      {/* Bot Interviews Modal */}
       <InterviewsModal
         interviews={interviews}
         isOpen={isInterviewsOpen}
         onClose={() => setIsInterviewsOpen(false)}
       />
 
-      {/* Минималистичное подтверждение завершения работы */}
       {showShutdownConfirm && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70">
           <div className="bg-neutral-900 border border-neutral-800 p-6 max-w-sm w-full mx-4 shadow-2xl">
@@ -1128,7 +1089,6 @@ export default function App() {
         </div>
       )}
 
-      {/* 3-шаговый полноэкранный мастер первичной настройки */}
       {showOnboardingWizard && (
         <OnboardingWizard
           bridgeState={bridgeState}
@@ -1151,7 +1111,6 @@ export default function App() {
                 }
               }
             } catch {
-              // ignore
             }
             setIsWizardManuallyOpen(false)
             setWizardInitialStep(undefined)
@@ -1169,7 +1128,6 @@ export default function App() {
         />
       )}
 
-      {/* Экран завершения работы после выгрузки */}
       {isShutdownComplete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-neutral-950 text-neutral-300">
           <div className="text-center space-y-2 p-6">

@@ -151,7 +151,6 @@ reminder_module = FollowupReminderModule()
 screening_module = ScreeningQuestionModule()
 contacts_module = ContactExtractionModule()
 
-# Реестр всех модулей
 LLM_MODULES = {
     "matching": matching_module,
     "dialog": dialog_module,

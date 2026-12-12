@@ -381,7 +381,6 @@ class TestHirifyRedirectResolver(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(body)
                 elif self.path == "/slow_linkedin":
-                    # Имитируем зависший domcontentloaded внешнего сайта (>15с)
                     _time.sleep(2.5)
                     self.send_response(200)
                     self.end_headers()
@@ -423,18 +422,15 @@ class TestHirifyRedirectResolver(unittest.TestCase):
                 browser = p.chromium.launch(headless=True)
                 context = browser.new_context()
 
-                # 1. Быстрое раскрытие прокладки, даже если целевой сайт медленный/зависает
                 t0 = _time.time()
                 res1 = ha.resolve_hirify_redirect_url(context, f"http://127.0.0.1:{port}/go/fast_to_hanging")
                 elapsed = _time.time() - t0
                 self.assertEqual(res1, f"http://127.0.0.1:{port}/slow_linkedin")
                 self.assertLess(elapsed, 6.0)
 
-                # 2. Фоновое ожидание отложенного JS-редиректа + 302 хоп до конечной ссылки
                 res2 = ha.resolve_hirify_redirect_url(context, f"http://127.0.0.1:{port}/go/delayed_js")
                 self.assertEqual(res2, f"http://127.0.0.1:{port}/final_apply")
 
-                # 3. route_and_dedupe_contacts правильно раскладывает раскрытые /go/ ссылки
                 with patch.object(ha, "resolve_hirify_redirect_url", side_effect=[
                     "https://t.me/recruiter_hr",
                     "mailto:hr@acme.dev",

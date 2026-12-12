@@ -165,7 +165,6 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
     }
   }, [isRunning])
 
-  // Open/close native <dialog> when previewItem changes
   useEffect(() => {
     const dialog = dialogRef.current
     if (!dialog) return
@@ -180,7 +179,6 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
     }
   }, [previewItem])
 
-  // Light-dismiss fallback for browsers without closedBy support (e.g., Safari / WebKit)
   useEffect(() => {
     const dialog = dialogRef.current
     if (!dialog) return
@@ -242,7 +240,6 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
         setCopiedKey((prev) => (prev === key ? null : prev))
       }, 1400)
     } catch {
-      // ignore clipboard failure
     }
   }
 
@@ -413,7 +410,6 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
 
   return (
     <div className="w-full h-full flex flex-col bg-white text-neutral-950 border border-neutral-300 rounded-none overflow-hidden select-none">
-      {/* Top White Header with Mode Switcher */}
       <div className="flex items-center justify-between gap-2 px-3 py-2 bg-neutral-100 border-b border-neutral-200 shrink-0 flex-wrap">
         <StagesModeSwitcher
           activeMode="deferred"
@@ -464,7 +460,6 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
         </div>
       </div>
 
-      {/* Scrollable Sections by Substage */}
       <div className="flex-1 min-h-0 overflow-y-auto scroll-light p-3.5 space-y-5">
         {orderedChannels.map((ch) => {
           const meta = channelMeta[ch]
@@ -484,7 +479,6 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
               className="space-y-1.5"
               aria-label={meta.title}
             >
-              {/* Clean Accent Text Header (No Box Fill, No Substage Icons) */}
               <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-neutral-950">
                 <div className="flex items-baseline gap-2 min-w-0">
                   <h2 className="text-[11px] font-extrabold uppercase tracking-wider text-neutral-950 truncate">
@@ -510,7 +504,6 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
                 </button>
               </div>
 
-              {/* Section Items */}
               {visibleItems.length === 0 ? (
                 <div className="py-2 text-[11px] font-mono text-neutral-400">
                   {meta.emptyText}
@@ -531,9 +524,7 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
                           isChecked ? 'opacity-65' : ''
                         }`}
                       >
-                        {/* Left Details */}
                         <div className="flex-1 min-w-0 space-y-0.5">
-                          {/* Title + Company + Score */}
                           <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                             {item.vac_url ? (
                               <button
@@ -575,7 +566,6 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
                             )}
                           </div>
 
-                          {/* Target Link / Login / URL */}
                           <div className="flex items-center gap-1.5 min-w-0">
                             {ch === 'telegram' && tgInfo && (
                               <>
@@ -666,7 +656,6 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
                           </div>
                         </div>
 
-                        {/* Right Actions: Preview + Per-ATS Play + Concise "Обработано" + Remove (X) */}
                         <div className="flex items-center gap-1 shrink-0 pt-0.5">
                           <button
                             type="button"
@@ -747,7 +736,6 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
         })}
       </div>
 
-      {/* Native Modal <dialog> for Viewing Prepared Cover Letter */}
       <dialog
         ref={dialogRef}
         {...({ closedby: 'any' } as Record<string, string>)}

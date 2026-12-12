@@ -97,7 +97,7 @@ def test_mandatory_rescore_rejects_low_score_even_with_initial_high_score():
         outcome = platform_router.dispatch_on_open_page(
             page=page,
             cfg={"min_fit_score": 7, "model_name": "qwen/qwen3.5-9b"},
-            score=9,  # Даже при высоком исходном скоре из очереди перепроверяем!
+            score=9,
             rescore=True,
             enforce_min_score=True,
         )
@@ -135,7 +135,6 @@ def test_llm_error_keeps_pending_status():
 
 
 def test_known_platform_adapters_called_instead_of_react():
-    # 1. GetMatch
     gm_page = _make_fake_page("https://getmatch.ru/vacancies/99-java")
     gm_auth = AuthCheckResult(AuthState.LOGGED_IN, "getmatch", "OK")
     with patch("platform_router.check_and_solve_captcha", return_value=True), \
@@ -151,7 +150,6 @@ def test_known_platform_adapters_called_instead_of_react():
     mock_gm.assert_called_once()
     mock_react.assert_not_called()
 
-    # 2. Habr
     hb_page = _make_fake_page("https://career.habr.com/vacancies/777")
     hb_auth = AuthCheckResult(AuthState.LOGGED_IN, "habr", "OK")
     with patch("platform_router.check_and_solve_captcha", return_value=True), \
@@ -167,7 +165,6 @@ def test_known_platform_adapters_called_instead_of_react():
     mock_hb.assert_called_once()
     mock_react2.assert_not_called()
 
-    # 3. HH
     hh_page = _make_fake_page("https://hh.ru/vacancy/888888")
     hh_auth = AuthCheckResult(AuthState.LOGGED_IN, "hh", "OK")
     fake_btn = MagicMock()
@@ -194,8 +191,8 @@ def test_redirect_switches_to_native_profile():
     ctx_mgr = MagicMock()
     ctx_mgr.streamer = None
     ctx_mgr.get_page_for.side_effect = [
-        (MagicMock(), ext_page),  # initial: external
-        (MagicMock(), hh_page),   # after redirect: native hh profile!
+        (MagicMock(), ext_page),
+        (MagicMock(), hh_page),
     ]
 
     with patch("platform_router._check_settled_history", return_value=None), \
@@ -340,7 +337,6 @@ def test_hirify_deferred_mode_enqueues_instead_of_immediate_apply():
 
 
 def test_habr_and_hh_deferred_external_queues_instead_of_running_react():
-    # 1. Habr -> external company link -> saved to queue instead of running ReAct
     hb_page = _make_fake_page("https://career.habr.com/vacancies/1000163623", title="Senior Java-разработчик")
     hb_auth = AuthCheckResult(AuthState.LOGGED_IN, "habr", "OK")
     ext_btn = MagicMock()
@@ -372,7 +368,6 @@ def test_habr_and_hh_deferred_external_queues_instead_of_running_react():
     assert mock_add_q.call_args.kwargs["channel_type"] == "ats"
     assert mock_add_q.call_args.kwargs["target"] == "https://www.rgs.ru/about/career/vacancies/123"
 
-    # 2. HH -> external employer button -> saved to queue instead of running ReAct
     hh_page = _make_fake_page("https://hh.ru/vacancy/777888", title="Senior Java Developer")
     hh_auth = AuthCheckResult(AuthState.LOGGED_IN, "hh", "OK")
     hh_ext_btn = MagicMock()
@@ -409,8 +404,8 @@ def test_redirect_to_hh_with_403_switches_to_native_profile():
     ctx_mgr = MagicMock()
     ctx_mgr.streamer = None
     ctx_mgr.get_page_for.side_effect = [
-        (MagicMock(), ext_page_403),  # 1-й шаг: ats_browser_data
-        (MagicMock(), hh_page_ok),    # 2-й шаг: переключение на browser_data после 403 на hh.ru
+        (MagicMock(), ext_page_403),
+        (MagicMock(), hh_page_ok),
     ]
 
     with patch("platform_router._check_settled_history", return_value=None), \
@@ -480,7 +475,6 @@ def test_archived_habr_vacancy_skips_rescore_and_dismisses_queue_item():
     assert not out.success and out.status == "skipped_closed"
     mock_score.assert_not_called()
 
-    # Проверяем, что _run_ats_queue_internal удаляет архивную запись (status='dismissed') и пишет 'В АРХИВЕ'
     fake_item = {
         "id": 999,
         "source": "hirify",
@@ -515,7 +509,6 @@ def test_archived_habr_vacancy_skips_rescore_and_dismisses_queue_item():
 
 
 def test_prescored_external_form_trusts_existing_score():
-    # Голая форма (только заголовок и поля, без описания вакансии), но в очереди уже есть score=9
     bare_form_page = _make_fake_page(
         "https://forms.example.com/apply/java",
         title="Application Form",
@@ -703,7 +696,7 @@ def test_linkedin_post_prescored_keeps_cover_letter_queues_links_and_comments():
 
     editor_el = MagicMock()
     editor_el.is_visible.return_value = True
-    editor_el.inner_text.return_value = ""  # после отправки редактор очищен
+    editor_el.inner_text.return_value = ""
     submit_el = MagicMock()
     submit_el.is_visible.return_value = True
     submit_el.is_enabled.return_value = True
@@ -781,7 +774,6 @@ def test_linkedin_post_skips_duplicate_comment_on_page_and_in_db():
     alt_url = "https://www.linkedin.com/feed/update/urn:li:activity:7532009594659786752/"
     assert db.canonical_url(post_url) == db.canonical_url(alt_url)
 
-    # 1. На странице поста комментарий нашего профиля уже есть — повторно не отправляем
     li_page = _make_fake_page(post_url, title="Hiring Java")
     li_auth = AuthCheckResult(AuthState.LOGGED_IN, "linkedin", "OK")
     submit_el = MagicMock()
@@ -813,7 +805,6 @@ def test_linkedin_post_skips_duplicate_comment_on_page_and_in_db():
     assert out.success and out.status == "already_applied"
     submit_el.click.assert_not_called()
 
-    # 2. В БД пост уже отмечен как settled — route_and_apply не открывает браузер вообще
     with patch.object(db, "get_settled_and_failed_urls", return_value=({db.canonical_url(post_url)}, set())), \
          patch.object(db, "get_vacancy_by_url", return_value={"status": "Успешно"}):
         ctx_mgr = MagicMock()
@@ -920,7 +911,7 @@ def test_linkedin_post_sdui_tiptap_editor_and_submit_without_contacts():
 
     editor_el = MagicMock()
     editor_el.is_visible.return_value = True
-    editor_el.inner_text.return_value = ""  # после отправки редактор очищен
+    editor_el.inner_text.return_value = ""
 
     sdui_submit_el = MagicMock()
     sdui_submit_el.is_visible.return_value = True
@@ -994,9 +985,6 @@ def test_linkedin_post_unscored_rescores_post_text_and_comments():
 
     li_page.query_selector.side_effect = custom_qs
     li_page.query_selector_all.return_value = []
-    # 1: _extract_vacancy_details_from_page -> _extract_linkedin_post_dom
-    # 2: _handle_linkedin_post_page -> _extract_linkedin_post_content_and_contacts -> _extract_linkedin_post_dom
-    # 3: _check_already_commented_on_linkedin_post
     li_page.evaluate.side_effect = [
         {"text": "Hiring Senior Java Engineer (Remote EU). Send CV to jobs@acme.dev", "links": []},
         {"text": "Hiring Senior Java Engineer (Remote EU). Send CV to jobs@acme.dev", "links": [{"href": "mailto:jobs@acme.dev", "text": "jobs@acme.dev"}]},
@@ -1085,8 +1073,6 @@ def test_mid_react_mailto_and_telegram_deferred_in_ats_mode():
 def test_restricted_telegram_skips_without_error_incident_and_dismisses_ats_queue():
     import ats_handler
 
-    # 1. Прямой роутинг на tg://resolve?domain=thepartnerkin, уже закэшированный как restricted,
-    #    не запускает Telegram Web, возвращает skipped_telegram и не шлёт сбой в error_reporter
     tg_page = _make_fake_page("tg://resolve?domain=thepartnerkin", title="Telegram")
     cached_restricted = {
         "thepartnerkin": {
@@ -1110,7 +1096,6 @@ def test_restricted_telegram_skips_without_error_incident_and_dismisses_ats_queu
     mock_send_tg.assert_not_called()
     mock_report.assert_not_called()
 
-    # 2. Живой пропуск в send_telegram_message (peer_type == 'restricted') через outcome_meta
     def fake_send_restricted(**kwargs):
         meta = kwargs.get("outcome_meta")
         assert isinstance(meta, dict)
@@ -1132,8 +1117,6 @@ def test_restricted_telegram_skips_without_error_incident_and_dismisses_ats_queu
     assert out_live.status == "skipped_telegram", out_live
     mock_report_live.assert_not_called()
 
-    # 3. В ATS-режиме (defer_nested_external=True) редирект с partnerkin.com на закэшированный
-    #    restricted tg://resolve?domain=thepartnerkin не ставится в очередь и помечает ATS-элемент dismissed
     ext_page = _make_fake_page("https://partnerkin.com/vacancy/24455_cto-java-backend-developer", title="CTO / Java Backend Developer")
 
     def fake_react_tg(*_args, **kwargs):
@@ -1207,8 +1190,6 @@ def test_unified_cross_domain_apply_deferral_and_custom_url_and_hh():
         db.DB_PATH = Path(tmp_dir) / "test_unified_defer.db"
         db.init_db()
         try:
-            # 1. External aggregator (codingjobboard.com) -> Apply opens another ATS (wrshealth.applytojob.com)
-            #    в режиме defer_nested_external=True сохраняется в SQLite multichannel_queue со status=routed_to_contacts
             ext_page = _make_fake_page(
                 "https://www.codingjobboard.com/job/ai-engineer-at-wrs-health-remote/37773",
                 title="AI Engineer",
@@ -1243,8 +1224,6 @@ def test_unified_cross_domain_apply_deferral_and_custom_url_and_hh():
             assert pending[0]["target"] == target_ats, pending[0]
             assert pending[0]["source"] == "custom_url", pending[0]
 
-            # 2. custom_url_agent передаёт defer_nested_external=True, queue_source="custom_url"
-            #    и при routed_to_contacts не записывает ложно "УСПЕШНО ОТПРАВЛЕНО" в log_application
             captured_kwargs = {}
 
             def fake_route_and_apply(**kwargs):
@@ -1278,7 +1257,6 @@ def test_unified_cross_domain_apply_deferral_and_custom_url_and_hh():
             assert captured_kwargs.get("queue_source") == "custom_url", captured_kwargs
             mock_log_custom.assert_not_called()
 
-            # 3. HH внешний таб (_handle_hh_external_tab) с defer_external_fn кладёт URL в реальную SQLite БД и закрывает вкладку
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
                 try:
@@ -1426,4 +1404,4 @@ if __name__ == "__main__":
     test_unified_cross_domain_apply_deferral_and_custom_url_and_hh()
     test_portal_discovered_low_score_propagates_skipped_low_score()
     test_route_and_apply_preresolves_hirify_go_redirect_before_opening_hirify_profile()
-    print("\n🎉 ALL PLATFORM ROUTER TESTS PASSED!")
+    print("\n ALL PLATFORM ROUTER TESTS PASSED!")

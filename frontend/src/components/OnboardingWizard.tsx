@@ -80,7 +80,6 @@ interface OnboardingWizardProps {
   onClose?: () => void
 }
 
-// Оценка длительности поиска нейросетей (Шаг 2): полоса заполняется от 0 до 100% за это время и остаётся полной до ответа
 const SCAN_FILL_TOTAL_SEC = 8
 
 function detectBrowserOs(): 'macOS' | 'Windows' | 'Linux' {
@@ -119,7 +118,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     return 3
   })
 
-  // Step 1: Local agent bridge
   const apiBaseInput =
     getApiBase() ||
     (isLocalOrigin() && typeof window !== 'undefined'
@@ -131,15 +129,11 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [bridgeFeedback, setBridgeFeedback] = useState<string | null>(null)
   const [copiedCmd, setCopiedCmd] = useState(false)
 
-  // Ход автоподключения к локальному агенту: живые этапы сканирования для прогресс-шкалы Шага 1.
-  // Этапы двигаются только по реальным состояниям моста (probe -> wake -> online),
-  // без фейковых завершений: пока агент не ответил, текущий этап остаётся активным.
   const [connectStage, setConnectStage] = useState<'wake' | 'probe' | 'online'>('probe')
   const connectStartedAtRef = useRef<number | null>(null)
   const [connectElapsedSec, setConnectElapsedSec] = useState(0)
   const [showInstallFallback, setShowInstallFallback] = useState(false)
 
-  // Step 2: Local LLM scan & setup
   const [scanData, setScanData] = useState<ScanLlmResponse | null>(null)
   const [isScanningLlm, setIsScanningLlm] = useState(false)
   const [selectedModelKey, setSelectedModelKey] = useState<string>('')
@@ -147,11 +141,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [llmLogs, setLlmLogs] = useState<string[]>([])
   const [llmSetupError, setLlmSetupError] = useState<string | null>(null)
   const llmLogsEndRef = useRef<HTMLDivElement>(null)
-  // Реальное время поиска нейросетей: движет циклической прогресс-шкалой Шага 2
   const [scanElapsedSec, setScanElapsedSec] = useState(0)
   const scanStartedAtRef = useRef<number | null>(null)
 
-  // Step 3: Resume upload + logs
   const [isProcessingRu, setIsProcessingRu] = useState(false)
   const [isProcessingEn, setIsProcessingEn] = useState(false)
   const [resumeError, setResumeError] = useState<string | null>(null)
@@ -160,8 +152,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [enUploaded, setEnUploaded] = useState(false)
   const ruInputRef = useRef<HTMLInputElement>(null)
   const enInputRef = useRef<HTMLInputElement>(null)
-  // Быстрая автопроверка Шага 3: когда шаг открыт автоматически и резюме уже загружено,
-  // кнопка мягко вспыхивает, появляется отметка OK и мастер завершается сам.
   const [step3Verify, setStep3Verify] = useState<'idle' | 'checking' | 'ok'>('idle')
   const step3VerifyStartedRef = useRef(false)
   const resumeLogsEndRef = useRef<HTMLDivElement>(null)
@@ -199,8 +189,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     }
   }, [bridgeState, onboardingStatus, isManualOpen])
 
-  // Отсчёт времени автоподключения: питает пульсирующий индикатор прогресса,
-  // пока мост не отвечает (реальный таймер, а не имитация).
   useEffect(() => {
     if (bridgeState === 'online') {
       connectStartedAtRef.current = null
@@ -261,9 +249,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     }
   }, [bridgeState, activeStep, scanData, isScanningLlm, runLlmScan])
 
-  // Прогресс-шкала Шага 2 привязана к реальному времени поиска: полоса один раз заполняется
-  // от 0 до 100% за SCAN_FILL_TOTAL_SEC и остаётся полной до ответа; когда ответ приходит,
-  // панель заменяется списком моделей.
   useEffect(() => {
     if (!isScanningLlm || scanData) {
       setScanElapsedSec(0)
@@ -279,7 +264,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
   const scanFillPct = Math.min((scanElapsedSec / SCAN_FILL_TOTAL_SEC) * 100, 100)
 
-  // Ручной запуск агента через протокол hhagent:// (запасной путь, если автопробуждение не сработало)
   const handleLaunchAgent = () => {
     setConnectStage('wake')
     window.location.href = 'hhagent://start'
@@ -317,7 +301,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       setCopiedCmd(true)
       setTimeout(() => setCopiedCmd(false), 1800)
     } catch {
-      // ignore
     }
   }
 
@@ -427,8 +410,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     }
   }
 
-  // Этапы живой шкалы автоподключения (Шаг 1). Прогресс привязан к реальным состояниям:
-  // offline -> будим агента, checking -> опрашиваем мост, online -> готово.
   const connectProgress =
     bridgeState === 'online' ? 1 : bridgeState === 'checking' ? 0.62 : 0.3
   const connectSteps = [
@@ -459,9 +440,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const step3HasResume = hasRu || hasEn
   const canClose = step1Done && (isManualOpen || (step2Done && step3HasResume))
 
-  // Быстрая автопроверка Шага 3: если шаг открыт автоматически (не вручную) и резюме уже было
-  // загружено ранее, кнопка еле заметно вспыхивает, появляется отметка OK и «Завершить»
-  // нажимается автоматически — выглядит как мгновенная проверка готовности.
   useEffect(() => {
     if (
       isManualOpen ||
@@ -557,7 +535,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   return (
     <main className="fixed inset-0 z-50 bg-[#09090b] text-neutral-100 flex flex-col items-center justify-center px-6 py-8 overflow-y-auto font-sans">
       <div className="w-full max-w-[600px] flex flex-col">
-        {/* Top bar (reserved height so layout never shifts) */}
         <div className="h-8 mb-6 flex items-center justify-end shrink-0">
           {canClose && onClose && (
             <button
@@ -570,7 +547,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
           )}
         </div>
 
-        {/* Airy 3-step Stepper */}
         <Stepper
           value={activeStep}
           onValueChange={handleStepSelect}
@@ -610,9 +586,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
           </StepperItem>
         </Stepper>
 
-        {/* Fixed-height Middle Zone — prevents any vertical jump across steps */}
         <div className="h-[380px] shrink-0 flex flex-col">
-          {/* STEP 1: LOCAL AGENT — живой прогресс автоподключения */}
           {activeStep === 1 && (
             <div className="h-full flex flex-col">
               <div className="mb-4 shrink-0">
@@ -625,7 +599,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 </h1>
               </div>
 
-              {/* Прогресс-шкала с живыми этапами: движется по реальным состояниям моста */}
               <div className="shrink-0 space-y-3">
                 <div className="flex items-center justify-between text-xs">
                   <span className={step1Done ? 'text-neutral-300' : 'text-neutral-400'}>
@@ -688,7 +661,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 </ul>
               </div>
 
-              {/* Запасные пути появляются только при длительном ожидании или ошибке */}
               <div className="mt-5 flex-1 min-h-0 overflow-y-auto scroll-dark space-y-3">
                 {(bridgeFeedback || bridgeError) && (
                   <p className="text-xs text-red-300/90" role="alert">
@@ -780,7 +752,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
             </div>
           )}
 
-          {/* STEP 2: LOCAL LLM */}
           {activeStep === 2 && (
             <div className="h-full flex flex-col">
               <div className="flex items-baseline justify-between gap-3 mb-4 shrink-0">
@@ -797,7 +768,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 </button>
               </div>
 
-              {/* Fixed-height model picker area */}
               <div className="h-[224px] shrink-0">
                 {isScanningLlm && !scanData ? (
                   <div className="h-full bg-white/[0.03] rounded-xl p-5 flex flex-col justify-center gap-4">
@@ -805,7 +775,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                       Поиск нейросетей на этом компьютере
                     </span>
 
-                    {/* Полоса один раз заполняется от 0 до 100%, привязана к реальному времени поиска */}
                     <div className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden">
                       <div
                         className="h-full rounded-full bg-white/60"
@@ -888,7 +857,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 )}
               </div>
 
-              {/* Integrated reserved log/status slot — never shifts elements above or below */}
               <div className="h-[96px] mt-4 shrink-0">
                 {showStep2Logs ? (
                   <div
@@ -944,7 +912,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
             </div>
           )}
 
-          {/* STEP 3: RESUME UPLOAD + LOGS */}
           {activeStep === 3 && (
             <div className="h-full flex flex-col">
               <div className="mb-4 shrink-0">
@@ -953,7 +920,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 </h1>
               </div>
 
-              {/* Strictly two simple clean buttons */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 shrink-0">
                 {(
                   [
@@ -1025,7 +991,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 ))}
               </div>
 
-              {/* Log field appears only after selecting a resume */}
               <div className="mt-5 flex-1 min-h-0">
                 {showStep3Logs && (
                   <div
@@ -1059,7 +1024,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
           )}
         </div>
 
-        {/* Fixed Footer — Continue button stays on the exact same vertical level across all 3 steps */}
         <div className="pt-6 mt-4 flex items-center justify-between shrink-0">
           <button
             type="button"

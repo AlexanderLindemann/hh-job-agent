@@ -9,10 +9,6 @@ export interface StagesModeSwitcherProps {
   onSelectDeferred: () => void
 }
 
-/**
- * Two-mode segmented switcher between Pipeline Stages and Deferred Messages.
- * Rendered in both front (dark) and back (light) headers of the flip card.
- */
 export const StagesModeSwitcher: React.FC<StagesModeSwitcherProps> = ({
   activeMode,
   theme,

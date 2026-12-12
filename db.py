@@ -69,7 +69,6 @@ def set_active_data_dir(new_dir: Path) -> None:
     os.environ["JOB_AGENT_DATA_DIR"] = str(target)
     init_db()
 
-# Thread-local хранилище для переиспользования открытого соединения в рамках потока/процесса.
 _local = threading.local()
 
 def get_connection(timeout: float = 30.0) -> sqlite3.Connection:
@@ -123,12 +122,10 @@ def canonical_url(url: Optional[str]) -> str:
         return ""
     u = str(url).strip()
     
-    # HeadHunter
     m_hh = re.search(r'/vacancy/(\d+)', u)
     if m_hh:
         return f"https://hh.ru/vacancy/{m_hh.group(1)}"
         
-    # LinkedIn
     m_li = re.search(r'jobs/view/(\d+)', u)
     if m_li:
         return f"https://www.linkedin.com/jobs/view/{m_li.group(1)}"
@@ -137,17 +134,14 @@ def canonical_url(url: Optional[str]) -> str:
     if m_li_act:
         return f"https://www.linkedin.com/feed/update/urn:li:activity:{m_li_act.group(1)}"
         
-    # GetMatch (проверяем до общего паттерна vacancies/<id>, чтобы не перепутать с Хабром)
     m_gm = re.search(r'getmatch\.ru/vacancies/(\d+)', u, flags=re.IGNORECASE)
     if m_gm:
         return f"https://getmatch.ru/vacancies/{m_gm.group(1)}"
 
-    # Хабр Карьера
     m_hb = re.search(r'(?:career\.habr\.com|^)/vacancies/(\d+)', u, flags=re.IGNORECASE)
     if m_hb:
         return f"https://career.habr.com/vacancies/{m_hb.group(1)}"
         
-    # Общая нормализация: без схемы, www, query-параметров и trailing slash
     c = re.sub(r'^https?://(www\.)?', '', u, flags=re.IGNORECASE).split('?')[0].rstrip('/').lower()
     return f"norm://{c}" if c else u
 
@@ -353,20 +347,16 @@ def init_db():
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE error_incidents ADD COLUMN {col_name} {col_def}")
 
-        # Счётчик сбоев обработки элемента очереди «Отложенные сообщения»:
-        # первый сбой оставляет элемент в очереди (pending), failed ставится только при повторном сбое.
         existing_q_cols = {row["name"] for row in conn.execute("PRAGMA table_info(multichannel_queue)").fetchall()}
         if "fail_count" not in existing_q_cols:
             conn.execute("ALTER TABLE multichannel_queue ADD COLUMN fail_count INTEGER DEFAULT 0")
 
-# --- Helper functions for Vacancies ---
 
 def row_to_vacancy_dict(row: sqlite3.Row) -> Dict[str, Any]:
     """Преобразует строку БД в словарь формата истории вакансий."""
     if not row:
         return {}
     d = dict(row)
-    # Распаковываем JSON поля
     if d.get("ext_urls"):
         try:
             d["ext_urls"] = json.loads(d["ext_urls"])
@@ -384,12 +374,10 @@ def row_to_vacancy_dict(row: sqlite3.Row) -> Dict[str, Any]:
 
     d.pop("extra_data", None)
     
-    # Объединяем с extra_data (без затирания основных колонок)
     for k, v in extra.items():
         if k not in d or d[k] is None:
             d[k] = v
             
-    # Согласованность флагов
     d["is_manual"] = bool(d.get("is_manual", 0))
     d["manual"] = d["is_manual"]
     return d
@@ -416,7 +404,6 @@ def upsert_vacancy(data: Dict[str, Any]) -> Dict[str, Any]:
     }
     
     with get_connection() as conn:
-        # Проверяем существующую запись по URL или canonical_url
         cur = conn.execute(
             "SELECT * FROM vacancies WHERE url = ? OR (canonical_url = ? AND canonical_url != '') LIMIT 1",
             (url, canon)
@@ -425,18 +412,16 @@ def upsert_vacancy(data: Dict[str, Any]) -> Dict[str, Any]:
         
         if existing:
             rec = row_to_vacancy_dict(existing)
-            # Если новый статус успешен, снимаем ошибки диагностики
             is_new_success = "УСПЕШ" in str(data.get("status", "")).upper()
             if is_new_success:
                 rec.pop("diagnosed", None)
                 rec.pop("diagnosed_at", None)
                 
             rec.update(data)
-            rec["url"] = existing["url"] # Сохраняем исходный URL
+            rec["url"] = existing["url"]
             rec["canonical_url"] = canon or existing["canonical_url"]
             rec["updated_at"] = now_iso
             
-            # Разделяем на колонки и extra_data
             ext_urls_val = json.dumps(rec.get("ext_urls", []), ensure_ascii=False) if rec.get("ext_urls") else None
             extra = {k: v for k, v in rec.items() if k not in known_cols and k not in ("id", "manual")}
             
@@ -710,7 +695,6 @@ def update_rejection_from_inbox(company_name: str, reason: str, subject_or_title
         rows = cur.fetchall()
         
         target = None
-        # 1. Компания и название
         for r in rows:
             c = str(r["company"] or "").strip().lower()
             t = str(r["title"] or "").strip().lower()
@@ -719,7 +703,6 @@ def update_rejection_from_inbox(company_name: str, reason: str, subject_or_title
                     target = r
                     break
                     
-        # 2. Только название из темы
         if not target and subj_clean:
             for r in rows:
                 t = str(r["title"] or "").strip().lower()
@@ -727,7 +710,6 @@ def update_rejection_from_inbox(company_name: str, reason: str, subject_or_title
                     target = r
                     break
                     
-        # 3. Только компания
         if not target and comp_clean:
             for r in rows:
                 c = str(r["company"] or "").strip().lower()
@@ -762,7 +744,6 @@ def update_rejection_from_inbox(company_name: str, reason: str, subject_or_title
             
     return None
 
-# --- Chat States ---
 
 def get_chat_states() -> Dict[str, Dict[str, Any]]:
     """Возвращает все состояния чатов сопоставленные по URL вакансии."""
@@ -838,7 +819,6 @@ def save_chat_states(states_dict: Dict[str, Dict[str, Any]]):
     for url, st in states_dict.items():
         save_chat_state(url, st)
 
-# --- Bot Interviews ---
 
 def get_bot_interviews() -> List[Dict[str, Any]]:
     """Возвращает список приглашений на интервью / сообщений бота."""
@@ -861,7 +841,7 @@ def add_bot_interview(data: Dict[str, Any]):
                 (chat_url, url)
             )
             if cur.fetchone():
-                return  # Уже существует
+                return
                 
         conn.execute("""
             INSERT INTO bot_interviews (company, vacancy, url, chat_url, chat_id, message, reason, timestamp)
@@ -892,7 +872,6 @@ def clear_bot_interviews():
     with get_connection() as conn:
         conn.execute("DELETE FROM bot_interviews")
 
-# --- Employer Questions ---
 
 def log_employer_question(question_text: str, answer_text: str, source: str = "questionnaire"):
     """Сохраняет вопрос работодателя и ответ в базу данных."""
@@ -922,7 +901,6 @@ def get_employer_questions(limit: int = 100) -> List[Dict[str, Any]]:
         cur = conn.execute("SELECT * FROM employer_questions ORDER BY id DESC LIMIT ?", (limit,))
         return [dict(r) for r in cur.fetchall()]
 
-# --- Gmail Processed Threads ---
 
 def get_gmail_threads() -> Dict[str, Dict[str, Any]]:
     """Возвращает все обработанные ветки Gmail в виде словаря {thread_id: data}."""
@@ -1033,7 +1011,6 @@ def clear_linkedin_skipped_history() -> int:
         conn.executemany("DELETE FROM vacancies WHERE id = ?", ids_to_delete)
         return len(ids_to_delete)
 
-# --- Telegram Contacts ---
 
 def get_telegram_contacts() -> Dict[str, Dict[str, Any]]:
     """Возвращает все кэшированные контакты Telegram {username: data}."""
@@ -1085,7 +1062,6 @@ def save_telegram_contacts(contacts: Dict[str, Dict[str, Any]]):
             extra_data={k: v for k, v in d.items() if k not in ("status", "reason", "updated_at")}
         )
 
-# --- Helper functions for Multichannel Queue ---
 
 def add_to_multichannel_queue(
     source: str,
@@ -1128,7 +1104,6 @@ def enqueue_multichannel_items(items: List[Dict[str, Any]], source: str = "hirif
             lang = it.get("lang", "ru")
             vac_url = it.get("vac_url", "")
             
-            # 1. Telegram
             for tg in it.get("telegrams", []):
                 clean_tg = tg.strip()
                 if clean_tg:
@@ -1145,7 +1120,6 @@ def enqueue_multichannel_items(items: List[Dict[str, Any]], source: str = "hirif
                     except Exception:
                         pass
             
-            # 2. Email
             for em in it.get("emails", []):
                 clean_em = em.strip()
                 if clean_em:
@@ -1162,7 +1136,6 @@ def enqueue_multichannel_items(items: List[Dict[str, Any]], source: str = "hirif
                     except Exception:
                         pass
                         
-            # 3. ATS
             for ats_u in it.get("external_urls", []):
                 clean_ats = ats_u.strip()
                 if clean_ats:
@@ -1421,7 +1394,6 @@ def get_settled_queue_target_info(url: Optional[str]) -> Optional[Dict[str, Any]
                     return dict(r)
     return None
 
-# --- Diagnostics and Stats for app_server ---
 
 def get_db_mtime() -> float:
     """Возвращает время последней модификации файла БД."""
@@ -1465,7 +1437,6 @@ def check_applied_by_email(email: str, days: int = 365) -> bool:
     if not clean:
         return False
     with get_connection() as conn:
-        # 1. Проверяем очередь multichannel_queue (уже отправленные или отмеченные вручную)
         q_cur = conn.execute("""
             SELECT status, updated_at, created_at FROM multichannel_queue
             WHERE channel_type = 'email'
@@ -1476,7 +1447,6 @@ def check_applied_by_email(email: str, days: int = 365) -> bool:
             if _is_within_days(r["updated_at"] or r["created_at"], days):
                 return True
 
-        # 2. Проверяем таблицу vacancies (кириллический статус фильтруется в Python)
         cur = conn.execute("""
             SELECT status, applied_at, updated_at FROM vacancies
             WHERE LOWER(url) LIKE ? OR LOWER(reason) LIKE ? OR LOWER(extra_data) LIKE ?
@@ -1494,7 +1464,6 @@ def check_applied_by_telegram(username: str, days: int = 365) -> Tuple[bool, str
         return False, ""
 
     with get_connection() as conn:
-        # 1. Кэш контактов telegram_contacts
         tc_cur = conn.execute(
             "SELECT status, reason, updated_at FROM telegram_contacts WHERE LOWER(username) = ? LIMIT 1",
             (clean_u,)
@@ -1506,7 +1475,6 @@ def check_applied_by_telegram(username: str, days: int = 365) -> Tuple[bool, str
             if c_status in ("applied", "dialogue_exists") and _is_within_days(tc_row["updated_at"], days):
                 return True, c_reason or f"В базе контактов Telegram уже зафиксировано ({c_status})"
 
-        # 2. Очередь multichannel_queue (отправленные / отмеченные вручную)
         q_cur = conn.execute("""
             SELECT status, updated_at, created_at FROM multichannel_queue
             WHERE channel_type = 'telegram'
@@ -1517,7 +1485,6 @@ def check_applied_by_telegram(username: str, days: int = 365) -> Tuple[bool, str
             if _is_within_days(r["updated_at"] or r["created_at"], days):
                 return True, f"В очереди отложенных сообщений уже зафиксирована отправка на @{clean_u}"
 
-        # 3. Таблица vacancies (проверка точной границы username в Python)
         pat = re.compile(rf'(?:^|[^a-z0-9_])(?:@|t\.me/|telegram\.me/){re.escape(clean_u)}(?:[^a-z0-9_]|$)', re.I)
         v_cur = conn.execute("""
             SELECT url, status, reason, extra_data, applied_at, updated_at FROM vacancies
@@ -1534,7 +1501,6 @@ def check_applied_by_telegram(username: str, days: int = 365) -> Tuple[bool, str
 
     return False, ""
 
-# --- ATS Playbooks (Trajectory Memory for External Sites) ---
 
 _ATS_HOST_FAMILY_SUFFIXES: Tuple[Tuple[str, str], ...] = (
     ("greenhouse.io", "greenhouse"),
@@ -1960,7 +1926,6 @@ def format_action_telemetry_for_prompt(url_or_domain: Optional[str]) -> str:
     return "\n".join(lines[:6])
 
 
-# --- Helper functions for Recurring Error Incidents ---
 
 def _row_to_error_incident(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
     if not row:
@@ -2311,5 +2276,4 @@ def get_seen_telegram_post_keys() -> Set[str]:
     return keys
 
 
-# Автоматическая инициализация схемы при импорте
 init_db()

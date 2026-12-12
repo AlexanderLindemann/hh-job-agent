@@ -106,9 +106,6 @@ interface LlmStatusWidgetProps {
   checkStage?: LlmCheckStage | null
 }
 
-// Отрисовка статусной точки:
-// - Если активна (инференс) -> МОРГАЕТ (animate-ping + pulse)
-// - Если готова -> статичный белый
 function formatTaskName(task: string): string {
   if (!task) return ''
   if (task === 'vacancy_market_classification') return 'Классификация рынка вакансии'
@@ -144,7 +141,6 @@ function formatTaskName(task: string): string {
   return task
 }
 
-// - Если не готова -> серый
 const renderStatusDot = (isReady: boolean, isActive: boolean, onWhiteBg: boolean = false) => {
   if (isActive) {
     return (
@@ -237,7 +233,6 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
   const [isTesting, setIsTesting] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
 
-  // Определяем, задействована ли именно эта нейросеть прямо сейчас
   const isTargetOfGlobal = Boolean(
     globalActive &&
       (globalActiveModelType
@@ -256,14 +251,12 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
   const isLoaded = Boolean(modelInfo?.loaded)
   const isReady = Boolean(serverOnline && isLoaded)
 
-  // Задача инференса в реальном времени
   const rawCurrentTask =
     modelSlot?.active_task ||
     (isActive ? globalActiveTask : '') ||
     (type === 'vision' ? 'Аудит экрана' : 'Генерация ответа')
   const currentTask = formatTaskName(rawCurrentTask)
 
-  // Метрики последнего ответа LM Studio или свежего теста именно для этой нейросети
   const lastResp = modelSlot?.last_response
   const hasFreshTest = Boolean(modelInfo?.latency_sec && modelInfo.latency_sec > 0)
   const speed = modelInfo?.speed_tok_s || lastResp?.speed_tok_s || 0
@@ -361,7 +354,6 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
       className={`relative flex-1 min-w-0 lg:flex-none lg:w-[210px] shrink-0 ${isOpen ? 'shadow-2xl z-50' : ''}`}
       ref={containerRef}
     >
-      {/* Плашка нейросети: иконка + название + кол-во операций */}
       <button
         type="button"
         onClick={() => setIsOpen((prev) => !prev)}
@@ -375,24 +367,20 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
         title={`${modelInfo?.name || (type === 'text' ? 'Текстовая нейросеть' : 'Зрительная нейросеть')}: ${requestCount} операций обработано`}
       >
         <div className="flex items-center gap-1.5 lg:gap-2 min-w-0">
-          {/* Иконка с индивидуальной анимацией */}
           <div className="shrink-0 flex items-center justify-center">
             {icon}
           </div>
 
-          {/* Название нейросети */}
           <span className="font-bold tracking-tight truncate">
             {modelInfo?.short_name || (type === 'text' ? 'LLM' : 'Vision')}
           </span>
         </div>
 
         <div className="hidden lg:flex items-center gap-1.5 shrink-0">
-          {/* Разделитель */}
           <span className={`text-[10px] ${isOpen ? 'text-neutral-400' : 'text-neutral-600'}`}>
             •
           </span>
 
-          {/* Количество выполненных операций */}
           <span
             className={`font-mono text-[11px] whitespace-nowrap ${
               isOpen
@@ -407,7 +395,6 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
         </div>
       </button>
 
-      {/* Выпадающее меню: по ширине ровно по плашке на десктопе (lg:w-full) */}
       <div
         className={`absolute top-full ${type === 'vision' ? 'right-0 lg:right-auto lg:left-0' : 'left-0'} w-[220px] max-w-[calc(100vw-1.25rem)] lg:w-full mt-0 bg-white text-neutral-950 p-2.5 z-50 text-[10px] font-mono rounded-none shadow-2xl transition-[opacity,transform] duration-150 ease-out ${
           isOpen
@@ -416,7 +403,6 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
         }`}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Заголовок модели */}
         <div className="pb-1.5 border-b border-neutral-100">
           <div className="flex items-center justify-between gap-1.5">
             <span className="text-neutral-700 font-semibold text-[9px] truncate">
@@ -434,7 +420,6 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
           ) : null}
         </div>
 
-        {/* Переключатель нейросетей: выгрузка старой модели из памяти и загрузка новой */}
         {availableModels.length > 0 ? (
           <div className="py-1.5 border-b border-neutral-100 space-y-1">
             <div className="text-[9px] text-neutral-400 font-semibold tracking-wide px-0.5">
@@ -491,7 +476,6 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
           </div>
         ) : null}
 
-        {/* Стадии синхронной проверки / Текущая задача / Лаконичная телеметрия */}
         <div className="py-1.5 space-y-1 text-[10px]">
           {isCardChecking ? (
             <div className="space-y-1 py-0.5">
@@ -580,7 +564,6 @@ const SingleModelCard: React.FC<SingleModelCardProps> = ({
           )}
         </div>
 
-        {/* Единая кнопка проверки: запускает API/модель в Bionic и выполняет тест промпта */}
         <div className="pt-1.5 border-t border-neutral-100">
           <button
             type="button"
@@ -628,8 +611,6 @@ export const LlmStatusWidget: React.FC<LlmStatusWidgetProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Переключение нейросети: бэкенд выгружает старую модель из памяти и грузит новую,
-  // стадии приходят потоком ndjson
   const handleSwitchModel = async (key: string) => {
     if (isSwitching || isChecking) return
     setIsSwitching(true)
@@ -659,7 +640,6 @@ export const LlmStatusWidget: React.FC<LlmStatusWidgetProps> = ({
             if (evt.type === 'stage') setSwitchStageLabel(evt.label)
             if (evt.type === 'result') result = evt.data
           } catch {
-            // неполная строка — ждём следующий чанк
           }
         }
       }
@@ -697,7 +677,6 @@ export const LlmStatusWidget: React.FC<LlmStatusWidgetProps> = ({
 
   return (
     <div className="flex items-center gap-1.5 lg:gap-2 flex-nowrap flex-1 min-w-0 lg:flex-none lg:w-auto">
-      {/* Плашка Текстовой модели (Text LLM) */}
       <SingleModelCard
         type="text"
         modelInfo={textModel}
@@ -721,7 +700,6 @@ export const LlmStatusWidget: React.FC<LlmStatusWidgetProps> = ({
         checkStage={checkStage}
       />
 
-      {/* Плашка Мультимодальной модели (Vision VLM) */}
       <SingleModelCard
         type="vision"
         modelInfo={visionModel}

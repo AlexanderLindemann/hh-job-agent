@@ -127,7 +127,7 @@ def safe_click_element(el, timeout_ms: int = 4000) -> bool:
             return False
 
 
-def dismiss_hirify_scam_warning(page, log_prefix: str = "🛡️") -> bool:
+def dismiss_hirify_scam_warning(page, log_prefix: str = "") -> bool:
     """
     Находит в активном диалоге кнопку закрытия предупреждения о мошенниках Hirify,
     нажимает её реальным кликом и перепроверяет, снялось ли окно.
@@ -169,7 +169,6 @@ def dismiss_hirify_scam_warning(page, log_prefix: str = "🛡️") -> bool:
     safe_click_element(scam_btn, timeout_ms=4000)
     page.wait_for_timeout(1500)
 
-    # Если после первого клика та же кнопка предупреждения осталась на экране — пробуем JS-клик
     try:
         if scam_btn.is_visible():
             scam_btn.evaluate("el => el.click()")
@@ -224,10 +223,8 @@ def is_valid_recruiter_telegram(u: str) -> bool:
     }
     if u_lower in system_stops:
         return False
-    # Отклоняем ботов (боты не могут принимать личные отклики соискателей)
     if u_lower.endswith("_bot") or u_lower.endswith("bot") or u_lower.startswith("bot_"):
         return False
-    # Отклоняем общие службы поддержки платформ
     if any(stop in u_lower for stop in ["support", "help", "feedback", "admin", "moderator", "service", "notice", "alert", "hirify"]):
         return False
     return True
@@ -277,7 +274,6 @@ def extract_contacts_from_page(
             pass
 
         try:
-            # Приоритет структурированным элементам каналов (например, .application-channel-item на Hirify)
             channel_items = dialog_el.query_selector_all(".application-channel-item, .application-links a, a[href*='/go/']")
             for ci in channel_items:
                 try:
@@ -315,7 +311,6 @@ def extract_contacts_from_page(
     else:
         content_text = content_text[:6000]
 
-    # Модальные ссылки имеют высший приоритет и ставятся в самое начало
     dom_links = list(dialog_links)
     try:
         link_nodes = target_el.query_selector_all("a[href]")
@@ -327,7 +322,6 @@ def extract_contacts_from_page(
                 h_low = href.lower()
                 if any(bad in h_low for bad in ["hirify_support_bot", "support-link", "t.me/support"]):
                     continue
-                # Не передаем в LLM ссылки на другие вакансии агрегатора, пагинацию и служебные страницы
                 if any(bad in h_low for bad in ["/jobs/", "/vacancies/", "/terms", "/privacy", "/pricing", "/auth", "/login"]):
                     continue
                 from urllib.parse import urljoin
@@ -356,7 +350,7 @@ def extract_contacts_from_page(
                 company=company
             )
         except Exception as e_llm:
-            print(f"⚠️ Ошибка LLM при поиске контактов: {e_llm}")
+            print(f"Ошибка LLM при поиске контактов: {e_llm}")
 
     from llm import organize_extracted_contacts
     organized = organize_extracted_contacts(contacts_list, candidate_cfg=candidate_cfg)
@@ -485,9 +479,9 @@ def resolve_hirify_modal_with_llm(
     try:
         d_text = dialog_el.inner_text().strip()
         if page_status == "paywall_required":
-            print("🔎 [Анализ модального окна] Проверяем через LLM, действительно ли открыт пейволл или кнопка показа контактов...")
+            print("[Анализ модального окна] Проверяем через LLM, действительно ли открыт пейволл или кнопка показа контактов...")
         else:
-            print("🔎 [Анализ модального окна] Контакты не найдены в DOM с первого раза. Анализируем диалог через LLM...")
+            print("[Анализ модального окна] Контакты не найдены в DOM с первого раза. Анализируем диалог через LLM...")
 
         dom_items = extract_interactive_dom_elements(page, dialog_el=dialog_el)
         from llm import llm_analyze_modal_action
@@ -508,7 +502,7 @@ def resolve_hirify_modal_with_llm(
         if action == "click" and modal_decision.get("click_target_id") is not None:
             tgt_id = modal_decision.get("click_target_id")
             tgt_reason = modal_decision.get("reason", "")
-            print(f"👉 [LLM Решение для модального окна] Нажимаем элемент [{tgt_id}]: {tgt_reason}")
+            print(f"[LLM Решение для модального окна] Нажимаем элемент [{tgt_id}]: {tgt_reason}")
             matched = next((di for di in dom_items if di.get("id") == tgt_id), None)
             sel = matched.get("selector") if matched else None
             clicked = False
@@ -538,7 +532,7 @@ def resolve_hirify_modal_with_llm(
                             break
                         page.wait_for_timeout(1000)
 
-                print("🔄 Повторно извлекаем контакты после подтверждения модального окна...")
+                print("Повторно извлекаем контакты после подтверждения модального окна...")
                 contacts_retry = extract_contacts_from_page(
                     page=page,
                     vacancy_title=vacancy_title,
@@ -559,7 +553,7 @@ def resolve_hirify_modal_with_llm(
         if page_status == "paywall_required":
             return None, raw_paywall_reason
     except Exception as e_modal:
-        print(f"⚠️ Ошибка при анализе модального окна: {e_modal}")
+        print(f"Ошибка при анализе модального окна: {e_modal}")
         if page_status == "paywall_required":
             return None, raw_paywall_reason
     return None, None
@@ -609,7 +603,7 @@ def handle_linkedin_page_apply(
         pass
 
     if "login" in (page.url or "").lower() or "authwall" in (page.url or "").lower() or page.query_selector('input[id="username"]'):
-        update_stream(action="⚠️ Требуется авторизация в LinkedIn", url=page.url, page=page)
+        update_stream(action="Требуется авторизация в LinkedIn", url=page.url, page=page)
         return False, "Требуется авторизация в аккаунте LinkedIn", []
 
     from form_auditor import neural_select_job_apply_button
@@ -619,7 +613,7 @@ def handle_linkedin_page_apply(
     model_name = cfg.get("model_name", "qwen/qwen3.5-9b")
     resume_text = cfg.get("resume", "")
 
-    update_stream(action="🧠 LinkedIn: поиск кнопки отклика нейросетью...", url=page.url, page=page)
+    update_stream(action="LinkedIn: поиск кнопки отклика нейросетью...", url=page.url, page=page)
     apply_btn, apply_type, sel_reason = neural_select_job_apply_button(
         page=page,
         llm_client=llm_client,
@@ -634,7 +628,7 @@ def handle_linkedin_page_apply(
 
     is_easy_apply = (apply_type == "easy_apply")
     if is_easy_apply:
-        update_stream(action="📝 LinkedIn: открытие формы Easy Apply...", url=page.url, page=page)
+        update_stream(action="LinkedIn: открытие формы Easy Apply...", url=page.url, page=page)
         try:
             apply_btn.click(timeout=3000)
         except Exception:
@@ -663,7 +657,7 @@ def handle_linkedin_page_apply(
         is_easy_apply = False
 
     if not is_easy_apply:
-        update_stream(action="🌐 LinkedIn: переход на внешний сайт работодателя (ATS)...", url=page.url, page=page)
+        update_stream(action="LinkedIn: переход на внешний сайт работодателя (ATS)...", url=page.url, page=page)
         target_page = page
         ctx = page.context
         if ctx:
@@ -763,7 +757,7 @@ def apply_to_external_site(
             outcome_meta["final_url"] = outcome.final_url
         return outcome.success, outcome.reason
     except Exception as e:
-        print(f"❌ [ATS] Критическая ошибка в apply_to_external_site: {e}")
+        print(f"[ATS] Критическая ошибка в apply_to_external_site: {e}")
         return False, f"Ошибка отклика на внешнем сайте: {e}"
 
 ATS_USER_DATA_DIR = os.path.abspath("./ats_browser_data")
@@ -798,17 +792,16 @@ def _run_ats_queue_internal(
     items = db.get_pending_queue_items(channel_type="ats", source=src_filter, period=period, item_id=item_id)
     if not items:
         label = f" (источник: {src_filter})" if src_filter else ""
-        print(f"🌐 [Пакетный ATS] В очереди сторонних сайтов{label} нет ожидающих вакансий.")
+        print(f"[Пакетный ATS] В очереди сторонних сайтов{label} нет ожидающих вакансий.")
         return 0
 
-    # Группируем элементы по начальной платформе, чтобы не перезапускать нативные профили на каждом URL
     items = sorted(
         items,
         key=lambda it: (get_platform_sort_priority(detect_platform(it.get("target") or "")), it.get("id") or 0)
     )
 
     label = f"источник: {src_filter}, " if src_filter else ""
-    print(f"\n🌐 [Пакетный ATS] Подача резюме через платформенный роутер ({label}{len(items)} вакансий из очереди)...")
+    print(f"\n [Пакетный ATS] Подача резюме через платформенный роутер ({label}{len(items)} вакансий из очереди)...")
 
     active_streamer = streamer or get_active_streamer()
     created_local_streamer = False
@@ -849,7 +842,7 @@ def _run_ats_queue_internal(
             }.get(item_src, item_src.capitalize() if item_src else "Отложенные")
 
             try:
-                print(f"\n🧭 [Router {idx}/{len(items)}] {v_comp} — {v_title} -> {ext_url}")
+                print(f"\n [Router {idx}/{len(items)}] {v_comp} — {v_title} -> {ext_url}")
                 outcome = route_and_apply(
                     url=ext_url,
                     context_manager=ctx_mgr,
@@ -885,7 +878,7 @@ def _run_ats_queue_internal(
                 if outcome.status == "applied":
                     sent_count += 1
                     db.mark_queue_item_status(q_id, "sent")
-                    update_stream(action=f"✅ Отклик отправлен: {final_comp} - {final_title[:35]}", url=log_url, page=ctx_mgr.page)
+                    update_stream(action=f"Отклик отправлен: {final_comp} - {final_title[:35]}", url=log_url, page=ctx_mgr.page)
                     log_application(
                         platform=platform_label,
                         title=final_title,
@@ -899,11 +892,11 @@ def _run_ats_queue_internal(
                         cover_letter=final_letter,
                         details=f"{outcome.platform_label} ({ext_url}): {outcome.reason}",
                     )
-                    notify_user_macos("ATS ✅ Отклик отправлен!", f"{final_title} в {final_comp}")
+                    notify_user_macos("ATS Отклик отправлен!", f"{final_title} в {final_comp}")
 
                 elif outcome.status == "already_applied":
-                    print(f"⏭️ [Router] Уже откликнулись ранее: {final_comp} — {final_title} ({outcome.reason}). Убрано из очереди и сохранено в истории (УЖЕ_ОТКЛИКНУЛИСЬ).")
-                    update_stream(action=f"⏭️ Уже откликнулись ранее: {final_comp} - {final_title[:35]}", url=log_url, page=ctx_mgr.page)
+                    print(f"[Router] Уже откликнулись ранее: {final_comp} — {final_title} ({outcome.reason}). Убрано из очереди и сохранено в истории (УЖЕ_ОТКЛИКНУЛИСЬ).")
+                    update_stream(action=f"Уже откликнулись ранее: {final_comp} - {final_title[:35]}", url=log_url, page=ctx_mgr.page)
                     db.mark_queue_item_status(q_id, "sent")
                     log_application(
                         platform=platform_label,
@@ -918,15 +911,14 @@ def _run_ats_queue_internal(
 
                 elif outcome.status == "routed_to_contacts":
                     db.mark_queue_item_status(q_id, "sent")
-                    print(f"🔀 [Router] {outcome.reason} (исходная ссылка убрана из текущей очереди)")
-                    update_stream(action=f"🔀 Ссылка перенесена в Отложенные: {final_comp}", url=log_url, page=ctx_mgr.page)
+                    print(f"[Router] {outcome.reason} (исходная ссылка убрана из текущей очереди)")
+                    update_stream(action=f"Ссылка перенесена в Отложенные: {final_comp}", url=log_url, page=ctx_mgr.page)
 
                 elif outcome.status == "llm_error":
-                    # По правилам проекта при сбое LLM не отбраковываем и оставляем запись в очереди pending
-                    print(f"🛑 [Router] Сбой LLM для {ext_url}: {outcome.reason}. Оставляем в очереди pending.")
+                    print(f"[Router] Сбой LLM для {ext_url}: {outcome.reason}. Оставляем в очереди pending.")
 
                 elif outcome.status == "skipped_low_score":
-                    print(f"⏭️ [Router] Пропущено по скорингу: {outcome.reason}")
+                    print(f"[Router] Пропущено по скорингу: {outcome.reason}")
                     db.mark_queue_item_status(q_id, "failed", outcome.reason)
                     log_application(
                         platform=platform_label,
@@ -941,8 +933,8 @@ def _run_ats_queue_internal(
                     )
 
                 elif outcome.status == "skipped_closed":
-                    print(f"🗑️ [Router] Вакансия в архиве / закрыта: {final_comp} — {final_title} ({outcome.reason}). Удаляем из очереди «Отложенные сообщения».")
-                    update_stream(action=f"🗑️ Вакансия в архиве — удалена из очереди: {final_comp}", url=log_url, page=ctx_mgr.page)
+                    print(f"[Router] Вакансия в архиве / закрыта: {final_comp} — {final_title} ({outcome.reason}). Удаляем из очереди «Отложенные сообщения».")
+                    update_stream(action=f"Вакансия в архиве — удалена из очереди: {final_comp}", url=log_url, page=ctx_mgr.page)
                     db.mark_queue_item_status(q_id, "dismissed", outcome.reason)
                     log_application(
                         platform=platform_label,
@@ -956,8 +948,8 @@ def _run_ats_queue_internal(
                     )
 
                 elif outcome.status == "skipped_auth":
-                    print(f"⏭️ [Router] Требуется авторизация/регистрация — пропущено для ручного отклика: {final_comp} — {final_title} ({outcome.reason})")
-                    update_stream(action=f"⏭️ Пропущено (нужна регистрация): {final_comp} - {final_title[:35]}", url=log_url, page=ctx_mgr.page)
+                    print(f"[Router] Требуется авторизация/регистрация — пропущено для ручного отклика: {final_comp} — {final_title} ({outcome.reason})")
+                    update_stream(action=f"Пропущено (нужна регистрация): {final_comp} - {final_title[:35]}", url=log_url, page=ctx_mgr.page)
                     db.mark_queue_item_status(q_id, "skipped_auth", outcome.reason)
                     log_application(
                         platform=platform_label,
@@ -974,8 +966,8 @@ def _run_ats_queue_internal(
                     )
 
                 elif outcome.status in ("skipped_telegram", "unsupported_max"):
-                    print(f"⏭️ [Router] Недоступный канал отклика ({outcome.status}): {final_comp} — {final_title} ({outcome.reason}). Убрано из очереди.")
-                    update_stream(action=f"⏭️ Канал недоступен — убрано из очереди: {final_comp}", url=log_url, page=ctx_mgr.page)
+                    print(f"[Router] Недоступный канал отклика ({outcome.status}): {final_comp} — {final_title} ({outcome.reason}). Убрано из очереди.")
+                    update_stream(action=f"Канал недоступен — убрано из очереди: {final_comp}", url=log_url, page=ctx_mgr.page)
                     db.mark_queue_item_status(q_id, "dismissed", outcome.reason)
                     log_application(
                         platform=platform_label,
@@ -989,27 +981,23 @@ def _run_ats_queue_internal(
                     )
 
                 else:
-                    # Сбой обработки (в т.ч. неудачное открытие страницы): первый сбой НЕ убирает элемент
-                    # из очереди «Отложенные сообщения» — он остаётся pending для повторного обращения,
-                    # failed ставится только при повторном сбое.
                     fail_count = db.bump_queue_item_fail_count(q_id)
                     if fail_count < 2:
-                        print(f"🔁 [Router] Отклик не выполнен ({outcome.status}, сбой {fail_count}): {outcome.reason}. Первый сбой — оставляем в очереди pending.")
-                        update_stream(action=f"🔁 Сбой ({final_comp}): попытка {fail_count} — элемент остаётся в очереди", url=log_url, page=ctx_mgr.page)
+                        print(f"[Router] Отклик не выполнен ({outcome.status}, сбой {fail_count}): {outcome.reason}. Первый сбой — оставляем в очереди pending.")
+                        update_stream(action=f"Сбой ({final_comp}): попытка {fail_count} — элемент остаётся в очереди", url=log_url, page=ctx_mgr.page)
                         db.mark_queue_item_status(q_id, "pending", outcome.reason)
                     else:
-                        print(f"⚠️ [Router] Отклик не выполнен повторно ({outcome.status}, сбой {fail_count}): {outcome.reason}. Убираем из очереди (failed).")
-                        update_stream(action=f"⚠️ Отклик не завершен ({final_comp}): {outcome.reason[:60]}", url=log_url, page=ctx_mgr.page)
+                        print(f"[Router] Отклик не выполнен повторно ({outcome.status}, сбой {fail_count}): {outcome.reason}. Убираем из очереди (failed).")
+                        update_stream(action=f"Отклик не завершен ({final_comp}): {outcome.reason[:60]}", url=log_url, page=ctx_mgr.page)
                         db.mark_queue_item_status(q_id, "failed", outcome.reason)
 
             except Exception as e_ats:
-                # Первый сбой оставляем в очереди pending, failed — только при повторном сбое.
                 fail_count = db.bump_queue_item_fail_count(q_id)
                 if fail_count < 2:
-                    print(f"🔁 Ошибка отклика ATS {ext_url} (сбой {fail_count}): {e_ats}. Первый сбой — оставляем в очереди pending.")
+                    print(f"Ошибка отклика ATS {ext_url} (сбой {fail_count}): {e_ats}. Первый сбой — оставляем в очереди pending.")
                     db.mark_queue_item_status(q_id, "pending", str(e_ats))
                 else:
-                    print(f"⚠️ Ошибка отклика ATS {ext_url} (повторно, сбой {fail_count}): {e_ats}. Убираем из очереди (failed).")
+                    print(f"Ошибка отклика ATS {ext_url} (повторно, сбой {fail_count}): {e_ats}. Убираем из очереди (failed).")
                     db.mark_queue_item_status(q_id, "failed", str(e_ats))
 
             ctx_mgr.close_extra_tabs()
@@ -1076,7 +1064,7 @@ def main():
             period=args.period,
             item_id=args.item_id
         )
-        print(f"\n🏁 [ATS Engine] Обработка завершена. Успешно отправлено откликов: {sent}")
+        print(f"\n [ATS Engine] Обработка завершена. Успешно отправлено откликов: {sent}")
 
 if __name__ == "__main__":
     main()

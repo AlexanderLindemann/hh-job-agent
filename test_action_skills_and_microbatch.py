@@ -43,7 +43,6 @@ def test_action_telemetry_sqlite_ranking():
             assert ranked_same[0] == "S3_keyboard_enter", ranked_same
             assert ranked_same[-1] == "S1_click_option", ranked_same
 
-            # Кросс-доменное наследование по ats_family="greenhouse"
             ranked_sibling = db.get_preferred_strategies_for_domain(
                 "https://boards.greenhouse.io/acme/jobs/111",
                 "AUTOCOMPLETE_PICK",
@@ -346,7 +345,6 @@ def test_safe_blur_phone_formatting_and_greenhouse_phone_prefix_extraction():
             page.set_content(html)
             elements, frame_map, _, _ = universal_agent.extract_semantic_state(page)
 
-            # Toggle flyout внутри select__control должен быть отфильтрован
             assert not any("toggle flyout" in (e.get("label") or "").lower() for e in elements), elements
 
             c_el = next(e for e in elements if (e.get("label") or "").startswith("Country"))
@@ -357,7 +355,6 @@ def test_safe_blur_phone_formatting_and_greenhouse_phone_prefix_extraction():
             assert "[PHONE_COUNTRY_PREFIX" in formatted_dom, formatted_dom
             assert "[FILLED: 'Vietnam +84']" in formatted_dom, formatted_dom
 
-            # Проверка execute_text_fill: phone автоформатируется в '833 018 523', а blur сбрасывает aria-invalid
             p_el = next(e for e in elements if (e.get("label") or "").startswith("Phone"))
             p_frame = frame_map[p_el["id"]]
             p_loc = p_frame.locator(f'[data-agent-id="{p_el["id"]}"]').first
@@ -372,7 +369,6 @@ def test_safe_blur_phone_formatting_and_greenhouse_phone_prefix_extraction():
             assert page.locator("#phone").get_attribute("aria-invalid") == "false"
             assert page.locator("#phone").get_attribute("data-blurred") == "1"
 
-            # Проверка защиты от ложного подтверждения '+212' вместо 'Vietnam +84'
             b_el = next(e for e in elements if (e.get("label") or "").startswith("Region"))
             b_frame = frame_map[b_el["id"]]
             b_loc = b_frame.locator(f'[data-agent-id="{b_el["id"]}"]').first
@@ -474,7 +470,6 @@ def test_vision_confirmed_lock_prevents_phone_country_loop():
                             ],
                         })
                     if n == 2:
-                        # Имитируем, что LLM по ошибке снова попыталась тронуть Country* — защита должна пропустить!
                         elems2, _, _, _ = universal_agent.extract_semantic_state(page)
                         c2 = next(e for e in elems2 if (e.get("label") or "").startswith("Country"))
                         return _make_llm_response({
@@ -695,7 +690,6 @@ def test_dropdown_profile_detects_scrollable_long_list_and_searchable_combobox()
       </div>
     """
 
-    # Case 1: длинный скроллящийся список -> scrollable_long_list, точечная прокрутка собирает опции
     p, b, page = _build_open_dropdown_page(html_long)
     try:
         target_el = {"id": 101, "label": "Preferred work countries*", "type": "combobox"}
@@ -713,7 +707,6 @@ def test_dropdown_profile_detects_scrollable_long_list_and_searchable_combobox()
         b.close()
         p.stop()
 
-    # Case 2: короткий список с поисковым полем -> searchable_combobox
     p, b, page = _build_open_dropdown_page(html_search)
     try:
         target_el = {"id": 102, "label": "Primary skill*", "type": "combobox"}
@@ -784,7 +777,6 @@ def test_vision_unconfirmed_forces_alternative_strategy_and_rechecks_vision():
             loc = page.locator(f'[data-agent-id="{eid}"]').first
             find_el_js = universal_agent._FIND_AGENT_EL_JS
 
-            # Without force_retry, checked checkbox short-circuits as S0_already_checked
             res_skip = execute_toggle_check(
                 page,
                 page,
@@ -797,7 +789,6 @@ def test_vision_unconfirmed_forces_alternative_strategy_and_rechecks_vision():
             )
             assert res_skip.status == "SKIPPED" and res_skip.strategy_id == "S0_already_checked", res_skip
 
-            # With force_retry=True (e.g. Vision reported unconfirmed), it must try an active strategy instead of skipping
             res_retry = execute_toggle_check(
                 page,
                 page,
@@ -942,7 +933,6 @@ def test_zoomed_vision_comparison_before_after_and_unchecked_baseline():
             page = b.new_page(viewport={"width": 1280, "height": 800})
             page.set_content(html)
             elems, _, _, _ = universal_agent.extract_semantic_state(page)
-            # Untouched required checkbox group must NOT flood 🚨 ERROR from HTML5 valueMissing
             java_el = next(e for e in elems if e.get("label") == "Java")
             assert java_el["required"] is True and java_el["groupRequired"] is True, java_el
             assert java_el["error"] == "", f"Unexpected valueMissing error on untouched required checkbox: {java_el}"
@@ -960,7 +950,6 @@ def test_zoomed_vision_comparison_before_after_and_unchecked_baseline():
             }]
 
             with patch("form_auditor.safe_chat_completion", side_effect=fake_vision_capture):
-                # 1) Fresh Before != After -> 2 images sent (overview JPEG + zoomed Before/After PNG)
                 rep1 = form_auditor.verify_microbatch_visually(
                     page, exec_items, dummy_client, vision_model="test-vlm",
                     before_crop_bytes=before_bytes, focus_clip=clip, focus_scroll_top=sy,
@@ -974,7 +963,6 @@ def test_zoomed_vision_comparison_before_after_and_unchecked_baseline():
                 img1 = Image.open(io.BytesIO(png1_bytes))
                 assert img1.width > clip["width"] * 2, f"Expected side-by-side zoomed strip, got {img1.size}"
 
-                # 2) Retry where Before == After -> falls back to UNCHECKED REFERENCE baseline
                 same_before = page.screenshot(type="png", clip=clip)
                 rep2 = form_auditor.verify_microbatch_visually(
                     page, exec_items, dummy_client, vision_model="test-vlm",
@@ -986,7 +974,6 @@ def test_zoomed_vision_comparison_before_after_and_unchecked_baseline():
                 assert len(parts2) == 3
                 png2_bytes = base64.b64decode(parts2[2]["image_url"]["url"].split(",", 1)[1])
                 img2 = Image.open(io.BytesIO(png2_bytes))
-                # Left panel is UNCHECKED REFERENCE + right panel is zoomed AFTER -> wider than AFTER alone
                 assert img2.width > clip["width"] * 1.5, f"Expected UNCHECKED REF + AFTER strip, got {img2.size}"
         finally:
             b.close()
@@ -996,7 +983,6 @@ def test_zoomed_vision_comparison_before_after_and_unchecked_baseline():
 def test_noop_wrapper_strategy_skipped_on_force_retry_checkbox():
     from ats_action_skills import execute_toggle_check
 
-    # Decorative <span> inside wrapper has click no-op (doesn't toggle <input>)
     html = """
     <html><body>
       <div class="checkbox__wrapper">
@@ -1016,7 +1002,6 @@ def test_noop_wrapper_strategy_skipped_on_force_retry_checkbox():
             eid = py_el["id"]
             loc = page.locator(f'[data-agent-id="{eid}"]').first
             sig = universal_agent.build_element_signature(py_el)
-            # Mark earlier strategies failed so S7_wrapper_visual_click comes first, then S6_bbox_click/S2
             failed = {(sig, "TOGGLE_CHECK"): {"S1_peer_radix", "S2_playwright_check", "S3_js_click", "S4_label_corner", "S5_focus_space", "S6_bbox_click"}}
             res = execute_toggle_check(
                 page, page, loc, eid, py_el, want_checked=True,
@@ -1024,8 +1009,6 @@ def test_noop_wrapper_strategy_skipped_on_force_retry_checkbox():
                 force_retry=True,
                 session_failed_strategies=failed,
             )
-            # S7_wrapper_visual_click is a no-op (doesn't toggle checked), so it MUST NOT claim victory as S7;
-            # it falls through to S2_playwright_check which cleanly unchecks & rechecks!
             assert res.strategy_id != "S7_wrapper_visual_click", f"No-op S7 must not report DONE: {res}"
             assert res.status == "DONE" and page.locator("#py").is_checked() is True
         finally:
@@ -1062,7 +1045,6 @@ def test_react_select_keeps_visibility_and_stable_ids_after_selection():
             loc1 = next(e for e in elems1 if "location" in (e.get("label") or "").lower())
             sub1 = next(e for e in elems1 if (e.get("text") or "") == "Submit")
 
-            # Simulate React-Select post-selection state: input gets opacity:0 AND Clear selections button appears!
             page.evaluate("""() => {
                 document.getElementById('chip').style.display = 'block';
                 document.getElementById('loc-cb').style.opacity = '0';
@@ -1122,14 +1104,12 @@ def test_checkbox_group_microbatch_10_and_vision_completion_tracking():
                     step = len(react_prompts)
                     elems, _, _, _ = universal_agent.extract_semantic_state(page)
                     if step == 1:
-                        # 7 checkboxes in one batch -> MUST execute all 7 (not stop at 5!)
                         batch7 = [
                             {"element_id": next(e["id"] for e in elems if e.get("label") == sk), "action": "check", "value": "true"}
                             for sk in skills[:7]
                         ]
                         return _make_llm_response({"thought": "Check first 7 skills", "action": "batch_fill", "fields": batch7})
                     if step == 2:
-                        # Complete remaining 2 suggested by Vision ("Python", "SQL")
                         batch2 = [
                             {"element_id": next(e["id"] for e in elems if e.get("label") == sk), "action": "check", "value": "true"}
                             for sk in ("Python", "SQL")
@@ -1337,12 +1317,9 @@ def test_dropdown_selected_value_and_options_cache_prevents_loop():
                         lang="en",
                     )
                 assert ok is True, reason
-                # Full label >= 120 chars was NOT truncated at 70 chars
                 assert "please specify your current visa or permit type" in react_prompts[0]
-                # Vision received both selected_value='Other' and available_options
                 assert '"selected_value": "Other"' in vision_prompts[0], vision_prompts[0]
                 assert '"available_options": ["Employee Card", "BlueCard", "H-1B", "Other"]' in vision_prompts[0], vision_prompts[0]
-                # Step 2 React LLM saw VISION_CONFIRMED: 'Other' + cached options
                 assert "[VISION_CONFIRMED: 'Other'" in react_prompts[1], react_prompts[1]
                 assert "Employee Card" in react_prompts[1] and "BlueCard" in react_prompts[1]
             finally:
@@ -1376,7 +1353,6 @@ def test_compute_focus_clip_clamped_fixed_modal_and_stream_isolation():
             page.set_content(html)
             page.evaluate("() => window.scrollTo(0, 1200)")
 
-            # 1) Элемент у правого/нижнего края — clip обязан остаться строго в пределах 1280x800
             _, edge_clip = form_auditor.compute_focus_clip_for_eids(page, [11])
             assert edge_clip is not None
             assert edge_clip["x"] >= 0 and edge_clip["y"] >= 0
@@ -1385,14 +1361,12 @@ def test_compute_focus_clip_clamped_fixed_modal_and_stream_isolation():
             edge_png = page.screenshot(type="png", clip=edge_clip)
             assert edge_png and len(edge_png) > 100
 
-            # 2) Fixed-модалка: окно не сбрасывает координату, clip захватывает модалку в viewport
             sy_fixed, fixed_clip = form_auditor.compute_focus_clip_for_eids(page, [22])
             assert fixed_clip is not None
             assert fixed_clip["y"] <= 520 <= fixed_clip["y"] + fixed_clip["height"], fixed_clip
             fixed_png = page.screenshot(type="png", clip=fixed_clip)
             assert fixed_png and len(fixed_png) > 100
 
-            # 3) capture_page_screenshot(..., clip=...) не перезаписывает стрим браузера обрезком
             fake_streamer = SimpleNamespace(
                 cdp_session=None,
                 active_page=page,
@@ -1504,7 +1478,6 @@ def test_toggle_check_not_reverted_by_synthetic_change_blur():
             from ats_action_skills import execute_toggle_check, _safe_blur_element
             find_el_js = universal_agent._FIND_AGENT_EL_JS
 
-            # Реальная цепочка: TOGGLE_CHECK через продакшн-скилл
             res = execute_toggle_check(
                 page,
                 page,
@@ -1517,20 +1490,17 @@ def test_toggle_check_not_reverted_by_synthetic_change_blur():
             )
             assert res.status == "DONE", f"toggle failed: {res.status} {res.detail}"
 
-            # Состояние должно держаться после blur-обработки (1.5s — время на re-render фреймворка)
             page.wait_for_timeout(1500)
             assert page.locator("#consent").is_checked() is True, "checkbox state reverted (regression!)"
             change_log = page.evaluate("() => window.__changeLog")
             assert all(c["trusted"] for c in change_log), f"untrusted change dispatched: {change_log}"
 
-            # Прямая проверка _safe_blur_element: checkbox — только blur, без change
             page.evaluate("() => { window.__changeLog = []; window.__blurCount = {consent: 0, txt: 0}; }")
             _safe_blur_element(page.main_frame, cb_eid, find_el_js)
             assert page.evaluate("() => window.__changeLog") == [], "change dispatched on checkbox!"
             assert page.evaluate("() => window.__blurCount.consent") >= 1, "blur not fired on checkbox"
             assert page.locator("#consent").is_checked() is True, "checkbox reverted after blur"
 
-            # Text input по-прежнему получает синтетический change (для форматтеров/валидации)
             _safe_blur_element(page.main_frame, txt_eid, find_el_js)
             txt_changes = page.evaluate("() => window.__changeLog")
             assert len(txt_changes) == 1 and txt_changes[0]["field"] == "txt" and not txt_changes[0]["trusted"], txt_changes
@@ -1561,4 +1531,4 @@ if __name__ == "__main__":
     test_compute_focus_clip_clamped_fixed_modal_and_stream_isolation()
     test_audit_submission_captures_top_of_page_when_scrolled_down()
     test_toggle_check_not_reverted_by_synthetic_change_blur()
-    print("\n🎉 ALL ACTION SKILLS & MICROBATCH TESTS PASSED!")
+    print("\n ALL ACTION SKILLS & MICROBATCH TESTS PASSED!")

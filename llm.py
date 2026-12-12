@@ -80,7 +80,6 @@ def is_vision_model(model_name: str) -> bool:
         return False
     lower = str(model_name).lower().strip()
 
-    # 1. Расширенный перечень сигнатур VLM (включая нативные мультимодальные поколения)
     vision_signatures = (
         "vl", "vision", "clip", "image", "ocr", "llava", "minicpm",
         "pixtral", "internvl", "paligemma", "smolvlm", "glm-4v", "deepseek-vl",
@@ -91,7 +90,6 @@ def is_vision_model(model_name: str) -> bool:
     if any(sig in lower for sig in vision_signatures):
         return True
 
-    # 2. Проверка соответствия сконфигурированной модели в config.json или VISION_MODEL
     try:
         _, cfg_v = _load_configured_models()
         if cfg_v and cfg_v != "auto":
@@ -127,7 +125,7 @@ def wait_for_vision_cooldown():
                     elapsed = time.time() - ts
                     if 0 <= elapsed < VISION_COOLDOWN_SEC:
                         rem = VISION_COOLDOWN_SEC - elapsed
-                        print(f"⏳ [GPU Memory Barrier] Разведение нейросетей во времени: пауза {rem:.1f}с для сброса Metal-буферов после Vision...")
+                        print(f"[GPU Memory Barrier] Разведение нейросетей во времени: пауза {rem:.1f}с для сброса Metal-буферов после Vision...")
                         time.sleep(rem)
     except Exception:
         pass
@@ -173,11 +171,9 @@ def hardware_inference_lock(model_name: str, is_vision_call: bool = None):
     unified = is_unified_model_mode(model_name)
     vision_active = bool(is_vision_call) if is_vision_call is not None else is_vision_model(model_name)
 
-    # Перед текстовым запросом ждем остывания памяти только если используются две разные модели
     if not unified and not vision_active:
         wait_for_vision_cooldown()
 
-    # Захватываем внутрипроцессный и эксклюзивный межпроцессный замок на время инференса
     lock_file = None
     with _INFERENCE_THREAD_LOCK:
         try:
@@ -295,7 +291,6 @@ def safe_chat_completion(client, **kwargs):
             return resp
         except Exception as e:
             last_err = e
-            # Извлекаем детальную информацию об ошибке сервера для точной диагностики
             err_details = str(e)
             if hasattr(e, "response") and getattr(e.response, "text", None):
                 err_details += f" | Response: {e.response.text}"
@@ -303,18 +298,16 @@ def safe_chat_completion(client, **kwargs):
                 err_details += f" | Body: {e.body}"
             err_str = err_details.lower()
 
-            # 1. Специальная обработка oMLX Prefill Memory Guard / Memory Pressure
             if any(k in err_str for k in ["prefill memory guard", "memory guard", "memory pressure", "dynamic ceiling"]):
                 if max_attempts < 5:
-                    max_attempts = 5  # Даем до 5 попыток для сброса Metal transients
+                    max_attempts = 5
                 if attempt < max_attempts - 1:
-                    wait_time = 5.0 + attempt * 2.5  # 5.0s, 7.5s, 10.0s, 12.5s
-                    print(f"⏳ [oMLX Memory Pressure] Память кратковременно занята (Metal/VLM буферы). Ожидание сброса ({wait_time:.1f}с, попытка {attempt + 1}/{max_attempts})...")
+                    wait_time = 5.0 + attempt * 2.5
+                    print(f"[oMLX Memory Pressure] Память кратковременно занята (Metal/VLM буферы). Ожидание сброса ({wait_time:.1f}с, попытка {attempt + 1}/{max_attempts})...")
                     time.sleep(wait_time)
                     attempt += 1
                     continue
 
-            # 2. Если сервер отвергает параметр extra_body / reasoning_effort
             if attempt == 0 and "extra_body" in kwargs:
                 if any(k in err_str for k in ["reasoning_effort", "unrecognized", "extra_body", "unexpected keyword"]):
                     kwargs.pop("extra_body", None)
@@ -322,7 +315,6 @@ def safe_chat_completion(client, **kwargs):
                     attempt += 1
                     continue
 
-            # 3. Если сервер выключен (Connection error), пробуем автоматически запустить LM Studio
             if attempt == 0 and ("connection error" in err_str or "connection refused" in err_str or "failed to connect" in err_str):
                 try:
                     from check_llm_status import try_autostart_server
@@ -333,7 +325,6 @@ def safe_chat_completion(client, **kwargs):
                 except Exception:
                     pass
 
-            # 3b. Если модель выгрузилась или не загрузилась в память, пробуем выгрузить конфликтующие LLM и загрузить её
             if is_model_unloaded_error(err_str):
                 if not model_reload_attempted:
                     model_reload_attempted = True
@@ -342,29 +333,26 @@ def safe_chat_completion(client, **kwargs):
                         with hardware_inference_lock(model, is_vision_call=has_images):
                             ok_reload, reload_err = try_autoload_model_with_reason(model, unload_others=True)
                         if ok_reload:
-                            print(f"✅ [LLM Recovery] Модель '{model}' восстановлена в памяти, повторяем запрос...")
+                            print(f"[LLM Recovery] Модель '{model}' восстановлена в памяти, повторяем запрос...")
                             time.sleep(1.0)
                             attempt += 1
                             if attempt >= max_attempts:
                                 max_attempts = attempt + 1
                             continue
-                        print(f"🛑 [LLM Recovery] Не удалось загрузить '{model}': {reload_err}")
+                        print(f"[LLM Recovery] Не удалось загрузить '{model}': {reload_err}")
                     except Exception as rec_err:
-                        print(f"🛑 [LLM Recovery] Ошибка автовосстановления '{model}': {rec_err}")
-                # Повторные ретраи без загруженной модели бессмысленны — сразу фиксируем ошибку
+                        print(f"[LLM Recovery] Ошибка автовосстановления '{model}': {rec_err}")
                 attempt = max_attempts - 1
 
-            # 4. Общий случай временной ошибки / перегрузки
             if attempt < max_attempts - 1:
-                wait_time = (attempt + 1) * 2.0  # 2.0s, 4.0s
+                wait_time = (attempt + 1) * 2.0
                 time.sleep(wait_time)
                 attempt += 1
                 continue
             else:
                 elapsed = time.time() - t0
                 llm_tracker.end_inference(model=model, elapsed_sec=elapsed, error=True, model_type=call_model_type)
-                # Логируем точную причину отказа бэкенда
-                print(f"🛑 [LLM Error Details] {model}: {err_details}")
+                print(f"[LLM Error Details] {model}: {err_details}")
                 raise last_err
 
 def _build_llm_recovery_stats(model_name: str, t_start: float, prompt_tokens: int, completion_tokens: int) -> dict:
@@ -396,7 +384,7 @@ def _report_llm_incident(error_message: str):
             dedupe_seconds=300,
         )
     except Exception as e:
-        print(f"⚠️ [JSON Failure] Не удалось зафиксировать инцидент в error_reporter: {e}")
+        print(f"[JSON Failure] Не удалось зафиксировать инцидент в error_reporter: {e}")
 
 def llm_json_call_with_recovery(client, model_name, messages, parse_fn, *, temperature=0.15, max_tokens=700, task_name="", context_label="", max_repair_attempts=2, required_fields=()):
     """
@@ -446,9 +434,6 @@ def llm_json_call_with_recovery(client, model_name, messages, parse_fn, *, tempe
         last_raw = content or reasoning
 
         data = parse_fn(content) or parse_fn(reasoning)
-        # Неполный ответ: ответ упёрся в лимит токенов (finish_reason=length — JSON обрезан,
-        # даже если ремонт вернул формально валидный dict), либо fit_score извлечён regex-фолбэком
-        # (verdict "Извлечено из ответа модели"), либо отсутствует обязательное поле задачи
         incomplete = False
         if last_finish_reason == "length":
             incomplete = True
@@ -465,7 +450,7 @@ def llm_json_call_with_recovery(client, model_name, messages, parse_fn, *, tempe
         if attempt >= max_repair_attempts:
             break
 
-        print(f"⚠️ [JSON Recovery] {context_label}: ответ модели не является полным валидным JSON (finish_reason={last_finish_reason or 'stop'}). Восстановительная попытка {attempt + 1}/{max_repair_attempts}...")
+        print(f"[JSON Recovery] {context_label}: ответ модели не является полным валидным JSON (finish_reason={last_finish_reason or 'stop'}). Восстановительная попытка {attempt + 1}/{max_repair_attempts}...")
         current_messages = current_messages + [
             {"role": "assistant", "content": last_raw},
             {"role": "user", "content": (
@@ -481,11 +466,11 @@ def llm_json_call_with_recovery(client, model_name, messages, parse_fn, *, tempe
     snippet = (last_raw or "").strip()[:400]
 
     if salvaged_data is not None:
-        print(f"⚠️ [JSON Recovery] {context_label}: полный JSON не получен после {max_repair_attempts + 1} попыток, используется резервный fit_score из обрезанного ответа.")
+        print(f"[JSON Recovery] {context_label}: полный JSON не получен после {max_repair_attempts + 1} попыток, используется резервный fit_score из обрезанного ответа.")
         return salvaged_data, stats
 
-    print(f"🛑 [JSON Failure] {context_label}: валидный JSON не получен после {max_repair_attempts + 1} попыток (finish_reason={last_finish_reason or 'stop'}).")
-    print(f"🛑 [JSON Failure] Сырой ответ (начало): {snippet!r}")
+    print(f"[JSON Failure] {context_label}: валидный JSON не получен после {max_repair_attempts + 1} попыток (finish_reason={last_finish_reason or 'stop'}).")
+    print(f"[JSON Failure] Сырой ответ (начало): {snippet!r}")
     _report_llm_incident(f"LLM не вернула валидный JSON ({context_label}, finish_reason={last_finish_reason or 'stop'}): {snippet[:200]}")
     return None, stats
 
@@ -531,10 +516,9 @@ def _repair_truncated_json(raw_text):
                     stack.pop()
                 depth -= 1
                 if depth == 0:
-                    return None  # JSON уже полный — ремонт не требуется
+                    return None
         i += 1
 
-    # Обрезанный ответ: отбрасываем незавершённую строку, затем незавершённые пары и висячие запятые
     candidate = text[start:string_start] if in_string else text[start:]
     for _ in range(3):
         candidate = candidate.rstrip()
@@ -543,7 +527,6 @@ def _repair_truncated_json(raw_text):
         candidate = candidate.rstrip()
         candidate = re.sub(r',\s*$', '', candidate)
 
-    # Закрываем оставшиеся открытые скобки в правильном порядке
     open_stack = []
     in_s = False
     esc = False
@@ -564,7 +547,7 @@ def _repair_truncated_json(raw_text):
                 if open_stack:
                     open_stack.pop()
     if in_s:
-        return None  # незакрытая строка после чистки — ремонт невозможен
+        return None
     suffix = ''.join('}' if b == '{' else ']' for b in reversed(open_stack))
     try:
         data = json.loads(candidate + suffix)
@@ -589,7 +572,6 @@ def extract_json_safely(raw_text):
     except Exception:
         pass
 
-    # Ремонт обрезанного JSON (finish_reason=length): сохраняем завершённые пары
     repaired = _repair_truncated_json(clean)
     if repaired and "fit_score" in repaired:
         return repaired
@@ -620,7 +602,6 @@ def _try_load_json(candidate: str, expected_types):
                 return data
         except Exception:
             pass
-    # Ремонт обрезанного JSON (finish_reason=length) для словарных ответов
     if dict in expected_types:
         repaired = _repair_truncated_json(candidate)
         if isinstance(repaired, dict) and not isinstance(repaired, bool):
@@ -662,7 +643,6 @@ def _parse_json_value(raw_text, expected_types=(dict, list)):
             if data is not None:
                 return data
 
-    # Поиск первого сбалансированного верхнеуровневого объекта/массива
     candidates = []
     for open_ch, close_ch in pairs:
         pos = raw_cleaned.find(open_ch)
@@ -768,7 +748,7 @@ URL страницы: {page_url}
         res = parse_general_json(content) or parse_general_json(reasoning)
         return res
     except Exception as e:
-        print(f"⚠️ Ошибка LLM веб-навигатора: {e}")
+        print(f"Ошибка LLM веб-навигатора: {e}")
         return None
 
 def llm_analyze_modal_action(client, model_name, page_title, dialog_text, interactive_elements):
@@ -819,7 +799,7 @@ def llm_analyze_modal_action(client, model_name, page_title, dialog_text, intera
         res = parse_general_json(content) or parse_general_json(reasoning)
         return res
     except Exception as e:
-        print(f"⚠️ Ошибка LLM анализа модального окна: {e}")
+        print(f"Ошибка LLM анализа модального окна: {e}")
         return None
 
 
@@ -875,7 +855,7 @@ def llm_find_linkedin_expand_button(client, model_name, desc_preview: str, candi
             return res
         return None
     except Exception as e:
-        print(f"⚠️ Ошибка LLM поиска кнопки раскрытия описания LinkedIn: {e}")
+        print(f"Ошибка LLM поиска кнопки раскрытия описания LinkedIn: {e}")
         return None
 
 
@@ -926,7 +906,7 @@ def llm_analyze_linkedin_external_modal(client, model_name, modal_text: str, int
         res = parse_general_json(content) or parse_general_json(reasoning)
         return res if isinstance(res, dict) else None
     except Exception as e:
-        print(f"⚠️ Ошибка LLM анализа модального окна LinkedIn: {e}")
+        print(f"Ошибка LLM анализа модального окна LinkedIn: {e}")
         return None
 
 def llm_analyze_next_step(client, model_name, page_url, page_title, page_snippet, interactive_elements, last_action="", validation_errors=None):
@@ -998,7 +978,7 @@ URL страницы: {page_url}
         res = parse_general_json(content) or parse_general_json(reasoning)
         return res
     except Exception as e:
-        print(f"⚠️ Ошибка LLM анализа следующего шага: {e}")
+        print(f"Ошибка LLM анализа следующего шага: {e}")
         return None
 
 def llm_diagnose_application_failure(client, model_name, vacancy_title, company_name, page_url, page_snippet, interactive_elements):
@@ -1057,7 +1037,7 @@ URL: {page_url}
   "exact_failure_reason": "<точная человекопонятная причина>"
 }}
 """
-    print(f"🔍 [LLM Диагностика] Анализируем состояние страницы через {model_name}...")
+    print(f"[LLM Диагностика] Анализируем состояние страницы через {model_name}...")
     try:
         resp = safe_chat_completion(client, 
             model=model_name,
@@ -1083,7 +1063,7 @@ URL: {page_url}
                 res["exact_reason"] = cleaned
             return res
     except Exception as e:
-        print(f"⚠️ Ошибка LLM диагностики страницы: {e}")
+        print(f"Ошибка LLM диагностики страницы: {e}")
     return None
 
 def log_question_to_queue(question_text, answer_text, source="questionnaire"):
@@ -1107,18 +1087,14 @@ def clean_screening_answer(text):
         return ""
     s = str(text).strip()
     
-    # 1. Срезаем блоки рассуждений <think> (в том числе незакрытые)
     s = re.sub(r'<think>.*?</think>', '', s, flags=re.DOTALL)
     s = re.sub(r'<think>.*', '', s, flags=re.DOTALL)
     
-    # 2. Срезаем markdown code blocks
     s = re.sub(r'^```[a-zA-Z]*\n?', '', s)
     s = re.sub(r'\n?```$', '', s)
     
-    # 3. Срезаем кавычки по краям
     s = s.strip().strip('"\'«»')
     
-    # 4. Срезаем типичные английские префиксы CoT / мыслей модели
     cot_patterns = [
         r'^(Need\s+[^:\n]*[:\.\-]\s*)',
         r'^(Could say[:\s]*|Could be[:\s]*|Answer[:\s]*|Here is[^:\n]*[:\.\-]\s*)',
@@ -1136,20 +1112,16 @@ def clean_screening_answer(text):
                 s = new_s
                 changed = True
 
-    # 5. Длинные тире заменяем на дефисы
     s = s.replace('—', '-').replace('–', '-')
     
-    # 6. Убираем точку в конце
     s = re.sub(r'[\.\s]+$', '', s)
     
-    # 7. Шаблонный канцелярит в начале
     s = re.sub(r'^(Здравствуйте!?\s*|Добрый день!?\s*|Приветствую!?\s*)', '', s, flags=re.IGNORECASE)
     s = re.sub(r'^(Являясь[^,]+,\s*|Как опытный[^,]+,\s*|Будучи[^,]+,\s*)', '', s, flags=re.IGNORECASE)
     s = re.sub(r'^(В рамках своей профессиональной деятельности\s*,?\s*)', '', s, flags=re.IGNORECASE)
     
     s = s.strip().strip('"\'«»')
 
-    # 8. Проверка: если после чистки остался чистый английский мусор рассуждений
     if re.search(r'\b(need\b|sentences\b|avoid\b|could be\b|hyphen\b|final dot\b)', s, re.IGNORECASE):
         if not re.search(r'[А-Яа-я]', s):
             return ""
@@ -1166,7 +1138,6 @@ def is_technical_question(question_text: str) -> bool:
         return False
     q_low = question_text.lower()
     
-    # Код или синтаксические маркеры
     code_markers = [
         "public class", "static {", "public static", "system.out", "void main",
         "create index", "select *", "select ", "from public.", "group by",
@@ -1179,7 +1150,6 @@ def is_technical_question(question_text: str) -> bool:
     if any(m in q_low for m in code_markers):
         return True
 
-    # Ключевые слова технических тем
     tech_keywords = [
         "субд", "postgres", "индекс", "таблиц", "запрос", "sql", "джоин", "join",
         "класс ", "метод", "аннотац", "сериализац", "jpa", "hibernate",
@@ -1203,7 +1173,6 @@ def solve_known_technical_question(question_text: str, options: list = None):
         return None
     q = question_text.lower()
     
-    # 1. Byte overflow: byte x = 120; byte y = 100; byte z = (byte)(x + y);
     if "byte" in q and ("120" in q or "100" in q or "x + y" in q or "x+y" in q or "переменной z" in q):
         if options:
             match = next((opt for opt in options if opt.strip() == "-36"), None)
@@ -1211,7 +1180,6 @@ def solve_known_technical_question(question_text: str, options: list = None):
                 return match
         return "-36"
 
-    # 2. Cartesian product: 10 записей и 20 записей -> select * from tab1, tab2
     if ("tab1" in q or "таблиц" in q) and ("10" in q and "20" in q) and ("select" in q or "вернет" in q or "запрос" in q):
         if options:
             match = next((opt for opt in options if opt.strip() == "200"), None)
@@ -1219,7 +1187,6 @@ def solve_known_technical_question(question_text: str, options: list = None):
                 return match
         return "200"
 
-    # 3. Class A increment: a = 111; a = a-- - --a;
     if ("class a" in q or "класс a" in q or "класс а" in q or "111" in q) and ("a--" in q or "--a" in q):
         if options:
             match = next((opt for opt in options if opt.strip() in ["2", "2: сначала a--"]), None)
@@ -1227,15 +1194,12 @@ def solve_known_technical_question(question_text: str, options: list = None):
                 return match
         return "Будет выведено 2: a-- возвращает 111 и уменьшает a до 110, затем --a уменьшает a до 109, в результате 111 - 109 = 2"
 
-    # 4. transient keyword
     if "transient" in q and any(k in q for k in ["для чего", "ключевое слово", "используется", "зачем"]):
         return "Ключевое слово transient исключает поле из стандартной сериализации Java: его значение не сохраняется в поток байтов и при десериализации инициализируется значением по умолчанию"
 
-    # 5. Postgres composite index with createdatetime DESC
     if "postgres" in q and ("tab1_code_idx" in q or ("createdatetime" in q and "desc" in q and "индекс" in q)):
         return "Индекс оптимизирует выборки с фильтрацией по code и сортировкой по createdatetime DESC (например, получение последних записей по коду ORDER BY createdatetime DESC), а также ускоряет многоколоночные сортировки с разным направлением в PostgreSQL"
 
-    # 6. clientpayment TOP-10
     if "clientpayment" in q or ("top-10" in q and "сумме платежей" in q):
         return "Основные проблемы: отсутствие составного индекса (paydate, client_id, amount), тяжелая группировка и сортировка большого объема данных в памяти (Sort/HashAggregate), а также неоднозначность 10-й позиции при совпадении сумм (требуется выбор между LIMIT, RANK() или DENSE_RANK())"
 
@@ -1254,7 +1218,6 @@ def is_personal_candidate_question(question_text: str) -> bool:
         
     q_low = question_text.lower()
     
-    # Исключаем служебные чекбоксы/капчи/согласия
     junk_markers = [
         "согласен", "обработк", "персональн", "политик", "privacy policy", "terms of",
         "captcha", "капч", "введите код", "sms code", "sms-код", "номер телефона для подтверждения"
@@ -1263,26 +1226,17 @@ def is_personal_candidate_question(question_text: str) -> bool:
         return False
 
     personal_keywords = [
-        # Условия и компенсация
         "зарплат", "доход", "вилка", "денег", "компенсац", "gross", "net", "ожидани", "salary", "compensation", "rate", "hourly",
-        # Формат и локация
         "удален", "формат", "офис", "гибрид", "график", "remote", "локаци", "город", "location", "relocation",
         "проживан", "гражданство", "часовой пояс", "таймзон", "релокац", "citizenship", "timezone", "visa", "sponsorship",
-        # Сроки выхода и доступность
         "приступить", "выйти", "срок", "когда готовы", "быстро сможете", "notice period", "start date", "availability",
-        # Языки
         "английск", "english", "язык", "language", "level",
-        # Опыт и стаж
         "сколько лет опыта", "общий стаж", "лет коммерческ", "years of experience", "experience with", "опыт с", "опыт работы",
         "работали ли вы", "have you worked with", "hands-on experience", "background in",
-        # Формы оформления
         "ип", "самозанят", "гпх", "тк рф", "оформлен", "аутстаф", "outstaff", "contract", "b2b", "employment",
-        # Воинский учет и документы
         "командировк", "дежурств", "воинск", "военный билет", "business trip", "travel", "military",
         "трудовая", "документ", "диплом", "рекомендац", "degree", "diploma", "reference",
-        # Пропорции и процессы
         "соотношение фронт/бэк", "соотношение в %", "ручного/авто", "ratio", "unit test", "code review", "agile", "scrum", "kanban",
-        # Стек и архитектура
         "camunda", "zeebe", "bpmn", "dmn", "kafka", "postgres", "docker", "kubernetes", "k8s", "spring", "microservices",
         "grpc", "redis", "rabbitmq", "rest api", "ci/cd", "gitlab", "github actions", "liquibase", "flyway"
     ]
@@ -1325,7 +1279,7 @@ def save_qa_answer(
                 srcs = target.setdefault("source_questions", [])
                 if clean_src not in srcs:
                     srcs.append(clean_src)
-            print(f"🔗 База Q&A: вопрос объединён с существующей записью #{merge_index + 1} ({target.get('keywords', [])[:2]})")
+            print(f"База Q&A: вопрос объединён с существующей записью #{merge_index + 1} ({target.get('keywords', [])[:2]})")
         else:
             existing = None
             for item in answers_list:
@@ -1352,12 +1306,12 @@ def save_qa_answer(
                     "source_questions": [clean_src] if clean_src else [],
                 }
                 answers_list.append(new_entry)
-                print(f"💾 База Q&A пополнена ({file_path}): {clean_kw[:3]} -> '{answer[:60]}...'")
+                print(f"База Q&A пополнена ({file_path}): {clean_kw[:3]} -> '{answer[:60]}...'")
 
         with open(file_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        print(f"⚠️ Ошибка сохранения в qa_answers.json: {e}")
+        print(f"Ошибка сохранения в qa_answers.json: {e}")
 
 
 def auto_learn_and_save_qa_answer(
@@ -1391,7 +1345,6 @@ def auto_learn_and_save_qa_answer(
     data = load_qa_answers(target_path)
     existing_items = data.get("answers", [])
 
-    # Если точно такой же вопрос уже зафиксирован в source_questions — выходим без лишнего вызова LLM
     q_low = q_clean.lower()
     for it in existing_items:
         if any(str(sq).strip().lower() == q_low for sq in it.get("source_questions", [])):
@@ -1481,7 +1434,7 @@ def auto_learn_and_save_qa_answer(
         _QA_ANSWERS_MTIME = 0
         return True
     except Exception as e_learn:
-        print(f"ℹ️ Ошибка семантического автообучения Q&A: {e_learn}")
+        print(f"Ошибка семантического автообучения Q&A: {e_learn}")
         return False
 
 
@@ -1535,7 +1488,7 @@ def load_qa_answers(file_path=None) -> dict:
                     _QA_ANSWERS_PATH_CACHED = target_path
                 return data
         except Exception as e:
-            print(f"⚠️ Ошибка загрузки базы проверенных ответов {target_path}: {e}")
+            print(f"Ошибка загрузки базы проверенных ответов {target_path}: {e}")
 
     if _QA_ANSWERS_CACHE is not None and _QA_ANSWERS_PATH_CACHED == target_path and file_path is None:
         return _QA_ANSWERS_CACHE
@@ -1660,8 +1613,6 @@ def ask_user_or_refine_answer(client, model_name, question_text, draft_answer, o
     import sys
     import select
 
-    # В автономном режиме (auto_apply=True и нет явного флага интерактивного подтверждения)
-    # возвращаем готовый ответ нейросети сразу без пауз
     try:
         cfg_path = _get_data_file("config.json")
         if os.path.exists(cfg_path):
@@ -1677,11 +1628,11 @@ def ask_user_or_refine_answer(client, model_name, question_text, draft_answer, o
         return clean_screening_answer(draft_answer)
 
     print("\n" + "=" * 70)
-    print("❓ ВНИМАНИЕ: Нестандартный вопрос в анкете/чате (нет в базе знаний):")
+    print("ВНИМАНИЕ: Нестандартный вопрос в анкете/чате (нет в базе знаний):")
     print(f"   Вопрос: {question_text}")
     if options:
         print(f"   Варианты: {options}")
-    print(f"   Предварительный ответ LLM:\n   👉 \"{draft_answer}\"")
+    print(f"   Предварительный ответ LLM:\n   \"{draft_answer}\"")
     print("-" * 70)
     print("   • Нажмите [Enter] или подождите 15 сек — ответ подтвердится автоматически.")
     print("   • Или введите краткий тезис (например: '80% бэк, 20% фронт'),")
@@ -1694,7 +1645,7 @@ def ask_user_or_refine_answer(client, model_name, question_text, draft_answer, o
         if rlist:
             user_input = sys.stdin.readline().strip()
         else:
-            print("\n⏳ Таймаут (15 сек) — автоматически подтверждаем ответ нейросети и продолжаем.")
+            print("\n Таймаут (15 сек) — автоматически подтверждаем ответ нейросети и продолжаем.")
     except Exception:
         pass
 
@@ -1702,7 +1653,7 @@ def ask_user_or_refine_answer(client, model_name, question_text, draft_answer, o
         clean_draft = clean_screening_answer(draft_answer)
         return clean_draft
 
-    print("⚙️ Формулируем экспертный ответ на основе ваших указаний...")
+    print("Формулируем экспертный ответ на основе ваших указаний...")
     refine_prompt = f"""
 Ты представляешь соискателя Александра Линдеманна (Senior Java Backend Developer).
 Работодатель задал вопрос: "{question_text}"
@@ -1741,16 +1692,16 @@ def ask_user_or_refine_answer(client, model_name, question_text, draft_answer, o
             ans = ru_quotes[-1] if ru_quotes else user_input
 
         ans = clean_screening_answer(ans)
-        print(f"💡 Сформирован ответ: \"{ans}\"")
+        print(f"Сформирован ответ: \"{ans}\"")
         if is_personal_candidate_question(question_text):
             kw = extract_keywords_from_question(question_text)
             if kw:
                 save_qa_answer(kw, ans)
         else:
-            print("ℹ️ Вопрос технический/по коду — в базу личных знаний qa_answers.json не сохраняем.")
+            print("Вопрос технический/по коду — в базу личных знаний qa_answers.json не сохраняем.")
         return ans
     except Exception as e:
-        print(f"⚠️ Ошибка обработки тезиса: {e}")
+        print(f"Ошибка обработки тезиса: {e}")
         return clean_screening_answer(user_input)
 
 _CANDIDATE_CONFIG = None
@@ -2216,7 +2167,7 @@ def answer_screening_question(
         return ""
 
     if not client or not model_name:
-        print(f"⚠️ [LLM Screening] Клиент или модель недоступны для вопроса '{question_text[:50]}'. Пропускаем без эвристик.")
+        print(f"[LLM Screening] Клиент или модель недоступны для вопроса '{question_text[:50]}'. Пропускаем без эвристик.")
         return ""
 
     job_context_ru = ""
@@ -2246,7 +2197,6 @@ def answer_screening_question(
         qa_cfg = load_qa_answers()
     qa_context = build_qa_knowledge_context(qa_cfg, lang=eff_lang, target_query=question_text, max_items=None)
 
-    # 1. Числовое HTML-поле (input type="number") — форматирующая подсказка для LLM, без эвристик
     if input_type == "number":
         try:
             if is_non_ru:
@@ -2295,10 +2245,9 @@ INSTRUCTIONS:
                 log_question_to_queue(question_text, ans_num, source="llm_numeric_verified")
                 return ans_num
         except Exception as e_num:
-            print(f"⚠️ Ошибка LLM вычисления числа для '{question_text[:40]}': {e_num}")
+            print(f"Ошибка LLM вычисления числа для '{question_text[:40]}': {e_num}")
         return ""
 
-    # 2. Выбор одного варианта из списка (Radio / Select / Dropdown — в т.ч. 'Да'/'Нет') строго через LLM
     if options and len(options) > 0:
         try:
             numbered_options = "\n".join(f"[{idx}] {opt}" for idx, opt in enumerate(options))
@@ -2382,12 +2331,11 @@ INSTRUCTIONS:
                 except Exception:
                     pass
                 return matched_opt
-            print(f"⚠️ [LLM Option] Модель вернула ответ '{picked}', не найденный среди вариантов {options}. Пропускаем без гадания.")
+            print(f"[LLM Option] Модель вернула ответ '{picked}', не найденный среди вариантов {options}. Пропускаем без гадания.")
         except Exception as e_opt:
-            print(f"⚠️ Ошибка семантического выбора опции через LLM: {e_opt}")
+            print(f"Ошибка семантического выбора опции через LLM: {e_opt}")
         return ""
 
-    # 3. Генерация текстового ответа / значения поля строго через нейросеть
     if is_non_ru:
         prompt = f"""Employer question or application form field:
 "{question_text}"
@@ -2448,12 +2396,12 @@ Output ONLY the final value/answer:"""
             quotes = re.findall(r'["«]([^"»]+)["»]', clean_res)
             ans = quotes[-1] if quotes else ""
     except Exception as e_llm:
-        print(f"⚠️ Ошибка вызова LLM для вопроса '{question_text[:40]}': {e_llm}")
+        print(f"Ошибка вызова LLM для вопроса '{question_text[:40]}': {e_llm}")
         return ""
 
     draft = clean_screening_answer(ans)
     if not draft:
-        print(f"⚠️ [LLM Screening] Пустой ответ от модели для '{question_text[:40]}'. Пропускаем без эвристических заглушек.")
+        print(f"[LLM Screening] Пустой ответ от модели для '{question_text[:40]}'. Пропускаем без эвристических заглушек.")
         return ""
 
     final_ans = ask_user_or_refine_answer(client, model_name, question_text, draft, options=options, qa_cfg=qa_cfg)
@@ -2486,7 +2434,7 @@ def pick_checkbox_options(client, model_name, question_text, options, resume_tex
     if not options:
         return []
     if not client or not model_name:
-        print(f"⚠️ [LLM Checkboxes] Клиент или модель недоступны для '{question_text[:40]}'. Пропускаем.")
+        print(f"[LLM Checkboxes] Клиент или модель недоступны для '{question_text[:40]}'. Пропускаем.")
         return []
 
     if not qa_cfg or not isinstance(qa_cfg, dict) or not qa_cfg.get("answers"):
@@ -2560,7 +2508,7 @@ def pick_checkbox_options(client, model_name, question_text, options, resume_tex
             log_question_to_queue(question_text, ", ".join(valid_picks), source="llm_checkboxes_verified")
             return valid_picks
     except Exception as e_cb:
-        print(f"⚠️ Ошибка выбора чекбоксов через LLM: {e_cb}")
+        print(f"Ошибка выбора чекбоксов через LLM: {e_cb}")
 
     return []
 
@@ -2577,7 +2525,6 @@ def is_answer_problematic(answer_text: str, question_text: str = "") -> tuple:
     
     s = str(answer_text).strip()
 
-    # Проверка на шаблонный ответ соискателя/резюме в технической задаче
     if question_text and is_technical_question(question_text):
         resume_markers = [
             "коммерческой разработки", "в финтехе", "spring boot в финтехе",
@@ -2587,34 +2534,28 @@ def is_answer_problematic(answer_text: str, question_text: str = "") -> tuple:
         if any(rm in s.lower() for rm in resume_markers):
             return True, "Шаблонный ответ о резюме/опыте вместо решения технической задачи"
     
-    # Проверка на семантический перекос тем (Topic Mismatch)
     q_lower = (question_text or "").lower()
     ans_lower = s.lower()
 
-    # Вопрос про архитектуру, проектирование, опыт реализации или технический кейс
     is_arch_or_case = any(k in q_lower for k in [
         "проектирован", "архитектур", "пример", "реализовал", "спроектировал",
         "кейсы", "highload", "микросервис", "паттерн", "рефакторинг"
     ])
     if is_arch_or_case:
-        # Ответ не должен быть шаблонной фразой про дату выхода или зарплату
         if any(bad in ans_lower for bad in [
             "готов выйти", "в течение 1-2 недель", "недел", "дней на передачу",
             "200 000 руб", "2400$", "зарплат"
         ]):
             return True, "Ответ про срок выхода/зарплату дан на вопрос об опыте/архитектуре"
 
-    # Вопрос про зарплатные ожидания
     if any(k in q_lower for k in ["зарплат", "доход", "вилка", "компенсац", "salary", "compensation"]):
         if not any(k in ans_lower for k in ["000", "руб", "usd", "$", "eur", "евро", "net", "gross", "договор"]):
             return True, "Ответ на вопрос о зарплате не содержит суммы или валюты"
 
-    # Вопрос про срок выхода / готовность начать
     if any(k in q_lower for k in ["когда готовы приступить", "срок выхода", "start date", "notice period", "how soon"]):
         if any(bad in ans_lower for bad in ["http://", "https://", "github.com", "spring boot в финтехе"]):
             return True, "Ответ не содержит срока выхода на работу"
 
-    # Проверка на английские CoT маркеры
     cot_markers = [
         r'\bneed\b', r'\bconfident\b', r'\bsentences\b', r'\bperiod at end\b',
         r'\bcould say\b', r'\bcould be\b', r'\brussian\b', r'\bavoid\b',
@@ -2624,12 +2565,10 @@ def is_answer_problematic(answer_text: str, question_text: str = "") -> tuple:
         if re.search(m, s, re.IGNORECASE):
             return True, f"Обнаружен служебный маркер мыслей CoT: '{m}'"
 
-    # Проверка: если в ответе нет ни одной русской буквы (и это не число/код/ссылка/контакт)
     is_link_or_contact = any(k in s.lower() for k in ["http://", "https://", "t.me", "@", "tg:", "+7", "+84", "+", "84833018523", "github.com", ".ru", ".com"])
     if not re.search(r'[А-Яа-я]', s) and not s.isdigit() and len(s) > 10 and not is_link_or_contact:
         return True, "Ответ на английском языке вместо русского"
 
-    # Проверка на обрыв фразы
     cut_endings = [
         r'\s+(и|а|но|что|чтобы|для|в|на|с|со|до|к|по|от|из|или|ли|как)\s*$',
         r'[,;:\-]\s*$',
@@ -2699,7 +2638,7 @@ def fix_single_questionnaire_answer(client, model_name, question_text, current_a
         clean_ans = clean_screening_answer(ans)
         return clean_ans if clean_ans else clean_screening_answer(current_answer)
     except Exception as e:
-        print(f"⚠️ Ошибка целевого исправления ответа: {e}")
+        print(f"Ошибка целевого исправления ответа: {e}")
         return clean_screening_answer(current_answer)
 
 def check_answer_semantic_relevance(client, model_name, question_text: str, answer_text: str) -> bool:
@@ -2764,7 +2703,6 @@ def validate_questionnaire_answers(client, model_name, qa_list, resume_text="", 
 
         is_prob, reason = is_answer_problematic(cur_ans, question_text=q_text)
 
-        # Если базовые проверки пройдены, проводим быстрый семантический аудит через LLM
         if not is_prob and client and model_name and len(cur_ans) > 5 and len(q_text) > 12:
             is_rel = check_answer_semantic_relevance(client, model_name, q_text, cur_ans)
             if not is_rel:
@@ -2772,25 +2710,25 @@ def validate_questionnaire_answers(client, model_name, qa_list, resume_text="", 
                 reason = "Семантический аудит: ответ не соответствует теме вопроса (off-topic)"
 
         if is_prob:
-            print(f"  ⚠️ Найден дефект в поле '{q_text[:40]}...': {reason}")
+            print(f"  Найден дефект в поле '{q_text[:40]}...': {reason}")
             print(f"     Было:  '{cur_ans}'")
             if client and model_name:
-                print(f"     ✨ Исправляем через нейросеть с опорой на полную базу qa_answers.json и резюме...")
+                print(f"     Исправляем через нейросеть с опорой на полную базу qa_answers.json и резюме...")
                 fixed = fix_single_questionnaire_answer(client, model_name, q_text, cur_ans, resume_text, qa_cfg=qa_cfg)
                 if fixed and fixed != cur_ans:
                     corrections[idx] = fixed
-                    print(f"     Стало: '{fixed}' ✅")
+                    print(f"     Стало: '{fixed}' ")
                 else:
                     cleaned = clean_screening_answer(cur_ans)
                     if cleaned != cur_ans:
                         corrections[idx] = cleaned
-                        print(f"     Очищено: '{cleaned}' ✅")
+                        print(f"     Очищено: '{cleaned}' ")
             else:
                 cleaned = clean_screening_answer(cur_ans)
                 if cleaned != cur_ans:
                     corrections[idx] = cleaned
         else:
-            print(f"  • Вопрос: '{q_text[:40]}...' -> Ответ корректен ✅")
+            print(f"  • Вопрос: '{q_text[:40]}...' -> Ответ корректен ")
 
     return corrections
 
@@ -2808,27 +2746,21 @@ def format_custom_cover_letter(body_text: str, lang: str = "ru") -> str:
     if not body_text:
         body_text = ""
         
-    # Заменяем длинные тире на обычный дефис
     cleaned = body_text.replace("—", "-").replace("–", "-")
 
-    # Убираем ссылки и контактные маркеры, если модель попыталась их вставить сама, чтобы не дублировать
     cleaned = re.sub(r'https?://\S+', '', cleaned)
     cleaned = re.sub(r'(?i)(telegram|email|резюме|resume|контакты|contacts|tg|mail):\s*', '', cleaned)
     cleaned = re.sub(r'@[\w_]+', '', cleaned)
     cleaned = re.sub(r'[\w\.-]+@[\w\.-]+', '', cleaned)
 
-    # Убираем любые упоминания страны или города проживания из сопроводительного письма (не нужно писать, где живет соискатель)
     cleaned = re.sub(r'(?i)\b(проживаю|живу|нахожусь|локация|г\.|город)?\s*(во вьетнаме|в дананг[еа]|в ленинск[еа]?-кузнецк[еом]*|вьетнам[еа]?|дананг[еа]?|ленинск-кузнецк\w*)\b[^,\.;]*[,\.;]?', '', cleaned)
-    # Убираем упоминания сайта/площадки, с которой совершен переход на вакансию (лишняя техническая информация)
     cleaned = re.sub(r'(?i)\s*\b(?:откликаюсь|наш[её]л(?:\s+вакансию)?|увидел(?:\s+вакансию)?|переш[её]л|applying|found(?:\s+the\s+role)?)\s+(?:с\s+сайта|на\s+сайте|через\s+сайт|через|из\s+(?:канала|чата|группы)|в\s+(?:канале|чате)|via|from|on)\s+(?:hirify(?:\.me)?|getmatch(?:\.ru)?|habr(?:\s+career)?|хабр(?:\s+карьер[аыуе])?|hh\.ru|headhunter|linkedin|telegram)\b', lambda m: m.group(0).split()[0], cleaned)
     cleaned = re.sub(r'(?i)\s*\b(?:с\s+сайта|на\s+сайте|через\s+сайт|via)\s+(?:hirify(?:\.me)?|getmatch(?:\.ru)?|habr(?:\s+career)?|хабр(?:\s+карьер[аыуе])?|hh\.ru|headhunter|linkedin)\b', '', cleaned)
     cleaned = re.sub(r'\s{2,}', ' ', cleaned)
 
-    # Очищаем строки
     lines = [l.strip() for l in cleaned.split("\n") if l.strip()]
     cleaned_body = " ".join(lines)
 
-    # Убираем точки и двоеточия в самом конце текста перед ссылками
     cleaned_body = re.sub(r'[\.:;\s]+$', '', cleaned_body).strip()
 
     is_en = (lang == "en")
@@ -3105,7 +3037,7 @@ def classify_vacancy_market(client, model_name, vacancy_title, company_name, vac
             "llm_stats": llm_stats,
         }
     except Exception as e:
-        print(f"🛑 [LLM Error in classify_vacancy_market] Сбой классификации рынка: {e}")
+        print(f"[LLM Error in classify_vacancy_market] Сбой классификации рынка: {e}")
         _report_llm_incident(f"Сбой инференса при классификации рынка вакансии '{vacancy_title}': {str(e)[:200]}")
         return {
             "is_error": True,
@@ -3218,8 +3150,6 @@ def _score_rf_domestic_vacancy(
             data["fit_score"] = 4
             data["verdict"] = "Вакансия не соответствует целевому профилю соискателя"
 
-        # Отбраковка по явно указанному в тексте вакансии графику: решение принимает LLM
-        # (schedule_conflicts_with_profile), код только жёстко капит оценку.
         if data.get("schedule_conflicts_with_profile") is True:
             if int(data.get("fit_score") or 0) > 4:
                 data["fit_score"] = 4
@@ -3245,7 +3175,7 @@ def _score_rf_domestic_vacancy(
             {"model": model_name, "time_sec": 0, "speed_tok_s": 0, "prompt_tokens": 0, "completion_tokens": 0},
             model_name,
         )
-        print(f"🛑 [LLM Error in _score_rf_domestic_vacancy] Сбой инференса нейросети: {e}")
+        print(f"[LLM Error in _score_rf_domestic_vacancy] Сбой инференса нейросети: {e}")
         _report_llm_incident(f"Сбой инференса при скоринге РФ-вакансии '{vacancy_title}': {str(e)[:200]}")
         return {
             "fit_score": None,
@@ -3328,7 +3258,7 @@ def _score_international_vacancy(
   "is_russian_friendly": <true/false>,
   "russian_bonus_desc": "<найденные факторы в пользу кандидата или 'Международная англоязычная среда'>",
   "fit_score": <число от 1 до 10>,
-  "match_level": "<🟢 ИДЕАЛЬНО (9-10/10) | 🟡 ХОРОШО (7-8/10) | 🟠 СОМНИТЕЛЬНО (5-6/10) | 🔴 НЕ ПОДХОДИТ (1-4/10)>",
+  "match_level": "<ИДЕАЛЬНО (9-10/10) | ХОРОШО (7-8/10) | СОМНИТЕЛЬНО (5-6/10) | НЕ ПОДХОДИТ (1-4/10)>",
   "verdict": "<аргументированный вывод на русском: стек, формат/гео-ограничения, виза/релокация, языковой барьер и шансы>",
   "cover_letter": "<1-2 коротких предложения по делу на языке вакансии или пустая строка>"
 }}
@@ -3356,7 +3286,7 @@ def _score_international_vacancy(
                 "language": vac_lang,
                 "market_scope": "international_or_relocation",
                 "market_scope_reason": m_info.get("reason", ""),
-                "match_level": "⚪ НЕ ОЦЕНЕНО",
+                "match_level": "НЕ ОЦЕНЕНО",
                 "verdict": "Нейросеть не сформировала валидный JSON результат анализа международной вакансии",
                 "cover_letter": "",
                 "llm_stats": total_stats,
@@ -3372,7 +3302,7 @@ def _score_international_vacancy(
 
         def _apply_score_cap(reason_text: str):
             data["fit_score"] = 4
-            data["match_level"] = "🔴 НЕ ПОДХОДИТ (1-4/10)"
+            data["match_level"] = "НЕ ПОДХОДИТ (1-4/10)"
             data["verdict"] = f"Оценка снижена с {cur_score} до 4 ({reason_text}): {existing_verdict}" if existing_verdict else reason_text
 
         if is_target is False and cur_score > 4:
@@ -3387,9 +3317,9 @@ def _score_international_vacancy(
         sc = int(data.get("fit_score") or 5)
         data["fit_score"] = sc
         if not data.get("match_level"):
-            data["match_level"] = "🟢 ИДЕАЛЬНО (9-10/10)" if sc >= 9 else (
-                "🟡 ХОРОШО (7-8/10)" if sc >= 7 else (
-                    "🟠 СОМНИТЕЛЬНО (5-6/10)" if sc >= 5 else "🔴 НЕ ПОДХОДИТ (1-4/10)"
+            data["match_level"] = "ИДЕАЛЬНО (9-10/10)" if sc >= 9 else (
+                "ХОРОШО (7-8/10)" if sc >= 7 else (
+                    "СОМНИТЕЛЬНО (5-6/10)" if sc >= 5 else "НЕ ПОДХОДИТ (1-4/10)"
                 )
             )
         if not data.get("stack_verdict"):
@@ -3434,7 +3364,7 @@ def _score_international_vacancy(
             {"model": model_name, "time_sec": 0, "speed_tok_s": 0, "prompt_tokens": 0, "completion_tokens": 0},
             model_name,
         ) if m_info.get("llm_stats") else {"model": model_name, "time_sec": 0, "speed_tok_s": 0, "prompt_tokens": 0, "completion_tokens": 0}
-        print(f"🛑 [LLM Error in _score_international_vacancy] Ошибка модели: {e}")
+        print(f"[LLM Error in _score_international_vacancy] Ошибка модели: {e}")
         _report_llm_incident(f"Сбой инференса при скоринге международной вакансии '{vacancy_title}': {str(e)[:200]}")
         return {
             "fit_score": None,
@@ -3442,7 +3372,7 @@ def _score_international_vacancy(
             "language": vac_lang,
             "market_scope": "international_or_relocation",
             "market_scope_reason": m_info.get("reason", ""),
-            "match_level": "⚪ НЕ ОЦЕНЕНО",
+            "match_level": "НЕ ОЦЕНЕНО",
             "verdict": f"Сбой вызова нейросети: {str(e)[:120]}. Принятие решения без LLM запрещено правилами проекта.",
             "cover_letter": "",
             "llm_stats": total_stats,
@@ -3559,7 +3489,7 @@ Respond strictly in valid JSON:
         msg = resp.choices[0].message
         cls_data = parse_general_json(msg.content or "") or parse_general_json(getattr(msg, "reasoning_content", "") or "")
     except Exception as e_cls:
-        print(f"⚠️ [Universal Agent] Ошибка классификации открытой страницы вакансии: {e_cls}")
+        print(f"[Universal Agent] Ошибка классификации открытой страницы вакансии: {e_cls}")
         return {"checked": False, "page_kind": "llm_error", "should_skip": False, "is_error": True}
 
     if not isinstance(cls_data, dict):
@@ -3687,8 +3617,6 @@ def analyze_recruiter_chat_history(client, model_name, chat_history_text, vacanc
         reasoning = getattr(choice.message, "reasoning_content", "") or ""
         data = parse_general_json(content) or parse_general_json(reasoning)
         if isinstance(data, dict) and "should_skip" in data:
-            # Согласуем итоговое решение со структурированными булевыми флагами самой LLM:
-            # устаревшая (> 365 дней) или не связанная с работой переписка не должна блокировать новый отклик.
             if data.get("is_within_last_year") is False:
                 data["should_skip"] = False
                 data["has_question"] = False
@@ -3696,12 +3624,10 @@ def analyze_recruiter_chat_history(client, model_name, chat_history_text, vacanc
             elif data.get("is_work_related") is False:
                 data["should_skip"] = False
             return data
-        print(f"⚠️ Не удалось распарсить JSON анализа истории чата (raw={content[:150]!r})")
+        print(f"Не удалось распарсить JSON анализа истории чата (raw={content[:150]!r})")
     except Exception as e:
-        print(f"⚠️ Ошибка анализа истории чата через LLM: {e}")
+        print(f"Ошибка анализа истории чата через LLM: {e}")
 
-    # Безопасный фолбэк без эвристик по ключевым словам:
-    # не спамим в неизвестную историю, но помечаем is_error=True, чтобы не кэшировать ложный пропуск навсегда
     return {
         "should_skip": True,
         "is_error": True,
@@ -3789,7 +3715,6 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
         qa_cfg=qa_cfg,
     )
 
-    # Формируем блок истории предыдущей переписки в этом чате (сопроводительное письмо, прежние ответы)
     history_clean = (full_chat_text or "").strip()
     if len(history_clean) > 4000:
         history_clean = "..." + history_clean[-3997:]
@@ -3811,7 +3736,6 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
             "Отвечай естественно и по делу (1–2 предложения для простых вопросов, 2–3 — если просят рассказать про опыт/стек), без канцелярита и шаблонных штампов.\n"
         )
 
-    # Формируем секцию вариантов ответов, если они есть
     options_instruction = ""
     clean_options = [str(opt).strip() for opt in (available_options or []) if str(opt).strip()]
     if clean_options:
@@ -3909,13 +3833,11 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
         reasoning = getattr(resp.choices[0].message, "reasoning_content", "") or ""
         data = parse_general_json(content) or parse_general_json(reasoning)
         if data and isinstance(data, dict):
-            # Если это отказ или дежурная отписка без вопросов:
             if data.get("is_rejection") or (data.get("is_canned_ack") and not data.get("has_question")):
                 data["needs_reply"] = False
                 data["action_type"] = "send_text"
                 data["selected_option"] = None
                 data["reply_text"] = ""
-            # Если это реальное согласование времени интервью или внешняя форма:
             elif data.get("is_interview_or_meeting") and not data.get("needs_reply"):
                 data["action_type"] = "send_text"
                 data["selected_option"] = None
@@ -3924,23 +3846,19 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
                 sel = data.get("selected_option")
                 matched_opt = None
 
-                # 1. Проверяем выбранный нейросетью вариант
                 if sel and str(sel).strip().lower() not in ("null", "none"):
                     sel_clean = str(sel).strip().strip('"\'`')
                     sel_clean_lower = sel_clean.lower()
-                    # Точное совпадение с одним из вариантов
                     for opt in clean_options:
                         if opt.strip().lower() == sel_clean_lower:
                             matched_opt = opt
                             break
-                    # Совпадение без краевой пунктуации (если LLM добавила точку или кавычку)
                     if not matched_opt:
                         for opt in clean_options:
                             if sel_clean_lower.rstrip('.,!?:;') == opt.strip().lower():
                                 matched_opt = opt
                                 break
 
-                # 2. Если action_type был click_option или модель поместила вариант в reply_text
                 if not matched_opt and data.get("reply_text"):
                     rep_clean = str(data["reply_text"]).strip().strip('"\'`')
                     rep_clean_lower = rep_clean.lower()
@@ -3954,8 +3872,6 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
                                 matched_opt = opt
                                 break
 
-                # 3. Если модель всё равно сформулировала свободный текст при наличии кнопок —
-                #    семантически сопоставляем этот ответ с доступными кнопками через LLM (без эвристик)
                 if not matched_opt and data.get("reply_text"):
                     try:
                         q_for_match = (data.get("question_summary") or incoming_messages_text[:280]).strip()
@@ -3997,7 +3913,6 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
                     data["action_type"] = "click_option"
                     data["reply_text"] = matched_opt
                 else:
-                    # Если нейросеть решила ответить текстом (или варианты не подошли к вопросу)
                     data["selected_option"] = None
                     data["action_type"] = "send_text"
 
@@ -4018,9 +3933,8 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
                     pass
             return data
     except Exception as e:
-        print(f"⚠️ Ошибка вызова LLM для анализа чата: {e}")
+        print(f"Ошибка вызова LLM для анализа чата: {e}")
 
-    # При сбое LLM не используем догадки по ключевым словам: помечаем нейтрально без ложных отказов/ответов
     return {
         "is_rejection": False,
         "is_canned_ack": True,
@@ -4221,9 +4135,9 @@ def analyze_and_reply_telegram_chat(
                 except Exception:
                     pass
             return data
-        print(f"⚠️ Не удалось распарсить JSON анализа Telegram-чата (raw={content[:150]!r})")
+        print(f"Не удалось распарсить JSON анализа Telegram-чата (raw={content[:150]!r})")
     except Exception as e:
-        print(f"⚠️ Ошибка LLM при анализе Telegram-чата: {e}")
+        print(f"Ошибка LLM при анализе Telegram-чата: {e}")
 
     return {
         "is_work_related": False,
@@ -4273,9 +4187,8 @@ def generate_followup_reminder(client, model_name, vacancy_title, company, days_
         if txt and len(txt) > 15:
             return txt
     except Exception as e:
-        print(f"⚠️ Ошибка генерации напоминания через LLM: {e}")
+        print(f"Ошибка генерации напоминания через LLM: {e}")
 
-    # Надежный фолбэк по умолчанию
     return f"Здравствуйте! Подскажите, пожалуйста, удалось ли вам ознакомиться с моим резюме на позицию {vacancy_title}? Буду рад обратной связи и готов ответить на любые интересующие вопросы."
 
 
@@ -4294,7 +4207,7 @@ def analyze_linkedin_vacancy(client, model_name, vacancy_title, company_name, va
             "fit_score": None,
             "is_error": True,
             "language": fallback_lang,
-            "match_level": "⚪ НЕ ОЦЕНЕНО",
+            "match_level": "НЕ ОЦЕНЕНО",
             "verdict": "Слишком короткий текст для анализа вакансии",
             "cover_letter": "",
             "llm_stats": {"model": model_name, "time_sec": 0.01, "speed_tok_s": 0, "tokens": 0},
@@ -4307,7 +4220,7 @@ def analyze_linkedin_vacancy(client, model_name, vacancy_title, company_name, va
             "is_error": True,
             "language": market_info.get("language") or fallback_lang,
             "market_scope": None,
-            "match_level": "⚪ НЕ ОЦЕНЕНО",
+            "match_level": "НЕ ОЦЕНЕНО",
             "verdict": market_info.get("reason") or "Сбой LLM при классификации рынка вакансии LinkedIn",
             "cover_letter": "",
             "llm_stats": market_info.get("llm_stats") or {"model": model_name, "time_sec": 0.0, "speed_tok_s": 0, "tokens": 0},
@@ -4319,15 +4232,15 @@ def analyze_linkedin_vacancy(client, model_name, vacancy_title, company_name, va
             client, model_name, vacancy_title, company_name, vacancy_text, resume_text, vac_lang, market_info
         )
         if res.get("is_error") or res.get("fit_score") is None:
-            res.setdefault("match_level", "⚪ НЕ ОЦЕНЕНО")
+            res.setdefault("match_level", "НЕ ОЦЕНЕНО")
             return res
         sc = int(res.get("fit_score") or 5)
         is_target = res.get("is_target_stack", res.get("is_primary_stack", True))
         res.setdefault(
             "match_level",
-            "🟢 ИДЕАЛЬНО (9-10/10)" if sc >= 9 else (
-                "🟡 ХОРОШО (7-8/10)" if sc >= 7 else (
-                    "🟠 СОМНИТЕЛЬНО (5-6/10)" if sc >= 5 else "🔴 НЕ ПОДХОДИТ (1-4/10)"
+            "ИДЕАЛЬНО (9-10/10)" if sc >= 9 else (
+                "ХОРОШО (7-8/10)" if sc >= 7 else (
+                    "СОМНИТЕЛЬНО (5-6/10)" if sc >= 5 else "НЕ ПОДХОДИТ (1-4/10)"
                 )
             ),
         )
@@ -4511,7 +4424,7 @@ URL страницы: {page_url}
             "contacts": []
         }
     except Exception as e:
-        print(f"⚠️ Ошибка при LLM-извлечении контактов рекрутера: {e}")
+        print(f"Ошибка при LLM-извлечении контактов рекрутера: {e}")
         return {
             "page_status": "no_contacts_available",
             "paywall_reason": f"Ошибка LLM: {e}",
@@ -4558,7 +4471,6 @@ def organize_extracted_contacts(contacts_data, candidate_cfg: dict = None) -> di
     for item in (contacts_list or []):
         if not isinstance(item, dict):
             continue
-        # Семантический фильтр нейросети: если модель пометила как поддержку/бота платформы
         if item.get("is_service_support_or_bot") is True:
             continue
 
@@ -4567,12 +4479,9 @@ def organize_extracted_contacts(contacts_data, candidate_cfg: dict = None) -> di
         if not acc:
             continue
 
-        # Защита от мессенджера MAX (max.ru): у соискателя нет возможности установить MAX
         if "max.ru" in acc.lower():
             continue
 
-        # Защита от путаницы сетей в ответе модели:
-        # Если в telegram попал email адрес
         if net == "telegram":
             if acc.lower().startswith("mailto:"):
                 acc = acc.split(":", 1)[1]
@@ -4587,7 +4496,6 @@ def organize_extracted_contacts(contacts_data, candidate_cfg: dict = None) -> di
                 continue
             if "t.me/" in clean_acc.lower() or "telegram.me/" in clean_acc.lower():
                 raw_path = clean_acc.split("t.me/")[-1].split("telegram.me/")[-1].split("?")[0].strip("/")
-                # Ссылки на посты в каналах/группах (t.me/channel/123) или инвайты (+hash, joinchat) — не личный контакт рекрутера
                 if not raw_path or "/" in raw_path or raw_path.startswith("+") or raw_path.lower().startswith("joinchat"):
                     other.append(item)
                     continue
@@ -4596,7 +4504,6 @@ def organize_extracted_contacts(contacts_data, candidate_cfg: dict = None) -> di
                     continue
                 clean_acc = f"@{part}"
             elif clean_acc.startswith("http"):
-                # URL-редирект в Telegram (например, api.hirify.me/go/...) — отправляем в external_urls для безопасного раскрытия
                 if clean_acc not in external_urls:
                     external_urls.append(clean_acc)
                 continue
@@ -4733,7 +4640,7 @@ def llm_triage_telegram_posts(
             return {"is_error": False, "items": parsed}
         return {"is_error": True, "items": [], "error": "LLM вернула некорректный JSON при пакетной классификации"}
     except Exception as e:
-        print(f"🛑 [LLM Error in llm_triage_telegram_posts]: {e}")
+        print(f"[LLM Error in llm_triage_telegram_posts]: {e}")
         return {"is_error": True, "items": [], "error": str(e)}
 
 def _clean_playbook_list(items: Any, max_items: int = 4, max_item_len: int = 180) -> List[str]:
@@ -4920,7 +4827,7 @@ Respond strictly in valid JSON:
             return None
         return playbook
     except Exception as e_pb:
-        print(f"⚠️ [Playbook Distill] Ошибка дистилляции плейбука для {target_domain}: {e_pb}")
+        print(f"[Playbook Distill] Ошибка дистилляции плейбука для {target_domain}: {e_pb}")
         return None
 
 
@@ -4965,7 +4872,6 @@ def format_ats_playbook_for_prompt(playbook_record: Optional[Dict[str, Any]], ma
     return text
 
 
-# Реэкспорт независимых архитектурных модулей нейросетевого взаимодействия
 try:
     from llm_modules import (
         matching_module,

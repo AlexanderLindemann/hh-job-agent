@@ -510,7 +510,7 @@ EXTRACT_DOM_JS = """(startId) => {
     }
 
     function findFieldError(el) {
-        // 1. Проверяем реальные ошибки формата HTML5 (не шумим 🚨 ERROR на untouched required valueMissing — для них есть [REQUIRED])
+        // 1. Проверяем реальные ошибки формата HTML5 (не шумим ERROR на untouched required valueMissing — для них есть [REQUIRED])
         if (el.validity && !el.validity.valid && !el.validity.valueMissing && el.validationMessage) {
             return el.validationMessage;
         }
@@ -1257,10 +1257,6 @@ def format_elements_for_llm(
     if len(elements) <= max_elements:
         chosen = elements
     else:
-        # Приоритизация элементов БЕЗ ключевых слов (на базе стандартной HTML-семантики):
-        # 1. Поля формы: input, textarea, select, combobox, checkbox, radio, file
-        # 2. Кнопки и триггеры действий: button, type=submit/button, role=button
-        # 3. Элементы с реальными ошибками валидации или обязательные незаполненные поля
         critical_ids = set()
         
         for e in elements:
@@ -1268,7 +1264,6 @@ def format_elements_for_llm(
             typ = (e.get("type") or "").lower()
             role = (e.get("role") or "").lower()
             
-            # Поля ввода данных
             if (
                 tag in ("input", "textarea", "select", "combobox")
                 or e.get("isCombobox")
@@ -1276,33 +1271,25 @@ def format_elements_for_llm(
                 or role in ("checkbox", "radio", "switch", "radiogroup")
             ):
                 critical_ids.add(e["id"])
-            # Кнопки и триггеры действий (Submit, Next, Apply, Save и т.д. на любом языке)
             elif tag == "button" or typ in ("submit", "button") or role == "button":
                 critical_ids.add(e["id"])
-            # Прямые ссылки связи с рекрутером (Email / Telegram), чтобы не терялись в длинных страницах
             elif tag == "a" and any(p in (e.get("href") or "").lower() for p in ("mailto:", "t.me/", "telegram.me/", "tg://")):
                 critical_ids.add(e["id"])
-            # Ошибки и обязательные поля
             elif e.get("error") or e.get("required"):
                 critical_ids.add(e["id"])
         
-        # Добираем остальные элементы (ограничиваем опции открытого списка так, чтобы показать начало, середину и конец списка)
         chosen_ids = set(critical_ids)
         option_elems = [
             e for e in elements
             if e["id"] not in chosen_ids and ((e.get("role") or "").lower() == "option" or (e.get("tag") or "").lower() == "li")
         ]
         if len(option_elems) > 20:
-            # Берём первые 10, 5 из середины и последние 5 (чтобы длинные списки вроде стран A..Z не скрывали конец алфавита)
             mid_start = max(10, (len(option_elems) // 2) - 2)
             sampled_opts = option_elems[:10] + option_elems[mid_start:mid_start + 5] + option_elems[-5:]
         else:
             sampled_opts = option_elems
         sampled_opt_ids = {e["id"] for e in sampled_opts}
 
-        # Добираем остальные элементы:
-        # 1) сначала все элементы основного контента страницы (вне nav/header/footer), чтобы длинное меню не обрезало <a href="...">Apply</a>!
-        # 2) затем оставшиеся ссылки из nav/header/footer, если остался бюджет.
         for include_nav in (False, True):
             for e in elements:
                 if len(chosen_ids) >= max_elements:
@@ -1317,7 +1304,6 @@ def format_elements_for_llm(
                 chosen_ids.add(e["id"])
             
         chosen = [e for e in elements if e["id"] in chosen_ids]
-    # Сохраняем естественный порядок DOM (сверху вниз), но элементы открытой модалки ставим первыми
     chosen = sorted(chosen, key=lambda x: (0 if (x.get("inActiveModal") or x.get("inFloatingPortal")) else 1, x["id"]))
 
     lines = []
@@ -1379,7 +1365,7 @@ def format_elements_for_llm(
                 g_title = (e.get("groupLabel") or gkey).strip()[:300]
                 req_tag = " | *REQUIRED_CHOICE_UNSELECTED*" if (e.get("groupRequired") and not sel_labels) else ""
                 err_p = next((p.get("error") for p in peers if p.get("error")), "")
-                err_tag = f" | 🚨 [ERROR: '{err_p[:50]}']" if err_p else ""
+                err_tag = f" | [ERROR: '{err_p[:50]}']" if err_p else ""
                 sel_str = f"'{sel_labels[0][:50]}'" if sel_labels else "none"
                 lines.append(
                     f"[RADIO GROUP '{g_title}' | selected={sel_str}{req_tag}{err_tag}]"
@@ -1406,7 +1392,7 @@ def format_elements_for_llm(
         if e.get("maxLength"):
             parts.append(f"[MAX_LEN: {e['maxLength']}]")
         if e.get("error"):
-            parts.append(f"🚨 [ERROR: '{e['error'][:50]}']")
+            parts.append(f"[ERROR: '{e['error'][:50]}']")
         if e.get("disabled"):
             parts.append("[DISABLED]")
         is_toggle = (
@@ -1436,7 +1422,7 @@ def format_elements_for_llm(
                 else:
                     parts.append(f"[FILLED: '{val_str}']")
                 if e.get("maxLength") and len(str(e["value"])) > int(e["maxLength"]):
-                    parts.append(f"🚨 [OVERFLOW: {len(str(e['value']))}/{e['maxLength']} chars]")
+                    parts.append(f"[OVERFLOW: {len(str(e['value']))}/{e['maxLength']} chars]")
             elif e.get("isCombobox") and e.get("placeholder"):
                 parts.append(f"[UNSELECTED placeholder='{e['placeholder'][:40]}']")
             elif e.get("required") and not e.get("visionConfirmed"):
@@ -1676,7 +1662,6 @@ def resolve_iframe_wrapper_if_needed(page):
         if len(page.frames) <= 1:
             return
 
-        # 1. Если основная страница сама уже содержит описание вакансии / кнопки / форму — не уходим в iframe
         try:
             main_info = page.evaluate("""() => {
                 const bodyText = document.body ? (document.body.innerText || '').trim() : '';
@@ -1701,7 +1686,6 @@ def resolve_iframe_wrapper_if_needed(page):
             if any(host == bad or host.endswith("." + bad) for bad in IGNORED_IFRAME_HOSTS):
                 continue
 
-            # Проверяем видимый размер iframe, чтобы не переходить на скрытые 0x0/1x1 технические фреймы
             try:
                 fr_el = fr.frame_element()
                 box = fr_el.bounding_box() if fr_el else None
@@ -1719,7 +1703,7 @@ def resolve_iframe_wrapper_if_needed(page):
                     has_form_inside = False
 
             if matches_ats or has_form_inside:
-                print(f"🌐 [Universal Agent] Обнаружен целевой iframe формы ({u[:80]}). Перенаправляем для чистого DOM...")
+                print(f"[Universal Agent] Обнаружен целевой iframe формы ({u[:80]}). Перенаправляем для чистого DOM...")
                 page.goto(u, wait_until="domcontentloaded", timeout=15000)
                 page.wait_for_timeout(2000)
                 break
@@ -1839,7 +1823,6 @@ def _compute_step_progress(ev: Dict[str, Any], visited_urls: Optional[set] = Non
     url_a = ev.get("url_after") or ""
     act_type = ev.get("action_type") or ""
     if url_a and url_b and url_a != url_b and act_type in ("click", "submit"):
-        # Возврат на уже посещённый ранее URL без появления формы — это пинг-понг, а не прогресс
         if visited_urls is not None and url_a in visited_urls and not ev.get("has_form_after"):
             return False
         return True
@@ -1931,7 +1914,7 @@ def _finalize_playbook_learning(
                     outcome=outcome,
                 )
                 upserted_keys.add(pb_key)
-                print(f"🧠 [Playbook Memory] Сохранён {scope}-плейбук '{pb_key}' (шагов: {steps_taken}, исход: {outcome})")
+                print(f"[Playbook Memory] Сохранён {scope}-плейбук '{pb_key}' (шагов: {steps_taken}, исход: {outcome})")
             return distilled
 
         if is_confirmed and not dry_run:
@@ -1998,7 +1981,6 @@ def _finalize_playbook_learning(
                         "navigation", nav_slice, "partial",
                         entry_url, nav_events[-1].get("url_after") or final_url,
                     )
-            # Сохраняем уроки неудач на домене формы (например, jobs.ashbyhq.com / ats:ashby), если он не full
             form_domain, form_family = db.normalize_ats_domain_and_family(final_url)
             if form_domain:
                 form_events = [
@@ -2029,7 +2011,6 @@ def _finalize_playbook_learning(
             if is_confirmed and not dry_run:
                 db.record_ats_playbook_outcome(pb_key, "success", steps_count=steps_taken)
             elif not is_confirmed:
-                # Если navigation-плейбук реально открыл форму, не штрафуем его за ошибку на самой форме
                 pb_scope = meta.get("scope", "full")
                 if pb_scope == "navigation" and any(
                     (not e.get("has_form_before") and e.get("has_form_after")) or e.get("opened_new_tab")
@@ -2039,7 +2020,7 @@ def _finalize_playbook_learning(
                 else:
                     db.record_ats_playbook_outcome(pb_key, "fail", steps_count=steps_taken)
     except Exception as e_learn:
-        print(f"⚠️ [Playbook Memory] Ошибка сохранения опыта: {e_learn}")
+        print(f"[Playbook Memory] Ошибка сохранения опыта: {e_learn}")
 
 
 def _perform_file_upload(active_page, target_frame, loc, target_el: dict, upload_path: str) -> Tuple[bool, str]:
@@ -2325,8 +2306,8 @@ def run_universal_react_agent(
         trajectory_history.append(ev)
         pending_step_event = ev
 
-    print(f"\n🧠 [Universal Agent] Старт автономного отклика на: {page.url} (язык: {effective_lang.upper()})...")
-    print(f"🎯 Кандидат: {name_en} ({email}) | Вакансия: '{vacancy_title}' ({company}) | Режим: {'DRY RUN' if dry_run else 'LIVE'}")
+    print(f"\n [Universal Agent] Старт автономного отклика на: {page.url} (язык: {effective_lang.upper()})...")
+    print(f"Кандидат: {name_en} ({email}) | Вакансия: '{vacancy_title}' ({company}) | Режим: {'DRY RUN' if dry_run else 'LIVE'}")
 
     active_page = page
     streamer = get_active_streamer()
@@ -2336,7 +2317,7 @@ def run_universal_react_agent(
                 streamer.attach(active_page, active_page.context)
         except Exception:
             pass
-    update_stream(action=f"🧠 Universal Agent: анализ {company or active_page.url[:40]}...", url=active_page.url, page=active_page)
+    update_stream(action=f"Universal Agent: анализ {company or active_page.url[:40]}...", url=active_page.url, page=active_page)
 
     resolve_iframe_wrapper_if_needed(active_page)
     if streamer and active_page and active_page.context and streamer.active_page != active_page:
@@ -2367,7 +2348,7 @@ def run_universal_react_agent(
                 "domain": dom,
             }
             print(
-                f"📚 [Playbook Memory] Загружен опыт для '{dom}': "
+                f"[Playbook Memory] Загружен опыт для '{dom}': "
                 f"{rec['playbook_key']} (scope={rec.get('scope')}, "
                 f"успехов={rec.get('success_count', 0)}, ср. шагов={rec.get('avg_steps', 0)})"
             )
@@ -2375,7 +2356,6 @@ def run_universal_react_agent(
 
     _get_playbook_for_url(entry_url)
 
-    # Запоминаем вкладки, существовавшие до старта отклика (чтобы случайно не закрыть родительскую вкладку поиска)
     caller_pages = set(active_page.context.pages) if (active_page and active_page.context) else set()
 
     last_action = ""
@@ -2493,9 +2473,6 @@ def run_universal_react_agent(
         if not vis_rep:
             return "", None
 
-        # Если DOM-действие отработало (DONE/DOM_CHANGED), но Vision увидел unconfirmed/in_progress —
-        # возможно, сайт всё ещё обрабатывает ответ сервера (асинхронная вставка/валидация/загрузка).
-        # Ждём до 3 секунд, запрашиваем свежую картинку и перепроверяем Vision ТОЛЬКО если кадр реально изменился.
         prev_sha = vis_rep.get("_screenshot_sha256")
         if prev_sha and str(vis_rep.get("page_state") or "").lower() != "submitted_confirmation":
             exec_by_eid = {x.get("element_id"): x for x in exec_items if x.get("element_id") is not None}
@@ -2525,7 +2502,7 @@ def run_universal_react_agent(
                     if recheck_bytes:
                         new_sha = hashlib.sha256(recheck_bytes).hexdigest()
                         if new_sha != prev_sha:
-                            print("🔄 [VISION CHECK] Страница обновилась после ожидания (3с) — повторно проверяем кадр нейросетью...")
+                            print("[VISION CHECK] Страница обновилась после ожидания (3с) — повторно проверяем кадр нейросетью...")
                             vis_rep_retry = verify_microbatch_visually(
                                 active_page,
                                 exec_items,
@@ -2582,8 +2559,6 @@ def run_universal_react_agent(
                 vision_confirmed_fields.pop(sig_v, None)
                 vision_confirmed_meta.pop(sig_v, None)
                 vision_unconfirmed_sigs.add(sig_v)
-                # Если подпись поля изменилась из-за текста ошибки (например, добавилось предупреждение о длине),
-                # сбрасываем прежнюю запись того же DOM-элемента, чтобы S0_vision_confirmed не блокировал исправление.
                 for old_sig in list(vision_confirmed_meta.keys()):
                     meta_old = vision_confirmed_meta.get(old_sig) or {}
                     same_dom_key = bool(v_dom_key and meta_old.get("domKey") == v_dom_key)
@@ -2672,7 +2647,7 @@ def run_universal_react_agent(
         if "max.ru" in new_url_l:
             return "max"
 
-        print(f"📑 [Universal Agent] Клик открыл форму отклика в новой вкладке: {new_url}. Переключаемся...")
+        print(f"[Universal Agent] Клик открыл форму отклика в новой вкладке: {new_url}. Переключаемся...")
         caller_pages.add(active_page)
         active_page = new_tab
         if streamer:
@@ -2680,7 +2655,7 @@ def run_universal_react_agent(
                 streamer.attach(active_page, active_page.context)
             except Exception:
                 pass
-        update_stream(action=f"📑 Переход на открытую вкладку формы: {active_page.url[:50]}", url=active_page.url, page=active_page)
+        update_stream(action=f"Переход на открытую вкладку формы: {active_page.url[:50]}", url=active_page.url, page=active_page)
         return "adopted"
 
     def _check_and_handoff_url(
@@ -2703,7 +2678,7 @@ def run_universal_react_agent(
             from platform_router import detect_platform
             plat = detect_platform(clean_target)
         except Exception as e_det:
-            print(f"⚠️ [Universal Agent] Ошибка определения платформы для {clean_target}: {e_det}")
+            print(f"[Universal Agent] Ошибка определения платформы для {clean_target}: {e_det}")
             return None
 
         is_known = plat in ("hh", "habr", "getmatch", "linkedin", "hirify", "telegram", "email", "max")
@@ -2736,7 +2711,6 @@ def run_universal_react_agent(
                 opened_new_tab=record_submit_step["opened_new_tab"],
             )
 
-        # Если открытая вкладка подхватилась только ради ссылки и откладывается в очередь — закрываем лишнюю вкладку
         if on_external_site_handoff is not None and active_page not in caller_pages:
             alive_callers = [cp for cp in caller_pages if not cp.is_closed()]
             if alive_callers:
@@ -2754,7 +2728,7 @@ def run_universal_react_agent(
                     except Exception:
                         pass
 
-        print(f"🔀 [Universal Agent -> Router] Клик ведёт на {log_kind}: {clean_target}. Передаём управление роутеру...")
+        print(f"[Universal Agent -> Router] Клик ведёт на {log_kind}: {clean_target}. Передаём управление роутеру...")
         return cb(clean_target)
 
     for step in range(1, max_steps + 1):
@@ -2768,8 +2742,6 @@ def run_universal_react_agent(
             nonlocal last_url
             if not (active_page.context and len(active_page.context.pages) > len(caller_pages)):
                 return None
-            # Если на прошлом шаге кликнули Apply/кнопку вне формы и сайт с задержкой открыл внешнюю вкладку —
-            # переключаемся на неё, а не закрываем её как случайный pop-up!
             can_adopt = (prev_has_form_inputs is False) or (last_action in ("click", "advancing_click"))
             if can_adopt:
                 res_ad = _adopt_new_tab_if_opened(caller_pages | {active_page}, wait_appear_ms=0)
@@ -2796,7 +2768,6 @@ def run_universal_react_agent(
 
         wait_for_page_hydration(active_page, timeout_sec=8)
 
-        # Повторно проверяем появление отложенной вкладки (async window.open мог сработать во время гидратации)
         tab_post_hyd_res = _handle_extra_tabs_before_step()
         if tab_post_hyd_res is not None:
             return tab_post_hyd_res
@@ -2811,9 +2782,6 @@ def run_universal_react_agent(
         if top_handoff_res is not None:
             return top_handoff_res
 
-        # 0. Автоматическая визуальная диагностика и снятие блокирующих оверлеев / cookie-баннеров (Vision)
-        # Запускаем на шаге 1 только если в DOM присутствуют модалки/оверлеи/cookie-баннеры (иначе экономим ~25с;
-        # при перехвате клика оверлей всё равно будет снят через fallback).
         if step == 1:
             has_potential_overlay = False
             try:
@@ -2839,24 +2807,22 @@ def run_universal_react_agent(
             except Exception:
                 has_potential_overlay = True
             if has_potential_overlay:
-                print("🛡️ [Universal Agent] Обнаружен потенциальный оверлей/баннер — проверяем через Vision...")
-                update_stream(action="🛡️ Проверка и закрытие оверлеев / cookie-баннеров...", url=active_page.url, page=active_page)
+                print("[Universal Agent] Обнаружен потенциальный оверлей/баннер — проверяем через Vision...")
+                update_stream(action="Проверка и закрытие оверлеев / cookie-баннеров...", url=active_page.url, page=active_page)
                 unblocked, unblock_msg = diagnose_and_unblock_overlay(active_page, client, vision_model)
                 if unblocked:
-                    print(f"🎉 [Universal Agent] {unblock_msg}")
+                    print(f"[Universal Agent] {unblock_msg}")
                     record_step(
                         step, "Dismissed blocking overlay/cookie banner via Vision",
                         "VISION_UNBLOCK", unblock_msg, unblock_msg,
                         action_type="overlay_unblock", url_before=active_page.url, url_after=active_page.url,
                         step_success=True,
                     )
-                    # Очищаем наблюдение, чтобы LLM не пыталась повторно нажимать уже снятый баннер
                     latest_vision_observation = ""
                     active_page.wait_for_timeout(1000)
                 elif unblock_msg and unblock_msg.startswith("[MANDATORY_LOGIN]"):
                     latest_vision_observation = unblock_msg
 
-        # 1. Извлекаем семантическое состояние и пространственные координаты скролла
         elements, frame_map, alerts, scroll_info = [], {}, [], {}
         active_modal_scoped = False
         has_form_inputs = False
@@ -2889,12 +2855,6 @@ def run_universal_react_agent(
             active_page.wait_for_timeout(3500)
             _refresh_dom_state()
 
-        # 2. Проверяем РЕАЛЬНУЮ капчу (без ложных срабатываний на невидимые enterprise бейджи).
-        # Если капча встроена в форму с незаполненными полями — НЕ решаем её сразу:
-        # агент сначала заполняет все поля по очереди, а капча решается автоматически непосредственно
-        # перед кликом Submit (is_final_submit). Иначе (блокирующая капча без незаполненной формы) — решаем сразу.
-        # Дефerral опирается только на структурные DOM-факты (required-атрибут, пустые текстовые поля,
-        # активная кнопка Submit) — без подстрочных эвристик; смысловые решения принимает LLM.
         captcha_solved_this_step = False
         captcha_deferred_for_form = False
         has_captcha, cap_reason = is_any_captcha_on_page(active_page)
@@ -2905,9 +2865,6 @@ def run_universal_react_agent(
                 (e.get("required") and not e.get("value") and not e.get("checked")) or e.get("error")
                 for e in elements
             )
-            # Структурный сигнал для сайтов БЕЗ required-атрибутов: пустое текстовое поле И активная кнопка Submit.
-            # Чекбоксы/радио намеренно исключены (иначе чекбокс самой капчи всегда давал бы дефerral);
-            # search-only страницы без Submit-кнопки по-прежнему решают капчу сразу.
             has_empty_text_field = any(
                 not e.get("value")
                 and not e.get("disabled")
@@ -2921,9 +2878,6 @@ def run_universal_react_agent(
                 )
                 for e in elements
             )
-            # Структурный сигнал: кнопка Submit ПРИСУТСТВУЕТ в форме (даже если disabled до заполнения полей).
-            # Gotcha recruitgarden.com: Submit disabled до заполнения полей, а поля без required-атрибута —
-            # старое условие (enabled submit) давало ложь и агент кликал чекбокс капчи до заполнения формы.
             has_submit_button = any(
                 (
                     (e.get("type") or "").lower() == "submit"
@@ -2941,9 +2895,9 @@ def run_universal_react_agent(
                 has_unfilled_required or (has_empty_text_field and has_submit_button)
             ):
                 captcha_deferred_for_form = True
-                print(f"⏸️ [Universal Agent] Капча в форме ({cap_reason}) — решим автоматически перед Submit, сначала заполняем поля")
+                print(f"[Universal Agent] Капча в форме ({cap_reason}) — решим автоматически перед Submit, сначала заполняем поля")
             else:
-                print(f"⚠️ [Universal Agent] Обнаружена реальная капча: {cap_reason}")
+                print(f"[Universal Agent] Обнаружена реальная капча: {cap_reason}")
                 try:
                     cap_ok = check_and_solve_captcha(active_page, f"Universal Agent Step {step}")
                     if cap_ok:
@@ -2954,10 +2908,9 @@ def run_universal_react_agent(
                                 active_page.wait_for_timeout(350)
                             except Exception:
                                 pass
-                            # Капча решена — обновляем DOM-состояние, чтобы LLM видела актуальные элементы
                             _refresh_dom_state()
                 except Exception as e_c:
-                    print(f"⚠️ [Universal Agent] Ошибка модуля капчи: {e_c}")
+                    print(f"[Universal Agent] Ошибка модуля капчи: {e_c}")
         if pending_step_event is not None:
             pending_step_event["url_after"] = active_page.url
             pending_step_event["has_form_after"] = has_form_inputs
@@ -2976,8 +2929,6 @@ def run_universal_react_agent(
                 visited_urls.add(active_page.url)
             pending_step_event = None
 
-        # 3. Мультимодальная проверка доказательства отправки (Visual Proof of Submission)
-        # Запускаем после финальной отправки, advancing_click без формы, либо при любом исчезновении формы / переходе на /confirmation
         should_check_proof = (
             step > 1 and (
                 (last_action == "submit" and active_page.url != last_url) or
@@ -2999,7 +2950,7 @@ def run_universal_react_agent(
                     trajectory_history=trajectory_history, used_playbooks=used_playbooks,
                     is_confirmed=True, dry_run=dry_run, steps_taken=step - 1,
                 )
-                print(f"✅ [Universal Agent] Отправка подтверждена: '{proof_quote}'")
+                print(f"[Universal Agent] Отправка подтверждена: '{proof_quote}'")
                 return True, f"Отклик успешно отправлен и подтвержден доказательством: {proof_quote}"
             elif audit_reason and audit_reason.strip() and audit_reason.strip().lower() != "none":
                 if last_action == "submit" or not has_form_inputs:
@@ -3007,8 +2958,6 @@ def run_universal_react_agent(
 
         prev_has_form_inputs = has_form_inputs
 
-        # Если агент перешёл со стартового портала/каталога на конкретную страницу вакансии с описанием —
-        # обязательно проверяем соответствие найденной вакансии критериям кандидата до заполнения формы.
         cur_url_norm = (active_page.url or "").split("#")[0].rstrip("/")
         if (
             enforce_discovered_vacancy_fit
@@ -3049,8 +2998,8 @@ def run_universal_react_agent(
                             f"Найденная на портале вакансия '{found_title}' не подходит по критериям "
                             f"({found_score}/{eff_min_fit_score}): {found_verdict}"
                         )
-                        print(f"⏭️ [Universal Agent] {skip_msg}")
-                        update_stream(action=f"⏭️ Вакансия не прошла проверку ({found_score}/{eff_min_fit_score})", url=active_page.url, page=active_page)
+                        print(f"[Universal Agent] {skip_msg}")
+                        update_stream(action=f"Вакансия не прошла проверку ({found_score}/{eff_min_fit_score})", url=active_page.url, page=active_page)
                         if isinstance(outcome_meta, dict):
                             outcome_meta["status"] = "skipped_low_score"
                             outcome_meta["score"] = found_score
@@ -3059,7 +3008,7 @@ def run_universal_react_agent(
                             outcome_meta["reason"] = skip_msg
                             outcome_meta["final_url"] = active_page.url
                         return False, skip_msg
-                    print(f"✅ [Universal Agent] Найденная вакансия проверена ({found_score}/{eff_min_fit_score}): {found_verdict[:120]}")
+                    print(f"[Universal Agent] Найденная вакансия проверена ({found_score}/{eff_min_fit_score}): {found_verdict[:120]}")
                     if found_title:
                         vacancy_title = found_title
                     found_lang = fit_res.get("language")
@@ -3070,7 +3019,6 @@ def run_universal_react_agent(
                         if fit_res.get("cover_letter"):
                             cover_letter = fit_res["cover_letter"]
 
-        # Расчет пространственного положения страницы и необходимости скролла
         cur_y = scroll_info.get("scrollY", 0)
         win_h = scroll_info.get("viewportHeight", 800)
         doc_h = scroll_info.get("scrollHeight", 800)
@@ -3083,7 +3031,6 @@ def run_universal_react_agent(
             "Page is ALREADY AT THE BOTTOM (100% of page content is revealed). Do NOT use action 'scroll' down/bottom! All form fields and buttons are already in INTERACTIVE ELEMENTS."
         )
 
-        # Если на странице практически нет элементов и Vision еще не смотрел на этом шаге — получаем визуальное состояние
         if len(elements) <= 3 and not latest_vision_observation and not should_check_proof and step > 1 and last_action in ("submit", "advancing_click"):
             _, _, audit_reason = verify_submission_with_neural_proof(client, model_name, active_page, vision_model=vision_model)
             if audit_reason and audit_reason.strip() and audit_reason.strip().lower() != "none":
@@ -3122,7 +3069,6 @@ def run_universal_react_agent(
                 and not e.get("inNavOrFooter")
             )
         ]
-        # Приоритет кнопкам type="submit", затем остальным кнопкам формы
         submit_candidates.sort(key=lambda b: (0 if (b.get("type") or "").lower() == "submit" else 1, b.get("id", 0)))
         enabled_submit_candidates = [b for b in submit_candidates if not b.get("disabled")]
         submit_btn_status_str = (
@@ -3140,7 +3086,6 @@ def run_universal_react_agent(
             open_dropdown=scroll_info.get("openDropdown"),
             checkbox_group_states=checkbox_group_states,
         )
-        # Верхние незаполненные обязательные поля (сортированы по y сверху вниз), чтобы агент не перескакивал через поля вроде BY SUBMITTING...
         unfilled_req_sorted: List[dict] = []
         seen_top_gkeys: Set[str] = set()
         for e in sorted(elements, key=lambda item: (item.get("y") if item.get("y") is not None else 999999, item.get("id", 0))):
@@ -3177,9 +3122,6 @@ def run_universal_react_agent(
             else "none"
         )
 
-        # Структурированная подсказка Vision Checkpoint: какие поля нейросеть подтвердила, какие не подтвердила
-        # и какие группы чекбоксов ещё в процессе — для планирования следующей цепочки действий.
-        # Детерминированное форматирование фактов DOM/Vision (не семантическая эвристика).
         vision_feedback_lines: List[str] = []
         for e in elements:
             e_sig = build_element_signature(e)
@@ -3211,10 +3153,9 @@ def run_universal_react_agent(
             "remaining unfilled required fields are listed in PAGE CONTEXT above):\n"
             f"{vision_checkpoint_feedback}\n"
         ) if vision_checkpoint_feedback else ""
-        print(f"\n🌐 [Universal Agent] Шаг {step} | URL: {active_page.url[:80]} | Элементов: {len(elements)} | Скролл: {cur_y}/{doc_h}px ({scroll_pct}%)")
-        update_stream(action=f"🤖 Шаг {step}/{max_steps}: анализ формы ({len(elements)} эл.)...", url=active_page.url, page=active_page)
+        print(f"\n [Universal Agent] Шаг {step} | URL: {active_page.url[:80]} | Элементов: {len(elements)} | Скролл: {cur_y}/{doc_h}px ({scroll_pct}%)")
+        update_stream(action=f"Шаг {step}/{max_steps}: анализ формы ({len(elements)} эл.)...", url=active_page.url, page=active_page)
 
-        # Детектор зацикливания (stagnation): подсчет подряд идущих шагов без реального прогресса DOM/URL
         stagnation_streak = 0
         for prev_ev in reversed(trajectory_history):
             if prev_ev.get("is_progress"):
@@ -3227,11 +3168,10 @@ def run_universal_react_agent(
                 ready_btn = enabled_submit_candidates[0]
                 ready_lbl = (ready_btn.get("label") or ready_btn.get("text") or "Submit")[:45]
                 ready_to_submit_notice = (
-                    f"✅ ALL REQUIRED FIELDS FILLED & SUBMIT BUTTON ENABLED: "
+                    f"ALL REQUIRED FIELDS FILLED & SUBMIT BUTTON ENABLED: "
                     f"Click [{ready_btn['id']}] '{ready_lbl}' IMMEDIATELY with \"is_advancing\": true, \"is_final_submit\": true!\n"
                 )
             else:
-                # Скроллим к первому незаполненному обязательному полю/группе или кнопке submit, чтобы Vision видел проблему
                 try:
                     focus_el = (
                         next(
@@ -3291,7 +3231,6 @@ def run_universal_react_agent(
                         else f"Visual Advisor: {vis_advice}"
                     )
 
-        # Выделяем критические ошибки валидации и предупреждение о зацикливании
         error_notice = ""
         if ready_to_submit_notice:
             error_notice += ready_to_submit_notice
@@ -3299,42 +3238,41 @@ def run_universal_react_agent(
             ready_btn = enabled_submit_candidates[0]
             ready_lbl = (ready_btn.get("label") or ready_btn.get("text") or "Submit")[:45]
             error_notice += (
-                f"✅ CAPTCHA CHECKBOX SOLVED ON THIS STEP & SUBMIT IS ENABLED: "
+                f"CAPTCHA CHECKBOX SOLVED ON THIS STEP & SUBMIT IS ENABLED: "
                 f"Click [{ready_btn['id']}] '{ready_lbl}' IMMEDIATELY with \"is_advancing\": true, \"is_final_submit\": true!\n"
             )
         if error_items:
             err_descs = [f"- Element [{e['id']}] '{e.get('label')}': {e.get('error')}" for e in error_items[:5]]
-            error_notice += "🚨 CRITICAL FORM VALIDATION ERRORS THAT MUST BE RESOLVED:\n" + "\n".join(err_descs) + "\n"
+            error_notice += "CRITICAL FORM VALIDATION ERRORS THAT MUST BE RESOLVED:\n" + "\n".join(err_descs) + "\n"
         if last_submit_diff_texts and active_page.url == last_url and has_form_inputs:
             diff_preview = "\n".join(f"  * {t[:220]}" for t in last_submit_diff_texts[:5])
             error_notice += (
-                "🔔 NEWLY APPEARED PAGE MESSAGE AFTER LAST SUBMIT (HIGHEST PRIORITY — READ THIS FIRST!):\n"
+                "NEWLY APPEARED PAGE MESSAGE AFTER LAST SUBMIT (HIGHEST PRIORITY — READ THIS FIRST!):\n"
                 f"{diff_preview}\n"
             )
         if last_submit_rejected and active_page.url == last_url and has_form_inputs:
             if last_submit_had_validation_errors or unfilled_req_sorted or error_items:
                 error_notice += (
-                    "🚨 PREVIOUS SUBMIT WAS REJECTED BY THE SITE — DO NOT click Submit again until you fill or fix the missing/invalid fields! "
+                    "PREVIOUS SUBMIT WAS REJECTED BY THE SITE — DO NOT click Submit again until you fill or fix the missing/invalid fields! "
                     "Check Topmost Unfilled Required Fields, [RADIO GROUP] / [CHECKBOX GROUP] tags, and Vision Feedback below.\n"
                 )
             else:
                 error_notice += (
-                    "🔄 PREVIOUS SUBMIT CLICK DID NOT ADVANCE THE FORM (no missing required fields or DOM validation errors found). "
+                    "PREVIOUS SUBMIT CLICK DID NOT ADVANCE THE FORM (no missing required fields or DOM validation errors found). "
                     "Click the Submit button again to automatically switch to an alternative submit strategy (JS click / mouse dispatch / form.requestSubmit).\n"
                 )
         if latest_vision_observation and (stagnation_streak >= 1 or last_submit_rejected or last_action == "submit"):
-            error_notice += f"👁️ VISION FEEDBACK (ACT ON THIS NOW):\n{latest_vision_observation}\n"
+            error_notice += f"VISION FEEDBACK (ACT ON THIS NOW):\n{latest_vision_observation}\n"
         if last_action == "noop_scroll":
-            error_notice += "🚨 CRITICAL: Previous SCROLL did nothing because the page cannot scroll further in that direction. DO NOT return action 'scroll'! Click the Submit button or interact with visible fields.\n"
+            error_notice += "CRITICAL: Previous SCROLL did nothing because the page cannot scroll further in that direction. DO NOT return action 'scroll'! Click the Submit button or interact with visible fields.\n"
         if stagnation_streak >= 2:
             last_failed_acts = [f"Step {ev.get('step')}: {ev.get('action')} -> {ev.get('result')}" for ev in trajectory_history[-min(stagnation_streak, 3):]]
             error_notice += (
-                f"🚨 STAGNATION ALERT ({stagnation_streak} consecutive steps with NO progress):\n"
+                f"STAGNATION ALERT ({stagnation_streak} consecutive steps with NO progress):\n"
                 + "\n".join(f"  * {line}" for line in last_failed_acts)
                 + "\nDO NOT repeat the exact same failing action! Change strategy: use direct action 'check' / 'click' / 'select' with exact 'element_id', press Escape if an unwanted dropdown is open, or act directly on Vision Feedback above.\n"
             )
 
-        # Формируем читаемую историю траектории выполнения
         if trajectory_history:
             traj_blocks = []
             for entry in trajectory_history:
@@ -3355,7 +3293,6 @@ def run_universal_react_agent(
             page_title_str = ""
         page_h1_str, page_text_snippet = _extract_visible_text_and_h1_deep(active_page)
 
-        # 4. Формируем промпт агенту (единая база знаний и полная независимость от языка сайта)
         current_playbook_rec = _get_playbook_for_url(active_page.url)
         playbook_context = format_ats_playbook_for_prompt(current_playbook_rec)
         telemetry_context = db.format_action_telemetry_for_prompt(active_page.url)
@@ -3473,7 +3410,7 @@ DECISION RULES:
    - Optional "scope" selects WHAT to scroll: "page" (the whole page — default fallback), "dropdown" (an open dropdown/options popup list), "element" (with element_id — a specific scrollable element), "container" (any scrollable container). "auto" (default) picks the most specific target automatically: with element_id → that element; otherwise an open dropdown, then a scrollable container, then the page.
    - If an options popup is open ([OPEN DROPDOWN DETECTED] with scrollable_container=true) and you need to reach further options: use action "scroll" with "scope": "dropdown" — this scrolls INSIDE the options list and NEVER moves the page.
    - NEVER repeat "scroll" down/bottom when Scroll Position is already 100% scrolled (or when a previous scroll did not change position). If the target button is above the viewport, scroll "top" or "up".
-5. FIX VALIDATION ERRORS FIRST: Any field marked with 🚨 [ERROR: ...] or reported by Vision Observation must be fixed immediately!
+5. FIX VALIDATION ERRORS FIRST: Any field marked with [ERROR: ...] or reported by Vision Observation must be fixed immediately!
 6. COMBOBOXES, DROPDOWNS & COUNTRY SELECTION (MULTI-STEP AWARE):
    - Fields with <combobox>, [COMBOBOX_PICKER], [COMBOBOX_OPEN], or <select> often hold large lists (countries, phone codes, locations) that work as a MULTI-STEP interaction:
      * Clicking/opening the field reveals a popup list (sometimes with a search input, sometimes without search requiring scrolling inside the popup because not all options fit in the visible box).
@@ -3494,7 +3431,7 @@ DECISION RULES:
    - [EXPECTS: PHONE]: Note that a `Country` / `Phone country code` combobox marked `[PHONE_COUNTRY_PREFIX]` right next to/above `Phone*` is the **phone number prefix** (e.g., `Vietnam +84`), NOT a separate mailing address country! Select the matching country (`Vietnam` / `+84` for international, `Russia` / `+7` for RU) in that dropdown FIRST, and then fill {phone_digits} (local digits without repeating the `+84` prefix if the prefix selector is separate, or {phone} if there is no separate prefix selector). Once `[PHONE_COUNTRY_PREFIX]` is `[FILLED: ...]` or `[VISION_CONFIRMED: ...]`, DO NOT re-select or touch it again!
 8. CONSENT CHECKBOXES: Check affirmative consent/privacy checkboxes; leave optional newsletter/marketing checkboxes unchecked.
 9. AVOID LOOPS & PROCEED TO SUBMIT:
-   - If fields are marked `[FILLED: ...]`, `[CHECKED]`, or `[VISION_CONFIRMED: ...]`, DO NOT re-fill or re-select them! Only touch them if there is an active 🚨 `[ERROR: ...]` or Vision explicitly reported `НЕ ПОДТВЕРЖДЕНО` on the previous step!
+   - If fields are marked `[FILLED: ...]`, `[CHECKED]`, or `[VISION_CONFIRMED: ...]`, DO NOT re-fill or re-select them! Only touch them if there is an active `[ERROR: ...]` or Vision explicitly reported `НЕ ПОДТВЕРЖДЕНО` on the previous step!
    - Do NOT invent or scroll looking for Q&A questions (e.g. test readiness, salary, relocation) that are not present in INTERACTIVE ELEMENTS. Only answer questions that actually appear on the form.
    - If clicking a button to open the form or go to the next step (Next / Continue / Далее / Weiter / Dalej / Suivant), set `"is_advancing": true` and `"is_final_submit": false`.
    - When all required fields are filled and the final Submit button (Submit / Send / Отправить / Absenden / Wyślij / Envoyer) is visible and NOT `[DISABLED]`, click it IMMEDIATELY and set `"is_advancing": true` and `"is_final_submit": true`!
@@ -3524,9 +3461,6 @@ Respond strictly in valid JSON:
 }}
 """
 
-        # На обычных шагах используем быстрый режим (reasoning_effort="none", т.к. рассуждение уже идет в JSON-поле "thought").
-        # При затяжном зацикливании (stagnation_streak >= 3) включаем reasoning_effort="low" для выхода из тупика;
-        # если с reasoning модель упёрлась в лимит токенов и не выдала JSON — сразу повторяем один раз без reasoning.
         use_reasoning = bool(stagnation_streak >= 3)
         decision = None
         raw_text = ""
@@ -3545,7 +3479,7 @@ Respond strictly in valid JSON:
             reasoning_text = getattr(msg, "reasoning_content", "") or ""
             decision = parse_general_json(raw_text) or parse_general_json(reasoning_text)
             if (not decision or "action" not in decision) and use_reasoning:
-                print(f"⚠️ [Universal Agent] Шаг {step}: JSON не распарсился в режиме reasoning — повторяем быстро с reasoning_effort='none'...")
+                print(f"[Universal Agent] Шаг {step}: JSON не распарсился в режиме reasoning — повторяем быстро с reasoning_effort='none'...")
                 resp_fb = safe_chat_completion(
                     client=client,
                     model=model_name,
@@ -3560,7 +3494,7 @@ Respond strictly in valid JSON:
                 reasoning_fb = getattr(msg_fb, "reasoning_content", "") or ""
                 decision = parse_general_json(raw_text) or parse_general_json(reasoning_fb)
         except Exception as e_llm:
-            print(f"⚠️ [Universal Agent] Ошибка LLM: {e_llm}")
+            print(f"[Universal Agent] Ошибка LLM: {e_llm}")
             record_step(step, "LLM communication error", "RETRY", f"Error: {e_llm}", latest_vision_observation)
             latest_vision_observation = ""
             last_action = "retry"
@@ -3568,7 +3502,7 @@ Respond strictly in valid JSON:
             continue
 
         if not decision or "action" not in decision:
-            print(f"⚠️ [Universal Agent] Некорректный ответ LLM на шаге {step}: {raw_text[:100]}")
+            print(f"[Universal Agent] Некорректный ответ LLM на шаге {step}: {raw_text[:100]}")
             record_step(step, "LLM returned invalid or incomplete JSON", "RETRY", f"Invalid response: {raw_text[:60]}", latest_vision_observation)
             latest_vision_observation = ""
             last_action = "retry"
@@ -3583,16 +3517,16 @@ Respond strictly in valid JSON:
         is_final_submit = bool(decision.get("is_final_submit"))
         is_advancing_decision = bool(decision.get("is_advancing"))
 
-        print(f"🤖 [Шаг {step}] Действие: {action.upper()} (id={eid}, val={val!r}) | Мысль: {thought}")
-        update_stream(action=f"🤖 Шаг {step}: {action.upper()} — {thought[:75]}", url=active_page.url, page=active_page)
+        print(f"[Шаг {step}] Действие: {action.upper()} (id={eid}, val={val!r}) | Мысль: {thought}")
+        update_stream(action=f"Шаг {step}: {action.upper()} — {thought[:75]}", url=active_page.url, page=active_page)
 
         step_url_before = active_page.url
         opened_new_tab_this_step = False
 
         if action == "skip_auth" or requires_auth_or_reg:
             skip_reason = f"Требуется авторизация/регистрация — пропущено для ручного отклика: {thought}"
-            print(f"⏭️ [Universal Agent] {skip_reason}")
-            update_stream(action=f"⏭️ Пропущено (нужна регистрация/авторизация): {thought[:60]}", url=active_page.url, page=active_page)
+            print(f"[Universal Agent] {skip_reason}")
+            update_stream(action=f"Пропущено (нужна регистрация/авторизация): {thought[:60]}", url=active_page.url, page=active_page)
             record_step(
                 step, thought, "SKIP_AUTH", f"Skipped auth/registration wall: {thought}", latest_vision_observation,
                 action_type="skip_auth", url_before=step_url_before, url_after=active_page.url,
@@ -3618,12 +3552,12 @@ Respond strictly in valid JSON:
                     outcome_meta["reason"] = f"Отклик уже был отправлен ранее: {proof_quote}"
                     outcome_meta["final_url"] = active_page.url
                 res_tag, msg_verb, ret_prefix = "ALREADY_APPLIED", "Already applied", "Вы уже откликались на эту вакансию ранее"
-                stream_msg = f"⏭️ Уже откликались ранее: {proof_quote[:60]}"
-                print(f"⏭️ [Universal Agent LIVE] Отклик уже был отправлен ранее: '{proof_quote}'")
+                stream_msg = f"Уже откликались ранее: {proof_quote[:60]}"
+                print(f"[Universal Agent LIVE] Отклик уже был отправлен ранее: '{proof_quote}'")
             else:
                 res_tag, msg_verb, ret_prefix = "CONFIRMED", "Confirmed", "Отправлено и подтверждено нейросетью"
-                stream_msg = f"🎉 Подтверждено: {proof_quote[:60]}"
-                print(f"✅ [Universal Agent] Отправка подтверждена: '{proof_quote}'")
+                stream_msg = f"Подтверждено: {proof_quote[:60]}"
+                print(f"[Universal Agent] Отправка подтверждена: '{proof_quote}'")
             record_step(
                 step, thought, act_label, res_tag,
                 f"{msg_verb}: {proof_quote} ({audit_reason[:120]})",
@@ -3643,7 +3577,7 @@ Respond strictly in valid JSON:
             return True, f"{ret_prefix}: {proof_quote}"
 
         if action == "confirm_submitted":
-            print(f"🔍 [CONFIRM_SUBMITTED] Проверка страницы подтверждения по решению нейросети...")
+            print(f"[CONFIRM_SUBMITTED] Проверка страницы подтверждения по решению нейросети...")
             audit_res = verify_submission_with_neural_proof(client, model_name, active_page, vision_model=vision_model)
             is_confirmed = audit_res.is_confirmed if hasattr(audit_res, "is_confirmed") else audit_res[0]
             proof_quote = audit_res.proof_quote if hasattr(audit_res, "proof_quote") else audit_res[1]
@@ -3668,7 +3602,7 @@ Respond strictly in valid JSON:
 
         if action in ("back", "refresh"):
             nav_act = "PAGE_BACK" if action == "back" else "PAGE_REFRESH"
-            print(f"  ▶ [{nav_act}] '{active_page.url[:60]}'")
+            print(f"  [{nav_act}] '{active_page.url[:60]}'")
             try:
                 if action == "back":
                     active_page.go_back(timeout=10000)
@@ -3692,7 +3626,7 @@ Respond strictly in valid JSON:
             continue
 
         if action == "abort":
-            print(f"🛑 [Universal Agent] Нейросеть приняла семантическое решение прекратить отклик: {thought}")
+            print(f"[Universal Agent] Нейросеть приняла семантическое решение прекратить отклик: {thought}")
             record_step(
                 step, thought, "ABORT", f"Aborted: {thought}", latest_vision_observation,
                 action_type="abort", url_before=step_url_before, url_after=active_page.url,
@@ -3707,7 +3641,7 @@ Respond strictly in valid JSON:
             return False, f"Отклик остановлен агентом: {thought}"
 
         if action == "wait":
-            print(f"⏳ [Universal Agent] Ожидание гидратации страницы по решению нейросети ({thought})...")
+            print(f"[Universal Agent] Ожидание гидратации страницы по решению нейросети ({thought})...")
             active_page.wait_for_timeout(3000)
             record_step(
                 step, thought, "WAIT", "Waited 3s for page hydration", latest_vision_observation,
@@ -3719,9 +3653,6 @@ Respond strictly in valid JSON:
             last_url = active_page.url
             continue
 
-        # ---------------------------------------------------------
-        # ДЕЙСТВИЕ: Скролл страницы (PAGE_SCROLL) через Action-модуль со стратегиями
-        # ---------------------------------------------------------
         if action == "scroll":
             scroll_dir = str(decision.get("direction") or val or "down").lower().strip()
             scroll_scope = str(decision.get("scope") or "auto").lower().strip()
@@ -3784,9 +3715,6 @@ Respond strictly in valid JSON:
             last_url = active_page.url
             continue
 
-        # ---------------------------------------------------------
-        # ДЕЙСТВИЕ: Микро-пакетное заполнение полей формы (BATCH_FILL)
-        # ---------------------------------------------------------
         if action == "batch_fill":
             fields_to_fill = decision.get("fields") or []
             if not isinstance(fields_to_fill, list) or len(fields_to_fill) == 0:
@@ -3810,7 +3738,7 @@ Respond strictly in valid JSON:
                     fields_to_fill = [{"element_id": eid, "value": inferred_val, "action": inferred_act}]
                 else:
                     msg = "FAILED: batch_fill called with empty 'fields' list and element_id=None. Use direct action ('check', 'click', 'select', 'fill') with element_id."
-                    print(f"⚠️ [Universal Agent Batch] {msg}")
+                    print(f"[Universal Agent Batch] {msg}")
                     record_step(
                         step, thought, "BATCH_FILL (0 fields)", msg, latest_vision_observation,
                         action_type="batch_fill", url_before=step_url_before,
@@ -3833,9 +3761,9 @@ Respond strictly in valid JSON:
             eff_batch_cap = MAX_CHECKBOX_MICROBATCH if all_cb_batch else MAX_MICROBATCH_ACTIONS
             microbatch_items = fields_to_fill[:eff_batch_cap]
             if total_planned > eff_batch_cap:
-                print(f"🧩 [MICRO-BATCH] Берём первые {eff_batch_cap} из {total_planned} действий (остальные после проверки Vision/DOM)")
+                print(f"[MICRO-BATCH] Берём первые {eff_batch_cap} из {total_planned} действий (остальные после проверки Vision/DOM)")
             else:
-                print(f"🧩 [MICRO-BATCH] Выполнение {len(microbatch_items)} действий:")
+                print(f"[MICRO-BATCH] Выполнение {len(microbatch_items)} действий:")
 
             mb_form_eids = [
                 int(it["element_id"])
@@ -3946,7 +3874,7 @@ Respond strictly in valid JSON:
                             action_name=mod_name,
                             session_failed_strategies=session_failed_strategies,
                         )
-                    else:  # TEXT_FILL / DATE_PICK
+                    else:
                         f_val = _expand_cover_letter_placeholder(f_val, cover_letter)
                         if not f_el.get("required") and _is_placeholder_na(f_val):
                             res = ActionResult(
@@ -4037,10 +3965,10 @@ Respond strictly in valid JSON:
                     break
 
             if batch_stopped_reason:
-                print(f"  ⏸️ [MICRO-BATCH] Пауза чанка ({batch_stopped_reason}) для обновления DOM/Vision")
+                print(f"  [MICRO-BATCH] Пауза чанка ({batch_stopped_reason}) для обновления DOM/Vision")
 
-            print(f"✅ [Universal Agent Batch] Успешно заполнено {filled_count} полей формы за один шаг!" + (f" (ошибок: {fail_count})" if fail_count else ""))
-            update_stream(action=f"✍️ Шаг {step}: {filled_count} ок / {fail_count} ош.", url=active_page.url, page=active_page)
+            print(f"[Universal Agent Batch] Успешно заполнено {filled_count} полей формы за один шаг!" + (f" (ошибок: {fail_count})" if fail_count else ""))
+            update_stream(action=f"Шаг {step}: {filled_count} ок / {fail_count} ош.", url=active_page.url, page=active_page)
 
             vision_checkpoint_summary, conf_res = _apply_vision_checkpoint(
                 executed_for_vision,
@@ -4088,7 +4016,7 @@ Respond strictly in valid JSON:
 
         if eid not in frame_map:
             msg = f"{action.upper()} on id={eid} FAILED (Element not found in DOM)"
-            print(f"⚠️ [Universal Agent] {msg}")
+            print(f"[Universal Agent] {msg}")
             record_step(
                 step, thought, f"{action.upper()} id={eid}", msg, latest_vision_observation,
                 action_type=action, url_before=step_url_before, has_form_before=has_form_inputs,
@@ -4111,18 +4039,16 @@ Respond strictly in valid JSON:
         target_expects = target_el.get("expects", "")
         is_combobox = target_el.get("isCombobox", False) or target_tag == "combobox"
 
-        # Защита от заполнения URL-полей словом "yes"
         if target_expects == "URL" and action == "fill":
             if str(val).lower() in ["yes", "no", "true", "false", "y", "n"]:
                 val = linkedin
-                print(f"🔧 [Universal Agent] Автокоррекция: заменен '{decision.get('value')}' на валидный URL: {val}")
+                print(f"[Universal Agent] Автокоррекция: заменен '{decision.get('value')}' на валидный URL: {val}")
 
-        # Защита от зацикливания: если поле уже содержит это точное значение, не повторять ввод
         cur_val = str(target_el.get("value", "")).strip()
         new_val = str(val).strip()
         if action == "fill" and cur_val and new_val and cur_val == new_val:
             msg = f"Step {step}: Field [{eid}] already has value '{new_val[:30]}'. Duplicate fill skipped."
-            print(f"ℹ️ [Universal Agent] {msg}")
+            print(f"[Universal Agent] {msg}")
             record_step(
                 step, thought, f"FILL id={eid}", f"Field [{eid}] already contains desired value '{new_val[:30]}'. Duplicate fill skipped.", latest_vision_observation,
                 action_type="fill", url_before=step_url_before, has_form_before=has_form_inputs,
@@ -4133,10 +4059,9 @@ Respond strictly in valid JSON:
             last_url = active_page.url
             continue
 
-        # Защита от ложного is_final_submit на кнопках выбора ответа (Yes/No и т.п.)
         if target_el.get("isOptionButton"):
             if is_final_submit or is_advancing_decision:
-                print(f"🛡️ [Universal Agent] Сброшен ложный флаг submit/advancing на option-кнопке [{eid}] ('{target_el.get('text')}').")
+                print(f"[Universal Agent] Сброшен ложный флаг submit/advancing на option-кнопке [{eid}] ('{target_el.get('text')}').")
             is_final_submit = False
             is_advancing_decision = False
 
@@ -4170,7 +4095,7 @@ Respond strictly in valid JSON:
                 f"BLOCKED_REDUNDANT_SUBMIT: Site already rejected Submit on this form and no fields were fixed since then! "
                 f"Fill or fix missing/invalid fields first ({missing_hint}) before clicking Submit [{eid}] again."
             )
-            print(f"⛔ [Universal Agent Pre-Verification] {err_red}")
+            print(f"[Universal Agent Pre-Verification] {err_red}")
             record_step(
                 step, thought, f"SUBMIT id={eid}", err_red, latest_vision_observation,
                 action_type="submit",
@@ -4186,12 +4111,12 @@ Respond strictly in valid JSON:
             try:
                 has_cap_dis, _ = is_any_captcha_on_page(active_page)
                 if has_cap_dis:
-                    print(f"🤖 [Universal Agent] Кнопка [{eid}] отключена, обнаружена активная капча — пробуем решить перед блокировкой...")
+                    print(f"[Universal Agent] Кнопка [{eid}] отключена, обнаружена активная капча — пробуем решить перед блокировкой...")
                     if check_and_solve_captcha(active_page, f"Кнопка [{eid}] отключена — решение капчи"):
                         active_page.wait_for_timeout(400)
                         if not _is_element_disabled(target_frame, eid, target_el):
                             enabled_after_cap = True
-                            print(f"✅ [Universal Agent] Кнопка [{eid}] стала активной после решения капчи — выполняем клик!")
+                            print(f"[Universal Agent] Кнопка [{eid}] стала активной после решения капчи — выполняем клик!")
             except Exception:
                 pass
             if not enabled_after_cap:
@@ -4200,7 +4125,7 @@ Respond strictly in valid JSON:
                     f"BLOCKED: Element [{eid}] '{btn_name}' is DISABLED (disabled=true) and cannot be clicked! "
                     f"Complete or fix all required fields first (e.g. check character limits [MAX_LEN], select a real option from an autocomplete/location dropdown rather than plain text, attach resume file, or check consent/CAPTCHA) until the button becomes enabled."
                 )
-                print(f"⛔ [Universal Agent Pre-Verification] {err_dis}")
+                print(f"[Universal Agent Pre-Verification] {err_dis}")
                 record_step(
                     step, thought, f"CLICK id={eid}", err_dis, latest_vision_observation,
                     action_type="submit" if is_final_submit else "click",
@@ -4216,7 +4141,7 @@ Respond strictly in valid JSON:
             try:
                 has_cap_pre, _ = is_any_captcha_on_page(active_page)
                 if has_cap_pre:
-                    print(f"🔄 [Universal Agent] Обновляем/решаем капчу непосредственно перед отправкой формы [{eid}]...")
+                    print(f"[Universal Agent] Обновляем/решаем капчу непосредственно перед отправкой формы [{eid}]...")
                     if check_and_solve_captcha(active_page, f"Перед нажатием кнопки отправки [{eid}]"):
                         active_page.wait_for_timeout(400)
             except Exception:
@@ -4224,7 +4149,7 @@ Respond strictly in valid JSON:
             if _is_element_disabled(target_frame, eid, target_el):
                 btn_name = target_el.get("label") or target_el.get("text") or str(eid)
                 err_dis_post = f"BLOCKED: Element [{eid}] '{btn_name}' is DISABLED (disabled=true) even after CAPTCHA check!"
-                print(f"⛔ [Universal Agent Pre-Verification] {err_dis_post}")
+                print(f"[Universal Agent Pre-Verification] {err_dis_post}")
                 record_step(
                     step, thought, f"SUBMIT id={eid}", err_dis_post, latest_vision_observation,
                     action_type="submit", url_before=step_url_before, has_form_before=has_form_inputs,
@@ -4239,16 +4164,15 @@ Respond strictly in valid JSON:
             ss_path = f"dry_run_form_ready_{int(time.time())}.png"
             try:
                 capture_page_screenshot(active_page, path=ss_path, full_page=True)
-                print(f"📸 [Universal Agent DRY RUN] Форма полностью заполнена и сохранена: {ss_path}")
+                print(f"[Universal Agent DRY RUN] Форма полностью заполнена и сохранена: {ss_path}")
             except Exception:
                 pass
-            print(f"🎉 [Universal Agent DRY RUN] Все обязательные поля заполнены. Кнопка отправки [{eid}] валидирована нейросетью!")
+            print(f"[Universal Agent DRY RUN] Все обязательные поля заполнены. Кнопка отправки [{eid}] валидирована нейросетью!")
             return True, f"DRY RUN: Все обязательные поля успешно заполнены. Кнопка отправки [{eid}] валидирована нейросетью ({thought})."
 
         step_success = True
         err_msg = ""
 
-        # Плавный скролл к целевому элементу перед взаимодействием (чтобы пользователь видел в окне трансляции)
         try:
             loc.scroll_into_view_if_needed(timeout=2000)
         except Exception:
@@ -4277,13 +4201,12 @@ Respond strictly in valid JSON:
         )
 
         try:
-            # 1. Обработка клика / чекбокса (но не combobox — его обрабатывает ветка 3)
             if action == "click" or (action == "check" and not is_combobox and target_tag != "select"):
                 if action == "click" and target_tag == "a" and on_known_platform_redirect is not None:
                     try:
                         raw_href = (loc.get_attribute("href") or target_el.get("href") or "").strip()
                         if raw_href.lower().startswith(("mailto:", "tg://")):
-                            print(f"🔀 [Universal Agent -> Router] Клик по прямой контактной ссылке: {raw_href}. Передаём роутеру...")
+                            print(f"[Universal Agent -> Router] Клик по прямой контактной ссылке: {raw_href}. Передаём роутеру...")
                             return on_known_platform_redirect(raw_href)
                     except Exception:
                         pass
@@ -4331,7 +4254,6 @@ Respond strictly in valid JSON:
                         step_success = False
                         err_msg = click_res.detail[:80]
 
-                # Если клик (например, "Откликнуться" / "Apply") открыл форму в новой вкладке — переключаемся на нее!
                 if action == "click" and active_page.context:
                     tab_wait_ms = 2500 if (not is_final_submit and not has_form_inputs) else 1200
                     res_ad = _adopt_new_tab_if_opened(pages_before_click, wait_appear_ms=tab_wait_ms)
@@ -4346,7 +4268,6 @@ Respond strictly in valid JSON:
                         if handoff_res is not None:
                             return handoff_res
 
-            # 2. Загрузка файла резюме
             elif action == "upload":
                 try:
                     upload_path = pdf_path if os.path.exists(pdf_path) else str(val)
@@ -4359,7 +4280,7 @@ Respond strictly in valid JSON:
                         "strategy_id": up_res.strategy_id, "y": target_el.get("y"),
                     }]
                     if up_res.ok:
-                        print(f"📎 [Universal Agent] Файл резюме прикреплен: {upload_path}")
+                        print(f"[Universal Agent] Файл резюме прикреплен: {upload_path}")
                     else:
                         step_success = False
                         err_msg = up_res.detail[:80]
@@ -4367,7 +4288,6 @@ Respond strictly in valid JSON:
                     step_success = False
                     err_msg = str(e_up)[:80]
 
-            # 3. Выбор из списка / комбобокса (или FILL в combobox/picker)
             elif action == "select" or is_combobox or target_tag == "select" or (action == "fill" and target_type == "button"):
                 sel_mod = classify_action_module("select", target_el)
                 sel_res = execute_dropdown_or_autocomplete(
@@ -4392,17 +4312,16 @@ Respond strictly in valid JSON:
                     "strategy_id": sel_res.strategy_id, "y": target_el.get("y"),
                 }]
                 if sel_res.ok:
-                    print(f"✅ [Universal Agent] {sel_res.detail} в [{eid}]!")
+                    print(f"[Universal Agent] {sel_res.detail} в [{eid}]!")
                 else:
                     step_success = False
                     err_msg = sel_res.detail[:350]
 
-            # 4. Заполнение обычного текстового поля
             elif action == "fill":
                 val = _expand_cover_letter_placeholder(val, cover_letter)
                 if not target_el.get("required") and _is_placeholder_na(val):
                     msg = f"Step {step}: Skipped N/A placeholder on optional field [{eid}]."
-                    print(f"ℹ️ [Universal Agent] {msg}")
+                    print(f"[Universal Agent] {msg}")
                     record_step(
                         step, thought, f"FILL id={eid}", msg, latest_vision_observation,
                         action_type="fill", url_before=step_url_before, has_form_before=has_form_inputs,
@@ -4440,13 +4359,12 @@ Respond strictly in valid JSON:
         except Exception as e_act:
             step_success = False
             err_msg = str(e_act)[:80]
-            print(f"⚠️ [Universal Agent] Ошибка исполнения {action} на id={eid}: {err_msg}")
-            # Если действие заблокировано оверлеем или модальным окном — запускаем Vision диагностику
+            print(f"[Universal Agent] Ошибка исполнения {action} на id={eid}: {err_msg}")
             if any(w in err_msg.lower() for w in ["intercept", "obscured", "covered", "click", "timeout", "detached"]):
-                print(f"👁️ [Universal Agent] Подозрение на блокирующий оверлей или модальное окно. Запускаем Vision диагностику...")
+                print(f"[Universal Agent] Подозрение на блокирующий оверлей или модальное окно. Запускаем Vision диагностику...")
                 unblocked, unblock_msg = diagnose_and_unblock_overlay(active_page, client, vision_model)
                 if unblocked:
-                    print(f"🎉 [Universal Agent] {unblock_msg}")
+                    print(f"[Universal Agent] {unblock_msg}")
                     latest_vision_observation = ""
                     active_page.wait_for_timeout(1000)
 
@@ -4492,7 +4410,6 @@ Respond strictly in valid JSON:
                 if is_final_submit:
                     last_action = "submit"
                 elif is_nav_link:
-                    # Обычный переход по <a href="..."> — это навигация между страницами, а не отправка отклика
                     last_action = action
                     last_submit_rejected = False
                     last_submit_had_validation_errors = False
@@ -4534,8 +4451,8 @@ Respond strictly in valid JSON:
                 return handoff_res
 
             if is_final_submit and not dry_run:
-                print(f"📤 [Universal Agent] Клик по кнопке отправки [{eid}] выполнен. Ожидаем ответ сайта и запускаем Post-submit аудит...")
-                update_stream(action="📤 Заявка отправлена — проверка подтверждения нейросетью...", url=active_page.url, page=active_page)
+                print(f"[Universal Agent] Клик по кнопке отправки [{eid}] выполнен. Ожидаем ответ сайта и запускаем Post-submit аудит...")
+                update_stream(action="Заявка отправлена — проверка подтверждения нейросетью...", url=active_page.url, page=active_page)
                 active_page.wait_for_timeout(2500)
                 wait_for_page_hydration(active_page, timeout_sec=6, min_text_len=20)
 
@@ -4560,7 +4477,7 @@ Respond strictly in valid JSON:
                     active_page, submit_diff_before_ctx, step_url_before
                 )
                 if newly_appeared_texts:
-                    print(f"🆕 [Post-Submit Diff] Новый текст на странице после Submit: {newly_appeared_texts[:4]}")
+                    print(f"[Post-Submit Diff] Новый текст на странице после Submit: {newly_appeared_texts[:4]}")
 
                 def _run_proof_with_diff():
                     diff_tok = set_post_submit_diff_context(newly_appeared_texts, diff_zoomed_b64)
@@ -4571,10 +4488,10 @@ Respond strictly in valid JSON:
                     finally:
                         reset_post_submit_diff_context(diff_tok)
 
-                print("🔍 [Universal Agent] Запуск Post-submit визуального и DOM-аудита отправки...")
+                print("[Universal Agent] Запуск Post-submit визуального и DOM-аудита отправки...")
                 audit_res = _run_proof_with_diff()
                 if getattr(audit_res, "is_captcha", False):
-                    print(f"🛑 [Universal Agent] Нейросеть обнаружила капчу ({getattr(audit_res, 'captcha_type', 'none')}): {audit_res.audit_reason}")
+                    print(f"[Universal Agent] Нейросеть обнаружила капчу ({getattr(audit_res, 'captcha_type', 'none')}): {audit_res.audit_reason}")
                     if check_and_solve_captcha(active_page, "Нейросеть зафиксировала капчу"):
                         active_page.wait_for_timeout(2000)
                         newly_appeared_texts, diff_zoomed_b64 = _collect_submit_visual_diff_after(
@@ -4594,8 +4511,8 @@ Respond strictly in valid JSON:
                     and not getattr(audit_res, "has_validation_errors", False)
                     and getattr(audit_res, "is_pending", False)
                 ):
-                    print("⏳ [Universal Agent] Форма в процессе отправки (спиннер/ожидание ответа сайта) — ждём ещё 5 сек и перепроверяем...")
-                    update_stream(action="⏳ Ожидание завершения отправки формой...", url=active_page.url, page=active_page)
+                    print("[Universal Agent] Форма в процессе отправки (спиннер/ожидание ответа сайта) — ждём ещё 5 сек и перепроверяем...")
+                    update_stream(action="Ожидание завершения отправки формой...", url=active_page.url, page=active_page)
                     active_page.wait_for_timeout(4500)
                     wait_for_page_hydration(active_page, timeout_sec=6, min_text_len=20)
                     pending_handoff = _check_and_handoff_url(
@@ -4674,7 +4591,7 @@ Respond strictly in valid JSON:
                             except Exception:
                                 pass
                         if has_val_errs:
-                            print(f"⚠️ [Universal Agent] Сайт отклонил отправку (ошибки валидации) — передаём обратную связь агенту для исправления.")
+                            print(f"[Universal Agent] Сайт отклонил отправку (ошибки валидации) — передаём обратную связь агенту для исправления.")
                     if newly_appeared_texts:
                         diff_inline = " | ".join(newly_appeared_texts[:4])
                         latest_vision_observation = (

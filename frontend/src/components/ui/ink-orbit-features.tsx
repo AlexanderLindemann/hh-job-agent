@@ -1,18 +1,11 @@
 "use client"
 
-// The features section from ink-orbit-saas-template, standalone: a hatched
-// page and a bento of three live diagrams — your team's edits flowing through a
-// hub into a stack of reports that keeps printing, an integrations hub that
-// syncs one tool at a time, and a forecast chart you can scrub.
-//
-// No dependencies, no assets. React is the only import.
 
 import React from "react"
 
 export type InkFeatureCopy = { title: string; description: string }
 export type InkFeatures = {
   tag: string
-  /** `*word*` sets a word in the muted tone; `\n` breaks the line. */
   title: string
   collaboration: InkFeatureCopy
   reports: InkFeatureCopy
@@ -21,9 +14,7 @@ export type InkFeatures = {
 }
 
 export type InkOrbitFeaturesProps = {
-  /** `auto` follows prefers-color-scheme. */
   theme?: "light" | "dark" | "auto"
-  /** Shown on the hub chip in the flow diagram (first word, uppercased). */
   brand?: string
   tag?: string
   title?: string
@@ -35,14 +26,11 @@ export type InkOrbitFeaturesProps = {
   style?: React.CSSProperties
 }
 
-/* ------------------------------------------------------------------ logic */
 
-// #region logic
 function clamp(v: number, a: number, b: number): number {
   return Math.min(b, Math.max(a, v))
 }
 
-// Smooth line + closed area through values, inside a w×h box.
 function chartPaths(values: number[], w: number, h: number, pad: number) {
   const n = values.length
   const lo = Math.min(...values)
@@ -72,7 +60,6 @@ function nearestIndex(xs: number[], x: number): number {
   return best
 }
 
-// "Smart *Workflow*\nAutomation" → lines of { text, muted } runs.
 function parseTitle(s: string): { text: string; muted: boolean }[][] {
   return s.split(/\r?\n|\\n/).map((line) => {
     const out: { text: string; muted: boolean }[] = []
@@ -82,9 +69,7 @@ function parseTitle(s: string): { text: string; muted: boolean }[][] {
     return out
   })
 }
-// #endregion logic
 
-/* --------------------------------------------------------------- defaults */
 
 const D_FEATURES: InkFeatures = {
   tag: "Features",
@@ -110,7 +95,6 @@ const D_FEATURES: InkFeatures = {
   },
 }
 
-/* -------------------------------------------------------------- component */
 
 export default function InkOrbitFeatures({
   theme = "auto",
@@ -180,9 +164,7 @@ export default function InkOrbitFeatures({
   )
 }
 
-/* ---------------------------------------------------------------- pieces */
 
-// true once the element has been on screen
 function useInView(threshold = 0.2) {
   const ref = React.useRef(null as HTMLElement | null)
   const [inView, setInView] = React.useState(false)
@@ -235,7 +217,6 @@ function Title({ text, className = "ib-h2", as = "h2" }: { text: string; classNa
 }
 
 function Mark({ size = 18 }: { size?: number }) {
-  // the brand glyph: a folded N
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
       <path d="M3 21V3h4.2l9.6 12.2V3H21v18h-4.2L7.2 8.8V21z" fill="currentColor" />
@@ -243,7 +224,6 @@ function Mark({ size = 18 }: { size?: number }) {
   )
 }
 
-/* drawn portraits — greyscale, so they sit in the palette */
 const PORTRAITS = [
   { hair: "short", beard: true, glasses: false, skin: "#b9b4ae", hairC: "#2b2a29", shirt: "#3a3a3a", bg: "#d9d6d2" },
   { hair: "long", beard: false, glasses: false, skin: "#d6d0c9", hairC: "#8d7f6c", shirt: "#7b7b7b", bg: "#e6e3df" },
@@ -339,12 +319,12 @@ function FlowCard({ brand, features, uid, reduced, inView }: { brand: string; fe
     { x: 46, y: 92, name: "Priya · in Insights" },
     { x: 146, y: 114, name: "Marcus · idle" },
   ]
-  const L1 = "M117,67 C196,67 210,100 262,100" // out of the team node …
-  const L2 = "M117,73 C186,73 206,120 262,120" // … into the hub chip
-  const R1 = "M378,100 C412,100 418,86 450,86" // hub → front report sheet
+  const L1 = "M117,67 C196,67 210,100 262,100"
+  const L2 = "M117,73 C186,73 206,120 262,120"
+  const R1 = "M378,100 C412,100 418,86 450,86"
   const R2 = "M378,120 C412,120 418,134 450,134"
   const chip = brand.split(" ")[0].toUpperCase()
-  const chipLong = chip.length * 6.7 > 58 // ~6.7px per char at 8.5px + 1.4 tracking
+  const chipLong = chip.length * 6.7 > 58
   const rays = uid + "rays"
   const glow = uid + "glow"
   return (
@@ -367,7 +347,6 @@ function FlowCard({ brand, features, uid, reduced, inView }: { brand: string; fe
             <path key={i} d={"M320,110 L" + (320 + Math.sin((a * Math.PI) / 180) * 260) + "," + (110 - Math.cos((a * Math.PI) / 180) * 260) + " L" + (320 + Math.sin(((a + 7) * Math.PI) / 180) * 260) + "," + (110 - Math.cos(((a + 7) * Math.PI) / 180) * 260) + "Z"} fill={"url(#" + rays + ")"} opacity=".5" />
           ))}
 
-          {/* team cluster */}
           <g onMouseEnter={() => setSide("left")} onMouseLeave={() => setSide("")}>
             <rect x="20" y="8" width="170" height="130" fill="transparent" />
             {team.map((m, i) => (
@@ -401,7 +380,6 @@ function FlowCard({ brand, features, uid, reduced, inView }: { brand: string; fe
             ))}
           </g>
 
-          {/* connectors */}
           {[L1, L2].map((d, i) => (
             <path key={d} d={d} className={"ib-flow" + (side === "left" ? " ib-flow-on" : "") + (i ? " ib-dash" : "")} />
           ))}
@@ -415,7 +393,6 @@ function FlowCard({ brand, features, uid, reduced, inView }: { brand: string; fe
               </circle>
             ))}
 
-          {/* the hub chip */}
           <g transform="translate(262,88)">
             <rect x="-4" y="-4" width="124" height="52" rx="8" fill="none" stroke="var(--ib-line)" className={reduced ? undefined : "ib-glow"} />
             <rect width="116" height="44" rx="6" className="ib-node" style={{ filter: "drop-shadow(0 6px 10px rgba(0,0,0,.08))" }} />
@@ -428,7 +405,6 @@ function FlowCard({ brand, features, uid, reduced, inView }: { brand: string; fe
             <path d="M100 18l4 4-4 4" fill="none" stroke="var(--ib-muted)" strokeWidth="1.3" />
           </g>
 
-          {/* the report stack */}
           <g onMouseEnter={() => setSide("right")} onMouseLeave={() => setSide("")}>
             {[2, 1, 0].map((k) => (
               <g key={reports - k} transform={"translate(" + (450 + k * 12) + "," + (40 - k * 10) + ")"} opacity={1 - k * 0.25}>

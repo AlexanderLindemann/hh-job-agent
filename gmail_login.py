@@ -13,12 +13,11 @@ GMAIL_USER_DATA_DIR = os.path.abspath("./gmail_browser_data")
 
 def main():
     print("=" * 70)
-    print("🚀 Открываем Google Почту (Gmail) в Chrome для проверки/авторизации")
-    print(f"📁 Папка профиля: {GMAIL_USER_DATA_DIR}")
+    print("Открываем Google Почту (Gmail) в Chrome для проверки/авторизации")
+    print(f"Папка профиля: {GMAIL_USER_DATA_DIR}")
     print("=" * 70)
 
     cleanup_stale_singleton_lock(GMAIL_USER_DATA_DIR)
-    # Окно авторизации Gmail по умолчанию ВСЕГДА открывается в отдельном видимом окне (headful)
     is_headless = False
     if "--headless" in sys.argv:
         is_headless = True
@@ -40,11 +39,10 @@ def main():
             page.goto("https://mail.google.com/mail/u/0/#inbox", wait_until="commit", timeout=4000)
         except Exception as e:
             if "Timeout" in str(e):
-                print("ℹ️ Страница входа загружается в окне Chrome...")
+                print("Страница входа загружается в окне Chrome...")
             else:
-                print(f"⚠️ Загрузка: {e}")
+                print(f"Загрузка: {e}")
 
-        # Запускаем интеллектуальный надзор за авторизацией
         success = smart_auth_login_watcher(
             page=page,
             context=context,

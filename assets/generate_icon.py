@@ -205,11 +205,11 @@ def generate_icons():
     tmp_html = ASSETS_DIR / "_temp_icon.html"
     iconset_dir = ASSETS_DIR / "AppIcon.iconset"
 
-    print("🎨 1. Сохранение векторного SVG...")
+    print("1. Сохранение векторного SVG...")
     with open(svg_path, "w", encoding="utf-8") as f:
         f.write(SVG_CONTENT)
 
-    print("📸 2. Рендеринг мастер-изображения 1024x1024 (Google Chrome headless)...")
+    print("2. Рендеринг мастер-изображения 1024x1024 (Google Chrome headless)...")
     html_markup = f"""<!DOCTYPE html>
 <html>
 <head>
@@ -240,7 +240,7 @@ def generate_icons():
     if tmp_html.exists():
         tmp_html.unlink()
 
-    print("📐 3. Генерация набора иконок iconset (sips)...")
+    print("3. Генерация набора иконок iconset (sips)...")
     if iconset_dir.exists():
         shutil.rmtree(iconset_dir)
     iconset_dir.mkdir(parents=True, exist_ok=True)
@@ -267,13 +267,12 @@ def generate_icons():
             check=True
         )
 
-    print("🍎 4. Компиляция нативного macOS AppIcon.icns (iconutil)...")
+    print("4. Компиляция нативного macOS AppIcon.icns (iconutil)...")
     subprocess.run(["iconutil", "-c", "icns", str(iconset_dir), "-o", str(icns_path)], check=True)
 
-    # Очистка временного iconset
     shutil.rmtree(iconset_dir)
 
-    print(f"✅ Успешно создано: {icns_path} ({icns_path.stat().st_size} байт)")
+    print(f"Успешно создано: {icns_path} ({icns_path.stat().st_size} байт)")
 
 if __name__ == "__main__":
     generate_icons()

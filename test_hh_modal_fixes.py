@@ -217,17 +217,14 @@ def test_select_resume_handles_truncated_magritte_titles():
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
 
-        # 1. EN выбран -> нужна RU вакансия -> должен переключить на усечённый RU вариант
         page.set_content(make_modal_html(en_target))
         assert search_and_apply.select_resume_in_modal(page, ru_target) is True
         assert "200 000" in page.query_selector('[data-qa="resume-title"]').inner_text()
 
-        # 2. Усечённый RU выбран -> нужна EN вакансия -> НЕ должен ошибочно считать что EN уже выбран
         page.set_content(make_modal_html("Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin...\n200 000 ₽"))
         assert search_and_apply.select_resume_in_modal(page, en_target) is True
         assert "Engineer" in page.query_selector('[data-qa="resume-title"]').inner_text()
 
-        # 3. Усечённый RU выбран -> нужна RU вакансия -> должен подтвердить RU вариант
         page.set_content(make_modal_html("Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin...\n200 000 ₽"))
         assert search_and_apply.select_resume_in_modal(page, ru_target) is True
         assert "Engineer" not in page.query_selector('[data-qa="resume-title"]').inner_text()
@@ -315,7 +312,6 @@ def test_closed_modal_never_clicks_header_search_button():
         assert "search/vacancy" not in page.url
         assert len(events["reported_errors"]) == 1
         assert events["reported_errors"][0]["error_code"] == "modal_closed_without_confirmation"
-        # Также проверяем напрямую, что при закрытой модалке ни heal, ни neural button не трогают форму поиска
         assert search_and_apply.detect_and_heal_form_errors(page, object(), "m", "", {}) is False
         btn, act, _ = search_and_apply.resolve_modal_action_button_neural(page, modal_el=None, client=object())
         assert btn is None and act == "none"
@@ -474,7 +470,6 @@ def test_late_modal_appearing_during_neural_check_recovers():
         def fake_audit(**kwargs):
             events["audit_calls"] += 1
             if events["audit_calls"] == 1:
-                # Имитируем позднее открытие модального окна во время Vision-аудита
                 page.evaluate("() => { document.getElementById('late_popup').style.display = 'block'; }")
                 return SimpleNamespace(
                     is_captcha=False,
@@ -918,7 +913,6 @@ def test_post_submit_applied_state_tagged_already_applied_succeeds_without_rescu
                 outcome_meta=hh_meta,
             )
 
-        # Сценарий 2: модалка закрыта, Vision-аудит ошибочно вернул False/False, но DOM HH в откликнутом состоянии
         events_fallback = {"reported_errors": []}
         page2 = browser.new_page()
         page2.set_content(html)
@@ -999,7 +993,6 @@ def test_magritte_task_radio_group_extracted_and_handled_end_to_end():
         if task_name in ("answer_screening_option", "Нейровыбор опций модалки") or "Доступные варианты" in prompt or "Варианты ответов" in prompt or "Позиция соискателя" in prompt:
             llm_calls["option_calls"] += 1
             if llm_calls["option_calls"] == 1:
-                # Имитируем баг Gemma: копирует длинный ответ из Q&A вместо пункта списка
                 return _make_llm_response(
                     "Рассматриваю только удаленный формат работы (Full Remote). "
                     "Если не российская компания то удаленный формат и релокация рассматриваются"
@@ -1029,7 +1022,6 @@ def test_magritte_task_radio_group_extracted_and_handled_end_to_end():
         page = browser.new_page()
         page.set_content(html)
 
-        # Проверяем extract_modal_choice_groups напрямую до отклика
         modal = page.query_selector('[data-qa="vacancy-response-popup"]')
         page.evaluate("document.getElementById('resp_dialog').style.display='block'")
         groups = search_and_apply.extract_modal_choice_groups(modal)
@@ -1129,4 +1121,4 @@ if __name__ == "__main__":
     test_post_submit_applied_state_tagged_already_applied_succeeds_without_rescue()
     test_magritte_task_radio_group_extracted_and_handled_end_to_end()
     test_handle_modal_choices_neural_parses_json_and_remaps_qa_text()
-    print("✅ All HH modal fix tests passed!")
+    print("All HH modal fix tests passed!")

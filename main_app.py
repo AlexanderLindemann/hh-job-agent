@@ -46,7 +46,6 @@ def main():
     server_thread = threading.Thread(target=run_uvicorn, args=(port,), daemon=True)
     server_thread.start()
 
-    # Ждем старта локального сервера
     app_url = f"http://127.0.0.1:{port}"
     for _ in range(30):
         try:
@@ -57,7 +56,6 @@ def main():
             pass
         time.sleep(0.1)
 
-    # Запуск нативного окна macOS WebKit
     window = webview.create_window(
         title="Job Agent Studio",
         url=app_url,

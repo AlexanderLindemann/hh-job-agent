@@ -156,7 +156,6 @@ NO_CACHE_HEADERS = {
     "Expires": "0"
 }
 
-# Определение этапов
 STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
     "retry_failed": {
         "id": "retry_failed",
@@ -384,7 +383,6 @@ def cleanup_browser_processes():
                 if len(parts) >= 2 and parts[-1].isdigit() and sys.platform != "win32":
                     pid = int(parts[-1])
                     os.kill(pid, 0)
-                    # Процесс браузера еще работает! Не трогаем его блокировки!
                     continue
             except OSError:
                 pass
@@ -498,7 +496,6 @@ def release_all_system_resources():
     4. Останавливает локальный сервер инференса LM Studio (lms server stop).
     5. Запускает сборщик мусора Python (gc.collect()).
     """
-    # 1. Завершение активных процессов браузеров
     for p in PROJECT_DIR.glob("*browser_data"):
         lock_f = p / "SingletonLock"
         if lock_f.is_symlink():
@@ -521,7 +518,6 @@ def release_all_system_resources():
                 except Exception:
                     pass
 
-    # 2. Выгрузка локальных нейросетей из оперативной/видеопамяти и остановка сервера инференса
     lms_bin = os.path.expanduser("~/.lmstudio/bin/lms")
     if os.path.exists(lms_bin):
         try:
@@ -543,15 +539,13 @@ def release_all_system_resources():
         except Exception:
             pass
 
-    # 3. Очистка устаревших и дублирующихся APFS-клонов Google Chrome
     try:
         removed_clones = cleanup_chrome_code_sign_clones()
         if removed_clones:
-            print(f"🧹 Очищено временных клонов Google Chrome: {removed_clones}")
+            print(f"Очищено временных клонов Google Chrome: {removed_clones}")
     except Exception:
         pass
 
-    # 4. Сборка мусора Python
     gc.collect()
 
 def load_json_file(file_path: Path, default=None):
@@ -570,7 +564,7 @@ def save_json_file(file_path: Path, data: Any):
         with open(file_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        print(f"⚠️ Ошибка сохранения {file_path}: {e}")
+        print(f"Ошибка сохранения {file_path}: {e}")
 
 def apply_saved_stages_settings():
     """Применяет сохраненные пользовательские настройки (enabled, period, substages) для всех этапов."""
@@ -702,13 +696,10 @@ class PipelineManager:
         self.llm_fatal_abort = False
         self.logs_buffer: List[Dict[str, Any]] = []
         self.max_buffer_size = 2000
-        # Монотонный счётчик записей логов: позволяет клиенту отличать новые записи
-        # от скользящего окна /api/logs (последние N записей) при HTTP-опросе.
         self.log_seq = 0
         self._last_input_time = 0.0
         self._last_input_text = ""
         self.stats_task: Optional[asyncio.Task] = None
-        # Инициализация буфера логами запуска и последними строками выполнения
         if LAUNCH_LOG_PATH.exists():
             try:
                 with open(LAUNCH_LOG_PATH, "r", encoding="utf-8") as f_launch:
@@ -767,7 +758,6 @@ class PipelineManager:
             except Exception:
                 pass
 
-        # Присваиваем seq всем восстановленным записям, чтобы счётчик был согласован с буфером
         for idx, entry in enumerate(self.logs_buffer, start=1):
             entry["seq"] = idx
         self.log_seq = len(self.logs_buffer)
@@ -842,7 +832,6 @@ class PipelineManager:
         if len(self.logs_buffer) > self.max_buffer_size:
             self.logs_buffer.pop(0)
 
-        # Полное сохранение каждого шага, пути и размышлений нейросетей в лог-файл на диске
         try:
             full_date_str = time.strftime("%Y-%m-%d %H:%M:%S")
             with open(EXECUTION_LOG_PATH, "a", encoding="utf-8") as f_log:
@@ -971,7 +960,7 @@ class PipelineManager:
         self.stage_statuses[stage_id] = "running"
         stage_info = STAGES_CONFIG.get(stage_id, {})
         action_text = (
-            f"🔑 Открытие отдельного окна для авторизации в {stage_info.get('name', stage_id)}..."
+            f"Открытие отдельного окна для авторизации в {stage_info.get('name', stage_id)}..."
             if is_login else
             f"Запуск браузера для этапа {stage_info.get('name', stage_id)}..."
         )
@@ -990,9 +979,9 @@ class PipelineManager:
         stage_period = stage_info.get("period", "all")
         period_label = f" [период: {stage_period} дн.]" if str(stage_period).isdigit() else f" [период: {stage_period}]"
         log_msg = (
-            f"🔑 Запуск отдельного окна браузера для авторизации: {stage_info.get('name', stage_id)}"
+            f"Запуск отдельного окна браузера для авторизации: {stage_info.get('name', stage_id)}"
             if is_login else
-            f"▶️ Начало этапа: {stage_info.get('name', stage_id)}{period_label}"
+            f"Начало этапа: {stage_info.get('name', stage_id)}{period_label}"
         )
         await self.broadcast_log(log_msg, stage_id, "info" if is_login else "stage_start")
 
@@ -1036,19 +1025,15 @@ class PipelineManager:
                     level = "info"
                     lower = decoded.lower()
                     stripped = decoded.strip()
-                    # Уровень определяется явными маркерами в начале строки, а не произвольными
-                    # подстроками: цитируемый текст (например, тема письма «Ошибка, которую
-                    # легко не заметить») не должен превращать обычный лог в ошибку.
-                    if stripped.startswith("❌") or stripped.startswith("🛑") or stripped.startswith("⛔") or stripped.startswith("Traceback") or "[FAIL]" in decoded or "[ERROR]" in decoded:
+                    if stripped.startswith("Traceback") or "[FAIL]" in decoded or "[ERROR]" in decoded:
                         level = "error"
-                    elif "⚠️" in decoded or "⚠" in stripped:
+                    elif "warning" in lower or "предупреждени" in lower:
                         level = "warning"
-                    elif ("✅" in decoded or "успешно" in lower or "success" in lower or "отправлен отклик" in lower or "резюме отправлено" in lower or "письмо отправлено" in lower) and "напоминать рано" not in lower and "рано" not in lower:
+                    elif ("успешно" in lower or "success" in lower or "отправлен отклик" in lower or "резюме отправлено" in lower or "письмо отправлено" in lower) and "напоминать рано" not in lower and "рано" not in lower:
                         level = "success"
                     if "[LLM_LIVE_START]" in decoded or "[LLM_LIVE_END]" in decoded:
                         asyncio.create_task(self.broadcast_llm_activity())
 
-                    # Распознавание действий браузера для стриминга в правое окно
                     url_m = re.search(r'(https?://[^\s\)\'\"]+)', decoded)
                     state_changed = False
                     if url_m:
@@ -1073,7 +1058,6 @@ class PipelineManager:
 
                     await self.broadcast_log(decoded, stage_id, level)
 
-                    # Если строка сигнализирует о действии с вакансией или прошло 2 сек, обновляем статистику
                     now = time.time()
                     if any(k in lower for k in ["лог", "отклик", "успешно", "ваканси", "отправлен", "пропущ", "score", "очередь"]):
                         last_stats_broadcast = now
@@ -1086,7 +1070,7 @@ class PipelineManager:
 
             if self.stop_requested:
                 self.stage_statuses[stage_id] = "stopped"
-                await self.broadcast_log(f"⏹️ Этап остановлен пользователем: {stage_id}", stage_id, "warning")
+                await self.broadcast_log(f"Этап остановлен пользователем: {stage_id}", stage_id, "warning")
                 await self.broadcast_stats()
                 await self.broadcast_stages()
                 return False
@@ -1096,7 +1080,7 @@ class PipelineManager:
                 auth_group = ["hh", "hh_chats"] if stage_id in ("hh", "hh_chats") else [stage_id]
                 for sid in auth_group:
                     self.stage_auth_needed[sid] = False
-                success_msg = f"✅ Авторизация успешно сохранена: {STAGES_CONFIG[stage_id]['name']}" if is_login else f"✅ Этап завершен успешно: {STAGES_CONFIG[stage_id]['name']}"
+                success_msg = f"Авторизация успешно сохранена: {STAGES_CONFIG[stage_id]['name']}" if is_login else f"Этап завершен успешно: {STAGES_CONFIG[stage_id]['name']}"
                 await self.broadcast_log(success_msg, stage_id, "success")
                 await self.broadcast_stats()
                 await self.broadcast_stages()
@@ -1109,7 +1093,7 @@ class PipelineManager:
                     self.stage_auth_needed[sid] = True
                 stage_name = STAGES_CONFIG.get(stage_id, {}).get("name", stage_id)
                 await self.broadcast_log(
-                    f"🔑 Для этапа «{stage_name}» требуется вход в аккаунт — нажмите кнопку «Логин» рядом с этапом.",
+                    f"Для этапа «{stage_name}» требуется вход в аккаунт — нажмите кнопку «Логин» рядом с этапом.",
                     stage_id,
                     "warning"
                 )
@@ -1121,7 +1105,7 @@ class PipelineManager:
                 self.stage_statuses[stage_id] = "error"
                 if not is_login and ret_code == 2:
                     self.llm_fatal_abort = True
-                fail_msg = f"❌ Окно авторизации закрыто или завершилось с кодом {ret_code}: {stage_id}" if is_login else f"❌ Этап завершился с кодом ошибки {ret_code}: {stage_id}"
+                fail_msg = f"Окно авторизации закрыто или завершилось с кодом {ret_code}: {stage_id}" if is_login else f"Этап завершился с кодом ошибки {ret_code}: {stage_id}"
                 await self.broadcast_log(fail_msg, stage_id, "error")
                 await self.broadcast_stats()
                 await self.broadcast_stages()
@@ -1130,7 +1114,7 @@ class PipelineManager:
 
         except Exception as e:
             self.stage_statuses[stage_id] = "error"
-            await self.broadcast_log(f"💥 Исключение при выполнении этапа {stage_id}: {e}", stage_id, "error")
+            await self.broadcast_log(f"Исключение при выполнении этапа {stage_id}: {e}", stage_id, "error")
             await self.broadcast_stats()
             await self.broadcast_stages()
             return False
@@ -1158,12 +1142,11 @@ class PipelineManager:
 
             await self.broadcast_status()
             await self.broadcast_stats()
-            await self.broadcast_log("🚀 Запуск цепочки автопилота...", None, "info")
+            await self.broadcast_log("Запуск цепочки автопилота...", None, "info")
             cleanup_browser_processes()
             await asyncio.sleep(1)
 
-            # Автоматическая проверка и запуск локального сервера + модели нейросетей перед стартом
-            await self.broadcast_log("🧠 Проверка локальных нейросетей (LM Studio / Bionic)...", None, "info")
+            await self.broadcast_log("Проверка локальных нейросетей (LM Studio / Bionic)...", None, "info")
             try:
                 import importlib
                 import check_llm_status
@@ -1176,7 +1159,7 @@ class PipelineManager:
                 await self.broadcast_llm_activity()
                 if not llm_stat.get("server_online"):
                     await self.broadcast_log(
-                        "🛑 Сервер LM Studio / Bionic недоступен (порт 1235). Запуск остановлен — работа без нейросети невозможна.",
+                        "Сервер LM Studio / Bionic недоступен (порт 1235). Запуск остановлен — работа без нейросети невозможна.",
                         None,
                         "error"
                     )
@@ -1186,20 +1169,20 @@ class PipelineManager:
                     model_label = text_info.get("name") or "LLM"
                     reason = llm_stat.get("error") or text_info.get("error") or "модель не загрузилась в память или не отвечает на тест"
                     await self.broadcast_log(
-                        f"🛑 Локальная нейросеть '{model_label}' не готова к работе: {reason}. Запуск остановлен — работа без LLM невозможна.",
+                        f"Локальная нейросеть '{model_label}' не готова к работе: {reason}. Запуск остановлен — работа без LLM невозможна.",
                         None,
                         "error"
                     )
                     return
                 text_info = (llm_stat.get("models") or {}).get("text") or {}
                 await self.broadcast_log(
-                    f"✅ Локальная нейросеть '{text_info.get('name', 'LLM')}' активна и прошла тест ({text_info.get('speed_tok_s', 0)} ток/с)",
+                    f"Локальная нейросеть '{text_info.get('name', 'LLM')}' активна и прошла тест ({text_info.get('speed_tok_s', 0)} ток/с)",
                     None,
                     "success"
                 )
             except Exception as e_llm:
                 await self.broadcast_log(
-                    f"🛑 Ошибка предполётной проверки LLM: {e_llm}. Запуск остановлен.",
+                    f"Ошибка предполётной проверки LLM: {e_llm}. Запуск остановлен.",
                     None,
                     "error"
                 )
@@ -1218,20 +1201,19 @@ class PipelineManager:
                 if not success and (self.stop_requested or self.llm_fatal_abort):
                     if self.llm_fatal_abort:
                         await self.broadcast_log(
-                            "🛑 Пайплайн остановлен: локальная нейросеть перестала отвечать или не смогла загрузиться.",
+                            "Пайплайн остановлен: локальная нейросеть перестала отвечать или не смогла загрузиться.",
                             None,
                             "error"
                         )
                     break
-                # Небольшая пауза между этапами
                 await asyncio.sleep(2)
 
         except asyncio.CancelledError:
-            await self.broadcast_log("⏹️ Пайплайн был отменен", None, "warning")
+            await self.broadcast_log("Пайплайн был отменен", None, "warning")
         except Exception as e:
             import traceback
             traceback.print_exc()
-            await self.broadcast_log(f"💥 Ошибка выполнения пайплайна: {e}", None, "error")
+            await self.broadcast_log(f"Ошибка выполнения пайплайна: {e}", None, "error")
         finally:
             if hasattr(self, "stats_task") and self.stats_task and not self.stats_task.done():
                 self.stats_task.cancel()
@@ -1241,7 +1223,7 @@ class PipelineManager:
             cleanup_browser_processes()
             await self.broadcast_status()
             await self.broadcast_stats()
-            await self.broadcast_log("🏁 Работа пайплайна полностью завершена.", None, "info")
+            await self.broadcast_log("Работа пайплайна полностью завершена.", None, "info")
 
     def start_pipeline(self, stage_ids: List[str]):
         if self.is_running:
@@ -1274,7 +1256,7 @@ class PipelineManager:
         self.is_running = True
         self.current_stage = f"login_{stage_id}"
         await self.broadcast_status()
-        await self.broadcast_log(f"🔑 Запуск окна авторизации для {stage['name']}...", stage_id, "info")
+        await self.broadcast_log(f"Запуск окна авторизации для {stage['name']}...", stage_id, "info")
 
         try:
             await self.run_single_stage_process(stage_id, stage["login_command"], is_login=True)
@@ -1287,7 +1269,6 @@ class PipelineManager:
         """Отправляет пользовательский ввод (текст капчи, ответ, подтверждение) в stdin активного процесса и стример браузера."""
         cleaned_text = (text or "").strip()
         now = time.time()
-        # Дедупликация повторных отправок (WS + HTTP fallback) в пределах 1 секунды
         if cleaned_text and cleaned_text == self._last_input_text and (now - self._last_input_time < 1.0):
             return True
         self._last_input_time = now
@@ -1295,13 +1276,11 @@ class PipelineManager:
 
         display_text = f"> {text}" if cleaned_text else "> [Enter]"
 
-        # 1. Отправляем в очередь взаимодействия браузера (streamer)
         if cleaned_text:
             await self.add_interaction({"type": "captcha_text", "text": cleaned_text})
         else:
             await self.add_interaction({"type": "key", "key": "Enter"})
 
-        # 2. Отправляем в stdin активного процесса (если запущен)
         sent_stdin = False
         if self.current_process and self.current_process.stdin and not self.current_process.stdin.is_closing():
             try:
@@ -1310,7 +1289,7 @@ class PipelineManager:
                 await self.current_process.stdin.drain()
                 sent_stdin = True
             except Exception as e:
-                await self.broadcast_log(f"⚠️ Ошибка отправки ввода в stdin: {e}", "SYSTEM", "error")
+                await self.broadcast_log(f"Ошибка отправки ввода в stdin: {e}", "SYSTEM", "error")
 
         stage_label = self.current_stage or "TERMINAL"
         if not sent_stdin and not self.is_running:
@@ -1341,11 +1320,10 @@ class PipelineManager:
         self.is_running = False
         self.current_stage = None
         await self.broadcast_status()
-        await self.broadcast_log("⏹️ Все процессы остановлены и профили браузеров очищены.", None, "warning")
+        await self.broadcast_log("Все процессы остановлены и профили браузеров очищены.", None, "warning")
 
 pipeline_mgr = PipelineManager()
 
-# Загрузка и регистрация всех сохраненных кастомных этапов
 for _cs in load_custom_stages():
     register_custom_stage(_cs)
     pipeline_mgr.stage_statuses[_cs["id"]] = "idle"
@@ -1370,7 +1348,6 @@ async def idle_shutdown_monitor():
         await asyncio.sleep(3)
         now = time.time()
 
-        # Если поиск в процессе выполнения — не выключаем сервер
         if pipeline_mgr.is_running:
             no_clients_since = None
             continue
@@ -1380,7 +1357,6 @@ async def idle_shutdown_monitor():
             no_clients_since = None
             continue
 
-        # Начальный льготный период при запуске сервера
         if now - server_started_at < INITIAL_GRACE_PERIOD:
             continue
 
@@ -1390,8 +1366,8 @@ async def idle_shutdown_monitor():
 
         idle_duration = now - no_clients_since
         if idle_duration >= IDLE_TIMEOUT_SECONDS:
-            print(f"💤 Нет открытых окон интерфейса ({int(idle_duration)} сек.) и пайплайн не активен.")
-            print("💤 Автоматическое завершение сервера для освобождения памяти и порта 8000.")
+            print(f"Нет открытых окон интерфейса ({int(idle_duration)} сек.) и пайплайн не активен.")
+            print("Автоматическое завершение сервера для освобождения памяти и порта 8000.")
             try:
                 cleanup_browser_processes()
                 cleanup_chrome_code_sign_clones()
@@ -1406,7 +1382,7 @@ async def lifespan(app: FastAPI):
         import onboarding
         onboarding.ensure_local_workspace_initialized(_data_dir(), template_dir=PROJECT_DIR)
     except Exception as e:
-        print(f"⚠️ Ошибка инициализации рабочего пространства: {e}")
+        print(f"Ошибка инициализации рабочего пространства: {e}")
     task = asyncio.create_task(idle_shutdown_monitor())
     yield
     task.cancel()
@@ -1470,10 +1446,8 @@ class PrivateNetworkAccessMiddleware:
         await self.app(scope, receive, send_with_pna)
 
 
-# FastAPI App
 app = FastAPI(title="HH Job Agent Studio API", lifespan=lifespan)
 
-# Порядок middleware: BridgeAuth (внутри) -> CORSMiddleware -> PrivateNetworkAccess (снаружи)
 app.add_middleware(BridgeAuthMiddleware)
 _cors_kwargs: Dict[str, Any] = {
     "allow_origins": _get_configured_allowed_origins(),
@@ -1729,7 +1703,7 @@ async def delete_interview(req: InterviewDeleteRequest):
     try:
         await pipeline_mgr.broadcast_stats()
     except Exception as e:
-        print(f"⚠️ Ошибка broadcast_stats после удаления интервью: {e}")
+        print(f"Ошибка broadcast_stats после удаления интервью: {e}")
     return {"status": "ok", "interviews": db.get_bot_interviews()}
 
 @app.post("/api/interviews/clear")
@@ -1738,12 +1712,11 @@ async def clear_all_interviews():
     try:
         await pipeline_mgr.broadcast_stats()
     except Exception as e:
-        print(f"⚠️ Ошибка broadcast_stats после очистки интервью: {e}")
+        print(f"Ошибка broadcast_stats после очистки интервью: {e}")
     return {"status": "ok", "interviews": []}
 
 @app.get("/api/stages")
 def get_stages():
-    # Регистрируем все кастомные этапы
     custom_list = load_custom_stages()
     for cs in custom_list:
         register_custom_stage(cs)
@@ -1815,7 +1788,6 @@ def get_stages():
                 if d["id"] == "deferred":
                     sub_copy["queue_count"] = all_counts.get(c_type, 0)
                 elif c_type == "ats":
-                    # ATS-подэтап обрабатывает общую очередь ATS вакансий (Hirify + Telegram и т.д.)
                     sub_copy["queue_count"] = all_counts.get("ats", 0)
                 elif c_type:
                     sub_copy["queue_count"] = counts.get(c_type, 0)
@@ -1844,7 +1816,6 @@ def get_stages():
             "deferred": deferred_info
         }
 
-    # По умолчанию: дефолтные этапы в начале, затем кастомные в конце
     ordered = []
     for sid in DEFAULT_STAGE_ORDER:
         if sid in STAGES_CONFIG and not STAGES_CONFIG[sid].get("is_substage") and not STAGES_CONFIG[sid].get("is_manual_only"):
@@ -1888,7 +1859,6 @@ def add_custom_stage(req: CustomStageRequest):
     register_custom_stage(stage_obj)
     pipeline_mgr.stage_statuses[stage_id] = "idle"
 
-    # Обновляем сохраненный порядок: новый этап встает в конец списка!
     saved_order = load_json_file(STAGES_ORDER_PATH, None)
     if saved_order and isinstance(saved_order, list):
         new_order = [sid for sid in saved_order if sid != stage_id] + [stage_id]
@@ -1968,7 +1938,6 @@ def add_telegram_substage(req: TelegramSubstageRequest):
         if s.get("id") == sub_id or (s.get("channel_target") or "").lower() == target.lower():
             raise HTTPException(status_code=400, detail="Этот канал уже есть в списке")
 
-    # Вставляем прямо перед последним этапом отправки сообщений в сторонние сайты (ATS)
     ats_idx = next((i for i, s in enumerate(subs) if s.get("id") == "telegram_ats" or s.get("channel_type") == "ats"), -1)
     if ats_idx != -1:
         subs.insert(ats_idx, new_sub)
@@ -2037,7 +2006,6 @@ def save_stage_order(req: SaveOrderRequest):
     save_json_file(STAGES_ORDER_PATH, order_ids)
     save_json_file(STAGES_SETTINGS_PATH, settings)
 
-    # Обновляем флаги enabled в custom_stages.json если они изменились
     custom_list = load_custom_stages()
     custom_modified = False
     for cs in custom_list:
@@ -2082,7 +2050,6 @@ async def clear_logs():
     """Очищает буфер логов на мосту, чтобы после очистки они не возвращались при HTTP-опросе/переподключении WS."""
     pipeline_mgr.logs_buffer.clear()
     pipeline_mgr.log_seq = 0
-    # Уведомляем остальные подключённые вкладки (если WS жив)
     cleared_msg = {"type": "logs_cleared"}
     dead_ws = []
     for ws in pipeline_mgr.connected_websockets:
@@ -2144,8 +2111,6 @@ def compute_daily_stats():
         })
     })
 
-    # Отбираем не более одной записи на каждую уникальную вакансию (по паре company+title или canonical_url),
-    # исключая шум парсера Telegram и повторные маркеры уже откликнутых/отклонённых вакансий.
     best_by_key = {}
     vacancies = db.get_all_vacancies()
     for idx, item in enumerate(vacancies):
@@ -2223,9 +2188,6 @@ def compute_daily_stats():
             "details": details_val
         })
 
-    # Новый пользователь (ещё нет записей о вакансиях): генерируем нулевые записи
-    # за последние 7 дней, чтобы блоки статистики в UI отображались даже без истории
-    # (0 отправленных / 0 проанализированных). Реальные данные в БД не создаются.
     if not days:
         from datetime import date as _date, timedelta as _timedelta
         _today = _date.today()
@@ -2233,14 +2195,11 @@ def compute_daily_stats():
             days[(_today - _timedelta(days=_offset)).isoformat()]
 
     result = []
-    # Ограничиваем историю последними 14 днями для мгновенной передачи в веб-интерфейс без переполнения WebSocket
     sorted_days = sorted(days.keys(), reverse=True)[:14]
     for idx, d in enumerate(sorted_days):
         plat_dict = {}
         for plat_name, counts in days[d]["platforms"].items():
             v_list = counts.get("vacancies", [])
-            # Сортировка: сначала успешно отправленные (is_successful / is_manual), затем ошибки, затем остальные.
-            # Внутри каждой категории — по убыванию даты и времени (самые свежие сверху).
             def get_sort_prio(v):
                 if v.get("is_successful") or v.get("is_manual"):
                     return 0
@@ -2280,7 +2239,6 @@ def compute_daily_stats():
                 "vacancies": clean_vacancies
             }
 
-        # Добавляем данные об отложенных сообщениях (Telegram, Gmail, ATS)
         deferred_counts = db.get_queue_counts()
         deferred_pending_items = db.get_pending_queue_items()
         clean_deferred_items = []
@@ -2305,7 +2263,6 @@ def compute_daily_stats():
             "scanned": days[d]["scanned"],
             "platforms": plat_dict
         }
-        # Плашка "Отложенные сообщения" доступна для текущего дня
         if idx == 0:
             day_stat_entry["deferred"] = {
                 "total": sum(deferred_counts.values()),
@@ -2384,12 +2341,12 @@ async def toggle_deferred_message_manual(item_id: int, req: DeferredManualToggle
                 cover_letter=updated.get("cover_letter") or ""
             )
         except Exception as e:
-            print(f"⚠️ Ошибка фиксации ручного отклика для элемента очереди #{item_id}: {e}")
+            print(f"Ошибка фиксации ручного отклика для элемента очереди #{item_id}: {e}")
     elif not req.is_manual and track_url:
         try:
             db.revert_manual_vacancy_if_created(track_url)
         except Exception as e:
-            print(f"⚠️ Ошибка отката ручного отклика для элемента очереди #{item_id}: {e}")
+            print(f"Ошибка отката ручного отклика для элемента очереди #{item_id}: {e}")
 
     await pipeline_mgr.broadcast_stats()
     await pipeline_mgr.broadcast_stages()
@@ -2397,7 +2354,7 @@ async def toggle_deferred_message_manual(item_id: int, req: DeferredManualToggle
     if req.is_manual:
         label = updated.get("title") or target or f"#{item_id}"
         await pipeline_mgr.broadcast_log(
-            f"✅ Отмечен ручной отклик [{channel_label}]: {label}",
+            f"Отмечен ручной отклик [{channel_label}]: {label}",
             stage="MANUAL",
             level="success"
         )
@@ -2462,7 +2419,7 @@ async def delete_deferred_message(item_id: int):
     await pipeline_mgr.broadcast_stages()
     label = removed.get("title") or removed.get("target") or f"#{item_id}"
     await pipeline_mgr.broadcast_log(
-        f"🗑️ Ссылка удалена из очереди отложенных сообщений: {label}",
+        f"Ссылка удалена из очереди отложенных сообщений: {label}",
         stage="DEFERRED",
         level="info"
     )
@@ -2553,7 +2510,6 @@ async def mark_manual_application(req: MarkManualApplicationRequest):
     manual_status = "УСПЕШНО (ВРУЧНУЮ)"
     manual_reason = "Отклик успешно отправлен вручную пользователем"
 
-    # 1. Обновляем в SQLite базе данных (job_agent.db)
     db.mark_vacancy_manual(
         url=url,
         title=req.title or "Вакансия",
@@ -2561,7 +2517,6 @@ async def mark_manual_application(req: MarkManualApplicationRequest):
         platform=req.platform or "Другое"
     )
 
-    # 2. Легковесный аудит через logger.py
     try:
         fallback_dt = f"{req.date} {now_dt.strftime('%H:%M:%S')}" if req.date else now_str
         update_application_log(
@@ -2574,9 +2529,8 @@ async def mark_manual_application(req: MarkManualApplicationRequest):
             fallback_date=fallback_dt
         )
     except Exception as e:
-        print(f"⚠️ Ошибка вызова update_application_log: {e}")
+        print(f"Ошибка вызова update_application_log: {e}")
 
-    # 3. Пересчитываем статистику и рассылаем клиентам по WebSocket
     updated_daily_stats = compute_daily_stats()
     total_apps = db.get_vacancies_count()
 
@@ -2584,7 +2538,7 @@ async def mark_manual_application(req: MarkManualApplicationRequest):
     vac_label = req.title or url
     if req.company:
         vac_label = f"{vac_label} ({req.company})"
-    await pipeline_mgr.broadcast_log(f"✅ Отмечен ручной отклик на вакансию: {vac_label}", stage="MANUAL", level="success")
+    await pipeline_mgr.broadcast_log(f"Отмечен ручной отклик на вакансию: {vac_label}", stage="MANUAL", level="success")
 
     return {
         "status": "ok",
@@ -3024,7 +2978,6 @@ async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
     pipeline_mgr.connected_websockets.append(websocket)
     try:
-        # Отправляем последние сохраненные логи, текущий статус и актуальную статистику
         total_applications = db.get_vacancies_count()
         bot_interviews = db.get_bot_interviews()
         qa_data = load_json_file(_data_path("qa_answers.json"), {"answers": []})
@@ -3057,7 +3010,6 @@ async def websocket_endpoint(websocket: WebSocket):
             "browser_state": pipeline_mgr.current_browser_state
         })
         while True:
-            # Читаем клиентские пинги и команды терминала
             data = await websocket.receive_text()
             if data == "ping":
                 await websocket.send_text("pong")
@@ -3128,15 +3080,14 @@ async def rebuild_frontend():
         stdout, _ = await proc.communicate()
         output = stdout.decode("utf-8", errors="replace")
         if proc.returncode == 0:
-            await pipeline_mgr.broadcast_log("✅ Фронтенд успешно пересобран (npm run build)", "STUDIO", "success")
+            await pipeline_mgr.broadcast_log("Фронтенд успешно пересобран (npm run build)", "STUDIO", "success")
             return {"status": "success", "output": output}
         else:
-            await pipeline_mgr.broadcast_log(f"⚠️ Ошибка сборки фронтенда:\n{output}", "STUDIO", "error")
+            await pipeline_mgr.broadcast_log(f"Ошибка сборки фронтенда:\n{output}", "STUDIO", "error")
             return {"status": "error", "output": output}
     except Exception as e:
         return {"status": "error", "detail": str(e)}
 
-# Статика фронтенда (если скомпилирована в frontend/dist)
 dist_path = PROJECT_DIR / "frontend" / "dist"
 if dist_path.exists():
     app.mount("/assets", StaticFiles(directory=str(dist_path / "assets")), name="assets")
@@ -3166,6 +3117,6 @@ if __name__ == "__main__":
     os.environ["PORT"] = str(args.port)
     if args.bridge:
         os.environ["JOB_AGENT_KEEP_ALIVE"] = "1"
-    print(f"🚀 Запуск HH Job Agent Studio на http://{args.host}:{args.port}")
-    print(f"🔑 Bridge Token (для подключения с Vercel и по Wi-Fi): {BRIDGE_TOKEN}")
+    print(f"Запуск HH Job Agent Studio на http://{args.host}:{args.port}")
+    print(f"Bridge Token (для подключения с Vercel и по Wi-Fi): {BRIDGE_TOKEN}")
     uvicorn.run("app_server:app", host=args.host, port=args.port, reload=False)

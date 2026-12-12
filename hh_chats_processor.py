@@ -145,7 +145,6 @@ def _is_same_incoming_message(
         if stored_clean and clean_text:
             if stored_clean == clean_text:
                 return True
-            # last_incoming_text сохраняется с обрезкой [:300] до очистки
             norm_stored = " ".join(stored_clean.split())
             norm_cur = " ".join(clean_text.split())
             if len(norm_stored) >= 80 and norm_cur.startswith(norm_stored[:160]):
@@ -388,7 +387,7 @@ def ensure_active_page(context, current_page=None):
                 streamer.attach(new_p, context)
             return new_p
     except Exception as e:
-        print(f"⚠️ Не удалось восстановить страницу Playwright: {e}")
+        print(f"Не удалось восстановить страницу Playwright: {e}")
 
     return current_page
 
@@ -413,16 +412,16 @@ def save_to_interviews(company: str, vac_title: str, url: str, message: str, rea
     db.add_bot_interview(record)
 
     print("\n" + "=" * 70)
-    print("📅 [ИНТЕРВЬЮ / ВСТРЕЧА / ТРЕБУЕТСЯ ВНИМАНИЕ СОИСКАТЕЛЯ]")
-    print(f"   🏢 Компания: {company}")
-    print(f"   💼 Вакансия: {vac_title}")
+    print("[ИНТЕРВЬЮ / ВСТРЕЧА / ТРЕБУЕТСЯ ВНИМАНИЕ СОИСКАТЕЛЯ]")
+    print(f"   Компания: {company}")
+    print(f"   Вакансия: {vac_title}")
     if clean_url:
-        print(f"   🔗 Ссылка: {clean_url}")
-    print(f"   💬 Сообщение: \"{message.replace(chr(10), ' ')[:140]}...\"")
-    print(f"   📌 Причина: {reason}")
-    print("   ✅ Сохранено во вкладке «Интервью» в интерфейсе!")
+        print(f"   Ссылка: {clean_url}")
+    print(f"   Сообщение: \"{message.replace(chr(10), ' ')[:140]}...\"")
+    print(f"   Причина: {reason}")
+    print("   Сохранено во вкладке «Интервью» в интерфейсе!")
     print("=" * 70 + "\n")
-    notify_user_macos("HH.ru 📅 Интервью / Согласование", f"{company}: {vac_title}")
+    notify_user_macos("HH.ru Интервью / Согласование", f"{company}: {vac_title}")
 
 def _read_hh_unread_filter_state(page) -> Dict[str, Any]:
     """Считывает актуальное DOM-состояние фильтра 'Только непрочитанные' на hh.ru/chat."""
@@ -543,10 +542,10 @@ def _wait_hh_page_fully_loaded(page, timeout_sec: float = 8.0, min_text_len: int
             page, timeout_sec=timeout_sec, min_text_len=min_text_len,
         )
         if not ok:
-            print(f"⚠️ [HH Chats] Страница ещё не догружена: {reason}")
+            print(f"[HH Chats] Страница ещё не догружена: {reason}")
         return ok
     except Exception as e:
-        print(f"⚠️ [HH Chats] Ошибка ожидания готовности страницы: {e}")
+        print(f"[HH Chats] Ошибка ожидания готовности страницы: {e}")
         return False
 
 
@@ -560,7 +559,6 @@ def _click_hh_unread_filter_control(page, enable: bool, attempt: int = 0) -> str
     dismiss_cookies_banner(page)
 
     if attempt == 0:
-        # Стратегия 1: Playwright click по тексту внутри label[data-qa="cell"] (надёжно триггерит React)
         for sel in (
             'label[data-qa="cell"]:has(input[data-qa="chatik-checkbox-only-unread"]) [data-qa="cell-text-content"]',
             'label:has(input[data-qa="chatik-checkbox-only-unread"]):not(:has(label)) [data-qa="cell-text-content"]',
@@ -576,7 +574,6 @@ def _click_hh_unread_filter_control(page, enable: bool, attempt: int = 0) -> str
                 continue
 
     if attempt == 1:
-        # Стратегия 2: Playwright click с force=True по внутреннему label или span[data-qa="checkbox"] / fallback JS
         for sel in (
             'label:has(input[data-qa="chatik-checkbox-only-unread"]):not(:has(label)) [data-qa="checkbox"]',
             'label:has(input[data-qa="chatik-checkbox-only-unread"]):not(:has(label))',
@@ -591,7 +588,6 @@ def _click_hh_unread_filter_control(page, enable: bool, attempt: int = 0) -> str
             except Exception:
                 continue
 
-    # Стратегия 3 (JS fallback для нестандартного / мокового DOM и вкладок)
     try:
         js_act = page.evaluate("""(targetUnread) => {
             const exactCb = document.querySelector('input[data-qa="chatik-checkbox-only-unread"]');
@@ -675,13 +671,10 @@ def set_chats_unread_filter(
                 },
             )
         except Exception as e_rep:
-            print(f"⚠️ Не удалось зарегистрировать ошибку фильтра чатов: {e_rep}")
+            print(f"Не удалось зарегистрировать ошибку фильтра чатов: {e_rep}")
 
     try:
-        # Дожидаемся полной загрузки страницы (единый хелпер готовности browser_resilience),
-        # чтобы клик по галочке не попадал в период гидратации React (рассинхрон checked/className).
         _wait_hh_page_fully_loaded(page, timeout_sec=8.0)
-        # Ждём гидратацию контрола до 4 сек
         state = _read_hh_unread_filter_state(page)
         for _ in range(12):
             if state.get("found"):
@@ -691,7 +684,7 @@ def set_chats_unread_filter(
 
         if not state.get("found"):
             msg = f"Не найден элемент фильтра 'Только непрочитанные' на странице {getattr(page, 'url', '')}"
-            print(f"⚠️ {msg}")
+            print(f"{msg}")
             _report_filter_failure("hh_unread_checkbox_not_found", msg, state, None)
             return {"action": "not_found", "confirmed": False, "dom_confirmed": False, "vision_confirmed": None}
 
@@ -717,8 +710,6 @@ def set_chats_unread_filter(
         if verify_with_vision and llm_client is not None:
             try:
                 from vision_inspector import verify_hh_unread_filter_visually
-                # Vision-аудит снимаем только после полной загрузки страницы,
-                # иначе скриншот может зафиксировать пустой экран загрузки.
                 _wait_hh_page_fully_loaded(page, timeout_sec=6.0)
                 vision_res = verify_hh_unread_filter_visually(
                     page=page,
@@ -728,12 +719,11 @@ def set_chats_unread_filter(
                 if vision_res and vision_res.get("checked"):
                     vision_confirmed = bool(vision_res.get("confirmed"))
             except Exception as e_vis:
-                print(f"⚠️ Ошибка Vision-подтверждения фильтра чатов: {e_vis}")
+                print(f"Ошибка Vision-подтверждения фильтра чатов: {e_vis}")
 
-        # Если Vision видит, что галочка не переключилась (или перекрыта) — делаем ещё 1 попытку
         if vision_confirmed is False or not dom_confirmed:
             print(
-                f"🔄 [HH Chats] Повторная попытка переключения 'Только непрочитанные' "
+                f"[HH Chats] Повторная попытка переключения 'Только непрочитанные' "
                 f"(enable={enable}, dom_confirmed={dom_confirmed}, vision_confirmed={vision_confirmed})..."
             )
             click_action = _click_hh_unread_filter_control(page, enable=enable, attempt=1)
@@ -769,11 +759,11 @@ def set_chats_unread_filter(
                 f"(enable={enable}, dom_confirmed={dom_confirmed}, vision_confirmed={vision_confirmed}, "
                 f"last_action={click_action}): {(vision_res or {}).get('reason') or state}"
             )
-            print(f"❌ [HH Chats] {err_msg}")
+            print(f"[HH Chats] {err_msg}")
             _report_filter_failure("hh_unread_checkbox_toggle_failed", err_msg, state, vision_res)
         else:
             print(
-                f"✅ Фильтр 'Только непрочитанные' подтверждён: enable={enable} "
+                f"Фильтр 'Только непрочитанные' подтверждён: enable={enable} "
                 f"(DOM={dom_confirmed}, Vision={vision_confirmed}, action={click_action})"
             )
 
@@ -786,7 +776,7 @@ def set_chats_unread_filter(
             "vision_result": vision_res,
         }
     except Exception as e:
-        print(f"⚠️ Ошибка переключения фильтра чатов: {e}")
+        print(f"Ошибка переключения фильтра чатов: {e}")
         _report_filter_failure("hh_unread_checkbox_exception", str(e), {}, None)
         return {"action": "error", "error": str(e), "confirmed": False, "dom_confirmed": False, "vision_confirmed": None}
 
@@ -891,7 +881,6 @@ def build_chat_context(
         prefix = f"[{role} | {dt_part}]" if dt_part else f"[{role}]"
         formatted_lines.append(f"{prefix}: {raw}")
 
-    # Укладываемся в бюджет символов, отбрасывая самые старые реплики
     while len(formatted_lines) > 1 and sum(len(x) + 1 for x in formatted_lines) > max_chars:
         formatted_lines.pop(0)
     prior_chat_text = "\n".join(formatted_lines)
@@ -920,7 +909,6 @@ def dismiss_cookies_banner(page):
     try:
         if page.is_closed():
             return
-        # 1. Попытка нажать кнопку согласия на куки
         try:
             accept_btn = page.query_selector('[data-qa="cookies-policy-informer"] button, [data-qa*="cookies-policy"] button, button:has-text("Понятно"), button:has-text("Принять")')
             if accept_btn and accept_btn.is_visible():
@@ -929,7 +917,6 @@ def dismiss_cookies_banner(page):
         except Exception:
             pass
 
-        # 2. Принудительное удаление оверлеев куки из DOM
         page.evaluate('''() => {
             const informers = document.querySelectorAll('[data-qa="cookies-policy-informer"], [class*="cookies-policy"], [data-qa*="cookies-policy"]');
             informers.forEach(el => el.remove());
@@ -953,19 +940,19 @@ def confirm_or_edit_chat_reply(
     - Таймаут (по умолчанию 15 сек) -> автоподтверждение сгенерированного ответа/варианта.
     """
     print("\n" + "=" * 70)
-    print(f"❓ ВОПРОС РАБОТОДАТЕЛЯ {f'({company})' if company else ''}: {question_summary}")
+    print(f"ВОПРОС РАБОТОДАТЕЛЯ {f'({company})' if company else ''}: {question_summary}")
     if action_type == "click_option" and available_options:
         opts_str = ", ".join([f"[{opt}]" for opt in available_options])
-        print(f"🔘 ДОСТУПНЫЕ ГОТОВЫЕ ВАРИАНТЫ В ЧАТЕ: {opts_str}")
-        print(f"💡 ВЫБРАННЫЙ НЕЙРОСЕТЬЮ ВАРИАНТ: \"{reply_text}\" (клик по кнопке)")
+        print(f"ДОСТУПНЫЕ ГОТОВЫЕ ВАРИАНТЫ В ЧАТЕ: {opts_str}")
+        print(f"ВЫБРАННЫЙ НЕЙРОСЕТЬЮ ВАРИАНТ: \"{reply_text}\" (клик по кнопке)")
         print("-" * 70)
-        print(f"👉 Нажмите [Enter] в терминале для подтверждения выбора \"{reply_text}\",")
+        print(f"Нажмите [Enter] в терминале для подтверждения выбора \"{reply_text}\",")
         print(f"   или введите другой вариант/текст (автоподтверждение через {int(timeout_sec)} сек):")
     else:
-        print("💡 СФОРМУЛИРОВАННЫЙ ОТВЕТ НЕЙРОСЕТИ:")
-        print(f"👉 \"{reply_text}\"")
+        print("СФОРМУЛИРОВАННЫЙ ОТВЕТ НЕЙРОСЕТИ:")
+        print(f"\"{reply_text}\"")
         print("-" * 70)
-        print(f"👉 Нажмите [Enter] в терминале для подтверждения отправки ответа,")
+        print(f"Нажмите [Enter] в терминале для подтверждения отправки ответа,")
         print(f"   или введите свой текст/правку (автоподтверждение через {int(timeout_sec)} сек):")
     print("=" * 70 + "\n")
 
@@ -978,21 +965,21 @@ def confirm_or_edit_chat_reply(
                     user_val = line.strip()
                     if user_val:
                         if user_val.lower() in ("пропустить", "отмена", "отменить", "skip", "cancel"):
-                            print("🚫 Отправка ответа отменена пользователем в терминале.\n")
+                            print("Отправка ответа отменена пользователем в терминале.\n")
                             return False, ""
-                        print(f"✏️ [Терминал] Принят отредактированный пользователем ответ: \"{user_val}\"\n")
+                        print(f"[Терминал] Принят отредактированный пользователем ответ: \"{user_val}\"\n")
                         return True, user_val
                     else:
-                        print("✅ [Терминал] Ответ подтвержден пользователем [Enter].\n")
+                        print("[Терминал] Ответ подтвержден пользователем [Enter].\n")
                         return True, reply_text
             else:
-                print(f"⏳ Таймаут ({int(timeout_sec)} сек) — автоматически подтверждаем выбор нейросети.\n")
+                print(f"Таймаут ({int(timeout_sec)} сек) — автоматически подтверждаем выбор нейросети.\n")
                 return True, reply_text
     except KeyboardInterrupt:
-        print("\n🚫 Отправка ответа прервана пользователем (Ctrl+C).\n")
+        print("\n Отправка ответа прервана пользователем (Ctrl+C).\n")
         return False, ""
     except Exception as e:
-        print(f"ℹ️ Автоподтверждение ответа ({e})\n")
+        print(f"Автоподтверждение ответа ({e})\n")
         return True, reply_text
 
     return True, reply_text
@@ -1062,7 +1049,7 @@ def extract_chat_options(page) -> List[Dict[str, Any]]:
             return validOptions;
         }''')
     except Exception as e:
-        print(f"⚠️ Ошибка извлечения вариантов ответов из чата: {e}")
+        print(f"Ошибка извлечения вариантов ответов из чата: {e}")
         return []
 
 def click_chat_option(page, option_text: str) -> tuple[bool, str]:
@@ -1168,7 +1155,6 @@ def send_chat_message(page, message_text: str) -> tuple[bool, str]:
 
         dismiss_cookies_banner(page)
 
-        # 1. Клик по кнопке отправки с force=True (игнорирует блокировки pointer events)
         send_btn = page.query_selector('button[data-qa="chatik-do-send-message"], button[data-qa*="send-message"], button:has-text("Отправить")')
         sent = False
         if send_btn and send_btn.is_visible():
@@ -1178,7 +1164,6 @@ def send_chat_message(page, message_text: str) -> tuple[bool, str]:
             except Exception:
                 pass
 
-        # 2. Если кнопка не сработала, нажимаем Enter в поле ввода
         if not sent:
             try:
                 ta.press("Enter")
@@ -1186,7 +1171,6 @@ def send_chat_message(page, message_text: str) -> tuple[bool, str]:
             except Exception:
                 pass
 
-        # 3. Fallback через прямой JS клик
         if not sent:
             try:
                 sent = bool(page.evaluate('''() => {
@@ -1249,7 +1233,7 @@ def extract_chat_list_items(page) -> List[Dict[str, Any]]:
             });
         }''')
     except Exception as e:
-        print(f"⚠️ Ошибка извлечения списка карточек чатов: {e}")
+        print(f"Ошибка извлечения списка карточек чатов: {e}")
         return []
 
 def _get_chat_list_scroll_metrics(page) -> Dict[str, int]:
@@ -1374,7 +1358,6 @@ def collect_chat_list_items_with_scroll(
         new_top = next_metrics.get("scrollTop", 0)
 
         if added_here == 0 and new_top <= cur_top:
-            # Даём время асинхронной подгрузке старых диалогов на hh.ru/chat
             page.wait_for_timeout(500)
             after_wait_items = extract_chat_list_items(page)
             has_new_after_wait = any(
@@ -1521,11 +1504,10 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
     - Понятный вопрос соискателю -> формируем ответ и отправляем.
     """
     print("\n" + "=" * 70)
-    print("📬 ЭТАП 1: ПРОВЕРКА НЕПРОЧИТАННЫХ ДИАЛОГОВ (ТОЛЬКО НЕПРОЧИТАННЫЕ)")
+    print("ЭТАП 1: ПРОВЕРКА НЕПРОЧИТАННЫХ ДИАЛОГОВ (ТОЛЬКО НЕПРОЧИТАННЫЕ)")
     print("=" * 70)
 
-    # 1. Включаем галочку 'Только непрочитанные' с DOM + Vision подтверждением
-    print("☑️ Устанавливаем фильтр: 'Только непрочитанные'...")
+    print("Устанавливаем фильтр: 'Только непрочитанные'...")
     filter_res = set_chats_unread_filter(page, enable=True, llm_client=llm_client)
     filter_confirmed = bool(filter_res.get("confirmed", filter_res.get("ok", True))) if isinstance(filter_res, dict) else True
     page.wait_for_timeout(1200)
@@ -1536,13 +1518,13 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
         if len(unread_targets) >= 20:
             unread_targets = collect_chat_list_items_with_scroll(page, now=now, max_days=None, max_scrolls=100)
     else:
-        print("⚠️ Фильтр 'Только непрочитанные' не подтверждён (инцидент зарегистрирован) — отбираем последние чаты с непрочитанным бейджем вручную...")
+        print("Фильтр 'Только непрочитанные' не подтверждён (инцидент зарегистрирован) — отбираем последние чаты с непрочитанным бейджем вручную...")
         recent_items = collect_chat_list_items_with_scroll(page, now=now, max_days=14, max_scrolls=30)
         unread_targets = [t for t in recent_items if t.get("unread", 0) > 0]
 
-    print(f"📋 Обнаружено непрочитанных диалогов: {len(unread_targets)}")
+    print(f"Обнаружено непрочитанных диалогов: {len(unread_targets)}")
     if not unread_targets:
-        print("✨ Непрочитанных сообщений от работодателей нет.")
+        print("Непрочитанных сообщений от работодателей нет.")
         return 0, page
 
     answered_count = 0
@@ -1550,7 +1532,7 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
         page = ensure_active_page(getattr(page, "context", None), page)
         try:
             if page.is_closed():
-                print("⚠️ Сессия браузера закрыта. Прерываем.")
+                print("Сессия браузера закрыта. Прерываем.")
                 break
         except Exception:
             break
@@ -1564,25 +1546,24 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
         card_snippet = t.get("last_msg_snippet", "")
         card_time = t.get("date_str", "")
 
-        # Предварительная проверка состояния диалога ДО клика
         state_key, curr_state = find_chat_state(chat_states, qa=target_qa, chat_id=chat_id, company=co, title=vt)
         if curr_state:
             curr_status = curr_state.get("status")
             if curr_status in ("rejected", "forgotten"):
                 if unread_badge == 0:
                     print(f"\n--- [{i + 1}/{len(unread_targets)}] Диалог: {vt} | {co} (Непрочитано: {unread_badge}) ---")
-                    print(f"   ℹ️ [{co}] Ранее зафиксирован статус: {curr_status}. Пропускаем.")
+                    print(f"   [{co}] Ранее зафиксирован статус: {curr_status}. Пропускаем.")
                     continue
             if is_outgoing_card and unread_badge == 0:
                 print(f"\n--- [{i + 1}/{len(unread_targets)}] Диалог: {vt} | {co} (Непрочитано: {unread_badge}) ---")
-                print(f"   ✅ [{co}] Наш ответ/отклик уже отправлен последним сообщением.")
+                print(f"   [{co}] Наш ответ/отклик уже отправлен последним сообщением.")
                 continue
             if unread_badge == 0 and curr_status in ("waiting", "reminded", "interview", "closed", "archived"):
                 norm_card = _normalize_snippet(card_snippet)
                 norm_saved = _normalize_snippet(curr_state.get("last_card_snippet") or curr_state.get("last_msg_snippet"))
                 if norm_card and norm_saved and norm_card == norm_saved and not curr_state.get("has_unanswered_question"):
                     print(f"\n--- [{i + 1}/{len(unread_targets)}] Диалог: {vt} | {co} (Непрочитано: {unread_badge}) ---")
-                    print(f"   ⏭️ [{co}] Диалог уже обработан ранее и не изменился ({curr_status}). Пропускаем.")
+                    print(f"   [{co}] Диалог уже обработан ранее и не изменился ({curr_status}). Пропускаем.")
                     continue
 
         print(f"\n--- [{i + 1}/{len(unread_targets)}] Диалог: {vt} | {co} (Непрочитано: {unread_badge}) ---")
@@ -1605,7 +1586,7 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                         pass
                     chat_el.click(force=True, timeout=3000)
                 except Exception as e_click:
-                    print(f"   ⚠️ Не удалось кликнуть диалог {co}: {e_click}")
+                    print(f"   Не удалось кликнуть диалог {co}: {e_click}")
                     continue
 
             try:
@@ -1629,13 +1610,10 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
             curr_state = curr_state or {}
             final_key = clean_vac_url or state_key or target_qa
 
-            # Если ранее уже был отказ или забыто -> проверяем
             if curr_state.get("status") in ("rejected", "forgotten"):
-                print(f"   ℹ️ [{co}] Ранее зафиксирован статус: {curr_state.get('status')}. Пропускаем.")
+                print(f"   [{co}] Ранее зафиксирован статус: {curr_state.get('status')}. Пропускаем.")
                 continue
 
-            # Доступность поля ввода влияет ТОЛЬКО на отправку текста: смысл входящего сообщения всегда
-            # анализируется нейросетью (в переписке могут быть контакты, ссылки, отказ, приглашение на интервью).
             input_ok, input_reason = check_chat_input_available(page)
             if not input_ok:
                 try:
@@ -1646,11 +1624,10 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
             if not input_ok:
                 pre_options = extract_chat_options(page)
                 if not pre_options:
-                    print(f"   ℹ️ [{co}] {input_reason} — сообщение будет проанализировано нейросетью; при необходимости текстового ответа отправка повторится в следующий запуск.")
+                    print(f"   [{co}] {input_reason} — сообщение будет проанализировано нейросетью; при необходимости текстового ответа отправка повторится в следующий запуск.")
                 else:
-                    print(f"   ℹ️ [{co}] {input_reason}, но обнаружены готовые варианты ответов ({len(pre_options)}) — обработка продолжается через кнопки.")
+                    print(f"   [{co}] {input_reason}, но обнаружены готовые варианты ответов ({len(pre_options)}) — обработка продолжается через кнопки.")
 
-            # Цикл последовательной обработки вопросов диалога (анкета / бот до 4 шагов подряд)
             prev_turn_hash = None
             for dialog_step in range(4):
                 scroll_conversation_down(page)
@@ -1663,13 +1640,13 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                 substantive = [m for m in msgs if "присоединился к чату" not in m["text"] and "покинул чат" not in m["text"] and len(m["text"]) > 2]
                 if not substantive:
                     if dialog_step == 0:
-                        print(f"   ℹ️ [{co}] Содержательных сообщений в переписке нет.")
+                        print(f"   [{co}] Содержательных сообщений в переписке нет.")
                     break
 
                 last_msg = substantive[-1]
                 if last_msg["isOutgoing"]:
                     if dialog_step == 0:
-                        print(f"   ✅ [{co}] Наш ответ/отклик уже отправлен последним сообщением.")
+                        print(f"   [{co}] Наш ответ/отклик уже отправлен последним сообщением.")
                         save_or_update_chat_state(
                             chat_states, final_key,
                             url=clean_vac_url, qa=target_qa, chat_id=chat_id, company=co, title=vt,
@@ -1678,17 +1655,14 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                         )
                     break
 
-                # Собираем текущий блок входящих сообщений и предшествующую историю переписки
                 incoming_text, prior_chat_text = build_chat_context(substantive)
                 incoming_hash = compute_message_hash(incoming_text)
                 incoming_clean_hash = compute_message_hash(_clean_message_text_for_hash(incoming_text))
                 last_incoming_msg_id = _get_last_incoming_msg_id(substantive)
 
                 if incoming_hash == prev_turn_hash:
-                    # Сообщение не изменилось после нашего ответа
                     break
 
-                # Проверка неизменности входящего сообщения: по msg_id, очищенному/сырому хэшу или тексту
                 qa_cfg = load_qa_answers()
                 curr_qa_hash = get_qa_answers_hash()
                 if dialog_step == 0:
@@ -1699,7 +1673,6 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                         curr_qa_hash=curr_qa_hash,
                     )
                     if skip_status:
-                        # Дозаполняем стабильные поля для будущих пропусков до клика
                         save_or_update_chat_state(
                             chat_states, final_key,
                             url=clean_vac_url, qa=target_qa, chat_id=chat_id, company=co, title=vt,
@@ -1712,22 +1685,21 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                             qa_hash=curr_qa_hash,
                         )
                         if skip_status == "rejected":
-                            print(f"   🚫 [Чат] Отказ ранее подтвержден нейросетью: {co}. Ответ не требуется.")
+                            print(f"   [Чат] Отказ ранее подтвержден нейросетью: {co}. Ответ не требуется.")
                         elif skip_status == "interview":
-                            print(f"   📅 [Чат] Интервью уже зафиксировано ({co}). Ответ не требуется.")
+                            print(f"   [Чат] Интервью уже зафиксировано ({co}). Ответ не требуется.")
                         else:
-                            print(f"   ℹ️ [Чат] Сообщение без изменений ({co}, статус={skip_status}) уже проверено нейросетью. Пропускаем.")
+                            print(f"   [Чат] Сообщение без изменений ({co}, статус={skip_status}) уже проверено нейросетью. Пропускаем.")
                         break
 
-                # Извлекаем готовые варианты ответов (кнопки), если они есть в чате
                 chat_options = extract_chat_options(page)
                 avail_options_texts = [opt["text"] for opt in chat_options]
                 if avail_options_texts:
-                    print(f"   🔘 Обнаружены готовые варианты ответов в чате ({len(avail_options_texts)}): {avail_options_texts}")
+                    print(f"   Обнаружены готовые варианты ответов в чате ({len(avail_options_texts)}): {avail_options_texts}")
 
                 step_suffix = f" (вопрос {dialog_step + 1})" if dialog_step > 0 else ""
-                print(f"   📩 [{co} | {vt}]{step_suffix} Входящее сообщение: \"{incoming_text.replace(chr(10), ' ')[:140]}...\"")
-                print("   🧠 Анализируем сообщение через нейросеть...")
+                print(f"   [{co} | {vt}]{step_suffix} Входящее сообщение: \"{incoming_text.replace(chr(10), ' ')[:140]}...\"")
+                print("   Анализируем сообщение через нейросеть...")
                 update_stream(action=f"Анализ через LLM: {co}{step_suffix}", url=page.url, page=page)
                 analysis = analyze_and_reply_hh_chat(
                     client=llm_client,
@@ -1743,11 +1715,11 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                 )
 
                 if analysis.get("llm_error") or "Сбой анализа LLM" in str(analysis.get("question_summary") or ""):
-                    print(f"   ⚠️ [Чат] Сбой анализа LLM для {co} — оставляем диалог без кэширования для повторной проверки.")
+                    print(f"   [Чат] Сбой анализа LLM для {co} — оставляем диалог без кэширования для повторной проверки.")
                     break
 
                 if analysis.get("is_rejection"):
-                    print(f"   🚫 [Чат] Нейросеть определила отказ: {co}. Ответ не требуется.")
+                    print(f"   [Чат] Нейросеть определила отказ: {co}. Ответ не требуется.")
                     save_or_update_chat_state(
                         chat_states, final_key,
                         url=clean_vac_url, qa=target_qa, chat_id=chat_id, company=co, title=vt,
@@ -1804,7 +1776,7 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                     break
 
                 if analysis.get("is_canned_ack") and not analysis.get("has_question"):
-                    print(f"   ℹ️ [Чат] Дежурное автоуведомление без вопросов ({co}). Ответ не требуется.")
+                    print(f"   [Чат] Дежурное автоуведомление без вопросов ({co}). Ответ не требуется.")
                     save_or_update_chat_state(
                         chat_states, final_key,
                         url=clean_vac_url, qa=target_qa, chat_id=chat_id, company=co, title=vt,
@@ -1834,18 +1806,15 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                     is_option_choice = (action_type == "click_option" and selected_opt) or (selected_opt in avail_options_texts)
                     chosen_val = selected_opt if is_option_choice else reply_text
 
-                    print(f"   ❓ Вопрос работодателя: {q_summary}")
+                    print(f"   Вопрос работодателя: {q_summary}")
                     if is_option_choice:
-                        print(f"   💡 Нейросеть выбрала вариант: \"{chosen_val}\" (из доступных: {avail_options_texts})")
+                        print(f"   Нейросеть выбрала вариант: \"{chosen_val}\" (из доступных: {avail_options_texts})")
                     else:
-                        print(f"   💡 Сформулирован ответ: \"{reply_text}\"")
+                        print(f"   Сформулирован ответ: \"{reply_text}\"")
 
-                    # Поле ввода перепроверяется заново ТОЛЬКО перед отправкой текста (LLM-анализ уже выполнен).
-                    # Если ответ требует текста и ввод недоступен — отправка откладывается без prompting пользователя,
-                    # статус остаётся нейтральным для повторной попытки в следующий запуск.
                     send_input_ok, send_input_reason = check_chat_input_available(page)
                     if not send_input_ok and not is_option_choice:
-                        print(f"   ⚠️ [{co}] {send_input_reason} — текстовый ответ не отправлен (сообщение проанализировано LLM; повторная отправка в следующий запуск).")
+                        print(f"   [{co}] {send_input_reason} — текстовый ответ не отправлен (сообщение проанализировано LLM; повторная отправка в следующий запуск).")
                         break
 
                     should_send, final_reply_text = confirm_or_edit_chat_reply(
@@ -1857,17 +1826,17 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                         available_options=avail_options_texts if is_option_choice else None
                     )
                     if not should_send:
-                        print("   ⏭️ Отправка сообщения отменена пользователем.")
+                        print("   Отправка сообщения отменена пользователем.")
                         break
 
                     ok = False
                     msg_res = ""
                     if is_option_choice and (final_reply_text in avail_options_texts or any(opt.lower() == final_reply_text.lower() for opt in avail_options_texts)):
                         target_btn_text = next((opt for opt in avail_options_texts if opt.lower() == final_reply_text.lower()), final_reply_text)
-                        print(f"   🔘 Нажимаем вариант ответа \"{target_btn_text}\" в чате...")
+                        print(f"   Нажимаем вариант ответа \"{target_btn_text}\" в чате...")
                         ok, msg_res = click_chat_option(page, target_btn_text)
                         if not ok:
-                            print(f"   ⚠️ Не удалось нажать кнопку ({msg_res}), пробуем отправить текстом...")
+                            print(f"   Не удалось нажать кнопку ({msg_res}), пробуем отправить текстом...")
                             ok, msg_res = send_chat_message(page, target_btn_text)
                     else:
                         ok, msg_res = send_chat_message(page, final_reply_text)
@@ -1875,8 +1844,8 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                     if ok:
                         answered_count += 1
                         msg_label = f"Выбран вариант: {final_reply_text}" if is_option_choice else f"Ответ отправлен: {final_reply_text[:60]}"
-                        print(f"   ✉️ {msg_label}")
-                        notify_user_macos("HH.ru ✉️ Ответ отправлен!", f"{co}: {final_reply_text[:60]}")
+                        print(f"   ✉{msg_label}")
+                        notify_user_macos("HH.ru ✉Ответ отправлен!", f"{co}: {final_reply_text[:60]}")
                         update_stream(action=f"Ответ отправлен: {co}", url=page.url, page=page)
                         save_or_update_chat_state(
                             chat_states, final_key,
@@ -1895,17 +1864,16 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                             has_unanswered_question=False,
                         )
                         prev_turn_hash = incoming_hash
-                        # Ждем реакцию чата/бота на отправленный ответ
                         try:
                             page.wait_for_timeout(2500)
                         except Exception:
                             pass
                         continue
                     else:
-                        print(f"   ⚠️ Не удалось отправить ответ: {msg_res}")
+                        print(f"   Не удалось отправить ответ: {msg_res}")
                         break
                 else:
-                    print("   ℹ️ Вопросов работодателя не обнаружено, ответ не требуется.")
+                    print("   Вопросов работодателя не обнаружено, ответ не требуется.")
                     save_or_update_chat_state(
                         chat_states, final_key,
                         url=clean_vac_url, qa=target_qa, chat_id=chat_id, company=co, title=vt,
@@ -1927,7 +1895,7 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                     break
 
         except Exception as e_single:
-            print(f"   ⚠️ Ошибка диалога {co}: {e_single}")
+            print(f"   Ошибка диалога {co}: {e_single}")
             try:
                 page = ensure_active_page(getattr(page, "context", None), page)
                 if not page.is_closed() and "chat" not in page.url:
@@ -1978,7 +1946,7 @@ def _handle_followup_for_chat(
 
     if days_elapsed < 7:
         next_date = action_dt + timedelta(days=7)
-        print(f"   ⏳ {co}: от {action_dt.strftime('%d.%m.%Y')} ({days_elapsed} дн.) — напоминать рано")
+        print(f"   {co}: от {action_dt.strftime('%d.%m.%Y')} ({days_elapsed} дн.) — напоминать рано")
         save_or_update_chat_state(
             chat_states, final_key,
             url=clean_vac_url, qa=target_qa, chat_id=chat_id, company=co, title=vt,
@@ -1996,10 +1964,10 @@ def _handle_followup_for_chat(
         return False
 
     if remind_count == 0:
-        print(f"   🔔 [{co} | {vt}] {days_elapsed} дн. без прогресса (>= 7 дн.) — проверяем отправку напоминания...")
+        print(f"   [{co} | {vt}] {days_elapsed} дн. без прогресса (>= 7 дн.) — проверяем отправку напоминания...")
         input_ok, input_reason = check_chat_input_available(page)
         if not input_ok:
-            print(f"   ⚠️ [{co}] Чат закрыт для ввода сообщения: {input_reason}")
+            print(f"   [{co}] Чат закрыт для ввода сообщения: {input_reason}")
             save_or_update_chat_state(
                 chat_states, final_key,
                 url=clean_vac_url, qa=target_qa, chat_id=chat_id, company=co, title=vt,
@@ -2020,14 +1988,14 @@ def _handle_followup_for_chat(
             company=co,
             days_elapsed=days_elapsed
         )
-        print(f"   💡 Напоминание: \"{remind_text}\"")
+        print(f"   Напоминание: \"{remind_text}\"")
 
         update_stream(action=f"Follow-up: {co}", url=page.url, page=page)
         ok, send_res = send_chat_message(page, remind_text)
         if ok:
             next_week = now + timedelta(days=7)
-            print(f"   ✉️ Напоминание отправлено: {co}")
-            notify_user_macos("HH.ru 🔔 Напоминание отправлено!", f"{co}: {remind_text[:60]}")
+            print(f"   ✉Напоминание отправлено: {co}")
+            notify_user_macos("HH.ru Напоминание отправлено!", f"{co}: {remind_text[:60]}")
             update_stream(action=f"Напоминание отправлено: {co}", url=page.url, page=page)
             save_or_update_chat_state(
                 chat_states, final_key,
@@ -2045,7 +2013,7 @@ def _handle_followup_for_chat(
                 notes=f"Отправлено напоминание о резюме (прошло {days_elapsed} дн.)"
             )
             return True
-        print(f"   ⚠️ Ошибка отправки напоминания ({co}): {send_res}")
+        print(f"   Ошибка отправки напоминания ({co}): {send_res}")
         return False
 
     reminded_at_dt = parse_iso_date(curr_state.get("reminded_at")) or action_dt
@@ -2053,7 +2021,7 @@ def _handle_followup_for_chat(
 
     if days_since_remind < 7:
         next_date = reminded_at_dt + timedelta(days=7)
-        print(f"   ⏳ [{co}] Напоминание отправлено {days_since_remind} дн. назад, ждём до {next_date.strftime('%d.%m.%Y')}.")
+        print(f"   [{co}] Напоминание отправлено {days_since_remind} дн. назад, ждём до {next_date.strftime('%d.%m.%Y')}.")
         save_or_update_chat_state(
             chat_states, final_key,
             url=clean_vac_url, qa=target_qa, chat_id=chat_id, company=co, title=vt,
@@ -2063,7 +2031,7 @@ def _handle_followup_for_chat(
         )
         return False
 
-    print(f"   🚫 [{co} | {vt}] Нет ответа {days_since_remind} дн. после напоминания -> молчаливый отказ.")
+    print(f"   [{co} | {vt}] Нет ответа {days_since_remind} дн. после напоминания -> молчаливый отказ.")
     save_or_update_chat_state(
         chat_states, final_key,
         url=clean_vac_url, qa=target_qa, chat_id=chat_id, company=co, title=vt,
@@ -2112,7 +2080,6 @@ def _process_single_reminder_chat(
     unread_count = t.get("unread", 0)
     card_dt = parse_hh_russian_date(dt_label, ref_date=now)
 
-    # ПРЕДВАРИТЕЛЬНАЯ ПРОВЕРКА СОСТОЯНИЯ ДО КЛИКА И АНАЛИЗА
     _, curr_state = find_chat_state(chat_states, qa=target_qa, chat_id=chat_id, company=co, title=vt)
     skip_reason = _should_skip_chat_card_before_click(
         curr_state=curr_state,
@@ -2123,7 +2090,7 @@ def _process_single_reminder_chat(
         now=now,
     )
     if skip_reason:
-        print(f"   ℹ️ [{co} | {vt}] {skip_reason}")
+        print(f"   [{co} | {vt}] {skip_reason}")
         return 0, 0, page
 
     answered_delta = 0
@@ -2147,7 +2114,7 @@ def _process_single_reminder_chat(
                     pass
                 chat_el.click(force=True, timeout=3000)
             except Exception as e_click:
-                print(f"   ⚠️ Не удалось кликнуть диалог {co}: {e_click}")
+                print(f"   Не удалось кликнуть диалог {co}: {e_click}")
                 return 0, 0, page
 
         try:
@@ -2172,7 +2139,7 @@ def _process_single_reminder_chat(
         final_key = clean_vac_url or state_key or target_qa
 
         if curr_state.get("status") in ("rejected", "forgotten", "archived", "closed"):
-            print(f"   ℹ️ [{co}] Ранее зафиксирован статус: {curr_state.get('status')}. Пропускаем.")
+            print(f"   [{co}] Ранее зафиксирован статус: {curr_state.get('status')}. Пропускаем.")
             return 0, 0, page
 
         msgs = extract_chat_messages(page)
@@ -2198,10 +2165,10 @@ def _process_single_reminder_chat(
             )
             if skip_status:
                 if skip_status in ("rejected", "forgotten", "archived", "closed"):
-                    print(f"   🚫 [Чат] Статус '{skip_status}' ранее подтвержден: {co}. Пропускаем.")
+                    print(f"   [Чат] Статус '{skip_status}' ранее подтвержден: {co}. Пропускаем.")
                     return 0, 0, page
                 elif skip_status == "interview":
-                    print(f"   📅 [Чат] Интервью уже зафиксировано: {co}. Пропускаем.")
+                    print(f"   [Чат] Интервью уже зафиксировано: {co}. Пропускаем.")
                     return 0, 0, page
                 else:
                     updated_entry = save_or_update_chat_state(
@@ -2228,10 +2195,8 @@ def _process_single_reminder_chat(
             chat_options = extract_chat_options(page)
             avail_options_texts = [opt["text"] for opt in chat_options]
             if avail_options_texts:
-                print(f"   🔘 Обнаружены готовые варианты ответов в чате ({len(avail_options_texts)}): {avail_options_texts}")
+                print(f"   Обнаружены готовые варианты ответов в чате ({len(avail_options_texts)}): {avail_options_texts}")
 
-            # Доступность поля ввода влияет ТОЛЬКО на отправку текста: смысл входящего сообщения всегда
-            # анализируется нейросетью (в переписке могут быть контакты, ссылки, отказ, приглашение на интервью).
             input_ok, input_reason = check_chat_input_available(page)
             if not input_ok:
                 try:
@@ -2240,10 +2205,10 @@ def _process_single_reminder_chat(
                     pass
                 input_ok, input_reason = check_chat_input_available(page)
             if not input_ok:
-                print(f"   ℹ️ [{co}] {input_reason} — сообщение будет проанализировано нейросетью; ответ через готовые кнопки, текстовый ответ — повтор в следующий запуск.")
+                print(f"   [{co}] {input_reason} — сообщение будет проанализировано нейросетью; ответ через готовые кнопки, текстовый ответ — повтор в следующий запуск.")
 
-            print(f"   📩 [{co} | {vt}] Входящее сообщение в истории: \"{incoming_text.replace(chr(10), ' ')[:140]}...\"")
-            print("   🧠 Анализируем сообщение через нейросеть...")
+            print(f"   [{co} | {vt}] Входящее сообщение в истории: \"{incoming_text.replace(chr(10), ' ')[:140]}...\"")
+            print("   Анализируем сообщение через нейросеть...")
             update_stream(action=f"Анализ сообщений через LLM: {co}", url=page.url, page=page)
             analysis = analyze_and_reply_hh_chat(
                 client=llm_client,
@@ -2259,11 +2224,11 @@ def _process_single_reminder_chat(
             )
 
             if analysis.get("llm_error") or "Сбой анализа LLM" in str(analysis.get("question_summary") or ""):
-                print(f"   ⚠️ [Чат] Сбой анализа LLM для {co} — оставляем диалог без кэширования для повторной проверки.")
+                print(f"   [Чат] Сбой анализа LLM для {co} — оставляем диалог без кэширования для повторной проверки.")
                 return 0, 0, page
 
             if analysis.get("is_rejection"):
-                print(f"   🚫 [Чат] Нейросеть определила отказ: {co}. Ответ не требуется.")
+                print(f"   [Чат] Нейросеть определила отказ: {co}. Ответ не требуется.")
                 save_or_update_chat_state(
                     chat_states, final_key,
                     url=clean_vac_url, qa=target_qa, chat_id=chat_id, company=co, title=vt,
@@ -2314,7 +2279,7 @@ def _process_single_reminder_chat(
                 return 0, 0, page
 
             if analysis.get("is_canned_ack") and not analysis.get("has_question"):
-                print(f"   ℹ️ [Чат] Дежурное автоуведомление без вопросов ({co}).")
+                print(f"   [Чат] Дежурное автоуведомление без вопросов ({co}).")
                 msg_dt = parse_hh_russian_date(last_msg.get("dateStr"), ref_date=now)
                 base_dt = msg_dt or card_dt or now
                 updated_entry = save_or_update_chat_state(
@@ -2356,18 +2321,15 @@ def _process_single_reminder_chat(
                 is_option_choice = (action_type == "click_option" and selected_opt) or (selected_opt in avail_options_texts)
                 chosen_val = selected_opt if is_option_choice else reply_text
 
-                print(f"   ❓ Вопрос работодателя: {q_summary}")
+                print(f"   Вопрос работодателя: {q_summary}")
                 if is_option_choice:
-                    print(f"   💡 Нейросеть выбрала вариант: \"{chosen_val}\" (из доступных: {avail_options_texts})")
+                    print(f"   Нейросеть выбрала вариант: \"{chosen_val}\" (из доступных: {avail_options_texts})")
                 else:
-                    print(f"   💡 Сформулирован ответ: \"{reply_text}\"")
+                    print(f"   Сформулирован ответ: \"{reply_text}\"")
 
-                # Поле ввода перепроверяется заново ТОЛЬКО перед отправкой текста (LLM-анализ уже выполнен).
-                # Если ответ требует текста и ввод недоступен — отправка откладывается без prompting пользователя,
-                # статус остаётся нейтральным для повторной попытки в следующий запуск.
                 send_input_ok, send_input_reason = check_chat_input_available(page)
                 if not send_input_ok and not is_option_choice:
-                    print(f"   ⚠️ [{co}] {send_input_reason} — текстовый ответ не отправлен (сообщение проанализировано LLM; повторная отправка в следующий запуск).")
+                    print(f"   [{co}] {send_input_reason} — текстовый ответ не отправлен (сообщение проанализировано LLM; повторная отправка в следующий запуск).")
                     return answered_delta, reminded_delta, page
 
                 should_send, final_reply_text = confirm_or_edit_chat_reply(
@@ -2379,17 +2341,17 @@ def _process_single_reminder_chat(
                     available_options=avail_options_texts if is_option_choice else None
                 )
                 if not should_send:
-                    print("   ⏭️ Отправка сообщения отменена пользователем.")
+                    print("   Отправка сообщения отменена пользователем.")
                     return 0, 0, page
 
                 ok = False
                 msg_res = ""
                 if is_option_choice and (final_reply_text in avail_options_texts or any(opt.lower() == final_reply_text.lower() for opt in avail_options_texts)):
                     target_btn_text = next((opt for opt in avail_options_texts if opt.lower() == final_reply_text.lower()), final_reply_text)
-                    print(f"   🔘 Нажимаем вариант ответа \"{target_btn_text}\" в чате...")
+                    print(f"   Нажимаем вариант ответа \"{target_btn_text}\" в чате...")
                     ok, msg_res = click_chat_option(page, target_btn_text)
                     if not ok:
-                        print(f"   ⚠️ Не удалось нажать кнопку ({msg_res}), пробуем отправить текстом...")
+                        print(f"   Не удалось нажать кнопку ({msg_res}), пробуем отправить текстом...")
                         ok, msg_res = send_chat_message(page, target_btn_text)
                 else:
                     ok, msg_res = send_chat_message(page, final_reply_text)
@@ -2397,8 +2359,8 @@ def _process_single_reminder_chat(
                 if ok:
                     answered_delta += 1
                     msg_label = f"Выбран вариант: {final_reply_text}" if is_option_choice else f"Ответ отправлен: {final_reply_text[:60]}"
-                    print(f"   ✉️ {msg_label}")
-                    notify_user_macos("HH.ru ✉️ Ответ отправлен!", f"{co}: {final_reply_text[:60]}")
+                    print(f"   ✉{msg_label}")
+                    notify_user_macos("HH.ru ✉Ответ отправлен!", f"{co}: {final_reply_text[:60]}")
                     save_or_update_chat_state(
                         chat_states, final_key,
                         url=clean_vac_url, qa=target_qa, chat_id=chat_id, company=co, title=vt,
@@ -2417,7 +2379,7 @@ def _process_single_reminder_chat(
                         has_unanswered_question=False,
                     )
                 else:
-                    print(f"   ⚠️ Не удалось отправить ответ: {msg_res}")
+                    print(f"   Не удалось отправить ответ: {msg_res}")
                 return answered_delta, reminded_delta, page
 
             msg_dt = parse_hh_russian_date(last_msg.get("dateStr"), ref_date=now)
@@ -2452,7 +2414,6 @@ def _process_single_reminder_chat(
                     reminded_delta += 1
             return answered_delta, reminded_delta, page
 
-        # Последнее сообщение НАШЕ (отклик или наш предыдущий ответ). Работодатель пока не ответил.
         if _handle_followup_for_chat(
             page=page, llm_client=llm_client, model_name=model_name,
             chat_states=chat_states, final_key=final_key, clean_vac_url=clean_vac_url,
@@ -2464,7 +2425,7 @@ def _process_single_reminder_chat(
         return answered_delta, reminded_delta, page
 
     except Exception as e_proc:
-        print(f"   ⚠️ Ошибка обработки напоминания {co}: {e_proc}")
+        print(f"   Ошибка обработки напоминания {co}: {e_proc}")
         try:
             page = ensure_active_page(getattr(page, "context", None), page)
             if not page.is_closed() and "chat" not in page.url:
@@ -2474,7 +2435,6 @@ def _process_single_reminder_chat(
             pass
         return 0, 0, page
     finally:
-        # После клика на hh.ru/chat список может сдвинуться — восстанавливаем позицию скролла перед следующим шагом
         try:
             after_metrics = _get_chat_list_scroll_metrics(page)
             if abs(after_metrics.get("scrollTop", 0) - saved_scroll_top) > 50:
@@ -2507,11 +2467,10 @@ def process_reminders_phase(
       через 7 дней после напоминания без ответа переводит в 'forgotten' (МОЛЧАЛИВЫЙ_ОТКАЗ).
     """
     print("\n" + "=" * 70)
-    print("🔔 ЭТАП 2: НАПОМИНАНИЯ ПО СТАРЫМ ОТКЛИКАМ БЕЗ ОТВЕТА > 7 ДНЕЙ (FOLLOW-UP)")
+    print("ЭТАП 2: НАПОМИНАНИЯ ПО СТАРЫМ ОТКЛИКАМ БЕЗ ОТВЕТА > 7 ДНЕЙ (FOLLOW-UP)")
     print("=" * 70)
 
-    # 1. Отключаем фильтр 'Только непрочитанные', чтобы показать все диалоги
-    print("📋 Переключаем фильтр на показ всех диалогов...")
+    print("Переключаем фильтр на показ всех диалогов...")
     set_chats_unread_filter(page, enable=False, llm_client=llm_client)
     page.wait_for_timeout(1200)
     update_stream(action="Проверка истории переписок (все диалоги)", url=page.url, page=page)
@@ -2540,7 +2499,7 @@ def process_reminders_phase(
         page = ensure_active_page(getattr(page, "context", None), page)
         try:
             if page.is_closed():
-                print("⚠️ Сессия браузера закрыта. Прерываем.")
+                print("Сессия браузера закрыта. Прерываем.")
                 break
         except Exception:
             break
@@ -2551,7 +2510,7 @@ def process_reminders_phase(
         visible_items = extract_chat_list_items(page)
 
         if scroll_step == 0 and not visible_items:
-            print("✨ Диалогов в списке не обнаружено.")
+            print("Диалогов в списке не обнаружено.")
             return 0, 0, page
 
         new_items: List[Dict[str, Any]] = []
@@ -2594,11 +2553,11 @@ def process_reminders_phase(
             reminded_count += rem_d
 
         if reached_cutoff:
-            print(f"⏹️ Достигнута граница истории диалогов (> {max_days} дн., дата ~{last_date_seen}). Проверено: {len(seen_keys)}.")
+            print(f"Достигнута граница истории диалогов (> {max_days} дн., дата ~{last_date_seen}). Проверено: {len(seen_keys)}.")
             break
 
         if added_here > 0 and (scroll_step == 0 or scroll_step % 5 == 0):
-            print(f"📜 [Follow-up] Просмотрено диалогов: {len(seen_keys)} (до ~{last_date_seen or '—'}) | Ответов: {answered_count} | Напоминаний: {reminded_count}")
+            print(f"[Follow-up] Просмотрено диалогов: {len(seen_keys)} (до ~{last_date_seen or '—'}) | Ответов: {answered_count} | Напоминаний: {reminded_count}")
             update_stream(action=f"Follow-up: {len(seen_keys)} чатов (~{last_date_seen or '—'})", url=page.url, page=page)
 
         step_px = max(350, int(client_h * 0.75)) if client_h > 0 else 600
@@ -2622,7 +2581,7 @@ def process_reminders_phase(
         else:
             no_progress_streak = 0
 
-    print(f"📋 Итог обхода диалогов: просмотрено {len(seen_keys)}, ответов {answered_count}, напоминаний {reminded_count}.")
+    print(f"Итог обхода диалогов: просмотрено {len(seen_keys)}, ответов {answered_count}, напоминаний {reminded_count}.")
     return answered_count, reminded_count, page
 
 
@@ -2641,7 +2600,7 @@ def process_all_unread_chats(page, llm_client, model_name, resume_text, qa_cfg, 
        - Если неделя после напоминания прошла без ответа -> помечаем как забытое (молчаливый отказ), больше не возвращаемся.
     """
     print("\n" + "=" * 70)
-    print("📬 ЗАПУСК КОМПЛЕКСНОЙ ОБРАБОТКИ ЧАТОВ HH.RU (НЕПРОЧИТАННЫЕ + FOLLOW-UP НАПОМИНАНИЯ)")
+    print("ЗАПУСК КОМПЛЕКСНОЙ ОБРАБОТКИ ЧАТОВ HH.RU (НЕПРОЧИТАННЫЕ + FOLLOW-UP НАПОМИНАНИЯ)")
     print("=" * 70)
 
     if applied_urls is None:
@@ -2660,7 +2619,7 @@ def process_all_unread_chats(page, llm_client, model_name, resume_text, qa_cfg, 
 
     page = ensure_active_page(getattr(page, "context", None), page)
     try:
-        print("🌐 Открываем раздел чатов: https://hh.ru/chat...")
+        print("Открываем раздел чатов: https://hh.ru/chat...")
         update_stream(action="Открытие раздела чатов hh.ru", url="https://hh.ru/chat", page=page)
         page.goto("https://hh.ru/chat", wait_until="domcontentloaded")
         page.wait_for_timeout(2500)
@@ -2669,17 +2628,16 @@ def process_all_unread_chats(page, llm_client, model_name, resume_text, qa_cfg, 
             hh_auth = check_hh_structure(page)
             if hh_auth and hh_auth.status == AuthState.LOGIN_REQUIRED:
                 print("[AUTH_REQUIRED] hh")
-                print("⚠️ [HH.RU] Требуется авторизация на hh.ru — нажмите кнопку «Логин» рядом с этапом.")
+                print("[HH.RU] Требуется авторизация на hh.ru — нажмите кнопку «Логин» рядом с этапом.")
                 return {"answered": 0, "reminded": 0, "auth_required": True}
         except Exception:
             pass
         update_stream(action="Раздел чатов hh.ru загружен", url=page.url, page=page)
         check_and_solve_captcha(page, "Открытие чата")
     except Exception as e_nav:
-        print(f"⚠️ Ошибка перехода к чатам hh.ru: {e_nav}")
+        print(f"Ошибка перехода к чатам hh.ru: {e_nav}")
         page = ensure_active_page(getattr(page, "context", None), page)
 
-    # ЭТАП 1: Непрочитанные диалоги
     try:
         answered_count, page = process_unread_chats_phase(
             page=page,
@@ -2694,10 +2652,9 @@ def process_all_unread_chats(page, llm_client, model_name, resume_text, qa_cfg, 
             now=now
         )
     except Exception as e_phase1:
-        print(f"⚠️ Ошибка в этапе 1 (непрочитанные диалоги): {e_phase1}")
+        print(f"Ошибка в этапе 1 (непрочитанные диалоги): {e_phase1}")
         page = ensure_active_page(getattr(page, "context", None), page)
 
-    # ЭТАП 2: Напоминания об откликах за последние 3 недели
     try:
         page = ensure_active_page(getattr(page, "context", None), page)
         phase2_answered, reminded_count, page = process_reminders_phase(
@@ -2714,14 +2671,13 @@ def process_all_unread_chats(page, llm_client, model_name, resume_text, qa_cfg, 
         )
         answered_count += phase2_answered
     except Exception as e_phase2:
-        print(f"⚠️ Ошибка в этапе 2 (напоминания follow-up): {e_phase2}")
+        print(f"Ошибка в этапе 2 (напоминания follow-up): {e_phase2}")
         page = ensure_active_page(getattr(page, "context", None), page)
 
-    # 3. Проверяем раздел negotiations для сброса бейджей отказов
     try:
         page = ensure_active_page(getattr(page, "context", None), page)
         if not page.is_closed():
-            print("\n🔍 Проверяем раздел откликов на наличие системных отказов...")
+            print("\n Проверяем раздел откликов на наличие системных отказов...")
             page.goto("https://hh.ru/applicant/negotiations", wait_until="domcontentloaded")
             page.wait_for_timeout(2000)
             discard_items = page.query_selector_all('[data-qa="negotiations-item-status_discard"]')
@@ -2734,10 +2690,10 @@ def process_all_unread_chats(page, llm_client, model_name, resume_text, qa_cfg, 
                 except Exception:
                     pass
     except Exception as e_neg:
-        print(f"ℹ️ Пропуск сброса бейджей negotiations: {e_neg}")
+        print(f"Пропуск сброса бейджей negotiations: {e_neg}")
 
     print("\n" + "=" * 70)
-    print("🎉 ОБРАБОТКА ЧАТОВ И НАПОМИНАНИЙ HH.RU ПОЛНОСТЬЮ ЗАВЕРШЕНА!")
+    print("ОБРАБОТКА ЧАТОВ И НАПОМИНАНИЙ HH.RU ПОЛНОСТЬЮ ЗАВЕРШЕНА!")
     print(f"   • Отправлено ответов на вопросы: {answered_count}")
     print(f"   • Отправлено напоминаний о резюме: {reminded_count}")
     print(f"   • Всего чатов на контроле: {len(chat_states)}")

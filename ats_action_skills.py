@@ -69,7 +69,7 @@ STRATEGY_DEFAULTS: Dict[str, List[str]] = {
 class ActionResult:
     """Унифицированный итог выполнения одного Action-модуля."""
 
-    status: str  # DONE | SKIPPED | IN_PROGRESS | FAILED_RETRYABLE | DOM_CHANGED
+    status: str
     action_name: str
     element_id: Optional[int]
     field_label: str
@@ -404,7 +404,6 @@ def execute_text_fill(
             )
             continue
 
-        # Безопасно снимаем фокус, чтобы форма сбросила красную подсветку обязательности / onBlur-валидацию
         _safe_blur_element(target_frame, eid, find_el_js)
         try:
             active_page.wait_for_timeout(100)
@@ -498,7 +497,6 @@ def execute_toggle_check(
             )
         if sid == "S2_playwright_check":
             if _is_toggle_checked_in_dom(target_frame, eid, find_el_js) is True and want_checked:
-                # Если force_retry на уже отмеченном checkbox, сначала сбрасываем и снова отмечаем через Playwright
                 loc.uncheck(timeout=1500, force=True)
                 if active_page:
                     active_page.wait_for_timeout(50)
@@ -608,9 +606,6 @@ def execute_toggle_check(
             except Exception:
                 pass
         now_state = _is_toggle_checked_in_dom(target_frame, eid, find_el_js)
-        # Если мы перепробовали альтернативную стратегию на уже-отмеченном чекбоксе (force_retry):
-        # 1) стратегия, которая ничего не переключила (no-op на S2 без изменений), не считается подтверждённым переключением
-        # 2) если стратегия реально переключила в противоположное состояние — вызываем ту же стратегию повторно, чтобы вернуть want_checked.
         if recheck_via_toggle:
             if sid != "S2_playwright_check" and now_state == cur_state:
                 continue
@@ -639,7 +634,6 @@ def execute_toggle_check(
             url, action_name, sid, sig, False, f"remained not {want_checked}", session_failed_strategies
         )
 
-    # Защита от случайного снятия ранее отмеченного чекбокса при эксперименте
     if recheck_via_toggle and _is_toggle_checked_in_dom(target_frame, eid, find_el_js) != want_checked:
         try:
             if want_checked:
@@ -978,7 +972,6 @@ def _await_upload_dom_confirmation(page, input_locator, upload_path: str, timeou
         waited += poll_ms
     if not in_file_ok:
         return False, f"input.files пуст после {timeout_ms} мс ожидания — файл не зарегистрирован"
-    # Даём виджету время отобразить карточку/чип файла (асинхронный рендер React/Vue)
     widget_waited = 0
     while widget_waited <= 4000:
         try:
@@ -1015,7 +1008,7 @@ def _upload_result_after_set(active_page, input_locator, eid: int, label: str, u
     if confirmed:
         try:
             from browser_streamer import update_stream
-            update_stream(action=f"📎 Резюме прикреплено: {basename}", url=active_page.url, page=active_page)
+            update_stream(action=f"Резюме прикреплено: {basename}", url=active_page.url, page=active_page)
         except Exception:
             pass
         return ActionResult(
@@ -1190,7 +1183,6 @@ def execute_page_scroll(
     strategies = resolve_strategy_order(url, action_name, sig, session_failed_strategies)
     container_first = ["S0_target_container_scroll", "S5_hover_wheel_scroll"]
     if scope == "dropdown":
-        # Под открытым дропдауном страница НЕ скроллится: только контейнерные тактики
         strategies = list(container_first)
     elif scope == "page":
         strategies = [s for s in strategies if s not in container_first]
@@ -1224,8 +1216,6 @@ def execute_page_scroll(
         last_strat = sid
         try:
             if sid == "S0_target_container_scroll":
-                # Порядок целей в auto: при заданном eid приоритет у предка целевого элемента,
-                # иначе сначала открытый список выпадающего меню, затем крупнейший контейнер.
                 js_scope_order = ("element", "dropdown", "container") if eid is not None else (
                     ("dropdown", "element", "container") if scope == "auto" else (scope,)
                 )
@@ -1418,7 +1408,6 @@ def execute_page_scroll(
                         detail=f"{new_y}/{new_max or max_y}px",
                     )
             elif sid == "S5_hover_wheel_scroll":
-                # Колёсико под курсором над открытым дропдауном: браузер скроллит именно контейнер опций
                 center = active_page.evaluate(
                     """(dir) => {
                     const isVis = (n) => {

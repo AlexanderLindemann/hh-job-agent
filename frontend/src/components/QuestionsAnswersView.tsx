@@ -26,7 +26,6 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
   const [isLoading, setIsLoading] = useState(!initialItems || initialItems.length === 0)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
-  // New question form state
   const [isAdding, setIsAdding] = useState(false)
   const [newQuestion, setNewQuestion] = useState('')
   const [newAnswer, setNewAnswer] = useState('')
@@ -212,7 +211,6 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
 
   return (
     <div className="flex flex-col h-full min-h-0 bg-neutral-950 border border-neutral-900 rounded-none overflow-hidden">
-      {/* Header Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-neutral-900 border-b border-neutral-850 shrink-0">
         <div className="flex items-center gap-2">
           <span className="text-xs font-bold uppercase tracking-wider text-white">
@@ -259,7 +257,6 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2 flex-1 max-w-md justify-end">
-          {/* Search Input */}
           <div className="relative flex-1">
             <input
               type="text"
@@ -279,7 +276,6 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
             )}
           </div>
 
-          {/* Add Question Button */}
           <button
             type="button"
             onClick={() => setIsAdding(!isAdding)}
@@ -294,7 +290,6 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
         </div>
       </div>
 
-      {/* Add New Entry Inline Form */}
       {isAdding && (
         <form
           onSubmit={handleAddNewSubmit}
@@ -348,7 +343,6 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
         </form>
       )}
 
-      {/* Q&A Items List */}
       <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3 divide-y divide-neutral-900">
         {isLoading && items.length === 0 ? (
           <div className="text-center py-16 text-neutral-500 text-xs font-mono">
@@ -381,7 +375,6 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
             const currentVal = editedAnswers[originalIndex] ?? item.answer
             const status = saveStatuses[originalIndex]
 
-            // Main question label (first keyword with capital letter or prominent)
             const mainTitle = item.keywords[0]
               ? item.keywords[0].charAt(0).toUpperCase() + item.keywords[0].slice(1)
               : 'Вопрос соискателю'
@@ -391,7 +384,6 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
                 key={originalIndex}
                 className="pt-3 first:pt-0 space-y-2 group"
               >
-                {/* Question Title & Keyword Badges */}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-xs font-bold text-neutral-200">
@@ -464,7 +456,6 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
                   </div>
                 </div>
 
-                {/* Answer Editable Field */}
                 <div>
                   <textarea
                     value={currentVal}
@@ -496,7 +487,6 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
                   </div>
                 )}
 
-                {/* Save / Revert Buttons for Edited Item */}
                 {isEdited && (
                   <div className="flex items-center justify-end gap-2 pt-1">
                     <button
@@ -521,7 +511,6 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
         )}
       </div>
 
-      {/* Footer Info */}
       <div className="px-4 py-2 bg-neutral-900 border-t border-neutral-850 flex items-center justify-between text-[11px] text-neutral-400 font-mono">
         <span>Все изменения сохраняются в qa_answers.json и сразу активны в нейросети</span>
         <span>{filteredItems.length} из {items.length}</span>

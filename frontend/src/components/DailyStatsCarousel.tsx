@@ -92,7 +92,6 @@ const DayCard: React.FC<DayCardProps> = ({
   }
 
   const handleClose = () => {
-    // Плавно закрываем, не сбрасывая selectedPlatform, чтобы не было мерцания
     setIsFlipped(false)
     setActiveTooltipIndex(null)
   }
@@ -145,8 +144,6 @@ const DayCard: React.FC<DayCardProps> = ({
       ? day.platforms[selectedPlatform].vacancies
       : []
 
-  // Сортировка: сначала успешно отправленные, затем с ошибками, затем всё остальное
-  // Внутри каждой группы — самые свежие сверху (по убыванию date_time/time)
   const sortedVacancies = [...rawVacancies].sort((a, b) => {
     const getPriority = (v: VacancyItem) => {
       const st = (v.status || '').toUpperCase()
@@ -158,7 +155,7 @@ const DayCard: React.FC<DayCardProps> = ({
         st.includes('УСПЕШНО') ||
         st.includes('ОТПРАВЛЕН')
       if (isSucc) {
-        return 0 // Успешно отправленные — ПЕРВЫМИ
+        return 0
       }
       if (
         v.is_error ||
@@ -168,16 +165,15 @@ const DayCard: React.FC<DayCardProps> = ({
         st.includes('ERROR') ||
         rs.includes('ОШИБК')
       ) {
-        return 1 // Ошибочные отклики — вторыми (для возможности ручного доотклика)
+        return 1
       }
-      return 2 // Всё остальное (пропущенные по скорингу и т.д.) — третьими
+      return 2
     }
     const prioDiff = getPriority(a) - getPriority(b)
     if (prioDiff !== 0) {
       return prioDiff
     }
 
-    // Внутри группы: самые свежие сверху
     const dtA = a.date_time || a.time || ''
     const dtB = b.date_time || b.time || ''
     return dtB.localeCompare(dtA)
@@ -221,7 +217,6 @@ const DayCard: React.FC<DayCardProps> = ({
           isFlipped ? 'rotate-y-180' : ''
         }`}
       >
-        {/* ЛИЦЕВАЯ СТОРОНА КАРТОЧКИ */}
         <div
           className={`absolute inset-0 backface-hidden overflow-hidden p-3.5 flex flex-col rounded-none transition-colors ${
             isLatest
@@ -229,7 +224,6 @@ const DayCard: React.FC<DayCardProps> = ({
               : 'bg-neutral-900 text-neutral-100 hover:bg-neutral-850'
           }`}
         >
-          {/* Дата и общее количество (верхняя строка) */}
           <div
             onClick={isMobile ? onToggleExpand : undefined}
             className={`flex items-center justify-between text-xs font-mono h-4 shrink-0 ${
@@ -257,7 +251,6 @@ const DayCard: React.FC<DayCardProps> = ({
             </div>
           </div>
 
-          {/* Основная цифра откликов (фиксированная высота и отступ — ВСЕГДА на одном уровне во всех карточках) */}
           <div className="h-9 my-2 flex items-baseline gap-2 shrink-0">
             <span
               className={`text-2xl font-bold font-mono tracking-tight ${
@@ -275,7 +268,6 @@ const DayCard: React.FC<DayCardProps> = ({
             </span>
           </div>
 
-          {/* Список площадок (flex-1 min-h-0 с overflow-y-auto — min-h-0 обязателен, иначе flex-элемент не сжимается и скролл не работает) */}
           <div
             className={`flex-1 min-h-0 overflow-y-auto pt-2 border-t space-y-1.5 scrollbar-none ${
               isLatest ? 'border-neutral-300' : 'border-neutral-800'
@@ -312,7 +304,6 @@ const DayCard: React.FC<DayCardProps> = ({
               </div>
             ))}
 
-            {/* Нулевой день (новый пользователь без истории): явный плейсхолдер вместо пустой области */}
             {sortedPlatforms.length === 0 && (
               <div className="text-[11px] font-mono text-neutral-500 py-2 text-center">
                 Нет откликов
@@ -321,7 +312,6 @@ const DayCard: React.FC<DayCardProps> = ({
           </div>
         </div>
 
-        {/* ОБРАТНАЯ СТОРОНА КАРТОЧКИ (ПЕРЕВЕРНУТАЯ) */}
         <div
           className={`absolute inset-0 backface-hidden rotate-y-180 overflow-hidden p-3.5 flex flex-col rounded-none transition-colors ${
             isLatest
@@ -329,7 +319,6 @@ const DayCard: React.FC<DayCardProps> = ({
               : 'bg-neutral-900 text-neutral-100'
           }`}
         >
-          {/* Шапка: Кнопка Назад СЛЕВА, название площадки, количество */}
           <div className="flex items-center gap-2 pb-1.5 text-xs font-mono shrink-0">
                 <button
                   type="button"
@@ -349,7 +338,6 @@ const DayCard: React.FC<DayCardProps> = ({
                 </span>
               </div>
 
-          {/* Список вакансий: сперва успешно отправленные, затем ошибки, затем остальные */}
           <div
             className={`flex-1 min-h-0 overflow-y-auto space-y-1 py-1 pr-1 text-xs font-mono ${
               isLatest ? 'scroll-light' : 'scroll-dark'
@@ -378,11 +366,9 @@ const DayCard: React.FC<DayCardProps> = ({
                 const isPending = submittingUrls.has(v.url)
                 const isNearBottom = i > 0 && i >= sortedVacancies.length - 2
 
-                // Вакансия подошла, если оценка нейросети score >= 7/10 (строго по оценке, без поиска по ключевым словам)
                 const scoreVal = parseInt(String(v.score || '').split('/')[0].trim(), 10)
                 const isSuitable = !isNaN(scoreVal) && scoreVal >= 7
 
-                // Кнопка стрелки вверх отображается ТОЛЬКО если вакансия подошла нейросети, но система не смогла откликнуться (либо уже отправлена вручную)
                 const showManualApplyButton = (isSuitable && !isSuccess) || isManual
 
                 return (
@@ -394,7 +380,6 @@ const DayCard: React.FC<DayCardProps> = ({
                         : 'hover:bg-neutral-800/50 text-neutral-200'
                     }`}
                   >
-                    {/* Вакансия в одну строку (без названия компании) */}
                     <a
                       href={v.url}
                       target="_blank"
@@ -407,7 +392,6 @@ const DayCard: React.FC<DayCardProps> = ({
                       {v.title}
                     </a>
 
-                    {/* Статус (только галочка при успехе), Стрелка вверх (ручной отклик), Вопросик (Причина), Логи (иконка) */}
                     <div className="flex items-center gap-1 shrink-0">
                       <span
                         className={`text-xs font-mono font-bold shrink-0 ${
@@ -432,7 +416,6 @@ const DayCard: React.FC<DayCardProps> = ({
                         {isError ? '✕' : isSuccess ? '✓' : '—'}
                       </span>
 
-                      {/* Кнопка ручного отклика: Стрелка вверх (ТОЛЬКО для подходящих вакансий, где отклик не удался, либо уже отправлено вручную) */}
                       {showManualApplyButton && (
                         <button
                           type="button"
@@ -461,7 +444,6 @@ const DayCard: React.FC<DayCardProps> = ({
                         </button>
                       )}
 
-                      {/* Кнопка с вопросиком: ТОЛЬКО если отклик НЕ успешный */}
                       {!isSuccess && (
                         <button
                           type="button"
@@ -484,7 +466,6 @@ const DayCard: React.FC<DayCardProps> = ({
                         </button>
                       )}
 
-                      {/* Кнопка [Логи]: Иконка вместо квадрата с надписью */}
                       <button
                         type="button"
                         onClick={(e) => {
@@ -528,7 +509,6 @@ const DayCard: React.FC<DayCardProps> = ({
                       </button>
                     </div>
 
-                    {/* Tooltip причины по клику (absolute popover, не сдвигает и не меняет размер карточки) */}
                     {activeTooltipIndex === i && !isSuccess && (
                       <div
                         className={`absolute right-1 z-30 w-64 p-2 text-[10px] leading-tight border shadow-xl select-text max-h-48 overflow-y-auto ${
@@ -622,7 +602,6 @@ export const DailyStatsCarousel: React.FC<DailyStatsCarouselProps> = ({
 
   return (
     <div className="space-y-2.5 lg:space-y-3">
-      {/* Header with Navigation - styled with matching height and container to right switcher */}
       <div className="w-full flex items-center justify-between bg-neutral-900 px-3 p-1 border border-neutral-850 shrink-0 h-[38px]">
         <div className="flex items-center gap-2">
           <span className="font-semibold text-white uppercase tracking-wider text-[11px]">
@@ -649,7 +628,6 @@ export const DailyStatsCarousel: React.FC<DailyStatsCarouselProps> = ({
         </div>
       </div>
 
-      {/* Swipeable / Scrollable Carousel */}
       <div
         ref={scrollRef}
         className="flex gap-2.5 overflow-x-auto pb-1 scrollbar-none select-none scroll-smooth snap-x snap-mandatory"

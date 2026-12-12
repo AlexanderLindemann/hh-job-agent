@@ -59,7 +59,7 @@ browser_resilience.patch_playwright_resilience()
 
 CONFIG_PATH = os.path.abspath("./config.json")
 TG_USER_DATA_DIR = os.path.abspath("./telegram_browser_data")
-TG_MID_OFFSET = 4294967296  # 2**32 смещение data-mid в Telegram Web K
+TG_MID_OFFSET = 4294967296
 TRIAGE_BATCH_SIZE = 8
 
 
@@ -87,7 +87,7 @@ def ensure_active_page(context, page=None):
                 pass
             return new_p
     except Exception as e:
-        print(f"⚠️ [ensure_active_page] Ошибка восстановления страницы: {e}")
+        print(f"[ensure_active_page] Ошибка восстановления страницы: {e}")
     return None
 
 
@@ -163,7 +163,7 @@ def extract_contacts(
                 company=company,
             )
         except Exception as e_llm:
-            print(f"⚠️ Ошибка LLM при поиске контактов в посте: {e_llm}")
+            print(f"Ошибка LLM при поиске контактов в посте: {e_llm}")
             return {"is_error": True, "tg_contacts": [], "emails": [], "ext_urls": []}
 
     organized = organize_extracted_contacts(contacts_data, candidate_cfg=candidate_cfg)
@@ -260,7 +260,6 @@ def _parse_date_string(date_str: str, now: datetime) -> datetime | None:
     if "вчера" in s or "yesterday" in s:
         return datetime.fromtimestamp(now.timestamp() - 86400)
 
-    # ISO YYYY-MM-DD
     m_iso = re.search(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", s)
     if m_iso:
         try:
@@ -268,7 +267,6 @@ def _parse_date_string(date_str: str, now: datetime) -> datetime | None:
         except ValueError:
             pass
 
-    # DD.MM.YYYY или DD/MM/YYYY
     m_dot = re.search(r"\b(\d{1,2})[./](\d{1,2})[./](\d{2,4})\b", s)
     if m_dot:
         try:
@@ -445,7 +443,6 @@ def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool,
 
     switched = False
 
-    # 1. Пробуем поиск через верхнюю строку поиска Telegram Web K (для публичных @username)
     if kind == "public":
         search_input = page.query_selector("input.input-search-input")
         if search_input and search_input.is_visible():
@@ -470,7 +467,6 @@ def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool,
                         switched = True
                         break
 
-                # Сбрасываем строку поиска, чтобы не оставлять её открытой
                 clear_btn = page.query_selector(".input-search .input-search-clear, .sidebar-header .btn-icon.tgico-close")
                 if clear_btn and clear_btn.is_visible():
                     try:
@@ -479,9 +475,8 @@ def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool,
                     except Exception:
                         pass
             except Exception as e_search:
-                print(f"ℹ️ Поиск @{norm_target} через строку поиска: {e_search}")
+                print(f"Поиск @{norm_target} через строку поиска: {e_search}")
 
-    # 2. Если поиск не сработал или чат приватный — проверяем видимый список чатов
     if not switched:
         if is_private and peer_id_target:
             ch_el = (
@@ -502,7 +497,6 @@ def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool,
             except Exception:
                 switched = False
 
-    # 3. Если не открылось или чат остался прежним — чистая навигация через about:blank (сброс SPA-состояния)
     cur_meta = _get_active_chat_meta(page)
     if is_private:
         still_same_chat = (
@@ -524,7 +518,7 @@ def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool,
 
     if not switched or not cur_meta.get("exists") or still_same_chat:
         tg_url = f"https://web.telegram.org/k/{web_hash}"
-        print(f"🔗 Чистый переход по ссылке: {tg_url}")
+        print(f"Чистый переход по ссылке: {tg_url}")
         try:
             page.goto("about:blank", wait_until="domcontentloaded", timeout=10000)
             page.goto(tg_url, wait_until="domcontentloaded", timeout=35000)
@@ -533,7 +527,6 @@ def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool,
         except Exception as e_nav:
             return False, f"Ошибка перехода к {tg_url}: {e_nav}"
 
-    # Ждём появления активного чата и постов
     for _ in range(8):
         cur_meta = _get_active_chat_meta(page)
         if cur_meta.get("exists") and (
@@ -555,14 +548,12 @@ def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool,
     ):
         return False, f"Приватный канал/группа {display_target} не найден(а) в Telegram Web (проверьте подписку)"
 
-    # Проверка на всплывающую ошибку "Username not found"
     toast_el = page.query_selector(".toast")
     if toast_el and toast_el.is_visible():
         toast_txt = (toast_el.inner_text() or "").strip()
         if any(err_w in toast_txt.lower() for err_w in ["not found", "не найден", "invalid", "expired"]):
             return False, f"Telegram вернул ошибку: {toast_txt}"
 
-    # Если при наличии предыдущего чата peerId, title и hash не сменились — отказ
     if is_private:
         if (
             prev_meta.get("exists")
@@ -606,7 +597,6 @@ def _scroll_to_bottom_and_load_period(page, tg_period: str, max_scroll_ups: int 
     except Exception:
         pass
 
-    # Если период > 1 дня или all — делаем несколько шагов вверх, пока не выйдем за период или лимит
     p_str = str(tg_period).lower().strip()
     want_more = p_str == "all" or (p_str.replace(".", "", 1).isdigit() and float(p_str) >= 1)
     if not want_more:
@@ -821,25 +811,24 @@ def _enqueue_and_log_vacancy(
                 processed_vacancies.add((c_norm, t_norm))
 
             print(
-                f"📥 [Очередь Отложенных] '{title}' ({company}) сохранено (записей: {inserted}): "
+                f"[Очередь Отложенных] '{title}' ({company}) сохранено (записей: {inserted}): "
                 f"Telegram={len(tgs)}, Email={len(ems)}, ATS={len(exts)} | {post_link}"
             )
             streamer = get_active_streamer()
             if streamer:
                 streamer.update(
-                    action=f"📥 В отложенные: {title[:32]} ({company[:20]})",
+                    action=f"В отложенные: {title[:32]} ({company[:20]})",
                     url=post_link,
                     title=f"{title} - {company}",
                     score=score if score > 0 else None,
                 )
             return True, False
         except Exception as e_q:
-            print(f"⚠️ Ошибка добавления '{title}' в multichannel_queue: {e_q}")
+            print(f"Ошибка добавления '{title}' в multichannel_queue: {e_q}")
             return False, False
 
-    # Если все найденные контакты уже отработаны ранее — фиксируем только в telegram_seen_posts (без статистики вакансий)
     if skip_reason:
-        print(f"⚡ [Пропуск отклика]: {skip_reason}")
+        print(f"[Пропуск отклика]: {skip_reason}")
         applied_hashes.add(post_hash)
         applied_hashes.add(post_link)
         if c_norm and t_norm:
@@ -852,7 +841,6 @@ def _enqueue_and_log_vacancy(
         }])
         return False, True
 
-    # Контакты не найдены или поддерживается только запрещённый мессенджер MAX
     has_max = (
         any("max.ru" in str(u).lower() for u in (raw_contacts.get("other") or []))
         or "мессенджер max" in (post.get("text") or "").lower()
@@ -1056,7 +1044,6 @@ def _process_telegram_chat_dialogue(
     if not messages:
         return {"handled": False, "replied": False, "status": "empty"}
 
-    # Помечаем цитаты сообщений самого кандидата по имени/нику из профиля
     cand_aliases = {
         str(candidate_cfg.get(k) or "").strip().lower().lstrip("@")
         for k in ("name", "name_en", "telegram")
@@ -1079,7 +1066,7 @@ def _process_telegram_chat_dialogue(
         curr_qa_hash=curr_qa_hash,
     )
     if not new_incoming:
-        print(f"💬 [@{clean_target}] Новых неотвеченных сообщений для диалога нет.")
+        print(f"[@{clean_target}] Новых неотвеченных сообщений для диалога нет.")
         return {"handled": True, "replied": False, "status": "unchanged"}
 
     new_incoming = new_incoming[-12:]
@@ -1094,9 +1081,9 @@ def _process_telegram_chat_dialogue(
     last_snippet = (last_in_msg.get("text") or "").replace("\n", " ")[:180]
     now_iso = datetime.now().isoformat()
 
-    print(f"💬 [@{clean_target}] Анализ диалога ({peer_type}, новых сообщений: {len(new_incoming)})...")
+    print(f"[@{clean_target}] Анализ диалога ({peer_type}, новых сообщений: {len(new_incoming)})...")
     if streamer:
-        streamer.update(action=f"🧠 Анализ чата @{clean_target}", url=page.url, title=f"Telegram: {open_info}")
+        streamer.update(action=f"Анализ чата @{clean_target}", url=page.url, title=f"Telegram: {open_info}")
 
     analysis = analyze_and_reply_telegram_chat(
         client=llm_client,
@@ -1112,7 +1099,7 @@ def _process_telegram_chat_dialogue(
     )
 
     if analysis.get("llm_error"):
-        print(f"🛑 [Сбой LLM] Диалог @{clean_target} оставлен для повторной проверки: {analysis.get('reason')}")
+        print(f"[Сбой LLM] Диалог @{clean_target} оставлен для повторной проверки: {analysis.get('reason')}")
         return {"handled": False, "replied": False, "status": "llm_error"}
 
     base_state = {
@@ -1134,7 +1121,7 @@ def _process_telegram_chat_dialogue(
 
     if not analysis.get("is_work_related"):
         reason = analysis.get("reason") or "сообщения не относятся к рабочим вопросам"
-        print(f"⏭️ [@{clean_target}] Не относится к работе ({reason}) — пропускаем.")
+        print(f"[@{clean_target}] Не относится к работе ({reason}) — пропускаем.")
         base_state.update({"status": "ignored_non_work", "notes": reason})
         db.save_chat_state(state_key, base_state)
         chat_states[state_key] = base_state
@@ -1142,7 +1129,7 @@ def _process_telegram_chat_dialogue(
 
     if not analysis.get("is_addressed_to_me"):
         reason = analysis.get("reason") or "нет личного обращения к кандидату"
-        print(f"⏭️ [@{clean_target}] Личного обращения к кандидату нет ({reason}).")
+        print(f"[@{clean_target}] Личного обращения к кандидату нет ({reason}).")
         base_state.update({"status": "ignored_not_addressed", "notes": reason})
         db.save_chat_state(state_key, base_state)
         chat_states[state_key] = base_state
@@ -1150,7 +1137,7 @@ def _process_telegram_chat_dialogue(
 
     if analysis.get("is_rejection"):
         reason = analysis.get("reason") or "отказ в переписке"
-        print(f"🚫 [@{clean_target}] Определён отказ: {reason}")
+        print(f"[@{clean_target}] Определён отказ: {reason}")
         base_state.update({"status": "rejected", "notes": reason})
         db.save_chat_state(state_key, base_state)
         chat_states[state_key] = base_state
@@ -1172,8 +1159,8 @@ def _process_telegram_chat_dialogue(
             "reason": q_sum,
             "timestamp": now_iso,
         })
-        print(f"📅 [@{clean_target}] Сохранено во вкладку «Интервью»: {q_sum}")
-        _notify_telegram_event("Telegram 📅 Требуется внимание", f"{open_info}: {q_sum[:70]}")
+        print(f"[@{clean_target}] Сохранено во вкладку «Интервью»: {q_sum}")
+        _notify_telegram_event("Telegram Требуется внимание", f"{open_info}: {q_sum[:70]}")
         base_state.update({"status": st_name, "notes": q_sum})
         db.save_chat_state(state_key, base_state)
         chat_states[state_key] = base_state
@@ -1181,7 +1168,7 @@ def _process_telegram_chat_dialogue(
 
     if analysis.get("is_canned_ack") and not analysis.get("has_question"):
         reason = analysis.get("reason") or "сообщение без вопроса"
-        print(f"ℹ️ [@{clean_target}] Вопросов нет ({reason}) — ответ не требуется.")
+        print(f"[@{clean_target}] Вопросов нет ({reason}) — ответ не требуется.")
         base_state.update({"status": "waiting", "notes": reason})
         db.save_chat_state(state_key, base_state)
         chat_states[state_key] = base_state
@@ -1193,25 +1180,25 @@ def _process_telegram_chat_dialogue(
         prev_out_text = (messages[last_out_idx].get("text") or "").strip() if last_out_idx >= 0 else ""
         stored_out_text = (curr_state.get("last_outgoing_text") or "").strip()
         if reply_text == prev_out_text or reply_text == stored_out_text:
-            print(f"⏭️ [@{clean_target}] Сформированный ответ совпал с уже отправленным — пропуск повтора.")
+            print(f"[@{clean_target}] Сформированный ответ совпал с уже отправленным — пропуск повтора.")
             base_state.update({"status": "replied", "notes": q_summary, "last_outgoing_text": reply_text})
             db.save_chat_state(state_key, base_state)
             chat_states[state_key] = base_state
             return {"handled": True, "replied": False, "status": "duplicate_reply_skipped"}
 
-        print(f"❓ [@{clean_target}] Вопрос: {q_summary}")
-        print(f"✍️ [@{clean_target}] Отправляем ответ: \"{reply_text}\"")
+        print(f"[@{clean_target}] Вопрос: {q_summary}")
+        print(f"[@{clean_target}] Отправляем ответ: \"{reply_text}\"")
         if streamer:
-            streamer.update(action=f"✍️ Ответ в @{clean_target}", url=page.url, title=f"Telegram: {open_info}")
+            streamer.update(action=f"Ответ в @{clean_target}", url=page.url, title=f"Telegram: {open_info}")
 
         ok_send, send_msg = send_text_reply_on_active_telegram_chat(page, reply_text, target_label=f"@{clean_target}")
         if not ok_send:
-            print(f"⚠️ [@{clean_target}] Не удалось отправить ответ: {send_msg}")
+            print(f"[@{clean_target}] Не удалось отправить ответ: {send_msg}")
             return {"handled": False, "replied": False, "status": "send_failed"}
 
-        print(f"✅ [@{clean_target}] Ответ отправлен и подтверждён в чате!")
+        print(f"[@{clean_target}] Ответ отправлен и подтверждён в чате!")
         db.log_employer_question(q_summary, reply_text, source="telegram_chat")
-        _notify_telegram_event("Telegram 💬 Ответ отправлен", f"{open_info}: {q_summary[:70]}")
+        _notify_telegram_event("Telegram Ответ отправлен", f"{open_info}: {q_summary[:70]}")
         base_state.update({
             "status": "replied",
             "notes": q_summary,
@@ -1255,7 +1242,7 @@ def process_telegram_channel(
 ) -> tuple[int, int, int]:
     """Обрабатывает канал/группу/личный чат Telegram: отвечает на личные рабочие вопросы и собирает вакансии."""
     print("\n" + "=" * 65)
-    print(f"📢 Обработка канала/группы Telegram: {ch_label} ({ch_target})")
+    print(f"Обработка канала/группы Telegram: {ch_label} ({ch_target})")
     print("=" * 65)
 
     queued_cnt, skp_cnt, prc_cnt = 0, 0, 0
@@ -1270,12 +1257,12 @@ def process_telegram_channel(
 
     ok_open, open_info = open_telegram_channel(page, clean_target, ch_label)
     if not ok_open:
-        print(f"⚠️ Пропуск {ch_label}: {open_info}")
+        print(f"Пропуск {ch_label}: {open_info}")
         return 0, 0, 0
 
-    print(f"✅ Открыт чат: '{open_info}' (@{clean_target})")
+    print(f"Открыт чат: '{open_info}' (@{clean_target})")
     if streamer:
-        streamer.update(action=f"📢 Просмотр: {ch_label}", url=page.url, title=f"Telegram: {open_info}")
+        streamer.update(action=f"Просмотр: {ch_label}", url=page.url, title=f"Telegram: {open_info}")
 
     _scroll_to_bottom_and_load_period(page, tg_period)
 
@@ -1301,9 +1288,8 @@ def process_telegram_channel(
             return queued_cnt, skp_cnt, prc_cnt
 
     posts = extract_channel_posts(page, clean_target)
-    print(f"📋 Извлечено {len(posts)} сообщений из @{clean_target}.")
+    print(f"Извлечено {len(posts)} сообщений из @{clean_target}.")
 
-    # 1. Фильтрация по периоду и уже обработанным постам (без эвристик текста)
     fresh_unseen = []
     old_cnt = 0
     already_seen_cnt = 0
@@ -1321,11 +1307,10 @@ def process_telegram_channel(
 
         fresh_unseen.append(post)
 
-    print(f"📋 @{clean_target}: извлечено {len(posts)} (новых: {len(fresh_unseen)}, в истории: {already_seen_cnt}, старше {tg_period} дн.: {old_cnt})")
+    print(f"@{clean_target}: извлечено {len(posts)} (новых: {len(fresh_unseen)}, в истории: {already_seen_cnt}, старше {tg_period} дн.: {old_cnt})")
     if not fresh_unseen:
         return queued_cnt, skp_cnt, prc_cnt
 
-    # 2. Пакетная семантическая классификация сообщений через LLM (без эвристик)
     for batch_start in range(0, len(fresh_unseen), TRIAGE_BATCH_SIZE):
         batch = fresh_unseen[batch_start : batch_start + TRIAGE_BATCH_SIZE]
         triage_payload = [
@@ -1338,7 +1323,7 @@ def process_telegram_channel(
             for idx, p in enumerate(batch)
         ]
 
-        print(f"🧠 [Пакетный LLM-фильтр] Классифицируем пачку из {len(batch)} сообщений...")
+        print(f"[Пакетный LLM-фильтр] Классифицируем пачку из {len(batch)} сообщений...")
         triage_res = llm_triage_telegram_posts(
             client=llm_client,
             model_name=model_name,
@@ -1347,7 +1332,7 @@ def process_telegram_channel(
         )
 
         if triage_res.get("is_error"):
-            print(f"🛑 [Сбой LLM] Пакетная классификация не выполнена: {triage_res.get('error')}. Сообщения не помечаются отклонёнными.")
+            print(f"[Сбой LLM] Пакетная классификация не выполнена: {triage_res.get('error')}. Сообщения не помечаются отклонёнными.")
             continue
 
         triage_by_idx = {}
@@ -1365,7 +1350,6 @@ def process_telegram_channel(
                 continue
 
             if not t_item.get("is_vacancy"):
-                # Болтовня, резюме соискателя или нерелевантный пост — сохраняем в БД, чтобы не проверять повторно
                 applied_hashes.add(post["post_hash"])
                 applied_hashes.add(post["post_link"])
                 seen_to_persist.append({
@@ -1384,7 +1368,7 @@ def process_telegram_channel(
             c_norm = company.lower().strip()
             t_norm = title.lower().strip()
             if c_norm and t_norm and company != ch_label and (c_norm, t_norm) in processed_vacancies:
-                print(f"⚡ [Дубль] '{title}' ({company}) — уже обработана ранее.")
+                print(f"[Дубль] '{title}' ({company}) — уже обработана ранее.")
                 applied_hashes.add(post["post_hash"])
                 applied_hashes.add(post["post_link"])
                 seen_to_persist.append({
@@ -1403,16 +1387,15 @@ def process_telegram_channel(
             ]
 
             print("-" * 55)
-            print(f"🔍 [@{clean_target}] Вакансия: {title} ({company}) | {post['post_link']}")
+            print(f"[@{clean_target}] Вакансия: {title} ({company}) | {post['post_link']}")
 
-            # Вариант А: Короткий анонс с внешней ссылкой (без полного стека в тексте поста)
             social_skip = ("t.me/", "telegram.me/", "max.ru", "vk.com/", "youtube.com/", "instagram.com/", "ok.ru/", "dzen.ru/")
             if needs_external_fetch and any(
                 (b.get("href") or "").startswith("http")
                 and not any(sd in (b.get("href") or "").lower() for sd in social_skip)
                 for b in post.get("buttons", [])
             ):
-                print("🔗 [Короткий анонс со ссылкой] Извлекаем внешние ссылки для оценки и отклика в очереди ATS...")
+                print("[Короткий анонс со ссылкой] Извлекаем внешние ссылки для оценки и отклика в очереди ATS...")
                 raw_contacts = extract_contacts(
                     text=post.get("text", ""),
                     buttons=post.get("buttons", []),
@@ -1436,8 +1419,6 @@ def process_telegram_channel(
                     contacted_emails=contacted_emails,
                     contacted_ext_urls=contacted_ext_urls,
                 )
-                # Для коротких анонсов без описания отправляем на оценку только внешние ссылки (score=0),
-                # чтобы ats_handler провёл analyze_vacancy() на реальной странице до отклика.
                 if ready_contacts["ext_urls"]:
                     lang = detect_language(post.get("text", ""))
                     pdf_path = default_pdf_en if lang == "en" else default_pdf_ru
@@ -1468,20 +1449,19 @@ def process_telegram_channel(
                         skp_cnt += 1
                     continue
 
-            # Вариант Б: Полная оценка соответствия вакансии через analyze_vacancy()
             analysis = analyze_vacancy(llm_client, model_name, title, company, post.get("text", ""), resume_text)
             score = analysis.get("fit_score")
             verdict = analysis.get("verdict", "")
             lang = analysis.get("language") or detect_language(post.get("text", ""))
 
             if analysis.get("is_error") or score is None:
-                print(f"🛑 [Сбой нейросети] Вакансия '{title}' не проанализирована: {verdict}. Инцидент зарегистрирован в реестре ошибок.")
+                print(f"[Сбой нейросети] Вакансия '{title}' не проанализирована: {verdict}. Инцидент зарегистрирован в реестре ошибок.")
                 continue
 
-            print(f"⭐ Оценка: {score}/10 | Вердикт: {verdict} | Язык: {lang.upper()}")
+            print(f"Оценка: {score}/10 | Вердикт: {verdict} | Язык: {lang.upper()}")
 
             if score < min_score:
-                print(f"⏭️ Пропуск (скор {score} < {min_score})")
+                print(f"Пропуск (скор {score} < {min_score})")
                 applied_hashes.add(post["post_hash"])
                 applied_hashes.add(post["post_link"])
                 if c_norm and t_norm and company != ch_label:
@@ -1495,8 +1475,7 @@ def process_telegram_channel(
                 skp_cnt += 1
                 continue
 
-            # 3. Извлечение всех контактов через LLM и сохранение в multichannel_queue
-            print("🎯 Вакансия подходит! Извлекаем контакты рекрутера через LLM...")
+            print("Вакансия подходит! Извлекаем контакты рекрутера через LLM...")
             raw_contacts = extract_contacts(
                 text=post.get("text", ""),
                 buttons=post.get("buttons", []),
@@ -1509,7 +1488,7 @@ def process_telegram_channel(
                 post_url=post["post_link"],
             )
             if raw_contacts.get("is_error"):
-                print("🛑 [Сбой нейросети] Не удалось извлечь контакты — пропускаем без записи отказа.")
+                print("[Сбой нейросети] Не удалось извлечь контакты — пропускаем без записи отказа.")
                 continue
 
             ready_contacts, skip_reason = filter_and_dedupe_contacts(
@@ -1583,8 +1562,8 @@ def run_telegram_job_agent():
 
     tg_period = args.period
     print("=" * 70)
-    print("🚀 ЗАПУСК СКАНЕРА TELEGRAM (Пакетный LLM-анализ -> Отложенные сообщения)")
-    print(f"⏱️ Период поиска сообщений: {tg_period} (дней/режим)")
+    print("ЗАПУСК СКАНЕРА TELEGRAM (Пакетный LLM-анализ -> Отложенные сообщения)")
+    print(f"Период поиска сообщений: {tg_period} (дней/режим)")
     print("=" * 70)
 
     from check_llm_status import ensure_llm_ready_or_exit
@@ -1642,7 +1621,7 @@ def run_telegram_job_agent():
     contacted_ext_urls |= active_q_targets.get("ats", set())
 
     print(
-        f"📊 История: {len(applied_hashes)} постов/очереди, {len(contacted_tgs)} контактов TG, "
+        f"История: {len(applied_hashes)} постов/очереди, {len(contacted_tgs)} контактов TG, "
         f"{len(contacted_emails)} emails, {len(processed_vacancies)} вакансий"
     )
 
@@ -1662,14 +1641,12 @@ def run_telegram_job_agent():
     chat_states = db.get_chat_states()
     reply_stats = {"replied": 0}
 
-    # Проверка настроенных каналов до запуска браузера: у нового пользователя
-    # список каналов пуст, этап корректно пропускается без открывания Telegram Web.
     enabled_channels: list = []
     if not args.channel:
         _, sub_channels = get_telegram_substages_config()
         enabled_channels = [c for c in sub_channels if c.get("enabled", True)]
         if not enabled_channels:
-            print("ℹ️ [Telegram] Список каналов пуст — добавьте каналы через интерфейс. Этап пропущен.")
+            print("[Telegram] Список каналов пуст — добавьте каналы через интерфейс. Этап пропущен.")
             sys.exit(0)
 
     cleanup_stale_singleton_lock(TG_USER_DATA_DIR)
@@ -1730,9 +1707,9 @@ def run_telegram_job_agent():
         Stealth().apply_stealth_sync(page)
         streamer = BrowserStreamer(stage_name="Telegram Web")
         streamer.attach(page, context)
-        streamer.update(action="🌐 Загрузка Telegram Web K...", url="https://web.telegram.org/k/")
+        streamer.update(action="Загрузка Telegram Web K...", url="https://web.telegram.org/k/")
 
-        print("\n🌐 Загрузка Telegram Web K...")
+        print("\n Загрузка Telegram Web K...")
         page.goto("https://web.telegram.org/k/", wait_until="domcontentloaded", timeout=40000)
         time.sleep(3)
 
@@ -1748,26 +1725,26 @@ def run_telegram_job_agent():
         if not chats:
             qr_or_login = page.query_selector(".login_form, .auth-form, #auth-pages, .qr-container, .login-qr")
             if qr_or_login:
-                streamer.update(action="⚠️ Требуется авторизация в Telegram Web (отсканируйте QR-код справа)", url=page.url)
-                print("⚠️ [Telegram Web] Требуется авторизация! Отсканируйте QR-код справа (ожидание до 60 сек)...")
+                streamer.update(action="Требуется авторизация в Telegram Web (отсканируйте QR-код справа)", url=page.url)
+                print("[Telegram Web] Требуется авторизация! Отсканируйте QR-код справа (ожидание до 60 сек)...")
                 for _ in range(60):
                     time.sleep(1)
                     chats = page.query_selector_all(".chatlist-chat, a.chatlist-chat")
                     if chats:
-                        print("✅ Авторизация в Telegram Web успешно выполнена!")
+                        print("Авторизация в Telegram Web успешно выполнена!")
                         break
 
             if not chats:
                 print("[AUTH_REQUIRED] telegram")
-                print("⚠️ Чаты не обнаружены. Требуется авторизация в Telegram Web — нажмите «Логин» рядом с этапом!")
+                print("Чаты не обнаружены. Требуется авторизация в Telegram Web — нажмите «Логин» рядом с этапом!")
                 context.close()
                 sys.exit(3)
 
-        print("✅ Telegram Web успешно подключен!")
+        print("Telegram Web успешно подключен!")
 
         if args.channel:
             ch_target = args.channel.strip()
-            print(f"\n🎯 [Одиночный запуск канала] Обработка: {ch_target}")
+            print(f"\n [Одиночный запуск канала] Обработка: {ch_target}")
             q, s, p_cnt = process_telegram_channel(
                 page=page,
                 context=context,
@@ -1833,7 +1810,7 @@ def run_telegram_job_agent():
                 processed_count += p_cnt
 
         if cfg.get("dry_run", False) and not is_headless and sys.stdin.isatty():
-            print("\n👁️ [DRY RUN] Браузер сохранён открытым. Нажмите [Enter] для закрытия...")
+            print("\n [DRY RUN] Браузер сохранён открытым. Нажмите [Enter] для закрытия...")
             try:
                 input()
             except (EOFError, KeyboardInterrupt):
@@ -1847,13 +1824,13 @@ def run_telegram_job_agent():
     counts_tg = db.get_queue_counts("telegram")
     replied_count = reply_stats.get("replied", 0)
     print("\n" + "=" * 70)
-    print("🏁 ЗАВЕРШЕН СБОР ВАКАНСИЙ И ОБРАБОТКА ЧАТОВ В TELEGRAM")
+    print("ЗАВЕРШЕН СБОР ВАКАНСИЙ И ОБРАБОТКА ЧАТОВ В TELEGRAM")
     print(
-        f"📊 Проверено вакансий: {processed_count} | Добавлено в отложенные: {queued_count} "
+        f"Проверено вакансий: {processed_count} | Добавлено в отложенные: {queued_count} "
         f"| Ответов в чатах: {replied_count} | Пропущено: {skipped_count}"
     )
     print(
-        f"📦 [Отложенные сообщения] Всего ожидает по источнику Telegram: "
+        f"[Отложенные сообщения] Всего ожидает по источнику Telegram: "
         f"Telegram={counts_tg.get('telegram', 0)}, Email={counts_tg.get('email', 0)}, ATS={counts_tg.get('ats', 0)}."
     )
     print("=" * 70)

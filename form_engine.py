@@ -19,9 +19,6 @@ from openai import OpenAI
 from llm import safe_chat_completion
 from vision_inspector import audit_submission_visual_proof
 
-# ============================================================================
-# JavaScript: Семантический сканер дерева доступности и DOM формы
-# ============================================================================
 
 SCHEMA_EXTRACTOR_JS = """() => {
     window.scrollTo(0, 0);
@@ -476,9 +473,6 @@ AUDIT_JS = """() => {
     };
 };"""
 
-# ============================================================================
-# Вспомогательные функции
-# ============================================================================
 
 def _build_candidate_dossier(candidate_cfg: dict, cover_letter: str, vacancy_title: str, company: str, is_en: bool = True) -> str:
     c = candidate_cfg or {}
@@ -524,20 +518,16 @@ def _build_candidate_dossier(candidate_cfg: dict, cover_letter: str, vacancy_tit
 def extract_form_schema(page_or_frame) -> dict:
     """Извлекает семантическую структуру всех интерактивных полей страницы/фрейма."""
     try:
-        # Легкая прокрутка для гидратации виртуализированных React-компонентов
         try:
             page_or_frame.evaluate("() => { window.scrollBy(0, 400); }")
         except Exception:
             pass
         return page_or_frame.evaluate(SCHEMA_EXTRACTOR_JS)
     except Exception as e:
-        print(f"⚠️ Ошибка экстрактора схемы формы: {e}")
+        print(f"Ошибка экстрактора схемы формы: {e}")
         return {"isFormPresent": False, "fields": [], "radioGroups": [], "selectDropdowns": [], "checkboxes": [], "fileFields": []}
 
 
-# ============================================================================
-# Этап 1: Одноэтапный логический маппинг через Qwen3.5-9B (One-Shot Reasoning)
-# ============================================================================
 
 def plan_form_answers_llm(
     client: OpenAI,
@@ -562,7 +552,6 @@ def plan_form_answers_llm(
     cb_summary = [{'id': c['id'], 'label': c['label'], 'isConsent': c.get('isConsent', False)} for c in schema.get('checkboxes', [])]
     btn_summary = [{'id': b['id'], 'text': b['text'], 'type': b.get('type', 'button'), 'disabled': b.get('disabled', False)} for b in schema.get('buttons', [])]
 
-    # Подключаем полную базу проверенных ответов соискателя qa_answers.json и структурированное резюме
     from llm import load_qa_answers, build_qa_knowledge_context, build_candidate_knowledge_context
     qa_cfg = load_qa_answers()
     eff_lang = 'en' if is_en else 'ru'
@@ -662,9 +651,8 @@ RETURN ONLY VALID JSON WITH NO BACKTICKS OR EXPLANATION:
         )
         raw_text = resp.choices[0].message.content or ""
         elapsed = round(time.time() - t0, 2)
-        print(f"🧠 [LLM Qwen3.5-9B] Сформирован план заполнения формы за {elapsed}с")
+        print(f"[LLM Qwen3.5-9B] Сформирован план заполнения формы за {elapsed}с")
 
-        # Извлекаем JSON
         clean_json = raw_text.strip()
         if "```json" in clean_json:
             clean_json = clean_json.split("```json")[1].split("```")[0].strip()
@@ -693,13 +681,10 @@ RETURN ONLY VALID JSON WITH NO BACKTICKS OR EXPLANATION:
         return {}
 
     except Exception as e:
-        print(f"⚠️ Ошибка запроса маппинга в LLM: {e}")
+        print(f"Ошибка запроса маппинга в LLM: {e}")
         return {}
 
 
-# ============================================================================
-# Этап 2: React-совместимое исполнение плана в браузере (DOM Executor)
-# ============================================================================
 
 def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: str = "") -> dict:
     """
@@ -707,7 +692,6 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
     """
     stats = {"text_filled": 0, "radios_clicked": 0, "selects_chosen": 0, "files_attached": 0, "checkboxes_checked": 0}
 
-    # 1. Текстовые поля
     text_plan = plan.get("text_fields", {})
     for f_id, val in text_plan.items():
         if not val:
@@ -715,13 +699,11 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
         try:
             loc = target_frame.locator(f'[data-schema-id="{f_id}"]').first
             if loc.count() > 0 and loc.is_visible(timeout=1000):
-                # Проверяем метаданные поля
                 f_meta = next((f for f in schema.get("fields", []) if f["id"] == f_id), {})
                 f_lbl = (f_meta.get("label") or "").lower()
                 f_auto = (f_meta.get("id") or "").lower()
                 f_type = (f_meta.get("type") or "").lower()
 
-                # Если поле чисто числовое (HTML5 number input) — убираем текст и валюты
                 if f_type == "number":
                     clean_num = re.sub(r'[^\d.]', '', str(val))
                     if not clean_num:
@@ -730,11 +712,9 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
 
                 is_phone_field = any(pk in f_lbl or pk in f_auto for pk in ["phone", "tel", "mobile", "телефон"]) and "country" not in f_lbl
                 if is_phone_field:
-                    # Убираем префикс кода страны (+84 / +7) и пробелы/дефисы, оставляя чистый локальный номер
                     clean_phone = re.sub(r'^\+\d{1,3}\s*', '', str(val)).replace(" ", "").replace("-", "")
                     val = clean_phone
 
-                # Если это поисковое автодополнение / Typeahead (Ashby autocomplete, Search location, Google Places, etc.)
                 is_typeahead = (
                     f_meta.get("isTypeahead") or 
                     f_meta.get("isCombobox") or 
@@ -746,7 +726,6 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
                     loc.click(timeout=1000)
                     page.wait_for_timeout(200)
 
-                    # Очищаем значение от шума (например "Da Nang, Vietnam / Remote" -> "Da Nang, Vietnam")
                     raw_str = str(val).strip()
                     clean_str = re.sub(r'[\/|].*$', '', raw_str).strip()
                     clean_str = re.sub(r'\(.*?\)', '', clean_str).strip()
@@ -756,7 +735,6 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
                     page.keyboard.type(clean_str, delay=40)
                     page.wait_for_timeout(700)
 
-                    # Универсальные селекторы всплывающих подсказок автокомплита
                     sug_selector = (
                         ".addressControl > div, .addressControl > *, "
                         ".pac-container .pac-item, ul.ui-autocomplete li, .ui-menu-item, "
@@ -768,7 +746,6 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
                     )
                     sugs = target_frame.locator(sug_selector)
 
-                    # Если подсказки не появились по полной строке — пробуем ввести только город
                     if sugs.count() == 0 and city_part != clean_str:
                         loc.fill("")
                         page.keyboard.type(city_part, delay=40)
@@ -778,13 +755,11 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
                     clicked_sug = False
                     if sugs.count() > 0 and sugs.first.is_visible(timeout=800):
                         try:
-                            # 1. Сначала ищем подсказку, содержащую город (без учета регистра)
                             matching_sug = sugs.filter(has_text=re.compile(re.escape(city_part), re.IGNORECASE)).first
                             if matching_sug.count() > 0 and matching_sug.is_visible(timeout=500):
                                 matching_sug.click(timeout=1200)
                                 clicked_sug = True
                             else:
-                                # 2. Если строгого совпадения нет (например, Đà Nẵng vs Da Nang) — кликаем первую подсказку в списке
                                 sugs.first.click(timeout=1200)
                                 clicked_sug = True
                         except Exception:
@@ -797,10 +772,8 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
 
                     page.wait_for_timeout(300)
 
-                    # Пост-проверка валидности поля: проверяем, заполнено ли поле значением из подсказки
                     curr_val = loc.input_value()
                     if not curr_val:
-                        # Если поле пустое — повторная попытка с вводом города и обязательным кликом по подсказке
                         try:
                             loc.click(timeout=1000)
                             loc.fill("")
@@ -816,8 +789,6 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
                         except Exception:
                             pass
 
-                    # Диспатчим события для синхронизации моделей ТОЛЬКО если подсказка НЕ была выбрана из дропдауна
-                    # (клик по подсказке уже обновляет модель Angular/React, а искусственный input/blur может сбросить выбор)
                     if not clicked_sug:
                         loc.evaluate("""el => {
                             el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -831,14 +802,12 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
 
                 loc.scroll_into_view_if_needed(timeout=2000)
                 loc.fill(str(val))
-                # Диспатчим события React для обновления стейта формы
                 loc.evaluate("""el => {
                     el.dispatchEvent(new Event('input', { bubbles: true }));
                     el.dispatchEvent(new Event('change', { bubbles: true }));
                     el.dispatchEvent(new Event('blur', { bubbles: true }));
                 }""")
                 stats["text_filled"] += 1
-                # Если после ввода появилось выпадающее автодополнение (Workday / Typeahead prompt)
                 try:
                     pop_opt = target_frame.locator(f'[role="option"]:has-text("{val}"), div[data-automation-id*="promptOption"]:has-text("{val}"), li:has-text("{val}")').first
                     if pop_opt.count() > 0 and pop_opt.is_visible(timeout=500):
@@ -849,7 +818,6 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
         except Exception:
             pass
 
-    # Специальная обработка источника вакансии / "How Did You Hear About Us?" если он не выбран
     try:
         source_f = next((f for f in schema.get("fields", []) + schema.get("selectDropdowns", [])
                          if any(sk in (f.get("label") or "").lower() for sk in ["hear about us", "source", "как вы узнали"])), None)
@@ -875,29 +843,25 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
     except Exception:
         pass
 
-    # 2. Загрузка файла резюме
     file_fields = schema.get("fileFields", [])
     if file_fields and pdf_path and os.path.exists(pdf_path):
         try:
-            # Находим целевой инпут резюме (исключая парсер autofill, если есть основной инпут)
             target_f = next((f for f in file_fields if not f.get("isAutofill")), file_fields[0])
             f_id = target_f["id"]
             f_loc = target_frame.locator(f'[data-schema-id="{f_id}"]').first
             if f_loc.count() > 0:
                 f_loc.set_input_files(pdf_path)
                 stats["files_attached"] += 1
-                print(f"📎 [FormEngine] Резюме прикреплено: {os.path.basename(pdf_path)}")
+                print(f"[FormEngine] Резюме прикреплено: {os.path.basename(pdf_path)}")
                 page.wait_for_timeout(800)
         except Exception as e_file:
-            print(f"⚠️ [FormEngine] Ошибка прикрепления файла: {e_file}")
+            print(f"[FormEngine] Ошибка прикрепления файла: {e_file}")
 
-    # 3. Радиокнопки
     radio_plan = plan.get("radio_choices", {})
     for grp_name, chosen_opt in radio_plan.items():
         if not chosen_opt:
             continue
         try:
-            # Сначала проверяем, есть ли группа в schema
             grp = next((g for g in schema.get("radioGroups", []) if g["groupName"] == grp_name or grp_name in g["groupName"]), None)
             matched = False
             if grp:
@@ -926,7 +890,6 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
                             break
 
             if not matched:
-                # Резервный поиск по тексту
                 for selector in [
                     f'label:has-text("{chosen_opt}")',
                     f'[role="radio"]:has-text("{chosen_opt}")',
@@ -943,7 +906,6 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
         except Exception:
             pass
 
-    # 4. Выпадающие списки и Comboboxes
     select_plan = plan.get("select_choices", {})
     for s_id, chosen_val in select_plan.items():
         if not chosen_val:
@@ -960,7 +922,6 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
                         loc.select_option(value=chosen_val, timeout=2000)
                     stats["selects_chosen"] += 1
                 else:
-                    # Combobox / Typeahead / React-Select (Greenhouse, Workday, Ashby, etc.)
                     try:
                         loc.scroll_into_view_if_needed(timeout=2000)
                         loc.click(timeout=2000)
@@ -969,16 +930,13 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
                         chosen_str = str(chosen_val).strip()
                         opt_selected = False
 
-                        # 1. Проверяем открытое меню / popup (scoped to visible menu/listbox, excluding iti phone country list)
                         menu_loc = target_frame.locator(".select__menu:visible, [role='listbox']:not(.iti__country-list):visible, [class*='menu-list']:visible, [class*='dropdown-menu']:visible").first
                         if menu_loc.count() > 0 and menu_loc.is_visible(timeout=800):
-                            # Сначала ищем строгое совпадение текста
                             exact_opt = menu_loc.locator(f"[role='option']:text-is('{chosen_str}'), [class*='option']:text-is('{chosen_str}')").first
                             if exact_opt.count() > 0 and exact_opt.is_visible(timeout=500):
                                 exact_opt.click(timeout=1500)
                                 opt_selected = True
                             else:
-                                # Частичное совпадение (префикс до двоеточия или первые 30 символов)
                                 prefix = chosen_str.split(":")[0].strip() if ":" in chosen_str else chosen_str[:30]
                                 part_opt = menu_loc.locator(f"[role='option']:has-text('{prefix}'), [class*='option']:has-text('{prefix}')").first
                                 if part_opt.count() > 0 and part_opt.is_visible(timeout=500):
@@ -986,13 +944,11 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
                                     opt_selected = True
 
                         if not opt_selected:
-                            # 2. Если меню не раскрылось или опция не кликнута — вводим текст через keyboard (React-friendly)
                             loc.focus()
                             prefix_to_type = chosen_str.split(":")[0].strip() if ":" in chosen_str else chosen_str[:25]
                             page.keyboard.type(prefix_to_type, delay=35)
                             page.wait_for_timeout(400)
 
-                            # Проверяем появление отфильтрованной опции
                             filtered_opt = target_frame.locator(".select__menu:visible [class*='option'], [role='listbox']:not(.iti__country-list):visible [role='option'], div[data-automation-id*='promptOption']:visible").first
                             if filtered_opt.count() > 0 and filtered_opt.is_visible(timeout=800):
                                 filtered_opt.click(timeout=1500)
@@ -1002,12 +958,11 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
                         page.wait_for_timeout(250)
                         stats["selects_chosen"] += 1
                     except Exception as e_cb:
-                        print(f"⚠️ Ошибка заполнения combobox {s_id}: {e_cb}")
+                        print(f"Ошибка заполнения combobox {s_id}: {e_cb}")
                 page.wait_for_timeout(200)
         except Exception:
             pass
 
-    # 5. Чекбоксы согласия
     cb_plan = plan.get("checkboxes", {})
     for c_id, check_it in cb_plan.items():
         if check_it:
@@ -1018,7 +973,6 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
                         stats["checkboxes_checked"] += 1
                         continue
 
-                    # 1. Пытаемся кликнуть связанный label (Bootstrap .custom-control-label, etc.)
                     el_id = loc.get_attribute("id")
                     lbl = target_frame.locator(f'label[for="{el_id}"]').first if el_id else target_frame.locator(f'[data-schema-id="{c_id}"] ~ label, [data-schema-id="{c_id}"] label').first
                     if lbl.count() > 0 and lbl.is_visible(timeout=500):
@@ -1028,7 +982,6 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
                         except Exception:
                             pass
 
-                    # 2. Если чекбокс всё ещё не отмечен — используем direct check или dispatch
                     if not loc.is_checked():
                         try:
                             loc.scroll_into_view_if_needed(timeout=1000)
@@ -1046,9 +999,6 @@ def execute_form_plan(page, target_frame, plan: dict, schema: dict, pdf_path: st
     return stats
 
 
-# ============================================================================
-# Этап 3: Pre-flight Form Auditor (Аудитор готовности формы)
-# ============================================================================
 
 def audit_form_state(target_frame) -> dict:
     """
@@ -1062,13 +1012,10 @@ def audit_form_state(target_frame) -> dict:
             return {"requiredEmpty": [], "errors": [], "submitState": None}
         return target_frame.evaluate(AUDIT_JS)
     except Exception as e:
-        print(f"⚠️ Ошибка аудитора формы: {e}")
+        print(f"Ошибка аудитора формы: {e}")
         return {"requiredEmpty": [], "errors": [], "submitState": None}
 
 
-# ============================================================================
-# Этап 4: Отправка формы и мультимодальная верификация успеха
-# ============================================================================
 
 def dismiss_cookies_and_overlays(page, client=None, vision_model=None):
     """
@@ -1085,7 +1032,6 @@ def dismiss_cookies_and_overlays(page, client=None, vision_model=None):
     except Exception:
         pass
 
-    # Проверяем наличие активного модального окна или оверлея
     try:
         has_dialog = page.evaluate("""() => {
             const dlg = document.querySelector('dialog[open], [role="dialog"], [aria-modal="true"], .modal.show, [class*="modal" i]:not([class*="btn"]):not([class*="button"]), [id*="consent" i], [class*="consent" i], [class*="overlay" i]');
@@ -1132,7 +1078,7 @@ Output strictly valid JSON:
                     v_info = json.loads(m_match.group(0))
                     if v_info.get("has_blocking_overlay") and v_info.get("button_text"):
                         btn_txt = v_info["button_text"].strip()
-                        print(f"👁️ [Vision] Распознано модальное окно/согласие ('{v_info.get('reason')}'). Нажимаем кнопку: '{btn_txt}'...")
+                        print(f"[Vision] Распознано модальное окно/согласие ('{v_info.get('reason')}'). Нажимаем кнопку: '{btn_txt}'...")
                         loc = page.locator(f'button:has-text("{btn_txt}"), a:has-text("{btn_txt}"), [role="button"]:has-text("{btn_txt}"), input[value="{btn_txt}"]').first
                         if loc.count() > 0 and loc.is_visible(timeout=2000):
                             try:
@@ -1169,7 +1115,6 @@ def resolve_action_button_neural(
     if target_frame is None or target_frame.is_detached():
         target_frame = page.main_frame
 
-    # 1. Проверяем выбор кнопки из сформированного плана LLM
     plan_btn = (plan or {}).get("action_button", {})
     if plan_btn and plan_btn.get("button_id"):
         btn_id = plan_btn["button_id"]
@@ -1182,10 +1127,9 @@ def resolve_action_button_neural(
             except Exception:
                 btn_txt = plan_btn.get("button_text") or "Submit"
             act_type = plan_btn.get("action_type") or "submit"
-            print(f"🎯 [NeuralButton] Выбрана кнопка по плану LLM: '{btn_txt}' ({act_type}, id={btn_id})")
+            print(f"[NeuralButton] Выбрана кнопка по плану LLM: '{btn_txt}' ({act_type}, id={btn_id})")
             return loc, act_type, btn_txt
 
-    # 2. Прямой семантический арбитраж кандидатов через Qwen3.5-9B
     candidate_btns = (schema or {}).get("buttons", [])
     if candidate_btns and client:
         if len(candidate_btns) == 1:
@@ -1197,7 +1141,7 @@ def resolve_action_button_neural(
                 return loc, "submit", b.get("text", "Submit")
         else:
             try:
-                print(f"🧠 [NeuralButton] Выбираем целевую кнопку из {len(candidate_btns)} кандидатов через {text_model}...")
+                print(f"[NeuralButton] Выбираем целевую кнопку из {len(candidate_btns)} кандидатов через {text_model}...")
                 b_prompt = f"""You are an expert web form automation agent.
 Here are visible candidate action buttons from a job application form on the page '{(schema or {}).get('pageTitle', '')}':
 {json.dumps(candidate_btns, ensure_ascii=False, indent=2)}
@@ -1229,15 +1173,14 @@ Respond strictly with valid JSON:
                         if loc.count() > 0:
                             b_txt = b_info.get("button_text") or loc.inner_text().strip()
                             act_type = b_info.get("action_type") or "submit"
-                            print(f"🧠 [NeuralButton LLM] Выбрана кнопка: '{b_txt}' ({act_type}, id={c_id})")
+                            print(f"[NeuralButton LLM] Выбрана кнопка: '{b_txt}' ({act_type}, id={c_id})")
                             return loc, act_type, b_txt
             except Exception as e_bllm:
-                print(f"⚠️ [NeuralButton] Ошибка выбора кнопки через LLM: {e_bllm}")
+                print(f"[NeuralButton] Ошибка выбора кнопки через LLM: {e_bllm}")
 
-    # 3. Мультимодальный визуальный резолвер через Vision (Qwen2.5-VL-7B)
     if client and vision_model:
         try:
-            print(f"👁️ [NeuralButton Vision] Запрашиваем визуальное определение кнопки отправки ({vision_model})...")
+            print(f"[NeuralButton Vision] Запрашиваем визуальное определение кнопки отправки ({vision_model})...")
             import base64
             ss_bytes = page.screenshot(type="jpeg", quality=85)
             b64_img = base64.b64encode(ss_bytes).decode("utf-8")
@@ -1277,12 +1220,11 @@ Respond strictly with valid JSON:
                         v_loc = page.main_frame.locator(f'button:has-text("{v_text}"), a:has-text("{v_text}"), [role="button"]:has-text("{v_text}"), input[value="{v_text}"]').first
                     if v_loc.count() > 0:
                         v_act = v_data.get("action_type") or "submit"
-                        print(f"👁️ [NeuralButton Vision] Кнопка найдена визуально: '{v_text}' ({v_act})")
+                        print(f"[NeuralButton Vision] Кнопка найдена визуально: '{v_text}' ({v_act})")
                         return v_loc, v_act, v_text
         except Exception as e_v:
-            print(f"⚠️ [NeuralButton Vision] Ошибка визуального распознавания кнопки: {e_v}")
+            print(f"[NeuralButton Vision] Ошибка визуального распознавания кнопки: {e_v}")
 
-    # 4. Fallback к нативной HTML5 кнопке отправки
     fb_loc = target_frame.locator('button[type="submit"], input[type="submit"]').first
     if fb_loc.count() == 0 and target_frame != page.main_frame:
         fb_loc = page.main_frame.locator('button[type="submit"], input[type="submit"]').first
@@ -1291,7 +1233,7 @@ Respond strictly with valid JSON:
             fb_txt = fb_loc.inner_text().strip() or "Submit"
         except Exception:
             fb_txt = "Submit"
-        print(f"⚙️ [NeuralButton] Fallback на нативную кнопку HTML5: '{fb_txt}'")
+        print(f"[NeuralButton] Fallback на нативную кнопку HTML5: '{fb_txt}'")
         return fb_loc, "submit", fb_txt
 
     return None, "unknown", ""
@@ -1321,7 +1263,6 @@ def submit_form_and_verify(
     if target_frame is None or target_frame.is_detached():
         target_frame = page.main_frame
 
-    # Находим кнопку через Neural Resolver (LLM план -> LLM выбор -> Vision -> HTML5)
     submit_loc, action_type, btn_text = resolve_action_button_neural(
         page=page,
         target_frame=target_frame,
@@ -1335,7 +1276,6 @@ def submit_form_and_verify(
     if submit_loc is None or submit_loc.count() == 0:
         return False, "Кнопка отправки формы (Submit) не найдена на странице нейросетевым анализатором"
 
-    # Проверяем, не заблокирована ли кнопка
     try:
         is_disabled = submit_loc.evaluate("el => el.disabled || el.getAttribute('aria-disabled') === 'true'")
         if is_disabled:
@@ -1343,9 +1283,8 @@ def submit_form_and_verify(
     except Exception:
         pass
 
-    print(f"👉 [FormEngine] Нажимаем кнопку ({action_type}): '{btn_text}'...")
+    print(f"[FormEngine] Нажимаем кнопку ({action_type}): '{btn_text}'...")
 
-    # Приоритетно используем standard HTML5 form.requestSubmit()
     dispatched = False
     try:
         dispatched = target_frame.evaluate("""(btn) => {
@@ -1369,10 +1308,8 @@ def submit_form_and_verify(
             except Exception:
                 pass
 
-    # Ожидаем завершения сетевых запросов и обновления страницы
     page.wait_for_timeout(3500)
 
-    # 1. Мультимодальная нейросетевая верификация (Qwen2.5-VL / Qwen3.5)
     if client:
         audit_res = audit_submission_visual_proof(
             page=page,
@@ -1387,7 +1324,6 @@ def submit_form_and_verify(
         if getattr(audit_res, "has_validation_errors", False):
             return False, f"Ошибки валидации: {audit_res.audit_reason}"
 
-    # 2. Проверяем состояние схемы формы
     schema_after = extract_form_schema(target_frame)
     if not schema_after.get("isFormPresent"):
         if client:
@@ -1407,9 +1343,6 @@ def submit_form_and_verify(
     return False, "Форма была заполнена и отправлена, но подтверждение отправки не обнаружено"
 
 
-# ============================================================================
-# Главная функция: Универсальный авто-отклик на внешнем сайте (Unified Entry)
-# ============================================================================
 
 def execute_universal_form_apply(
     page,
@@ -1452,10 +1385,8 @@ def execute_universal_form_apply(
 
     client = OpenAI(base_url=lm_url, api_key="lm-studio", timeout=120.0)
 
-    # 1. Снимаем любые оверлеи cookies/consent и модальные окна перед анализом формы
     dismiss_cookies_and_overlays(page, client=client, vision_model=vision_model)
 
-    # 2. Определяем контекст формы (основная страница или iframe формы, как у Greenhouse/Lever/Talantix/Salesforce)
     def detect_best_frame():
         for fr in page.frames:
             if fr != page.main_frame and not fr.is_detached():
@@ -1468,31 +1399,28 @@ def execute_universal_form_apply(
 
     target_frame = detect_best_frame()
     if target_frame == page.main_frame:
-        # Даем до 3.5 секунд на подгрузку динамических встроенных iframe после снятия куки/баннеров
         for _ in range(7):
             page.wait_for_timeout(500)
             fr = detect_best_frame()
             if fr != page.main_frame:
                 target_frame = fr
-                print(f"🎯 [FormEngine] Форма отклика обнаружена внутри встроенного фрейма (iframe): {fr.url[:60]}")
+                print(f"[FormEngine] Форма отклика обнаружена внутри встроенного фрейма (iframe): {fr.url[:60]}")
                 break
     else:
-        print(f"🎯 [FormEngine] Форма отклика обнаружена внутри встроенного фрейма (iframe): {target_frame.url[:60]}")
+        print(f"[FormEngine] Форма отклика обнаружена внутри встроенного фрейма (iframe): {target_frame.url[:60]}")
 
     max_form_steps = 6
     for step_idx in range(1, max_form_steps + 1):
         if step_idx > 1:
-            print(f"\n🔄 [FormEngine] Переход к шагу {step_idx} многоэтапной формы...")
+            print(f"\n [FormEngine] Переход к шагу {step_idx} многоэтапной формы...")
             page.wait_for_timeout(2500)
             dismiss_cookies_and_overlays(page, client=client, vision_model=vision_model)
 
-        # 1. Извлекаем схему формы
         if target_frame is None or target_frame.is_detached():
             target_frame = detect_best_frame()
 
         schema = extract_form_schema(target_frame)
         if not schema.get("isFormPresent"):
-            # Пробуем перепроверить фреймы и скролл
             target_frame = detect_best_frame()
             schema = extract_form_schema(target_frame)
             if not schema.get("isFormPresent"):
@@ -1505,14 +1433,13 @@ def execute_universal_form_apply(
                 return True, f"Все шаги формы успешно заполнены ({step_idx - 1} шагов пройдено)"
             return False, "На странице не обнаружена форма отклика с полями ввода"
 
-        print(f"📋 [FormEngine Шаг {step_idx}] Извлечена схема формы:")
+        print(f"[FormEngine Шаг {step_idx}] Извлечена схема формы:")
         print(f"   • Текстовых полей: {len(schema.get('fields', []))}")
         print(f"   • Радио-групп (вопросов): {len(schema.get('radioGroups', []))}")
         print(f"   • Выпадающих списков / комбобоксов: {len(schema.get('selectDropdowns', []))}")
         print(f"   • Чекбоксов: {len(schema.get('checkboxes', []))}")
         print(f"   • Полей файлов (CV): {len(schema.get('fileFields', []))}")
 
-        # 2. Одноэтапный маппинг ответов через Qwen3.5-9B
         is_en = not any(w in page.inner_text("body").lower() for w in ["откликнуться", "резюме", "имя", "фамилия", "опыт работы"])
         plan = plan_form_answers_llm(
             client=client,
@@ -1529,14 +1456,12 @@ def execute_universal_form_apply(
         if not plan:
             return False, f"LLM не смогла сгенерировать план сопоставления полей формы на шаге {step_idx}"
 
-        # 3. Исполнение в браузере
-        print(f"⚙️ [FormEngine Шаг {step_idx}] Заполнение формы в браузере...")
+        print(f"[FormEngine Шаг {step_idx}] Заполнение формы в браузере...")
         exec_stats = execute_form_plan(page, target_frame, plan, schema, pdf_path=pdf_path)
-        print(f"✅ [FormEngine Шаг {step_idx}] Исполнено: {exec_stats}")
+        print(f"[FormEngine Шаг {step_idx}] Исполнено: {exec_stats}")
 
-        # Специальная обработка шага загрузки и автопарсинга резюме в ATS (Salesforce, Workday, Connexys, Phenom)
         if exec_stats.get("files_attached", 0) > 0:
-            print("⏳ [FormEngine] Резюме прикреплено! Ожидаем завершения фонового парсинга и рендеринга полей анкеты...")
+            print("[FormEngine] Резюме прикреплено! Ожидаем завершения фонового парсинга и рендеринга полей анкеты...")
             page.wait_for_timeout(4000)
             for _ in range(8):
                 try:
@@ -1550,30 +1475,26 @@ def execute_universal_form_apply(
                     break
                 page.wait_for_timeout(1000)
 
-            # Проверяем статус target_frame и наличие полей на page.main_frame
             if target_frame is None or target_frame.is_detached():
-                print("🎯 [FormEngine] Фрейм загрузки закрыт/откреплен после передачи файла. Переключаем контекст на main_frame.")
+                print("[FormEngine] Фрейм загрузки закрыт/откреплен после передачи файла. Переключаем контекст на main_frame.")
                 target_frame = page.main_frame
             elif target_frame != page.main_frame:
                 try:
                     main_inputs = page.main_frame.locator('input:not([type="hidden"]), select, textarea').count()
                     if main_inputs >= 2:
-                        print(f"🎯 [FormEngine] Обнаружены распарсенные поля анкеты на главной странице ({main_inputs} полей). Переключаем контекст на main_frame.")
+                        print(f"[FormEngine] Обнаружены распарсенные поля анкеты на главной странице ({main_inputs} полей). Переключаем контекст на main_frame.")
                         target_frame = page.main_frame
                 except Exception:
                     pass
 
-            # Если на текущем шаге была ТОЛЬКО загрузка файла (0 текстовых полей),
-            # значит это был вводный шаг Autofill with Resume / Upload CV!
             if len(schema.get("fields", [])) == 0:
                 post_schema = extract_form_schema(target_frame)
                 if post_schema.get("isFormPresent") or len(post_schema.get("fields", [])) > 0:
-                    print(f"📄 [FormEngine] Автопарсинг резюме успешно завершен! На шаге обнаружено {len(post_schema.get('fields', []))} полей анкеты. Переходим к заполнению данных...")
+                    print(f"[FormEngine] Автопарсинг резюме успешно завершен! На шаге обнаружено {len(post_schema.get('fields', []))} полей анкеты. Переходим к заполнению данных...")
                     continue
 
         page.wait_for_timeout(1000)
 
-        # Автоматическое решение проверок "Я не робот" / reCAPTCHA / Cloudflare Turnstile
         try:
             from captcha_solver import solve_robot_verification_or_captcha
             page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
@@ -1584,14 +1505,12 @@ def execute_universal_form_apply(
         except Exception:
             pass
 
-        # 4. Pre-flight Form Audit
         audit = audit_form_state(target_frame)
-        print(f"🔍 [FormEngine Шаг {step_idx}] Результаты Pre-flight аудита формы:")
+        print(f"[FormEngine Шаг {step_idx}] Результаты Pre-flight аудита формы:")
         empty_req = audit.get("requiredEmpty", [])
 
         if empty_req:
-            print(f"⚠️ [FormEngine Шаг {step_idx}] Обнаружены незаполненные обязательные поля ({len(empty_req)}): {empty_req}")
-            # Точечная попытка заполнить пропущенные обязательные поля
+            print(f"[FormEngine Шаг {step_idx}] Обнаружены незаполненные обязательные поля ({len(empty_req)}): {empty_req}")
             for item in empty_req[:5]:
                 try:
                     missing_id = item.get("id")
@@ -1647,31 +1566,28 @@ def execute_universal_form_apply(
                             }""")
                         page.wait_for_timeout(400)
                 except Exception as e_f:
-                    print(f"⚠️ Ошибка fallback-заполнения поля {item}: {e_f}")
+                    print(f"Ошибка fallback-заполнения поля {item}: {e_f}")
             audit = audit_form_state(target_frame)
 
-        # Проверяем, остались ли незаполненные обязательные поля ПОСЛЕ повторной попытки
         rem_empty = audit.get("requiredEmpty", [])
         if rem_empty:
-            print(f"❌ [FormEngine Шаг {step_idx}] Форма НЕ готова к отправке: остаются незаполненные обязательные поля: {rem_empty}")
+            print(f"[FormEngine Шаг {step_idx}] Форма НЕ готова к отправке: остаются незаполненные обязательные поля: {rem_empty}")
             if dry_run:
                 try:
                     ss_path = f"dry_run_unfilled_step_{step_idx}_{int(time.time())}.png"
                     page.screenshot(path=ss_path, full_page=True)
-                    print(f"📸 [Аудит дефекта] Скриншот незаполненной формы сохранен: {ss_path}")
+                    print(f"[Аудит дефекта] Скриншот незаполненной формы сохранен: {ss_path}")
                 except Exception:
                     pass
             return False, f"Обнаружены незаполненные обязательные поля ({len(rem_empty)}): {rem_empty}"
 
         if audit.get("errors"):
-            print(f"⚠️ [FormEngine Шаг {step_idx}] Ошибки валидации: {audit.get('errors')}")
+            print(f"[FormEngine Шаг {step_idx}] Ошибки валидации: {audit.get('errors')}")
 
-        # Определяем тип действия (отправка заявки или переход к следующему разделу анкеты) через Neural Resolver
         action_btn_info = plan.get("action_button", {})
         action_type = action_btn_info.get("action_type", "submit")
         action_text = (action_btn_info.get("button_text") or (schema.get("submitInfo") or {}).get("text") or "").lower()
 
-        # Мультиязычная семантическая проверка перехода к следующему шагу (next, weiter, volgende, dalej, continuer, etc.)
         is_next_step = (action_type == "next_step") or any(w in action_text for w in [
             "next", "continue", "weiter", "volgende", "dalej", "następny", "continuer", "avanti", "save and continue", "save & continue", "далее", "продолжить"
         ])
@@ -1680,12 +1596,11 @@ def execute_universal_form_apply(
             try:
                 ss_path = f"dry_run_form_ready_step_{step_idx}_{int(time.time())}.png"
                 page.screenshot(path=ss_path, full_page=True)
-                print(f"📸 [DRY RUN Успех] Все обязательные поля валидированы! Скриншот: {ss_path}")
+                print(f"[DRY RUN Успех] Все обязательные поля валидированы! Скриншот: {ss_path}")
             except Exception:
                 pass
             return True, f"DRY RUN: Форма успешно заполнена и валидирована на шаге {step_idx} (финальная отправка пропущена по флагу тестирования)"
 
-        # 5. Отправка и подтверждение (или клик Next для перехода к следующему разделу)
         ok, res = submit_form_and_verify(
             page=page,
             target_frame=target_frame,
@@ -1700,7 +1615,7 @@ def execute_universal_form_apply(
         if not is_next_step:
             return ok, res
 
-        print(f"👉 [FormEngine] Раздел {step_idx} сохранен ({action_text}). Ожидаем следующий шаг...")
+        print(f"[FormEngine] Раздел {step_idx} сохранен ({action_text}). Ожидаем следующий шаг...")
         page.wait_for_timeout(3500)
 
     return True, "Все шаги формы успешно пройдены"

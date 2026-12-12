@@ -39,9 +39,9 @@ def load_json(path, default=None):
 
 def run_custom_url_apply(target_url: str) -> bool:
     print("=" * 70)
-    print("🚀 [CUSTOM_URL] ЗАПУСК ОТКЛИКА НА ВАКАНСИЮ ПО ПРЯМОЙ ССЫЛКЕ")
-    print(f"🔗 Целевой URL: {target_url}")
-    print(f"⏰ Время старта: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print("[CUSTOM_URL] ЗАПУСК ОТКЛИКА НА ВАКАНСИЮ ПО ПРЯМОЙ ССЫЛКЕ")
+    print(f"Целевой URL: {target_url}")
+    print(f"Время старта: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print("=" * 70)
 
     cfg = load_json(CONFIG_PATH, {})
@@ -107,9 +107,9 @@ def run_custom_url_apply(target_url: str) -> bool:
     verdict = outcome.verdict or "Отклик по прямой ссылке пользователя (10/10)"
 
     print("-" * 70)
-    print(f"⏱️ [CUSTOM_URL] Время обработки ({platform_label}): {duration} сек")
-    print(f"📊 [CUSTOM_URL] Результат: {status_label}")
-    print(f"💬 [CUSTOM_URL] Детали: {outcome.reason}")
+    print(f"[CUSTOM_URL] Время обработки ({platform_label}): {duration} сек")
+    print(f"[CUSTOM_URL] Результат: {status_label}")
+    print(f"[CUSTOM_URL] Детали: {outcome.reason}")
     print("-" * 70)
 
     if outcome.status != "routed_to_contacts":
@@ -127,7 +127,7 @@ def run_custom_url_apply(target_url: str) -> bool:
                 cover_letter=outcome.cover_letter or None,
             )
         except Exception as e_log:
-            print(f"⚠️ Ошибка записи в log/SQLite: {e_log}")
+            print(f"Ошибка записи в log/SQLite: {e_log}")
 
     return ok
 
@@ -139,7 +139,7 @@ def main():
 
     url = args.url.strip()
     if not url:
-        print("❌ [CUSTOM_URL] Не передан URL!")
+        print("[CUSTOM_URL] Не передан URL!")
         sys.exit(1)
 
     if not url.startswith("http://") and not url.startswith("https://"):
@@ -147,10 +147,10 @@ def main():
 
     success = run_custom_url_apply(url)
     if success:
-        print("✅ [CUSTOM_URL] Работа этапа успешно завершена.")
+        print("[CUSTOM_URL] Работа этапа успешно завершена.")
         sys.exit(0)
     else:
-        print("❌ [CUSTOM_URL] Этап завершился с ошибкой или отклик не был завершен.")
+        print("[CUSTOM_URL] Этап завершился с ошибкой или отклик не был завершен.")
         sys.exit(1)
 
 if __name__ == "__main__":

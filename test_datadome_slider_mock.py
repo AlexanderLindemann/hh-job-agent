@@ -20,8 +20,6 @@ MOCK_PATH = os.path.abspath("/Users/aleksandrlindemann/.lmstudio/scratchpads/34/
 
 
 def run_mock_test():
-    # Mock-страница — это верх-level документ, а не captcha-delivery фрейм:
-    # подменяем поиск челлендж-фрейма на саму страницу, чтобы тренировать только механику drag.
     cs.find_datadome_challenge_frame = lambda page: page
 
     with sync_playwright() as p:
@@ -41,7 +39,7 @@ def run_mock_test():
         moved = page.evaluate("() => document.querySelector('#captcha__element .slider').style.left")
         print(f"Passed-маркер: {passed}, положение ручки: {moved}")
         assert ok and passed, "Mock-слайдер не пройден"
-        print("✅ MECHANIC TEST PASSED: drag дошёл до цели, passed-маркер установлен")
+        print("MECHANIC TEST PASSED: drag дошёл до цели, passed-маркер установлен")
         browser.close()
 
 

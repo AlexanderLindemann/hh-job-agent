@@ -193,7 +193,6 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
             self.assertEqual(triage_calls[0], 2)
             self.assertEqual((q1, s1, p1), (0, 1, 1))
 
-            # Имитируем полный перезапуск процесса: память с нуля, читаем только из реальной SQLite БД
             applied_hashes_run2 = telegram_job_agent.load_telegram_seen_hashes(
                 db.get_all_vacancies(), db.get_queued_vac_urls("telegram")
             )
@@ -224,7 +223,6 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
                     default_pdf_en="/tmp/en.pdf",
                 )
 
-            # На втором запуске ни один из уже проверенных постов не должен попасть в LLM-триаж
             self.assertEqual(len(triage_calls), 1)
             self.assertEqual((q2, s2, p2), (0, 0, 0))
             browser.close()
@@ -299,11 +297,9 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
                 )
 
             self.assertEqual((q1, s1, p1), (0, 1, 1))
-            # В таблицу vacancies не попало ни одной записи, но пост сохранён в telegram_seen_posts
             self.assertEqual(db.get_vacancies_count(), 0)
             self.assertIn("https://t.me/test_chan/105", db.get_seen_telegram_post_keys())
 
-            # Повторный запуск после рестарта не вызывает триаж повторно
             applied_run2 = telegram_job_agent.load_telegram_seen_hashes(
                 db.get_all_vacancies(), db.get_queued_vac_urls("telegram")
             )
@@ -336,8 +332,6 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
             self.assertEqual(len(triage_calls), 1)
             browser.close()
 
-        # Проверяем реальный compute_daily_stats(): старые дубли/пропуски Telegram не попадают в статистику,
-        # но реальный отправленный отклик (Успешно) и статистика других платформ учитываются.
         db.upsert_vacancy({
             "url": "tg://@ITposting/4295472405",
             "platform": "Telegram (@ITposting)",
@@ -375,7 +369,7 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
         today_stat = next(d for d in stats_days if d["date"] == today_iso[:10])
 
         self.assertEqual(today_stat["applied"], 1)
-        self.assertEqual(today_stat["scanned"], 2)  # 1 реальный отклик Telegram + 1 HH
+        self.assertEqual(today_stat["scanned"], 2)
         self.assertEqual(today_stat["platforms"]["Telegram"]["applied"], 1)
         self.assertEqual(today_stat["platforms"]["Telegram"]["scanned"], 1)
         self.assertEqual(len(today_stat["platforms"]["Telegram"]["vacancies"]), 1)
@@ -387,7 +381,6 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
         day1_iso = (now_dt - timedelta(days=1)).isoformat()
         day2_iso = now_dt.isoformat()
 
-        # 1) Три клона одной вакансии HH в разных городах на day2 (с неразрывным пробелом в компании) -> 1 в статистике
         for idx, comp in enumerate(["Алабуга. Строительство", "Алабуга.\xa0Строительство", "Алабуга. Строительство"]):
             db.upsert_vacancy({
                 "url": f"https://hh.ru/vacancy/91000{idx}",
@@ -398,7 +391,6 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
                 "applied_at": day2_iso,
             })
 
-        # 2) Кросс-платформенный повтор: на day1 пропуск на Хабре, на day2 успешный отклик на HH -> побеждает успешный отклик на day2
         db.upsert_vacancy({
             "url": "https://career.habr.com/vacancies/1000999",
             "platform": "Хабр Карьера",
@@ -416,7 +408,6 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
             "applied_at": day2_iso,
         })
 
-        # 3) Маркер УЖЕ ОТКЛИКНУЛИСЬ не должен считаться за новый анализ
         db.upsert_vacancy({
             "url": "https://hh.ru/vacancy/930001",
             "platform": "HeadHunter",
@@ -426,7 +417,6 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
             "applied_at": day2_iso,
         })
 
-        # 4) Разные вакансии с generic-компанией 'IT-компания' НЕ схлопываются друг с другом
         for i in range(2):
             db.upsert_vacancy({
                 "url": f"https://career.habr.com/vacancies/100088{i}",
@@ -441,9 +431,7 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
         day2_stat = next(d for d in stats_days if d["date"] == day2_iso[:10])
         day1_stat = next((d for d in stats_days if d["date"] == day1_iso[:10]), None)
 
-        # На day1 дублированный провал FinTechCorp вытеснен успешным откликом на day2
         self.assertIsNone(day1_stat)
-        # На day2: 1 (Алабуга) + 1 (FinTechCorp applied) + 2 (разные IT-компания) = 4 scanned, 1 applied
         self.assertEqual(day2_stat["applied"], 1)
         self.assertEqual(day2_stat["scanned"], 4)
         self.assertEqual(day2_stat["platforms"]["HeadHunter"]["scanned"], 2)
@@ -455,7 +443,6 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
         import app_server
         import telegram_sender
 
-        # 1. Единый парсер корректно нормализует все форматы приватных и публичных ссылок
         info_post = app_server.parse_telegram_target_info("https://t.me/c/1511126068/3644")
         self.assertEqual(info_post["id"], "tg_c_1511126068")
         self.assertEqual(info_post["channel_target"], "c_1511126068")
@@ -471,7 +458,6 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
         self.assertEqual(info_bot_api["channel_target"], "c_1511126068")
         self.assertEqual(info_bot_api["peer_id"], "-1511126068")
 
-        # 10-значный ID, начинающийся на 100 (без -100 префикса Bot API), не должен обрезаться
         info_ten_digit = telegram_sender.parse_telegram_channel_target("https://web.telegram.org/k/#-1007302005")
         self.assertEqual(info_ten_digit["channel_target"], "c_1007302005")
         self.assertEqual(info_ten_digit["peer_id"], "-1007302005")
@@ -479,7 +465,6 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
         info_preview = app_server.parse_telegram_target_info("https://t.me/s/alljvmjobs/4942")
         self.assertEqual(info_preview["channel_target"], "alljvmjobs")
 
-        # 2. Реальный DOM Telegram Web K (список чатов с data-peer-id="-1511126068" + пост #3644) -> SQLite multichannel_queue
         now_ts = int(datetime.now().timestamp())
         mid_3644 = telegram_job_agent.TG_MID_OFFSET + 3644
         html = f"""
@@ -609,8 +594,6 @@ class TestHhChatsVirtualizedFollowupRealChain(unittest.TestCase, _TempDbMixin):
         old_dt = now - timedelta(days=9)
         old_label = f"{old_dt.day} ноября"
 
-        # Имитируем виртуализированный список: изначально при scrollTop=0 в DOM только верхние свежие чаты;
-        # при прокрутке ниже 350px старый чат монтируется в DOM и свежие размонтируются, а справа открывается переписка.
         html = f"""
         <html><body>
           <div data-qa="chatik-chat-list" style="height: 300px; overflow-y: auto; border: 1px solid #ccc;">
@@ -706,8 +689,6 @@ class TestHhChatsVirtualizedFollowupRealChain(unittest.TestCase, _TempDbMixin):
         </body></html>
         """
 
-        # Подготавливаем реальные состояния в SQLite до запуска фазы:
-        # 1) OldAckBank: дежурный автоответ получен 9 дней назад (last_incoming_hash совпадает, qa_hash совпадает)
         ack_hash = hh_chats_processor.compute_message_hash(
             f"Спасибо за отклик! Ваш отклик на рассмотрении. {old_label}"
         )
@@ -727,7 +708,6 @@ class TestHhChatsVirtualizedFollowupRealChain(unittest.TestCase, _TempDbMixin):
             next_check_not_before=(now - timedelta(days=2)).isoformat(),
             qa_hash=qa_hash,
         )
-        # 2) SilentCo: напоминание уже было отправлено 8 дней назад -> должен стать forgotten + МОЛЧАЛИВЫЙ_ОТКАЗ
         hh_chats_processor.save_or_update_chat_state(
             chat_states,
             "https://hh.ru/vacancy/888001",
@@ -742,7 +722,6 @@ class TestHhChatsVirtualizedFollowupRealChain(unittest.TestCase, _TempDbMixin):
             reminded_at=(now - timedelta(days=8)).isoformat(),
             next_check_not_before=(now - timedelta(days=1)).isoformat(),
         )
-        # 3) Все свежие чаты уже на паузе, чтобы не кликать лишние
         for idx in range(12):
             hh_chats_processor.save_or_update_chat_state(
                 chat_states,
@@ -968,7 +947,6 @@ class TestGmailInboxAndFollowupsDedupRealChain(unittest.TestCase, _TempDbMixin):
             with patch.object(gmail_inbox_agent, "analyze_email_with_llm", side_effect=fake_analyze), \
                  patch.object(gmail_inbox_agent, "apply_label_and_remove_inbox", return_value=False), \
                  patch.object(gmail_inbox_agent, "notify_user_macos"):
-                # Прогон 1: все 3 письма анализируются 1 раз и запоминаются в SQLite (даже если не удалились из Входящих)
                 cache1 = gmail_inbox_agent.load_processed_threads()
                 idx1 = gmail_inbox_agent._build_gmail_cache_index(cache1)
                 res1 = {"total_scanned": 0, "rejections": 0, "attentions": 0, "waiting": 0, "replied": 0, "skipped": 0, "errors": 0}
@@ -982,7 +960,6 @@ class TestGmailInboxAndFollowupsDedupRealChain(unittest.TestCase, _TempDbMixin):
                 opened_run1 = page.evaluate("() => window.__openedThreads")
                 self.assertEqual(len(opened_run1), 3)
 
-                # Прогон 2 (полная перезагрузка кэша из БД, реклама получила новый эфемерный ID #inbox/999)
                 page.evaluate("""() => {
                   window.__openedThreads = [];
                   window.__threads[2].urlHash = '#inbox/999';
@@ -996,13 +973,11 @@ class TestGmailInboxAndFollowupsDedupRealChain(unittest.TestCase, _TempDbMixin):
                     cache=cache2, cache_index=idx2, results=res2, streamer=None,
                 )
 
-                # Ни одно письмо не должно открываться и передаваться в LLM повторно
                 self.assertEqual(res2["total_scanned"], 0)
                 self.assertEqual(res2["skipped"], 3)
                 self.assertEqual(len(llm_calls), 3)
                 self.assertEqual(page.evaluate("() => window.__openedThreads"), [])
 
-                # Прогон 3: в цепочку Acme поступил новый ответ от HR -> открывается ТОЛЬКО она
                 page.evaluate("""() => {
                   window.__openedThreads = [];
                   const t = window.__threads[1];
@@ -1040,7 +1015,6 @@ class TestGmailInboxAndFollowupsDedupRealChain(unittest.TestCase, _TempDbMixin):
         now_base = datetime(2026, 12, 6, 15, 0, 0)
         d2 = (now_base - timedelta(days=2)).strftime("%-d дек. %Y г., 12:00")
         d6 = (now_base - timedelta(days=6)).strftime("%-d нояб. %Y г., 12:00")
-        # Используем точный формат месяца из MONTH_MAP
         month_ru = {11: "нояб.", 12: "дек."}
         dt2 = now_base - timedelta(days=2)
         dt6 = now_base - timedelta(days=6)
@@ -1199,7 +1173,6 @@ class TestGmailInboxAndFollowupsDedupRealChain(unittest.TestCase, _TempDbMixin):
             with patch.object(gmail_inbox_agent, "reply_to_thread", side_effect=fake_reply), \
                  patch.object(gmail_inbox_agent, "apply_label_to_thread", side_effect=fake_label), \
                  patch.object(gmail_inbox_agent, "notify_user_macos"):
-                # Прогон 1 (день 6): свежий пропустился без клика; остальные 3 открылись 1 раз и сохранили статус
                 _, page, st1 = gmail_inbox_agent.process_followups_and_stale_applications(
                     context=context, page=page, cfg={}, followup_min_days=5.0, timeout_days=14.0,
                     max_followups=5, dry_run=False, streamer=None, now=now_base,
@@ -1210,7 +1183,6 @@ class TestGmailInboxAndFollowupsDedupRealChain(unittest.TestCase, _TempDbMixin):
                 opened_1 = page.evaluate("() => window.__openedSent")
                 self.assertEqual(opened_1, ["#sent/KtbxReplied2", "#sent/KtbxNoReply3", "#sent/KtbxFollow4"])
 
-                # Имитируем обновление строки FollowCo в Gmail после нашего собственного follow-up (msgCount=2, новый snippet/date)
                 fu_prefix = sent_replies[0][:60]
                 page.evaluate(
                     """([fuPrefix]) => {
@@ -1227,7 +1199,6 @@ class TestGmailInboxAndFollowupsDedupRealChain(unittest.TestCase, _TempDbMixin):
                     [fu_prefix],
                 )
 
-                # Прогон 2 (день 7): ни одно из писем НЕ должно открываться (follow-up уже отправлен, таймаут не наступил)
                 _, page, st2 = gmail_inbox_agent.process_followups_and_stale_applications(
                     context=context, page=page, cfg={}, followup_min_days=5.0, timeout_days=14.0,
                     max_followups=5, dry_run=False, streamer=None, now=now_base + timedelta(days=1),
@@ -1236,23 +1207,18 @@ class TestGmailInboxAndFollowupsDedupRealChain(unittest.TestCase, _TempDbMixin):
                 self.assertEqual(st2["auto_rejected"], 0)
                 self.assertEqual(page.evaluate("() => window.__openedSent"), [])
 
-                # Прогон 3 (день 8): по-прежнему 0 открытий
                 _, page, st3 = gmail_inbox_agent.process_followups_and_stale_applications(
                     context=context, page=page, cfg={}, followup_min_days=5.0, timeout_days=14.0,
                     max_followups=5, dry_run=False, streamer=None, now=now_base + timedelta(days=2),
                 )
                 self.assertEqual(page.evaluate("() => window.__openedSent"), [])
 
-                # Прогон 4 (день 15, прошло >= 14 дн. от отправки / >= 7 дн. от follow-up): открывается ТОЛЬКО FollowCo для авто-отказа
-                # (FreshCo к дню 15 тоже >= 5 дн., поэтому проверим его отсутствие или учтём только FollowCo, пометив FreshCo старым или отдельным)
                 page.evaluate("""() => {
                   window.__sentThreads[0].dateStr = '5 дек.';
                   window.__sentThreads[0].dateTitle = '5 дек. 2026 г., 12:00';
                   window.__openedSent = [];
                   renderSent();
                 }""")
-                # Сдвигаем FreshCo в день 14 так, чтобы ему было < 5 дн., либо проверим с now = now_base + 9 дн. (dt6 становится 15 дн.)
-                # Для FreshCo (dt2 = 4 дек -> при +9 дн. = 11 дн., уже >=5 дн.), поэтому подменим дату FreshCo на 12 дек. чтобы оставался свежим:
                 page.evaluate("""() => {
                   window.__sentThreads[0].dateStr = '12 дек.';
                   window.__sentThreads[0].dateTitle = '12 дек. 2026 г., 12:00';
@@ -1265,7 +1231,6 @@ class TestGmailInboxAndFollowupsDedupRealChain(unittest.TestCase, _TempDbMixin):
                 self.assertEqual(st4["auto_rejected"], 1)
                 self.assertEqual(page.evaluate("() => window.__openedSent"), ["#sent/KtbxFollow4"])
 
-                # Прогон 5 (день 16): FollowCo уже в статусе auto_rejected_timeout — больше НЕ открывается
                 page.evaluate("() => { window.__openedSent = []; renderSent(); }")
                 _, page, st5 = gmail_inbox_agent.process_followups_and_stale_applications(
                     context=context, page=page, cfg={}, followup_min_days=5.0, timeout_days=14.0,
@@ -1561,7 +1526,6 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
                     audit_states = []
 
                     def _fake_vision(**kwargs):
-                        # \u0424\u0438\u043a\u0441\u0438\u0440\u0443\u0435\u043c \u0441\u043e\u0441\u0442\u043e\u044f\u043d\u0438\u0435 \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u044b \u0432 \u043c\u043e\u043c\u0435\u043d\u0442 \u0432\u044b\u0437\u043e\u0432\u0430 Vision-\u0430\u0443\u0434\u0438\u0442\u0430
                         audit_states.append({
                             "spinner_present": page.evaluate("() => Boolean(document.querySelector('.spinner'))"),
                             "body_len": page.evaluate("() => document.body.innerText.length"),
@@ -1675,8 +1639,6 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
             opened = page.evaluate("() => window.__opened")
             browser.close()
 
-        # Сообщение проанализировано нейросетью, но текстовый ответ НЕ отправлен (ввод недоступен):
-        # пользователя не спрашивали, статус нейтрален для повторной отправки в следующий запуск
         self.assertEqual(opened, ["101"])
         self.assertEqual(mock_analyze.call_count, 1)
         self.assertEqual(answered, 0)
@@ -1771,11 +1733,9 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
             opened = page.evaluate("() => window.__opened")
             browser.close()
 
-        # Поле ввода недоступно, но готовые кнопки есть -> анализ всё равно выполнен
         self.assertEqual(opened, ["101"])
         self.assertGreaterEqual(mock_analyze.call_count, 1)
         self.assertEqual(answered, 0)
-        # Дежурное подтверждение -> статус waiting (обработка дошла до классификации)
         states = db.get_chat_states()
         self.assertTrue(any(s.get("status") == "waiting" for s in states.values()))
 
@@ -1786,7 +1746,6 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
         month_names = {10: "октября", 11: "ноября", 12: "декабря"}
         old_label = f"{old_dt.day} {month_names[old_dt.month]}"
 
-        # 100 чатов в виртуализированном списке (требуется >45 скроллов по 225px, чтобы добраться до 100-го чата)
         html = f"""
         <html><body>
           <div data-qa="chatik-chat-list" style="height: 300px; overflow-y: auto;">
@@ -1933,7 +1892,7 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
             }
 
         page1_items = [make_entry(i, 9) for i in range(1, 5)]
-        page2_items = [make_entry(5, 10), make_entry(6, 18)]  # 18 дней — ранее не получал follow-up!
+        page2_items = [make_entry(5, 10), make_entry(6, 18)]
 
         html = f"""
         <html><body>
@@ -2132,7 +2091,6 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
                  patch.object(hh_chats_processor, "generate_followup_reminder", return_value="Напоминаю о резюме!"), \
                  patch.object(hh_chats_processor, "analyze_and_reply_hh_chat", side_effect=fake_analyze):
 
-                # 1. Первый проход (Phase 1): анализирует через LLM ровно 1 раз
                 hh_chats_processor.process_unread_chats_phase(
                     page=page, llm_client=object(), model_name="m", resume_text="Java",
                     qa_cfg={"answers": []}, candidate_cfg={}, history=[], history_urls=set(),
@@ -2141,7 +2099,6 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
                 self.assertEqual(len(llm_calls), 1)
                 self.assertEqual(page.evaluate("() => window.__opened"), 1)
 
-                # Имитируем следующий день: чат уже прочитан, 'Сегодня' -> 'Вчера', 'Непрочитанные сообщения' пропали, qa_hash изменился
                 page.evaluate("""() => {
                   window.__opened = 0;
                   document.getElementById('card-badge').remove();
@@ -2150,7 +2107,6 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
                   window.__msgState.unreadBanner = '';
                 }""")
                 with patch.object(hh_chats_processor, "get_qa_answers_hash", return_value="changed_qa_hash"):
-                    # 2. Phase 2 на день 2: должен пропустить ДО клика (0 открытий, 0 вызовов LLM)!
                     ans2, rem2, page = hh_chats_processor.process_reminders_phase(
                         page=page, llm_client=object(), model_name="m", resume_text="Java",
                         qa_cfg={"answers": []}, candidate_cfg={}, history=[], history_map={},
@@ -2160,8 +2116,6 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
                 self.assertEqual(page.evaluate("() => window.__opened"), 0)
                 self.assertEqual(len(llm_calls), 1)
 
-                # 3. День 9: срок follow-up наступил, 'Вчера' стало '29 ноября', но сообщение то же ->
-                #    открывает только для follow-up, БЕЗ вызова analyze_and_reply_hh_chat!
                 page.evaluate("""() => {
                   document.getElementById('card-date').innerText = '29 ноября';
                   window.__msgState.headerLine = '29 ноября';
@@ -2176,7 +2130,6 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
                 self.assertEqual(len(llm_calls), 1)
                 self.assertEqual(len(page.evaluate("() => window.__sent")), 1)
 
-                # 4. Появилось реально НОВОЕ сообщение от работодателя (новый msgId и текст) -> вызывает LLM 2-й раз!
                 page.evaluate("""() => {
                   window.__opened = 0;
                   document.getElementById('card-snippet').innerText = 'Готовы к удалёнке?';
@@ -2237,12 +2190,10 @@ class TestHabrResilienceAndAdBlocking(unittest.TestCase):
                 with sync_playwright() as p:
                     browser = p.chromium.launch(headless=True)
                     try:
-                        # 1. Имитация зависающей рекламной сети: сначала регистрируем медленный/висящий роут
                         ctx = browser.new_context()
                         pending_routes = []
                         ctx.route("**/*yandex.ru/ads/**", lambda route: pending_routes.append(route))
 
-                        # Без install_habr_ad_blocker страница зависает на domcontentloaded
                         page = ctx.new_page()
                         with self.assertRaises(Exception):
                             page.goto(f"http://127.0.0.1:{port}/vacancies", wait_until="domcontentloaded", timeout=1200)
@@ -2253,7 +2204,6 @@ class TestHabrResilienceAndAdBlocking(unittest.TestCase):
                                 pass
                         pending_routes.clear()
 
-                        # 2. После install_habr_ad_blocker (и повторный вызов идемпотентен) страница открывается мгновенно
                         self.assertTrue(habr_agent.install_habr_ad_blocker(ctx))
                         self.assertFalse(habr_agent.install_habr_ad_blocker(ctx))
 
@@ -2273,7 +2223,6 @@ class TestHabrResilienceAndAdBlocking(unittest.TestCase):
             finally:
                 srv.shutdown()
 
-        # Проверяем, что SmartCaptcha и сам сайт Хабра не попадают под блокировку
         self.assertIsNotNone(habr_agent.HABR_BLOCKED_AD_URL_RE.match("https://yandex.ru/ads/system/context.js"))
         self.assertIsNotNone(habr_agent.HABR_BLOCKED_AD_URL_RE.match("https://an.yandex.ru/system/context.js"))
         self.assertIsNone(habr_agent.HABR_BLOCKED_AD_URL_RE.match("https://smartcaptcha.yandexcloud.net/captcha.js"))
@@ -2443,19 +2392,16 @@ class TestTelegramDialogueRealChain(unittest.TestCase, _TempDbMixin):
                 self.assertIn("Сбербанке и Дом.РФ", captured_prompts[0])
                 self.assertIn("зарплатные ожидания и формат работы", captured_prompts[0])
 
-                # В DOM реально появилось 2-е исходящее сообщение с нашим ответом
                 out_texts = page.eval_on_selector_all(".bubble.is-out .message", "els => els.map(e => e.innerText.trim())")
                 self.assertEqual(len(out_texts), 2)
                 self.assertIn("полную удалёнку", out_texts[-1])
 
-                # Состояние диалога и лог вопроса сохранены в реальной SQLite БД
                 persisted = db.get_chat_states().get("tg_chat:@ilgiz_recrut")
                 self.assertIsNotNone(persisted)
                 self.assertEqual(persisted["status"], "replied")
                 self.assertEqual(persisted["last_incoming_mid"], "490483")
                 self.assertGreaterEqual(db.get_employer_questions_count(), 1)
 
-                # Второй запуск: последнее сообщение [Вы], повторный вызов LLM и повторная отправка не происходят
                 states2 = db.get_chat_states()
                 stats2 = {"replied": 0}
                 telegram_job_agent.process_telegram_channel(
@@ -2576,7 +2522,6 @@ class TestTelegramDialogueRealChain(unittest.TestCase, _TempDbMixin):
                 self.assertEqual(db.get_chat_states()["tg_chat:@java_hiring_group"]["status"], "ignored_non_work")
                 self.assertEqual(len(page.query_selector_all(".bubble.is-out")), 1)
 
-                # Теперь HR в этой же группе делает reply на сообщение кандидата с вопросом
                 page.evaluate(f"""() => {{
                     const scroller = document.querySelector('.bubbles .scrollable');
                     const div = document.createElement('div');
@@ -2979,7 +2924,6 @@ class TestLinkedInLaunchAndResilience(unittest.TestCase, _TempDbMixin):
             def _fake_safe_chat_completion(client, **kwargs):
                 user_msg = kwargs.get("messages", [{}, {}])[1].get("content", "")
                 expand_llm_prompts.append(user_msg)
-                # Выбираем элемент с id=0 (первый элемент из блока описания, который реально передан в промпте)
                 import re as _re
                 m = _re.search(r'"id":\s*(\d+)[^}]*"in_description_block":\s*true', user_msg)
                 tid = int(m.group(1)) if m else None
@@ -3011,11 +2955,9 @@ class TestLinkedInLaunchAndResilience(unittest.TestCase, _TempDbMixin):
                 linkedin_agent.run_linkedin_agent()
 
             self.assertEqual(len(expand_llm_prompts), 3)
-            # Правая панель строго изолирована: в промпт LLM никогда не утекает левый список вакансий
             self.assertNotIn("Kotlin Senior Engineer", expand_llm_prompts[0])
             self.assertNotIn("GammaAI", expand_llm_prompts[0])
 
-            # 1. Карточки открылись и провалидировались строго по очереди 1001 -> 1002 -> 1003
             self.assertEqual(
                 [(c["title"], c["company"]) for c in analyzed_calls],
                 [
@@ -3024,7 +2966,6 @@ class TestLinkedInLaunchAndResilience(unittest.TestCase, _TempDbMixin):
                     ("AI LLM Java Developer", "GammaAI"),
                 ],
             )
-            # 2. Кнопка 'more' была нажата перед чтением, а ВЕСЬ длинный (>5500 симв.) раскрытый текст дошёл до LLM без обрезки на 4000/4500 симв.
             self.assertIn("FULL_EXPANDED_DETAILS_1001", analyzed_calls[0]["text"])
             self.assertIn("TAIL_END_1001", analyzed_calls[0]["text"])
             self.assertGreater(len(analyzed_calls[0]["text"]), 5000)
@@ -3033,7 +2974,6 @@ class TestLinkedInLaunchAndResilience(unittest.TestCase, _TempDbMixin):
             self.assertIn("Job 1003 building LLM agents", analyzed_calls[2]["text"])
             self.assertIn("TAIL_VISA_SPONSORSHIP_1003", analyzed_calls[2]["text"])
 
-            # Проверяем также _score_international_vacancy: передача длинного текста (>5000) и прозрачное пояснение при снижении скора до 4
             captured_intl_prompt = []
             def _fake_intl_chat(client, **kwargs):
                 captured_intl_prompt.append(kwargs["messages"][1]["content"])
@@ -3064,7 +3004,6 @@ class TestLinkedInLaunchAndResilience(unittest.TestCase, _TempDbMixin):
             self.assertEqual(scored["fit_score"], 4)
             self.assertIn("Оценка снижена с 8 до 4", scored["verdict"])
 
-            # 3. Левый список и страница не скроллились, а правый блок описания плавно прокрутился вниз для каждой вакансии
             for c in analyzed_calls:
                 self.assertEqual(c["win_scroll_y"], 0)
                 self.assertEqual(c["left_scroll_top"], 0)
@@ -3075,7 +3014,6 @@ class TestLinkedInLaunchAndResilience(unittest.TestCase, _TempDbMixin):
             self.assertEqual(events[0]["winScrollY"], 0)
             self.assertEqual(events[0]["leftScrollTop"], 0)
 
-            # 4. Внешние ATS-ссылки сохранены в отложенных сообщениях, НЕ записаны в vacancies как ОТПРАВЛЕНО, а 1002 записана как Пропущено
             queued = db.get_pending_queue_items(channel_type="ats", source="linkedin")
             self.assertEqual([q["target"] for q in queued], [
                 "https://ats.example.com/1001",
@@ -3088,7 +3026,6 @@ class TestLinkedInLaunchAndResilience(unittest.TestCase, _TempDbMixin):
             settled, _failed = db.get_settled_and_failed_urls()
             self.assertIn("https://www.linkedin.com/jobs/view/1002/", settled)
 
-            # 5. На повторном запуске уже сохранённые в отложенные сообщения и пропущенные вакансии не перепроверяются повторно
             analyzed_count_before = len(analyzed_calls)
             ctx2 = browser.new_context(viewport={"width": 1080, "height": 1920})
             ctx2.route("**/*linkedin.com/**", _route_linkedin)
@@ -3267,7 +3204,6 @@ class TestLinkedInLaunchAndResilience(unittest.TestCase, _TempDbMixin):
                 if task == "linkedin_expand_description":
                     msg.content = json.dumps({"should_click": False, "target_id": None, "reason": "Already expanded"})
                 elif task == "modal_action_analysis":
-                    # Парсим id переключателя (если checked=false) и кнопки Continue из реального промпта
                     import re as _re
                     m_sw = _re.search(r'"id":\s*(\d+)[^}]*"role":\s*"switch"[^}]*"checked":\s*false', user_msg)
                     m_cont = _re.search(r'"id":\s*(\d+)[^}]*"text":\s*"Continue"', user_msg)

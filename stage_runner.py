@@ -11,7 +11,7 @@ stop_requested (app_server.PipelineManager.stop()).
 import sys
 from contextlib import contextmanager
 
-STOP_MESSAGE = "⏹️ Этап остановлен пользователем (SIGINT)."
+STOP_MESSAGE = "Этап остановлен пользователем (SIGINT)."
 
 
 @contextmanager

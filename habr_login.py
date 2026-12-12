@@ -13,12 +13,11 @@ HABR_USER_DATA_DIR = os.path.abspath("./habr_browser_data")
 
 def run_habr_login():
     print("=" * 70)
-    print("🚀 Запуск браузера для авторизации на Хабр Карьере...")
-    print(f"📁 Сессия будет сохранена в: {HABR_USER_DATA_DIR}")
+    print("Запуск браузера для авторизации на Хабр Карьере...")
+    print(f"Сессия будет сохранена в: {HABR_USER_DATA_DIR}")
     print("=" * 70)
 
     cleanup_stale_singleton_lock(HABR_USER_DATA_DIR)
-    # Окно авторизации Хабр Карьеры по умолчанию ВСЕГДА открывается в отдельном видимом окне (headful)
     is_headless = False
     if "--headless" in sys.argv:
         is_headless = True
@@ -39,16 +38,15 @@ def run_habr_login():
             pass
 
         page = context.pages[0] if context.pages else context.new_page()
-        print("🌐 Открываем страницу входа на Хабр Карьеру...")
+        print("Открываем страницу входа на Хабр Карьеру...")
         try:
             page.goto("https://career.habr.com/users/auth/tmid", wait_until="commit", timeout=4000)
         except Exception as e:
             if "Timeout" in str(e):
-                print("ℹ️ Страница входа загружается в окне Chrome...")
+                print("Страница входа загружается в окне Chrome...")
             else:
-                print(f"⚠️ Загрузка: {e}")
+                print(f"Загрузка: {e}")
 
-        # Запускаем интеллектуальный надзор за авторизацией с авто-подтверждением связки
         success = smart_auth_login_watcher(
             page=page,
             context=context,

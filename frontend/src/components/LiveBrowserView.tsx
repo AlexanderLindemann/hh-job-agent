@@ -10,7 +10,7 @@ export interface BrowserLiveState {
   title?: string
   company?: string
   action?: string
-  frame?: string // base64 jpeg or png
+  frame?: string
   screenshotUrl?: string
   timestamp?: string
   score?: number | null
@@ -36,9 +36,6 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
 
   const imgRef = useRef<HTMLImageElement>(null)
 
-  // Fallback screenshot polling when no WebSocket frame has arrived yet:
-  // кадры сохраняются на мосту независимо от WS, поэтому периодический HTTP-опрос
-  // даёт картинку даже при заблокированном WS (LNA-ограничение браузера).
   useEffect(() => {
     if (browserState?.frame) return
     let cancelled = false
@@ -51,7 +48,6 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
           setImageError(false)
         }
       } catch {
-        // ignore
       }
     }
     fetchFallback()
@@ -62,7 +58,6 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
     }
   }, [isRunning, currentStage, browserState?.frame])
 
-  // Re-request a fresh browser frame after 3s without frame updates while pipeline is running
   useEffect(() => {
     if (!isRunning) return
     let cancelled = false
@@ -75,7 +70,6 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
           body: JSON.stringify({ type: 'refresh_frame' })
         })
       } catch {
-        // ignore
       }
     }
     const intervalId = setInterval(requestRefresh, 3000)
@@ -91,7 +85,6 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
     ? (browserState.frame.startsWith('data:') ? browserState.frame : `data:image/jpeg;base64,${browserState.frame}`)
     : (latestScreenshotUrl && !imageError ? latestScreenshotUrl : null)
 
-  // Dispatch interactive click directly to Playwright
   const handleImageClick = async (e: React.MouseEvent<HTMLImageElement>) => {
     if (!imgRef.current) return
     const rect = imgRef.current.getBoundingClientRect()
@@ -102,13 +95,11 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
 
     if (relativeX < 0 || relativeX > 1 || relativeY < 0 || relativeY > 1) return
 
-    // Accurate resolution based on vertical monitor portrait frame size
     const naturalW = imgRef.current.naturalWidth || 1080
     const naturalH = imgRef.current.naturalHeight || 1920
     const browserX = Math.round(relativeX * naturalW)
     const browserY = Math.round(relativeY * naturalH)
 
-    // Visual ripple effect at click coordinates
     setClickRipple({ x: relativeX * 100, y: relativeY * 100 })
     setTimeout(() => setClickRipple(null), 600)
 
@@ -129,7 +120,6 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
 
   return (
     <div className={`w-full flex flex-col h-full min-h-0 space-y-3 overflow-hidden text-neutral-200 select-none ${className}`}>
-      {/* Topbar: Read-only URL bar aligned with the left switcher */}
       <div className="w-full flex items-center bg-neutral-900 px-3 shrink-0 min-h-[38px] h-[38px] gap-2">
         <div className="flex-1 min-w-0 flex items-center text-xs font-mono text-neutral-300">
           <ShieldCheck className="w-3.5 h-3.5 text-white mr-2 shrink-0" />
@@ -139,7 +129,6 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
         </div>
       </div>
 
-      {/* Screen Viewport: Vertical monitor portrait presentation (natural aspect ratio, no stretching) */}
       <div className="w-full flex-1 min-h-0 h-full relative bg-neutral-950 overflow-y-auto overflow-x-hidden p-1 scrollbar-thin scrollbar-thumb-neutral-800">
         {currentFrameSrc ? (
           <div className="relative w-full inline-block cursor-crosshair">
@@ -152,7 +141,6 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
               className="w-full h-auto block select-none shadow-2xl border border-neutral-850"
             />
 
-            {/* Click Ripple Indicator */}
             {clickRipple && (
               <div
                 className="absolute w-6 h-6 -ml-3 -mt-3 rounded-full border-2 border-white bg-white/30 animate-ping pointer-events-none z-20"

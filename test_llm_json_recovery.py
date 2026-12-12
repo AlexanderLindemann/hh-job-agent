@@ -60,7 +60,6 @@ class TestExtractJsonSafelyRepair(unittest.TestCase):
         self.assertIsNotNone(data)
         self.assertEqual(data["fit_score"], 8)
         self.assertTrue(data["is_target_stack"])
-        # Незавершённая пара "verdict": "..." корректно отбрасывается ремонтом
         self.assertNotIn("verdict", data)
 
 
@@ -86,12 +85,10 @@ class TestLlmJsonCallWithRecovery(unittest.TestCase):
             )
         self.assertEqual(data["verdict"], "краткий вердикт")
         self.assertEqual(len(calls), 2)
-        # Вторая попытка: модель видит свой предыдущий ответ + ремонт-промпт, лимит токенов увеличен
         roles = [m["role"] for m in calls[1]["messages"]]
         self.assertIn("assistant", roles)
         self.assertIn("валидный JSON", calls[1]["messages"][-1]["content"])
         self.assertGreater(calls[1]["max_tokens"], 700)
-        # Статсы суммарные за обе попытки и совместимы с _merge_llm_stats
         self.assertEqual(stats["completion_tokens"], 820)
         self.assertEqual(stats["model"], "test-model")
 

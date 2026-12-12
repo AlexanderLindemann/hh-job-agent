@@ -53,20 +53,17 @@ def prepare_high_quality_screenshot_b64(raw_bytes: bytes, max_width: int = 1600,
         if img.mode in ("RGBA", "P"):
             img = img.convert("RGB")
             
-        # Масштабируем только если ширина превышает 1600px (например, Retina 2x 2880px)
         if img.width > max_width:
             ratio = max_width / float(img.width)
             new_height = int(float(img.height) * ratio)
             img = img.resize((max_width, new_height), Image.Resampling.LANCZOS)
             
         buf = io.BytesIO()
-        # subsampling=0 отключает субдискретизацию цвета: текст и цветные границы идеально четкие
         img.save(buf, format="JPEG", quality=quality, subsampling=0, optimize=True)
         return base64.b64encode(buf.getvalue()).decode("utf-8")
     except Exception as e:
         return base64.b64encode(raw_bytes).decode("utf-8")
 
-# Обратная совместимость для существующих вызовов
 compress_screenshot_b64 = prepare_high_quality_screenshot_b64
 
 
@@ -97,7 +94,6 @@ def diagnose_and_unblock_overlay(
         pass
 
     try:
-        # Делаем снимок безопасно (с паузой активного CDP Screencast) для максимальной четкости текста
         from browser_streamer import capture_page_screenshot
         screenshot_bytes = capture_page_screenshot(page, type="png")
         if not screenshot_bytes:
@@ -169,16 +165,14 @@ Respond strictly in valid JSON:
         if not is_blocked or not can_dismiss or not btn_text:
             return False, f"Блокировок не обнаружено ({explanation})"
 
-        logger(f"👁️ [Vision Unblocker] Распознана блокировка: {blocker_type} ('{explanation}')")
-        logger(f"👁️ [Vision Unblocker] Требуется нажать кнопку: '{btn_text}'")
+        logger(f"[Vision Unblocker] Распознана блокировка: {blocker_type} ('{explanation}')")
+        logger(f"[Vision Unblocker] Требуется нажать кнопку: '{btn_text}'")
 
-        # Ищем кнопку по тексту универсально на странице и во всех фреймах
         clicked = False
         target_frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
 
         for fr in target_frames:
             try:
-                # 1. Полнотекстовый или частичный поиск Playwright
                 loc = fr.locator(
                     f'button:has-text("{btn_text}"), '
                     f'[role="button"]:has-text("{btn_text}"), '
@@ -207,7 +201,6 @@ Respond strictly in valid JSON:
                 continue
 
         if not clicked:
-            # Fallback 2: JS поиск внутри document и Shadow DOM
             try:
                 clicked = page.evaluate("""(targetText) => {
                     const tLower = targetText.toLowerCase().trim();
@@ -228,15 +221,15 @@ Respond strictly in valid JSON:
                 pass
 
         if clicked:
-            logger(f"✅ [Vision Unblocker] Успешно нажата кнопка '{btn_text}' для снятия блокировки!")
+            logger(f"[Vision Unblocker] Успешно нажата кнопка '{btn_text}' для снятия блокировки!")
             page.wait_for_timeout(1200)
             return True, f"Снята блокировка '{blocker_type}': нажата кнопка '{btn_text}' ({explanation})"
         else:
-            logger(f"⚠️ [Vision Unblocker] Кнопка '{btn_text}' не найдена в DOM или недоступна для клика")
+            logger(f"[Vision Unblocker] Кнопка '{btn_text}' не найдена в DOM или недоступна для клика")
             return False, f"Кнопка '{btn_text}' не найдена в DOM"
 
     except Exception as e:
-        logger(f"⚠️ [Vision Unblocker] Ошибка при визуальной диагностике: {e}")
+        logger(f"[Vision Unblocker] Ошибка при визуальной диагностике: {e}")
         return False, f"Ошибка Vision диагностики: {e}"
 
 
@@ -302,9 +295,9 @@ def _verify_captcha_against_dom(page, cap_type: str, logger=print) -> bool:
         from captcha_solver import is_any_captcha_on_page
         dom_has_captcha, dom_reason = is_any_captcha_on_page(page)
         if not dom_has_captcha:
-            logger(f"ℹ️ [Visual Proof Audit] Отклонено ложное определение капчи ({cap_type}): активные виджеты капчи в DOM отсутствуют.")
+            logger(f"[Visual Proof Audit] Отклонено ложное определение капчи ({cap_type}): активные виджеты капчи в DOM отсутствуют.")
             return False
-        logger(f"🔒 [Visual Proof Audit] Капча подтверждена в DOM: {dom_reason}")
+        logger(f"[Visual Proof Audit] Капча подтверждена в DOM: {dom_reason}")
         return True
     except Exception:
         return True
@@ -363,7 +356,6 @@ def audit_submission_visual_proof(
     page_url = page.url if hasattr(page, "url") else ""
     page_title = page.title() if hasattr(page, "title") else ""
 
-    # Извлекаем текст и метаданные одним мгновенным JS-evaluate (без 30с автоожиданий Playwright на эфемерных элементах)
     text_sample = ""
     dom_meta = None
     try:
@@ -437,7 +429,6 @@ def audit_submission_visual_proof(
     except Exception:
         pass
 
-    # 1. Визуальный аудит через Qwen2.5-VL (Компьютерное зрение)
     b64_img = None
     top_b64_img = None
     err_b64_img = None
@@ -460,7 +451,6 @@ def audit_submission_visual_proof(
             if screenshot_bytes:
                 b64_img = prepare_high_quality_screenshot_b64(screenshot_bytes)
 
-            # Если модалка закрыта и страница прокручена вниз — снимаем также верх страницы (там обычно плашка "Вы откликнулись" / статус)
             if not has_visible_dialog and hasattr(page, "evaluate"):
                 cur_sy = dom_meta.get("scrollY", 0) if dom_meta is not None else 0
                 if dom_meta is None:
@@ -478,7 +468,6 @@ def audit_submission_visual_proof(
                             top_b64_img = prepare_high_quality_screenshot_b64(top_bytes)
                     except Exception:
                         pass
-                # Если на длинной форме есть видимый [role="alert"] или [aria-invalid="true"] вне уже снятых кадров — снимаем его для Vision
                 err_scroll_y = dom_meta.get("errScrollY") if dom_meta is not None else None
                 if err_scroll_y is not None and (not isinstance(cur_sy, (int, float)) or cur_sy <= 150 or err_scroll_y > 600):
                     try:
@@ -496,7 +485,7 @@ def audit_submission_visual_proof(
                     except Exception:
                         pass
         except Exception as e_ss:
-            logger(f"⚠️ [Visual Proof Audit] Не удалось сделать скриншот: {e_ss}")
+            logger(f"[Visual Proof Audit] Не удалось сделать скриншот: {e_ss}")
 
     if b64_img and vision_model:
         diff_img_note = (
@@ -591,7 +580,7 @@ Respond strictly in valid JSON:
 
                 if is_cap or (cap_type and cap_type != "none"):
                     if _verify_captcha_against_dom(page, cap_type, logger=logger):
-                        logger(f"🛑 [Визуальный аудит] Капча ({cap_type}): {reason}")
+                        logger(f"[Визуальный аудит] Капча ({cap_type}): {reason}")
                         return SubmissionAuditResult(
                             is_confirmed=False,
                             proof_quote="None",
@@ -609,7 +598,7 @@ Respond strictly in valid JSON:
                 effective_proof = proof if (proof and proof.lower() != "none" and len(proof) >= 3) else ""
 
                 if is_already and not is_cap and (effective_proof or conf >= 7):
-                    logger(f"⏭️ [Visual Proof Audit] Обнаружено уведомление о повторном отклике: '{effective_proof}' ({reason})")
+                    logger(f"[Visual Proof Audit] Обнаружено уведомление о повторном отклике: '{effective_proof}' ({reason})")
                     return SubmissionAuditResult(
                         is_confirmed=False,
                         proof_quote=effective_proof or "Вы уже откликались ранее",
@@ -620,7 +609,7 @@ Respond strictly in valid JSON:
                     )
 
                 if has_errs:
-                    logger(f"⚠️ [Visual Proof Audit] Форма НЕ отправлена (обнаружены ошибки: {err_details})")
+                    logger(f"[Visual Proof Audit] Форма НЕ отправлена (обнаружены ошибки: {err_details})")
                     return SubmissionAuditResult(
                         is_confirmed=False,
                         proof_quote="Validation Error",
@@ -631,11 +620,9 @@ Respond strictly in valid JSON:
                         error_details=err_details
                     )
 
-                # Строго доверяем структурированному булеву вердикту модели (без эвристик по подстрокам в reason,
-                # чтобы фразы вроде "no application was submitted" не вызывали ложный успех).
                 if is_sub and not is_cap and not has_errs and (effective_proof or conf >= 7):
                     proof_msg = f"'{effective_proof}'" if effective_proof else reason
-                    logger(f"👁️ [Визуальный аудит] Подтверждено ({conf or 9}/10): {proof_msg}")
+                    logger(f"[Визуальный аудит] Подтверждено ({conf or 9}/10): {proof_msg}")
                     return SubmissionAuditResult(
                         is_confirmed=True,
                         proof_quote=effective_proof or "Подтверждено визуальной моделью",
@@ -644,7 +631,7 @@ Respond strictly in valid JSON:
                         confidence=conf or 9
                     )
                 else:
-                    logger(f"ℹ️ [Visual Proof Audit] Визуальное подтверждение отправки не найдено ({reason})")
+                    logger(f"[Visual Proof Audit] Визуальное подтверждение отправки не найдено ({reason})")
                     return SubmissionAuditResult(
                         is_confirmed=False,
                         proof_quote="None",
@@ -655,9 +642,8 @@ Respond strictly in valid JSON:
                     )
 
         except Exception as e_v:
-            logger(f"⚠️ [Visual Proof Audit] Ошибка Vision-модели: {e_v}. Запускаем смысловой текстовый аудит...")
+            logger(f"[Visual Proof Audit] Ошибка Vision-модели: {e_v}. Запускаем смысловой текстовый аудит...")
 
-    # 2. Текстовый / семантический аудит (через Qwen3.5-9B)
     if text_model and (len(text_sample) >= 20 or eff_new_texts):
         t_prompt = f"""You are a strict, objective QA auditor verifying whether a job application was GENUINELY AND SUCCESSFULLY SUBMITTED (or ALREADY APPLIED previously) based on the website DOM and modal text state.
 
@@ -718,7 +704,7 @@ Respond strictly in valid JSON:
 
                 if is_cap or (cap_type and cap_type != "none"):
                     if _verify_captcha_against_dom(page, cap_type, logger=logger):
-                        logger(f"🛑 [Текстовый аудит] Капча ({cap_type}): {reason}")
+                        logger(f"[Текстовый аудит] Капча ({cap_type}): {reason}")
                         return SubmissionAuditResult(
                             is_confirmed=False,
                             proof_quote="None",
@@ -735,7 +721,7 @@ Respond strictly in valid JSON:
                 effective_proof = proof if (proof and proof.lower() != "none" and len(proof) >= 3) else ""
 
                 if is_already and not is_cap and (effective_proof or conf >= 7):
-                    logger(f"⏭️ [Text Proof Audit] Обнаружено уведомление о повторном отклике: '{effective_proof}' ({reason})")
+                    logger(f"[Text Proof Audit] Обнаружено уведомление о повторном отклике: '{effective_proof}' ({reason})")
                     return SubmissionAuditResult(
                         is_confirmed=False,
                         proof_quote=effective_proof or "Вы уже откликались ранее",
@@ -747,7 +733,7 @@ Respond strictly in valid JSON:
 
                 if is_sub and not is_cap and not has_errs and (effective_proof or conf >= 7):
                     proof_msg = f"'{effective_proof}'" if effective_proof else reason
-                    logger(f"📝 [Текстовый аудит] Подтверждено ({conf or 9}/10): {proof_msg}")
+                    logger(f"[Текстовый аудит] Подтверждено ({conf or 9}/10): {proof_msg}")
                     return SubmissionAuditResult(
                         is_confirmed=True,
                         proof_quote=effective_proof or "Подтверждено текстовой моделью",
@@ -767,7 +753,7 @@ Respond strictly in valid JSON:
                 )
 
         except Exception as e_t:
-            logger(f"⚠️ [Text Proof Audit] Ошибка: {e_t}")
+            logger(f"[Text Proof Audit] Ошибка: {e_t}")
 
     return SubmissionAuditResult(
         is_confirmed=False,
@@ -826,8 +812,6 @@ def advise_stuck_agent_visually(
     except Exception:
         return ""
 
-    # Синхронизация DOM-ошибок с Vision-советником: собираем видимые validation-ошибки
-    # (включая те, что вне текущего вьюпорта) и снимаем зону ошибки отдельным кадром.
     alert_block = ""
     err_b64_img: Optional[str] = None
     try:
@@ -931,10 +915,10 @@ Reply with plain concise text (no markdown headers)."""
         msg_adv = resp.choices[0].message
         advice = (msg_adv.content or "").strip() or (getattr(msg_adv, "reasoning_content", "") or "").strip()
         if advice:
-            logger(f"👁️ [Vision Advisor] Подсказка застрявшему агенту: {advice[:160]}")
+            logger(f"[Vision Advisor] Подсказка застрявшему агенту: {advice[:160]}")
         return advice
     except Exception as e_adv:
-        logger(f"⚠️ [Vision Advisor] Ошибка Vision-подсказки: {e_adv}")
+        logger(f"[Vision Advisor] Ошибка Vision-подсказки: {e_adv}")
         return ""
 
 
@@ -1066,10 +1050,10 @@ Respond strictly in valid JSON:
             and bool(data.get("confirmed", True))
         )
         if confirmed:
-            logger(f"👁️ [Vision Filter Audit] Подтверждено: «Только непрочитанные» = {expected_enabled} ({reason})")
+            logger(f"[Vision Filter Audit] Подтверждено: «Только непрочитанные» = {expected_enabled} ({reason})")
         else:
             logger(
-                f"⚠️ [Vision Filter Audit] Не подтверждено: ожидалось={expected_enabled}, "
+                f"[Vision Filter Audit] Не подтверждено: ожидалось={expected_enabled}, "
                 f"видимо={checkbox_visible}, отмечено={is_checked}, перекрыто={blocking_overlay} ({reason})"
             )
         return {
@@ -1081,7 +1065,7 @@ Respond strictly in valid JSON:
             "reason": reason,
         }
     except Exception as e_vis:
-        logger(f"⚠️ [Vision Filter Audit] Ошибка Vision-проверки фильтра: {e_vis}")
+        logger(f"[Vision Filter Audit] Ошибка Vision-проверки фильтра: {e_vis}")
         return {
             "checked": False,
             "confirmed": None,

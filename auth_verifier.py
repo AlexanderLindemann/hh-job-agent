@@ -22,7 +22,6 @@ from typing import Optional, Dict, Any, Tuple
 
 from playwright.sync_api import sync_playwright, Page, BrowserContext
 
-# Подключаем клиент LLM и Vision
 try:
     from llm import get_llm_client, safe_chat_completion, extract_json_safely
 except ImportError:
@@ -32,11 +31,11 @@ except ImportError:
 
 
 class AuthState:
-    LOGGED_IN = "LOGGED_IN"                # Полностью авторизован, находится на личном дашборде/ленте/почте
-    CONSENT_REQUIRED = "CONSENT_REQUIRED"  # Профиль распознан, но требуется нажать "Да" / "Разрешить" / подтвердить связку
-    LOGIN_REQUIRED = "LOGIN_REQUIRED"      # Страница ввода логина, пароля, SMS, QR-код
-    CAPTCHA = "CAPTCHA"                    # Блокировка капчей
-    UNKNOWN = "UNKNOWN"                    # Неопределенное состояние / страница загружается
+    LOGGED_IN = "LOGGED_IN"
+    CONSENT_REQUIRED = "CONSENT_REQUIRED"
+    LOGIN_REQUIRED = "LOGIN_REQUIRED"
+    CAPTCHA = "CAPTCHA"
+    UNKNOWN = "UNKNOWN"
 
 
 class AuthCheckResult:
@@ -135,7 +134,6 @@ def inject_platform_cookies(context: BrowserContext, target_url: Optional[str] =
         elif "mail.google.com" in u_low or "accounts.google.com" in u_low or "gmail" in u_low:
             platforms_to_load.append("gmail")
 
-    # Если URL не указан или домен не распознан, инжектируем все доступные платформы
     if not platforms_to_load:
         platforms_to_load = list(platform_state_files.keys())
 
@@ -174,10 +172,10 @@ def inject_platform_cookies(context: BrowserContext, target_url: Optional[str] =
                     context.add_cookies(valid_cookies)
                     loaded_platforms.append(f"{plat.upper()} ({len(valid_cookies)} cookies)")
         except Exception as e:
-            print(f"⚠️ [Auth Verifier] Ошибка загрузки cookies {plat}: {e}")
+            print(f"[Auth Verifier] Ошибка загрузки cookies {plat}: {e}")
 
     if loaded_platforms:
-        print(f"🔑 [Auth Sync] Успешно синхронизированы сессии: {', '.join(loaded_platforms)}")
+        print(f"[Auth Sync] Успешно синхронизированы сессии: {', '.join(loaded_platforms)}")
     return loaded_platforms
 
 
@@ -269,8 +267,6 @@ def launch_auth_browser(
     os.makedirs(user_data_dir, exist_ok=True)
 
     if headless is None:
-        # Для окна авторизации по умолчанию ВСЕГДА открывается отдельное видимое окно браузера (headful),
-        # чтобы соискатель мог ввести логин, пароль, SMS-код или пройти 2FA/OAuth
         headless = False
 
     if offscreen_mode is None:
@@ -301,7 +297,7 @@ def launch_auth_browser(
         "user_data_dir": user_data_dir,
         "headless": actual_headless,
         "viewport": viewport,
-        "chromium_sandbox": True,  # КРИТИЧНО: полностью устраняет предупреждение '--no-sandbox'
+        "chromium_sandbox": True,
         "ignore_default_args": ["--enable-automation"],
         "args": launch_args
     }
@@ -313,9 +309,6 @@ def launch_auth_browser(
     if timezone_id:
         kwargs["timezone_id"] = timezone_id
 
-    # Системный Google Chrome запускаем только когда он явно нужен (offscreen_mode / prefer_system_chrome),
-    # иначе используем Playwright Chromium с channel="chromium" (--headless=new при headless=True),
-    # чтобы TLS/Client-Hints совпадали с реальным Chrome на macOS/Windows/Linux и без открытия окон.
     if prefer_system_chrome:
         try:
             context = playwright_instance.chromium.launch_persistent_context(
@@ -337,8 +330,6 @@ def launch_auth_browser(
                 **kwargs
             )
 
-    # В скрытом фоновом режиме на macOS прячем окно конкретного процесса Chrome по PID и минимизируем его,
-    # чтобы оно не дублировало трансляцию Studio на экране (и не всплывало при новых вкладках).
     if use_offscreen and sys.platform == "darwin":
         chrome_pid = None
         for _ in range(12):
@@ -368,7 +359,6 @@ def launch_auth_browser(
             context.on("page", lambda _p: _schedule_hide_macos_chrome(user_data_dir, chrome_pid, delay=0.05))
         except Exception:
             pass
-    # Если открыто видимое окно для авторизации — выводим конкретный процесс Chrome на передний план в macOS
     elif not actual_headless and not use_offscreen and sys.platform == "darwin":
         chrome_pid = None
         for _ in range(3):
@@ -390,7 +380,6 @@ def launch_auth_browser(
         except Exception:
             pass
 
-    # Маскировка navigator.webdriver и запрет всплывающих окон
     try:
         context.add_init_script("""
             Object.defineProperty(navigator, 'webdriver', {
@@ -416,9 +405,6 @@ def launch_auth_browser(
     return context
 
 
-# =========================================================================
-# Детерминированные проверки структуры страниц (Fast Path)
-# =========================================================================
 
 def check_habr_structure(page: Page) -> Optional[AuthCheckResult]:
     """Проверка авторизации на Хабр Карьере и Хабр Аккаунте."""
@@ -426,9 +412,7 @@ def check_habr_structure(page: Page) -> Optional[AuthCheckResult]:
         url = page.url.lower()
         title = page.title()
 
-        # 1. Проверяем экран связки профилей "Это вы?"
         if "/users/bind_ha" in url or "подтверждение связки" in title.lower():
-            # Находим кнопку "Да"
             btn = page.query_selector('button:has-text("Да"), a:has-text("Да"), input[value="Да"]')
             btn_text = "Да" if btn else None
             return AuthCheckResult(
@@ -438,10 +422,8 @@ def check_habr_structure(page: Page) -> Optional[AuthCheckResult]:
                 action_button=btn_text
             )
 
-        # 2. Проверяем экран OAuth согласия на account.habr.com
         if "account.habr.com" in url:
             if "/oauth" in url or "запрашивает доступ" in page.content().lower():
-                # Кнопка "Разрешить" или "Войти как"
                 for cand in ["Разрешить", "Войти как", "Продолжить"]:
                     btn = page.query_selector(f'button:has-text("{cand}"), a:has-text("{cand}"), input[value*="{cand}"]')
                     if btn:
@@ -458,7 +440,6 @@ def check_habr_structure(page: Page) -> Optional[AuthCheckResult]:
                     details="Открыта форма ввода логина/пароля Хабр ID."
                 )
 
-        # 3. Проверяем личный кабинет career.habr.com
         if "career.habr.com" in url:
             eval_res = page.evaluate("""() => {
                 const links = Array.from(document.querySelectorAll('a')).map(a => a.getAttribute('href') || '');
@@ -502,7 +483,6 @@ def check_hirify_structure(page: Page) -> Optional[AuthCheckResult]:
     try:
         url = page.url.lower()
 
-        # 1. Проверяем, не открыт ли Google Auth popup / redirect
         if "accounts.google.com" in url:
             return AuthCheckResult(
                 status=AuthState.LOGIN_REQUIRED,
@@ -511,7 +491,6 @@ def check_hirify_structure(page: Page) -> Optional[AuthCheckResult]:
             )
 
         if "hirify.me" in url:
-            # 2. Проверяем куки авторизации Laravel
             cookies = page.context.cookies()
             cookie_names = [c["name"] for c in cookies if "hirify" in c.get("domain", "")]
             has_auth_cookie = any(
@@ -519,11 +498,9 @@ def check_hirify_structure(page: Page) -> Optional[AuthCheckResult]:
                 for cn in cookie_names
             )
 
-            # 3. Проверяем наличие модального окна входа
             modal = page.query_selector('[role="dialog"]:has-text("нужен аккаунт"), [role="dialog"]:has-text("Введите email и пароль"), [role="dialog"]:has-text("Войдите в аккаунт")')
             modal_visible = modal and modal.is_visible()
 
-            # 4. Проверяем элементы авторизованного профиля
             profile_selectors = [
                 'a[href*="/responses"]',
                 'a:has-text("Отклики")',
@@ -554,7 +531,6 @@ def check_hirify_structure(page: Page) -> Optional[AuthCheckResult]:
                     details="Открыто модальное окно авторизации Hirify.me."
                 )
 
-            # Если кука есть и кнопок входа нет
             if has_auth_cookie:
                 login_btn = page.query_selector('button:has-text("Войти"), a:has-text("Войти")')
                 if not login_btn or not login_btn.is_visible():
@@ -576,7 +552,6 @@ def check_telegram_structure(page: Page) -> Optional[AuthCheckResult]:
         if "telegram.org" not in url:
             return None
 
-        # 1. Проверяем наличие списка чатов (Telegram Web K & A)
         chats = page.query_selector_all(
             '.chatlist-chat, a.chatlist-chat, .chat-item, .chatlist-parts, '
             '#telegram-search-input, div[data-peer-id]'
@@ -588,7 +563,6 @@ def check_telegram_structure(page: Page) -> Optional[AuthCheckResult]:
                 details=f"Telegram Web полностью подключен (найдено активных элементов чатов: {len(chats)})."
             )
 
-        # 2. Проверяем экран с QR-кодом или вводом телефона
         qr_selectors = [
             '.auth-image',
             'div.qr-container',
@@ -619,16 +593,13 @@ def check_gmail_structure(page: Page) -> Optional[AuthCheckResult]:
         url = page.url.lower()
         title = page.title()
 
-        # 1. Если находимся в почтовом ящике Gmail
         if "mail.google.com/mail" in url and "signin" not in url and "accounts.google.com" not in url:
-            # Проверяем элементы интерфейса входящих
             rows = page.query_selector_all('tr.zA')
             compose_btn = page.query_selector('.T-I.T-I-KE.L3, [role="button"]:has-text("Написать"), [role="button"]:has-text("Compose")')
             main_view = page.query_selector('div[role="main"]')
             account_circle = page.query_selector('a[aria-label*="Google Account"], a[aria-label*="Аккаунт Google"]')
 
             if rows or compose_btn or main_view or account_circle:
-                # Извлекаем email из title если доступно (например, "Входящие - contact.lindemann@gmail.com - Gmail")
                 email_match = re.search(r'([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)', title)
                 user_email = email_match.group(1) if email_match else None
                 return AuthCheckResult(
@@ -638,9 +609,7 @@ def check_gmail_structure(page: Page) -> Optional[AuthCheckResult]:
                     user_info=user_email
                 )
 
-        # 2. Если находимся на экране accounts.google.com
         if "accounts.google.com" in url:
-            # Проверяем, не экран ли это выбора аккаунта (в 1 клик)
             acc_cand = page.query_selector('div[data-identifier], div[role="link"]:has-text("@gmail.com")')
             if acc_cand and acc_cand.is_visible():
                 acc_text = acc_cand.inner_text().strip().split("\n")[0]
@@ -690,7 +659,7 @@ def auto_handle_google_account_chooser(page) -> bool:
                 el = page.query_selector(sel)
                 if el and el.is_visible():
                     acc_name = el.inner_text().split("\n")[0].strip() if hasattr(el, "inner_text") else ""
-                    print(f"👉 [Google Auth] Обнаружен сохраненный профиль Google ({acc_name or sel}), выполняем автовход...")
+                    print(f"[Google Auth] Обнаружен сохраненный профиль Google ({acc_name or sel}), выполняем автовход...")
                     el.click()
                     time.sleep(2.0)
                     return True
@@ -708,7 +677,6 @@ def check_hh_structure(page: Page) -> Optional[AuthCheckResult]:
         if "hh.ru" not in url:
             return None
 
-        # 1. Проверяем доступность личного кабинета соискателя через прямой статус API
         try:
             api_auth = page.evaluate("""async () => {
                 try {
@@ -727,7 +695,6 @@ def check_hh_structure(page: Page) -> Optional[AuthCheckResult]:
         except Exception:
             pass
 
-        # 2. Быстрая проверка DOM на элементы авторизованного соискателя
         auth_detected = page.evaluate("""() => {
             const authSelectors = [
                 '[data-qa="mainmenu_applicantProfile"]',
@@ -768,7 +735,6 @@ def check_hh_structure(page: Page) -> Optional[AuthCheckResult]:
                 details="Обнаружен авторизованный профиль соискателя на hh.ru (видны разделы 'Мои резюме'/'Отклики')."
             )
 
-        # 3. Проверяем экран согласия / продолжения входа ("Продолжить как...", "Да, это я")
         consent_btn = page.query_selector('button:has-text("Продолжить как"), button:has-text("Да, это я"), button:has-text("Подтвердить")')
         if consent_btn and consent_btn.is_visible():
             txt = consent_btn.inner_text().strip()
@@ -779,7 +745,6 @@ def check_hh_structure(page: Page) -> Optional[AuthCheckResult]:
                 action_button=txt
             )
 
-        # 4. Проверяем наличие полей ввода логина/пароля/кода SMS/выбора роли
         has_login_inputs = page.evaluate("""() => {
             const inputs = Array.from(document.querySelectorAll(
                 'input[data-qa="account-signup-email"], input[name="login"], input[type="password"], input[data-qa="otp-code-input"], input[autocomplete="one-time-code"], input[name="account-type"], [data-qa*="account-type-card"]'
@@ -793,7 +758,6 @@ def check_hh_structure(page: Page) -> Optional[AuthCheckResult]:
                 details="Отображаются поля ввода логина, пароля, SMS-кода или выбор роли соискателя hh.ru."
             )
 
-        # 5. Проверяем кнопку 'Войти' соискателя в шапке
         has_login_button = page.evaluate("""() => {
             const btn = document.querySelector('[data-qa="mainmenu_login"], [data-qa*="mainmenu_loginButton"], [data-qa="login-button"]');
             if (btn && (btn.offsetWidth > 0 || btn.offsetHeight > 0)) {
@@ -808,7 +772,6 @@ def check_hh_structure(page: Page) -> Optional[AuthCheckResult]:
                 details="На hh.ru отображается кнопка входа соискателя ('Войти')."
             )
 
-        # 6. Если находимся на странице входа без заполненных полей
         if any(p in url for p in ["/login", "/account/login", "/account/signup"]):
             return AuthCheckResult(
                 status=AuthState.LOGIN_REQUIRED,
@@ -895,9 +858,6 @@ def check_linkedin_structure(page: Page) -> Optional[AuthCheckResult]:
     return None
 
 
-# =========================================================================
-# Нейросетевая верификация состояния (LLM Fallback & Confirmation)
-# =========================================================================
 
 def verify_auth_with_llm(
     page: Page,
@@ -928,7 +888,6 @@ def verify_auth_with_llm(
             return None
         title = page.title()
 
-        # Извлекаем видимые кнопки, поля ввода, заголовки и текст
         page_summary = page.evaluate("""() => {
             const buttons = Array.from(document.querySelectorAll('button, a, input[type="submit"], [role="button"]'))
                 .filter(el => {
@@ -1045,9 +1004,6 @@ Respond strictly in valid JSON:
         return None
 
 
-# =========================================================================
-# Главная точка входа: классификация состояния
-# =========================================================================
 
 def classify_auth_state(
     page: Page,
@@ -1078,18 +1034,14 @@ def classify_auth_state(
     elif "linkedin" in p_lower:
         res = check_linkedin_structure(page)
 
-    # Если детерминированная проверка явно зафиксировала форму логина или согласие
     if res and res.status in (AuthState.LOGIN_REQUIRED, AuthState.CONSENT_REQUIRED):
         return res
 
-    # Если структурная проверка предполагает LOGGED_IN или состояние неизвестно:
-    # подключаем нейросеть для подтверждения, если use_llm=True
     if use_llm:
         llm_res = verify_auth_with_llm(page, platform)
         if llm_res and llm_res.status != AuthState.UNKNOWN:
             return llm_res
 
-    # Если LLM недоступен или use_llm=False, возвращаем структурный результат
     if res:
         return res
 
@@ -1100,9 +1052,6 @@ def classify_auth_state(
     )
 
 
-# =========================================================================
-# Универсальный Watcher: сопровождение процесса логина с авто-кликом согласия
-# =========================================================================
 
 def smart_auth_login_watcher(
     page: Page,
@@ -1123,11 +1072,10 @@ def smart_auth_login_watcher(
        подтверждает успешный вход через нейросеть, надежно сохраняет сессию и автоматически закрывает браузер.
     """
     print("=" * 70)
-    print(f"🤖 [Smart Auth] Запуск интеллектуального аудита авторизации: {platform.upper()}")
-    print(f"📁 Сессионный профиль: {user_data_dir}")
+    print(f"[Smart Auth] Запуск интеллектуального аудита авторизации: {platform.upper()}")
+    print(f"Сессионный профиль: {user_data_dir}")
     print("=" * 70)
 
-    # Даем странице короткую паузу на начальные редиректы без подвисания при открытии окна
     try:
         page.bring_to_front()
     except Exception:
@@ -1138,7 +1086,7 @@ def smart_auth_login_watcher(
     streamer = get_active_streamer() or BrowserStreamer(stage_name=f"Вход {platform.upper()}")
     streamer.idle_refresh_interval = 30.0
     streamer.attach(page, context)
-    streamer.update(action=f"🔐 Авторизация {platform.upper()}...", url=getattr(page, "url", ""))
+    streamer.update(action=f"Авторизация {platform.upper()}...", url=getattr(page, "url", ""))
 
     def _save_auth_state_files():
         try:
@@ -1147,9 +1095,9 @@ def smart_auth_login_watcher(
             context.storage_state(path=state_file)
             root_state = os.path.join(os.path.abspath("."), f"{platform}_auth_state.json")
             context.storage_state(path=root_state)
-            print(f"💾 Сессия надежно сохранена в auth_state.json и {platform}_auth_state.json")
+            print(f"Сессия надежно сохранена в auth_state.json и {platform}_auth_state.json")
         except Exception as e_save:
-            print(f"⚠️ Ошибка сохранения storage_state: {e_save}")
+            print(f"Ошибка сохранения storage_state: {e_save}")
 
     def _is_external_oauth_or_login_url(url_str: str) -> bool:
         low = (url_str or "").lower()
@@ -1166,7 +1114,6 @@ def smart_auth_login_watcher(
             )
         )
 
-    # 1. ПЕРВИЧНАЯ ПРОВЕРКА: вдруг пользователь УЖЕ авторизован?
     for p in reversed(context.pages):
         if not p.is_closed():
             p_url = getattr(p, "url", "") or ""
@@ -1177,21 +1124,21 @@ def smart_auth_login_watcher(
                 continue
             init_res = fast_init if (fast_init and fast_init.is_logged_in) else classify_auth_state(p, platform, use_llm=True)
             if init_res and init_res.is_logged_in:
-                print("\n" + "✨ " * 25)
-                print(f"🎉 [{platform.upper()}] АККАУНТ УЖЕ ПОЛНОСТЬЮ АВТОРИЗОВАН!")
-                print(f"📋 Статус: {init_res.details}")
+                print("\n" + "" * 25)
+                print(f"[{platform.upper()}] АККАУНТ УЖЕ ПОЛНОСТЬЮ АВТОРИЗОВАН!")
+                print(f"Статус: {init_res.details}")
                 if init_res.user_info:
-                    print(f"👤 Пользователь: {init_res.user_info}")
-                print("💡 Повторный вход не требуется, все доступы активны.")
-                print("✨ " * 25 + "\n")
+                    print(f"Пользователь: {init_res.user_info}")
+                print("Повторный вход не требуется, все доступы активны.")
+                print("" * 25 + "\n")
                 _save_auth_state_files()
                 p.wait_for_timeout(1000)
                 return True
 
-    print("\n" + "👉 " * 25)
-    print(f"🔑 Пожалуйста, выполните вход в свой аккаунт {platform.upper()} в открывшемся окне Chrome.")
-    print("🤖 Ожидаем завершения авторизации...")
-    print("👉 " * 25 + "\n")
+    print("\n" + "" * 25)
+    print(f"Пожалуйста, выполните вход в свой аккаунт {platform.upper()} в открывшемся окне Chrome.")
+    print("Ожидаем завершения авторизации...")
+    print("" * 25 + "\n")
 
     start_time = time.time()
     last_consent_click_time = 0.0
@@ -1216,15 +1163,14 @@ def smart_auth_login_watcher(
         active_pages = [p for p in reversed(context.pages) if not p.is_closed()]
         if not active_pages:
             if login_confirmed:
-                print("ℹ️ Окно браузера закрыто, сессия сохранена.")
+                print("Окно браузера закрыто, сессия сохранена.")
                 _save_auth_state_files()
                 return True
-            print(f"ℹ️ [{platform.upper()}] Окно авторизации закрыто до завершения входа.")
+            print(f"[{platform.upper()}] Окно авторизации закрыто до завершения входа.")
             return False
 
         current_res = None
         target_page = active_pages[0]
-        # Прокачиваем event loop Playwright, чтобы url и список вкладок всегда были актуальны
         _pump_wait(target_page, 0.05)
         active_pages = [p for p in reversed(context.pages) if not p.is_closed()]
         if not active_pages:
@@ -1248,12 +1194,12 @@ def smart_auth_login_watcher(
                 except Exception:
                     pass
                 print(
-                    f"⚠️ [{platform.upper()}] Не удалось загрузить страницу входа{err_hint}. "
+                    f"[{platform.upper()}] Не удалось загрузить страницу входа{err_hint}. "
                     f"Если сервис недоступен в вашей сети, включите VPN и обновите страницу в открывшемся окне Chrome."
                 )
             if streamer:
                 streamer.update(
-                    action=f"⚠️ Нет соединения при входе в {platform.upper()} — проверьте VPN/сеть и обновите вкладку",
+                    action=f"Нет соединения при входе в {platform.upper()} — проверьте VPN/сеть и обновите вкладку",
                     url=target_url
                 )
             _pump_wait(target_page, check_interval)
@@ -1265,9 +1211,8 @@ def smart_auth_login_watcher(
             streamer.process_interactions(target_page)
             if streamer.active_page != target_page:
                 streamer.attach(target_page, context)
-            streamer.update(action=f"🔑 Ожидание авторизации {platform.upper()}...", url=target_url)
+            streamer.update(action=f"Ожидание авторизации {platform.upper()}...", url=target_url)
 
-        # 1. Быстрая проверка всех активных вкладок (структурная + API)
         pages_explicit_login = set()
         for p in active_pages:
             fast_res = classify_auth_state(p, platform, use_llm=False)
@@ -1281,28 +1226,26 @@ def smart_auth_login_watcher(
             elif fast_res and fast_res.status == AuthState.LOGIN_REQUIRED:
                 pages_explicit_login.add(id(p))
 
-        # 2. УСПЕШНЫЙ ВХОД ЗАФИКСИРОВАН (структурно или через API)
         if current_res and current_res.is_logged_in:
             login_confirmed = True
-            print("\n" + "🎉 " * 25)
-            print(f"✅ [{platform.upper()}] УСПЕШНАЯ АВТОРИЗАЦИЯ ОБНАРУЖЕНА И ПОДТВЕРЖДЕНА!")
-            print(f"📋 Детали: {current_res.details}")
+            print("\n" + "" * 25)
+            print(f"[{platform.upper()}] УСПЕШНАЯ АВТОРИЗАЦИЯ ОБНАРУЖЕНА И ПОДТВЕРЖДЕНА!")
+            print(f"Детали: {current_res.details}")
             if current_res.user_info:
-                print(f"👤 Профиль: {current_res.user_info}")
-            print(f"💾 Сессия надежно сохранена в папку {os.path.basename(user_data_dir)}.")
-            print("🎉 " * 25 + "\n")
+                print(f"Профиль: {current_res.user_info}")
+            print(f"Сессия надежно сохранена в папку {os.path.basename(user_data_dir)}.")
+            print("" * 25 + "\n")
 
             _save_auth_state_files()
             target_page.wait_for_timeout(2000)
             return True
 
-        # 3. Обработка промежуточного экрана согласия / OAuth связки
         if current_res and current_res.is_consent_required:
-            print(f"🔔 [Smart Auth] Обнаружен запрос подтверждения: {current_res.details}")
+            print(f"[Smart Auth] Обнаружен запрос подтверждения: {current_res.details}")
             if on_consent_auto_click and current_res.action_button:
                 if time.time() - last_consent_click_time > 4.0:
                     btn_text = current_res.action_button
-                    print(f"👉 [Smart Auth] Автоматически нажимаем кнопку '{btn_text}' для подтверждения...")
+                    print(f"[Smart Auth] Автоматически нажимаем кнопку '{btn_text}' для подтверждения...")
                     clicked = False
                     for selector in [
                         f'button:has-text("{btn_text}")',
@@ -1323,7 +1266,6 @@ def smart_auth_login_watcher(
                         target_page.wait_for_timeout(2500)
                         continue
 
-        # 4. Проверка через локальную нейросеть (только когда URL не распознан структурно как форма входа и страница изменилась или прошло >= 12с)
         now_t = time.time()
         if now_t - last_llm_check_time >= 4.0:
             for p in active_pages:
@@ -1341,23 +1283,23 @@ def smart_auth_login_watcher(
                     continue
                 last_llm_check_time = now_t
                 last_llm_page_sig[id(p)] = sig
-                print(f"🧠 [Smart Auth] Проверка состояния страницы через нейросеть (URL: {p_url[:60]})...")
+                print(f"[Smart Auth] Проверка состояния страницы через нейросеть (URL: {p_url[:60]})...")
                 llm_res = verify_auth_with_llm(p, platform)
                 if llm_res and llm_res.is_logged_in:
                     login_confirmed = True
-                    print("\n" + "🎉 " * 25)
-                    print(f"✅ [{platform.upper()}] УСПЕШНАЯ АВТОРИЗАЦИЯ ПОДТВЕРЖДЕНА НЕЙРОСЕТЬЮ!")
-                    print(f"📋 Детали: {llm_res.details}")
+                    print("\n" + "" * 25)
+                    print(f"[{platform.upper()}] УСПЕШНАЯ АВТОРИЗАЦИЯ ПОДТВЕРЖДЕНА НЕЙРОСЕТЬЮ!")
+                    print(f"Детали: {llm_res.details}")
                     if llm_res.user_info:
-                        print(f"👤 Профиль: {llm_res.user_info}")
-                    print(f"💾 Сессия надежно сохранена в папку {os.path.basename(user_data_dir)}.")
-                    print("🎉 " * 25 + "\n")
+                        print(f"Профиль: {llm_res.user_info}")
+                    print(f"Сессия надежно сохранена в папку {os.path.basename(user_data_dir)}.")
+                    print("" * 25 + "\n")
                     _save_auth_state_files()
                     p.wait_for_timeout(2000)
                     return True
                 elif llm_res and llm_res.is_consent_required and on_consent_auto_click and llm_res.action_button:
                     btn_text = llm_res.action_button
-                    print(f"👉 [Smart Auth] Нейросеть обнаружила кнопку подтверждения '{btn_text}', нажимаем...")
+                    print(f"[Smart Auth] Нейросеть обнаружила кнопку подтверждения '{btn_text}', нажимаем...")
                     for selector in [
                         f'button:has-text("{btn_text}")',
                         f'a:has-text("{btn_text}")',
@@ -1373,13 +1315,12 @@ def smart_auth_login_watcher(
                             except Exception:
                                 pass
 
-        # Логирование ожидания раз в 10 секунд
         if time.time() - last_log_time >= 10.0:
             elapsed = int(time.time() - start_time)
-            print(f"⏳ [Smart Auth] Ожидание завершения авторизации ({elapsed}/{timeout} сек, URL: {target_page.url[:65]})...")
+            print(f"[Smart Auth] Ожидание завершения авторизации ({elapsed}/{timeout} сек, URL: {target_page.url[:65]})...")
             last_log_time = time.time()
 
         _pump_wait(target_page, check_interval)
 
-    print(f"\n⚠️ [{platform.upper()}] Время ожидания авторизации ({timeout} сек) истекло.")
+    print(f"\n [{platform.upper()}] Время ожидания авторизации ({timeout} сек) истекло.")
     return False

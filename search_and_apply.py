@@ -155,8 +155,6 @@ def detect_language(text):
     total = cyrillic + latin
     if total == 0:
         return "ru"
-    # Вакансия считается русской, если кириллицы не менее 15% от всех буквенных символов.
-    # Если кириллицы меньше 15% (английский или любой другой иностранный язык) -> "en"
     if cyrillic > 0 and (cyrillic / total) >= 0.15:
         return "ru"
     return "en"
@@ -167,22 +165,12 @@ def build_search_url(query, cfg, page_num=0, period="3"):
         "order_by": "publication_time",
         "page": page_num
     }
-    # По умолчанию ищем по всей вакансии (название, стек, описание), как в ручном поиске
     if cfg.get("search_in_title_only", False):
         params["search_field"] = "name"
-    # Формат работы (удалёнка/офис) больше НЕ фильтруется на сайте hh.ru параметром schedule:
-    # анализируются все вакансии, а график, явно указанный в тексте вакансии,
-    # отбраковывается LLM-скорингом (_score_rf_domestic_vacancy) по предпочтениям кандидата.
     if cfg.get("min_salary"):
         params["salary"] = cfg.get("min_salary")
         params["only_with_salary"] = "true"
 
-    # Параметр глубины поиска HeadHunter:
-    # 1 -> 1 день (24 часа)
-    # 3 -> 3 дня
-    # 7 -> 7 дней (неделя)
-    # 30 -> 30 дней (месяц)
-    # all / inf / None -> за все время (search_period не передается)
     if period is not None:
         p_str = str(period).lower().strip()
         if p_str in ["1", "24h"]:
@@ -216,10 +204,10 @@ def attach_resume_file(page, lang="ru"):
             pdf_path = f"/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_{lang}.pdf"
             if os.path.exists(pdf_path):
                 file_input.set_input_files(pdf_path)
-                print(f"📎 Успешно прикреплен файл резюме: {os.path.basename(pdf_path)}")
+                print(f"Успешно прикреплен файл резюме: {os.path.basename(pdf_path)}")
                 page.wait_for_timeout(1000)
     except Exception as e:
-        print(f"⚠️ Ошибка прикрепления файла резюме: {e}")
+        print(f"Ошибка прикрепления файла резюме: {e}")
 
 def is_applicant_quick_question(text: str) -> bool:
     """Проверяет, не является ли текст быстрым вопросом соискателя работодателю (виджет 'Задайте вопрос')."""
@@ -447,10 +435,10 @@ Respond strictly in valid JSON:
                 pass
         if closed:
             page.wait_for_timeout(450)
-            print(f"🧹 [HH Modal] Закрыто промо/опросное окно: {reason or 'рекламный баннер / опрос площадки'}")
+            print(f"[HH Modal] Закрыто промо/опросное окно: {reason or 'рекламный баннер / опрос площадки'}")
             return True
     except Exception as e_promo:
-        print(f"⚠️ [HH Modal] Ошибка проверки промо-окна: {e_promo}")
+        print(f"[HH Modal] Ошибка проверки промо-окна: {e_promo}")
     return False
 
 
@@ -503,11 +491,9 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
     any_filled = False
     try:
         qa_cfg = load_qa_answers()
-        # Если открыто модальное окно на странице вакансии — ищем строго внутри модалки!
         modal_container = _find_visible_hh_modal(page)
         scope = modal_container if (modal_container and "/vacancy_response" not in (page.url or "").lower()) else page
 
-        # 1. Текстовые и числовые поля (исключая поле сопроводительного письма)
         text_inputs = scope.query_selector_all(
             'textarea[name*="question"], input[name*="question"], [data-qa*="question-input"], '
             'textarea:not([data-qa*="letter"]), input[type="text"]:not([data-qa*="letter"]), input[type="number"]'
@@ -543,14 +529,13 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
                 if is_applicant_quick_question(q_text):
                     continue
 
-                # Проверяем, заполнено ли уже
                 curr_val = inp.input_value()
                 if curr_val and len(curr_val.strip()) > 0:
                     continue
 
                 inp_type = (inp.get_attribute("type") or "text").lower()
 
-                print(f"❓ Вопрос в анкете: {q_text[:70]}... (тип: {inp_type})")
+                print(f"Вопрос в анкете: {q_text[:70]}... (тип: {inp_type})")
                 answer = answer_screening_question(
                     client=llm_client,
                     model_name=model_name,
@@ -561,9 +546,9 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
                     lang=lang
                 )
                 if not answer or not str(answer).strip():
-                    print(f"⚠️ Пропускаем поле '{q_text[:40]}...' (нет уверенного ответа от LLM)")
+                    print(f"Пропускаем поле '{q_text[:40]}...' (нет уверенного ответа от LLM)")
                     continue
-                print(f"💡 Ответ: {answer}")
+                print(f"Ответ: {answer}")
                 inp.fill(str(answer))
                 inp.evaluate("""(el, val) => {
                     el.value = val;
@@ -573,9 +558,8 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
                 any_filled = True
                 page.wait_for_timeout(300)
             except Exception as e_inp:
-                print(f"⚠️ Ошибка заполнения поля: {e_inp}")
+                print(f"Ошибка заполнения поля: {e_inp}")
 
-        # 2. Вопросы с выбором вариантов (Radio buttons)
         radio_inputs = scope.query_selector_all('input[type="radio"]')
         if radio_inputs:
             radio_groups = {}
@@ -586,7 +570,6 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
                         if not (parent and parent.as_element() and parent.as_element().is_visible()):
                             continue
                     r_name = r.get_attribute("name") or "default_group"
-                    # Пропускаем радиокнопки выбора резюме соискателя
                     if any(k in r_name.lower() for k in ["resume", "resumeid", "selectedresume"]):
                         continue
                     radio_groups.setdefault(r_name, []).append(r)
@@ -628,12 +611,11 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
                     if any(is_applicant_quick_question(opt) for opt in options_map.keys()):
                         continue
 
-                    # Если уже выбран вариант — не трогаем
                     if any(r.is_checked() for r in r_list):
                         continue
 
                     if options_map:
-                        print(f"❓ Вопрос с вариантами (Radio): {q_text[:70]}...")
+                        print(f"Вопрос с вариантами (Radio): {q_text[:70]}...")
                         print(f"   Варианты: {list(options_map.keys())}")
                         best_opt = answer_screening_question(
                             client=llm_client,
@@ -645,9 +627,9 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
                             lang=lang
                         )
                         if not best_opt:
-                            print(f"⚠️ Пропускаем radio '{q_text[:40]}...' (LLM не вернула вариант)")
+                            print(f"Пропускаем radio '{q_text[:40]}...' (LLM не вернула вариант)")
                             continue
-                        print(f"👉 Выбран вариант: {best_opt}")
+                        print(f"Выбран вариант: {best_opt}")
                         target_r = options_map.get(best_opt)
                         if target_r:
                             try:
@@ -657,9 +639,8 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
                             any_filled = True
                             page.wait_for_timeout(300)
                 except Exception as e_rg:
-                    print(f"⚠️ Ошибка обработки группы radio: {e_rg}")
+                    print(f"Ошибка обработки группы radio: {e_rg}")
 
-        # 3. Выпадающие списки (select)
         selects = scope.query_selector_all('select')
         for sel in selects:
             try:
@@ -694,9 +675,8 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
                         any_filled = True
                         page.wait_for_timeout(300)
             except Exception as e_sel:
-                print(f"⚠️ Ошибка обработки select: {e_sel}")
+                print(f"Ошибка обработки select: {e_sel}")
 
-        # 4. Вопросы с чекбоксами (Checkboxes: одиночный и множественный выбор)
         checkbox_inputs = scope.query_selector_all('input[type="checkbox"]')
         if checkbox_inputs:
             cb_groups = {}
@@ -753,13 +733,12 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
                     if any(is_applicant_quick_question(opt) for opt in options_map.keys()):
                         continue
 
-                    # Проверяем, выбран ли уже хотя бы один вариант в группе
                     already_checked = any(cb.is_checked() for cb in cb_list)
                     if already_checked:
                         continue
 
                     if options_map:
-                        print(f"❓ Вопрос с чекбоксами (Checkbox): {q_text[:70]}...")
+                        print(f"Вопрос с чекбоксами (Checkbox): {q_text[:70]}...")
                         print(f"   Варианты: {list(options_map.keys())}")
 
                         chosen_opts = pick_checkbox_options(
@@ -771,7 +750,7 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
                             qa_cfg=qa_cfg,
                             lang=lang
                         )
-                        print(f"👉 Выбран(ы) вариант(ы): {chosen_opts}")
+                        print(f"Выбран(ы) вариант(ы): {chosen_opts}")
 
                         def click_cb(cb_el):
                             try:
@@ -801,10 +780,10 @@ def handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg,
                                 any_filled = True
                                 page.wait_for_timeout(200)
                 except Exception as e_cbg:
-                    print(f"⚠️ Ошибка обработки группы чекбоксов: {e_cbg}")
+                    print(f"Ошибка обработки группы чекбоксов: {e_cbg}")
 
     except Exception as e:
-        print(f"⚠️ Ошибка автозаполнения вопросов: {e}")
+        print(f"Ошибка автозаполнения вопросов: {e}")
     return any_filled
 
 def detect_and_heal_form_errors(page, llm_client, model_name, resume_text, qa_cfg, lang="ru") -> bool:
@@ -827,17 +806,16 @@ def detect_and_heal_form_errors(page, llm_client, model_name, resume_text, qa_cf
         )
         empty_textareas = [t for t in scope.query_selector_all('textarea') if t.is_visible() and not (t.input_value() or '').strip()]
         
-        # Проверяем неотмеченные группы чекбоксов
         checkboxes = scope.query_selector_all('input[type="checkbox"]')
         has_unselected_cb = len(checkboxes) > 0 and not any(cb.is_checked() for cb in checkboxes if cb.is_visible())
 
         if error_items or empty_textareas or has_unselected_cb:
-            print(f"🔄 [Self-Healing] Обнаружены незаполненные поля или ошибки валидации (ошибок: {len(error_items)}, пустых полей: {len(empty_textareas)}) — устраняем...")
+            print(f"[Self-Healing] Обнаружены незаполненные поля или ошибки валидации (ошибок: {len(error_items)}, пустых полей: {len(empty_textareas)}) — устраняем...")
             handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg, lang=lang)
             page.wait_for_timeout(500)
             return True
     except Exception as e:
-        print(f"⚠️ Ошибка Self-Healing валидации: {e}")
+        print(f"Ошибка Self-Healing валидации: {e}")
     return False
 
 def review_and_correct_questionnaire(page, llm_client, model_name, resume_text, qa_cfg=None):
@@ -899,7 +877,7 @@ def review_and_correct_questionnaire(page, llm_client, model_name, resume_text, 
         if not items_to_check:
             return
 
-        print(f"\n🔍 [Нейро-валидация] Проверяем {len(items_to_check)} ответов в анкете перед отправкой...")
+        print(f"\n [Нейро-валидация] Проверяем {len(items_to_check)} ответов в анкете перед отправкой...")
         corrections = validate_questionnaire_answers(llm_client, model_name, items_to_check, resume_text, qa_cfg=qa_cfg)
 
         for idx, new_ans in corrections.items():
@@ -907,7 +885,7 @@ def review_and_correct_questionnaire(page, llm_client, model_name, resume_text, 
                 inp = input_elements[idx]
                 old_val = items_to_check[idx]["current_answer"]
                 if new_ans and new_ans.strip() != old_val.strip():
-                    print(f"✨ Скорректирован ответ на вопрос: '{items_to_check[idx]['question'][:50]}...'")
+                    print(f"Скорректирован ответ на вопрос: '{items_to_check[idx]['question'][:50]}...'")
                     print(f"   Было:  '{old_val}'")
                     print(f"   Стало: '{new_ans}'")
                     inp.fill(new_ans)
@@ -918,7 +896,7 @@ def review_and_correct_questionnaire(page, llm_client, model_name, resume_text, 
                     }""", new_ans)
                     page.wait_for_timeout(200)
     except Exception as e:
-        print(f"⚠️ Ошибка финальной нейро-валидации анкеты: {e}")
+        print(f"Ошибка финальной нейро-валидации анкеты: {e}")
 
 def inspect_hh_vacancy_status(page):
     """
@@ -932,7 +910,6 @@ def inspect_hh_vacancy_status(page):
     - Кнопка отклика на внешнем сайте работодателя ([data-qa="vacancy-response-link-employer"])
     """
     try:
-        # 1. Проверяем, откликались ли мы уже ранее
         already_applied_el = (
             page.query_selector('[data-qa="vacancy-response-link-top-again"]') or
             page.query_selector('[data-qa="vacancy-response-link-view-topic"]') or
@@ -948,7 +925,6 @@ def inspect_hh_vacancy_status(page):
             detail = f"Вы уже откликались ранее ({txt})"
             return False, "Уже откликнулись", detail, None
 
-        # 2. Проверяем отказ работодателя
         discard_el = (
             page.query_selector('[data-qa*="discard"]') or
             page.query_selector('.vacancy-response-status_discard') or
@@ -959,7 +935,6 @@ def inspect_hh_vacancy_status(page):
             txt = discard_el.inner_text().strip().replace('\n', ' ')
             return False, "Ранее отказ", f"Работодатель ранее ответил отказом ({txt})", None
 
-        # 3. Проверяем приглашение
         invite_el = (
             page.query_selector('[data-qa*="invitation"]') or
             page.query_selector('text="Вас пригласили"') or
@@ -969,7 +944,6 @@ def inspect_hh_vacancy_status(page):
             txt = invite_el.inner_text().strip().replace('\n', ' ')
             return False, "Приглашение", f"Работодатель уже прислал приглашение ({txt})", None
 
-        # 4. Проверяем архив / закрытую вакансию
         archived_el = (
             page.query_selector('[data-qa="vacancy-archived"]') or
             page.query_selector('text="Вакансия в архиве"') or
@@ -979,7 +953,6 @@ def inspect_hh_vacancy_status(page):
             txt = archived_el.inner_text().strip().replace('\n', ' ')
             return False, "В архиве", f"Вакансия закрыта/в архиве ({txt})", None
 
-        # 5. Проверяем отклик на внешнем сайте работодателя
         ext_btn = (
             page.query_selector('a[data-qa="vacancy-response-link-employer"]') or
             page.query_selector('a[data-qa="vacancy-response-link-external"]') or
@@ -990,7 +963,6 @@ def inspect_hh_vacancy_status(page):
         if ext_btn and ext_btn.is_visible():
             return True, "Внешний ATS", "Отклик через внешний сайт работодателя", ext_btn
 
-        # 6. Проверяем стандартную прямую кнопку отклика
         apply_btn = (
             page.query_selector('[data-qa="vacancy-response-link-top"]') or
             page.query_selector('button:has-text("Откликнуться")') or
@@ -999,7 +971,6 @@ def inspect_hh_vacancy_status(page):
         if apply_btn and apply_btn.is_visible():
             return True, "Доступна", "Кнопка 'Откликнуться' активна", apply_btn
 
-        # 7. Если кнопка не найдена через селекторы, проверяем текстовые блоки вокруг
         page_text = page.inner_text("body").lower()
         if "вы откликнулись" in page_text or "вы уже откликались" in page_text or "отклик другим резюме" in page_text:
             return False, "Уже откликнулись", "Ранее отправлен отклик (найдено в описании/статусе)", None
@@ -1016,7 +987,6 @@ def inspect_hh_vacancy_status(page):
         if "прием откликов приостановлен" in page_text:
             return False, "Приостановлена", "Работодатель временно приостановил прием откликов", None
 
-        # 8. Исследуем блок действий над вакансией / сайдбар
         action_bar = page.query_selector('[data-qa="vacancy-response-actions"], .vacancy-actions, .vacancy-sidebar')
         if action_bar:
             bar_text = action_bar.inner_text().replace('\n', ' ').strip()
@@ -1048,14 +1018,13 @@ def ensure_active_page(context, page):
         Stealth().apply_stealth_sync(new_p)
         return new_p
     except Exception as e:
-        print(f"⚠️ Сессия или контекст браузера недоступны: {e}")
+        print(f"Сессия или контекст браузера недоступны: {e}")
         return None
 
 def _clean_resume_title_text(raw: str) -> str:
     """Нормализует текст элемента резюме, убирая переводы строк и хвост зарплаты."""
     if not raw:
         return ""
-    # Берём первую непустую строку, если зарплата идёт отдельной строкой, но проверяем и склеенный вариант
     cleaned = re.sub(r'\s+\d[\d\s\u00a0]*(?:₽|руб\.?|\$|€)\s*$', '', raw.strip(), flags=re.IGNORECASE)
     cleaned = re.sub(r'\s+', ' ', cleaned).strip().lower()
     return cleaned
@@ -1101,7 +1070,6 @@ def _score_resume_match(candidate_texts: list[str], target_title: str) -> int:
 
     best = 0
     for raw in candidate_texts:
-        # Проверяем как весь текст целиком, так и первую строку (где обычно лежит сам заголовок до зарплаты)
         variants = [raw]
         first_line = (raw or "").splitlines()[0].strip() if raw else ""
         if first_line and first_line != raw:
@@ -1140,7 +1108,6 @@ def _score_resume_match(candidate_texts: list[str], target_title: str) -> int:
             if is_truncated:
                 prefix = cand.rstrip(".… ").strip()
                 if len(prefix) >= 20 and target_clean.startswith(prefix):
-                    # Для EN-цели усечённый заголовок без слова Engineer/Developer не считаем уверенным (EN в HH обычно не режется, а RU режется)
                     best = max(best, 70 if target_is_ru else 30)
 
     return best
@@ -1153,18 +1120,16 @@ def select_resume_in_modal(page, target_title, llm_client=None, model_name=None)
     - При неоднозначности использует LLM-арбитраж по видимому списку резюме.
     """
     try:
-        # 1. Проверяем текущее выбранное резюме в Magritte dropdown
         res_el = page.query_selector('[data-qa="resume-title"]')
         if res_el and res_el.is_visible():
             curr_texts = _extract_element_resume_texts(res_el)
             curr_title = (curr_texts[0] if curr_texts else res_el.inner_text().strip()).replace('\n', ' ')
             curr_score = _score_resume_match(curr_texts, target_title)
             if curr_score >= 90:
-                print(f"✅ Резюме '{target_title}' уже выбрано.")
+                print(f"Резюме '{target_title}' уже выбрано.")
                 return True
 
-            print(f"🎯 Выбираем резюме: '{target_title}' (сейчас: '{curr_title}')...")
-            # Кликаем для открытия выпадающего списка резюме (учитываем обёртки Magritte button/combobox/cell)
+            print(f"Выбираем резюме: '{target_title}' (сейчас: '{curr_title}')...")
             click_target = res_el.evaluate_handle(
                 "el => el.closest('button, [role=\"combobox\"], [data-qa=\"cell\"], [data-qa*=\"select\"]') || el"
             )
@@ -1177,7 +1142,6 @@ def select_resume_in_modal(page, target_title, llm_client=None, model_name=None)
             opt_selector = '[role="option"], [data-qa*="magritte-select-option-"]:not([data-qa*="-list"]), [data-qa*="resume-list-item"]'
             options = page.query_selector_all(opt_selector)
             if not options:
-                # Повторная попытка клика непосредственно по заголовку резюме (если cell не открыл портал списка)
                 try:
                     res_el.click()
                     page.wait_for_timeout(700)
@@ -1202,7 +1166,6 @@ def select_resume_in_modal(page, target_title, llm_client=None, model_name=None)
             scored_options.sort(key=lambda item: item[0], reverse=True)
             chosen_item = scored_options[0] if (scored_options and scored_options[0][0] >= 60) else None
 
-            # Если названия резюме изменились и детерминированный матч не нашёл уверенного варианта — спрашиваем LLM
             if not chosen_item and scored_options and llm_client and model_name:
                 try:
                     opt_list = [{"index": i, "text": it[1]} for i, it in enumerate(scored_options)]
@@ -1227,21 +1190,21 @@ def select_resume_in_modal(page, target_title, llm_client=None, model_name=None)
                         if 0 <= idx_r < len(scored_options):
                             chosen_item = scored_options[idx_r]
                 except Exception as e_rllm:
-                    print(f"⚠️ Ошибка LLM-выбора резюме: {e_rllm}")
+                    print(f"Ошибка LLM-выбора резюме: {e_rllm}")
 
             if chosen_item:
                 _, opt_txt, opt_el = chosen_item
-                print(f"👉 Найдена опция '{opt_txt}', переключаем...")
+                print(f"Найдена опция '{opt_txt}', переключаем...")
                 opt_el.scroll_into_view_if_needed()
                 opt_el.click(force=True)
                 page.wait_for_timeout(700)
                 new_curr = page.query_selector('[data-qa="resume-title"]')
                 new_curr_txt = new_curr.inner_text().strip().replace('\n', ' ') if new_curr else ""
-                print(f"✅ Резюме успешно переключено на: '{new_curr_txt}'")
+                print(f"Резюме успешно переключено на: '{new_curr_txt}'")
                 return True
 
             opt_texts_debug = [it[1] for it in scored_options]
-            print(f"⚠️ Опция с резюме '{target_title}' не найдена в списке (доступно опций: {len(opt_texts_debug)}: {opt_texts_debug[:5]}).")
+            print(f"Опция с резюме '{target_title}' не найдена в списке (доступно опций: {len(opt_texts_debug)}: {opt_texts_debug[:5]}).")
             error_reporter.report_failure_incident(
                 platform="hh",
                 source_file="search_and_apply.py",
@@ -1256,7 +1219,6 @@ def select_resume_in_modal(page, target_title, llm_client=None, model_name=None)
             except Exception:
                 pass
 
-        # 2. Проверяем классические радиокнопки выбора резюме (если форма без Magritte)
         radios = page.query_selector_all('input[type="radio"]')
         best_radio = None
         best_radio_score = 0
@@ -1272,14 +1234,13 @@ def select_resume_in_modal(page, target_title, llm_client=None, model_name=None)
         if best_radio and best_radio_score >= 60:
             r, lbl = best_radio
             if not r.is_checked():
-                print(f"👉 Выбираем радиокнопку резюме: '{lbl[:60]}'...")
+                print(f"Выбираем радиокнопку резюме: '{lbl[:60]}'...")
                 r.click(force=True)
                 page.wait_for_timeout(400)
             else:
-                print(f"✅ Радиокнопка резюме '{lbl[:60]}' уже активна.")
+                print(f"Радиокнопка резюме '{lbl[:60]}' уже активна.")
             return True
 
-        # 3. Проверяем блоки резюме со ссылками или карточками выбора
         cards = page.query_selector_all('[data-qa*="resume-item"], [data-qa*="applicant-resume"]')
         best_card = None
         best_card_score = 0
@@ -1289,12 +1250,12 @@ def select_resume_in_modal(page, target_title, llm_client=None, model_name=None)
                 best_card_score = sc_c
                 best_card = c
         if best_card and best_card_score >= 60:
-            print(f"👉 Кликаем по карточке резюме '{target_title}'...")
+            print(f"Кликаем по карточке резюме '{target_title}'...")
             best_card.click()
             page.wait_for_timeout(500)
             return True
     except Exception as e:
-        print(f"⚠️ Ошибка при выборе резюме: {e}")
+        print(f"Ошибка при выборе резюме: {e}")
     return False
 
 def handle_relocation_warning(page):
@@ -1318,13 +1279,13 @@ def handle_relocation_warning(page):
             btn = page.query_selector(sel)
             if btn and btn.is_visible():
                 btn_txt = btn.inner_text().strip()
-                print(f"🌍 Обнаружено предупреждение о другом регионе. Нажимаем '{btn_txt}'...")
+                print(f"Обнаружено предупреждение о другом регионе. Нажимаем '{btn_txt}'...")
                 btn.click()
                 wait_for_page_stability(page, timeout_ms=4000)
                 page.wait_for_timeout(1000)
                 return True
     except Exception as e:
-        print(f"⚠️ Ошибка при проверке/подтверждении региона: {e}")
+        print(f"Ошибка при проверке/подтверждении региона: {e}")
     return False
 
 def extract_modal_choice_groups(modal_el) -> list[dict]:
@@ -1437,7 +1398,7 @@ def extract_modal_choice_groups(modal_el) -> list[dict]:
             return groups;
         }""")
     except Exception as e:
-        print(f"⚠️ Ошибка извлечения групп выбора: {e}")
+        print(f"Ошибка извлечения групп выбора: {e}")
         return []
 
 def handle_modal_choices_neural(
@@ -1469,12 +1430,11 @@ def handle_modal_choices_neural(
 
         any_filled = False
         for g in groups:
-            # Если уже есть выбранный вариант в группе — пропускаем
             if any(o.get("isChecked") for o in g.get("options", [])):
                 continue
 
             opt_texts = [o["text"] for o in g["options"]]
-            print(f"🧠 [Neural Choices] Вопрос в модалке: '{g['question'][:70]}...'")
+            print(f"[Neural Choices] Вопрос в модалке: '{g['question'][:70]}...'")
             print(f"   Варианты: {opt_texts}")
 
             qa_ctx = build_qa_knowledge_context(qa_cfg, lang=lang, target_query=g["question"], max_items=None)
@@ -1529,7 +1489,7 @@ def handle_modal_choices_neural(
                 chosen = [chosen[0]]
 
             if chosen:
-                print(f"👉 [Neural Choices LLM] Выбрано: {chosen}")
+                print(f"[Neural Choices LLM] Выбрано: {chosen}")
                 for c_txt in chosen:
                     matching_opt = next((o for o in g["options"] if o["text"].strip().lower() == str(c_txt).strip().lower()), None)
                     if matching_opt:
@@ -1559,12 +1519,12 @@ def handle_modal_choices_neural(
                                 except Exception:
                                     pass
                             except Exception as e_opt_click:
-                                print(f"⚠️ [Neural Choices] Не удалось выбрать опцию '{c_txt}': {e_opt_click}")
+                                print(f"[Neural Choices] Не удалось выбрать опцию '{c_txt}': {e_opt_click}")
 
         return any_filled
 
     except Exception as e:
-        print(f"⚠️ [Neural Choices] Ошибка обработки опций модалки: {e}")
+        print(f"[Neural Choices] Ошибка обработки опций модалки: {e}")
         error_reporter.report_failure_incident(
             platform="hh",
             source_file="search_and_apply.py",
@@ -1742,12 +1702,10 @@ def resolve_modal_action_button_neural(
         if not active_btns:
             return None, "none", ""
 
-        # Отсекаем карточки/триггеры выбора резюме (их уже обработал select_resume_in_modal)
         non_resume_btns = [b for b in active_btns if not b.get("is_resume_selector")]
         if non_resume_btns:
             active_btns = non_resume_btns
 
-        # Отсекаем служебные кнопки генерации письма и закрытия (они не отправляют отклик)
         non_utility_btns = [b for b in active_btns if not b.get("is_utility_non_submit")]
         if non_utility_btns:
             active_btns = non_utility_btns
@@ -1760,7 +1718,6 @@ def resolve_modal_action_button_neural(
             if non_excluded:
                 active_btns = non_excluded
 
-        # Если кнопка всего одна — берем её напрямую, но не автокликаем служебную утилиту (например generate-cover-letter)
         if len(active_btns) == 1:
             b = active_btns[0]
             if b.get("is_utility_non_submit"):
@@ -1780,7 +1737,6 @@ def resolve_modal_action_button_neural(
         ]
         valid_ids = {b["id"] for b in active_btns}
 
-        # Если кнопок несколько — арбитраж через локальную нейросеть
         if client:
             try:
                 b_prompt = f"""You are an expert AI job application agent.
@@ -1822,19 +1778,18 @@ Respond strictly with valid JSON:
                         if elem and elem.is_visible():
                             b_txt = b_info.get("button_text") or elem.inner_text().strip()
                             act = b_info.get("action_type") or "submit"
-                            print(f"🎯 [NeuralButton LLM] Выбрана целевая кнопка: '{b_txt}' ({act}, id={t_id})")
+                            print(f"[NeuralButton LLM] Выбрана целевая кнопка: '{b_txt}' ({act}, id={t_id})")
                             return elem, act, b_txt
             except Exception as e_bllm:
-                print(f"⚠️ [NeuralButton] Ошибка выбора кнопки через LLM: {e_bllm}")
+                print(f"[NeuralButton] Ошибка выбора кнопки через LLM: {e_bllm}")
 
-        # Fallback: при наличии submit кнопки берем её, иначе последнюю активную кнопку (часто первичная кнопка справа в футере)
         submit_candidates = [b for b in active_btns if b.get("type") == "submit"]
         fb_btn = submit_candidates[0] if submit_candidates else active_btns[-1]
         elem = page.query_selector(f'[data-neural-btn-id="{fb_btn["id"]}"]')
         return elem, "submit", fb_btn["text"]
 
     except Exception as e:
-        print(f"⚠️ Ошибка резолвера кнопки модалки: {e}")
+        print(f"Ошибка резолвера кнопки модалки: {e}")
         return None, "none", ""
 
 def insert_and_submit_cover_letter(page, letter):
@@ -1844,7 +1799,6 @@ def insert_and_submit_cover_letter(page, letter):
     Возвращает True, если письмо было успешно вставлено (или уже вставлено/отправлено).
     """
     try:
-        # 1. Проверяем кнопку раскрытия письма (если свернуто)
         toggle_selectors = [
             '[data-qa="add-cover-letter"]',
             '[data-qa="vacancy-response-letter-toggle"]',
@@ -1870,7 +1824,6 @@ def insert_and_submit_cover_letter(page, letter):
                 except Exception:
                     pass
 
-        # 2. Ищем поле ввода письма
         textarea_selectors = [
             '[data-qa="vacancy-response-popup-form-letter-input"]',
             'textarea[data-qa*="letter"]',
@@ -1896,7 +1849,7 @@ def insert_and_submit_cover_letter(page, letter):
         if textarea and textarea.is_visible():
             val = textarea.input_value()
             if not val or len(val) < 20:
-                print(f"📝 Заполняем поле сопроводительного письма ({len(letter)} симв.)...")
+                print(f"Заполняем поле сопроводительного письма ({len(letter)} симв.)...")
                 textarea.fill(letter)
                 textarea.evaluate("""(el, val) => {
                     el.value = val;
@@ -1906,8 +1859,7 @@ def insert_and_submit_cover_letter(page, letter):
                 page.wait_for_timeout(400)
 
             if len(textarea.input_value()) >= 20:
-                print(f"📝 Сопроводительное письмо успешно добавлено в форму ({len(letter)} симв.)")
-                # Проверяем, есть ли отдельная кнопка отправки письма (например модалка 'Отправить сопроводительное')
+                print(f"Сопроводительное письмо успешно добавлено в форму ({len(letter)} симв.)")
                 send_letter_btn = (
                     page.query_selector('[data-qa="vacancy-response-popup-form-letter-submit"]') or
                     page.query_selector('button:has-text("Отправить сопроводительное")') or
@@ -1917,7 +1869,7 @@ def insert_and_submit_cover_letter(page, letter):
                 )
                 if send_letter_btn and send_letter_btn.is_visible():
                     try:
-                        print("👉 Нажимаем кнопку отправки сопроводительного письма...")
+                        print("Нажимаем кнопку отправки сопроводительного письма...")
                         send_letter_btn.click()
                         wait_for_page_stability(page, timeout_ms=3000)
                         page.wait_for_timeout(1000)
@@ -1925,7 +1877,7 @@ def insert_and_submit_cover_letter(page, letter):
                         pass
                 return True
     except Exception as e:
-        print(f"⚠️ Ошибка при заполнении/отправке сопроводительного письма: {e}")
+        print(f"Ошибка при заполнении/отправке сопроводительного письма: {e}")
     return False
 
 def _is_broken_xml_or_empty_page(page) -> tuple[bool, str]:
@@ -2003,7 +1955,7 @@ def _handle_hh_external_tab(
         except Exception:
             pass
     else:
-        print(f"👁️ [DRY RUN] Вкладка внешнего отклика сохранена открытой: {ext_tab.url}")
+        print(f"[DRY RUN] Вкладка внешнего отклика сохранена открытой: {ext_tab.url}")
         try:
             ext_tab.bring_to_front()
         except Exception:
@@ -2071,16 +2023,15 @@ def apply_with_letter_in_modal(
             last_audit_has_captcha = False
             has_cap, cap_desc = is_any_captcha_on_page(page)
             if has_cap:
-                print(f"🛑 [Нейропроверка] На странице обнаружена капча ({cap_desc}) [{context_label}]...")
+                print(f"[Нейропроверка] На странице обнаружена капча ({cap_desc}) [{context_label}]...")
                 if not check_and_solve_captcha(page, f"Капча во время отклика ({context_label})", client=llm_client, vision_model=vision_model):
                     last_audit_has_captcha = True
                     return False, f"Капча не решена пользователем ({cap_desc})"
                 page.wait_for_timeout(2000)
 
             page.wait_for_timeout(500)
-            # Закрываем возможный промо-баннер (hh PRO / платные услуги) или опрос площадки перед проверкой результата
             dismiss_hh_promo_or_survey_modal(page, llm_client=llm_client, model_name=model_name)
-            print(f"🔍 [Нейропроверка] Проверка статуса экрана через {vision_model} ({context_label})...")
+            print(f"[Нейропроверка] Проверка статуса экрана через {vision_model} ({context_label})...")
             update_stream(action=f"Нейропроверка экрана ({context_label})", page=page)
             audit_res = audit_submission_visual_proof(
                 page=page,
@@ -2090,7 +2041,7 @@ def apply_with_letter_in_modal(
             )
 
             if audit_res.is_captcha:
-                print(f"🛑 [Нейропроверка] Нейросеть обнаружила капчу ({audit_res.captcha_type}): {audit_res.audit_reason}")
+                print(f"[Нейропроверка] Нейросеть обнаружила капчу ({audit_res.captcha_type}): {audit_res.audit_reason}")
                 if not check_and_solve_captcha(page, "Нейросеть зафиксировала капчу на экране", client=llm_client, vision_model=vision_model):
                     last_audit_has_captcha = True
                     return False, f"Капча на экране не решена: {audit_res.audit_reason}"
@@ -2110,7 +2061,7 @@ def apply_with_letter_in_modal(
                 if is_already_res and not is_confirmed_res and not (submit_clicked_at_least_once or apply_clicked):
                     if isinstance(outcome_meta, dict):
                         outcome_meta["status"] = "already_applied"
-                    print(f"⏭️ [Нейропроверка] Отклик уже был отправлен ранее: '{proof_clean}'")
+                    print(f"[Нейропроверка] Отклик уже был отправлен ранее: '{proof_clean}'")
                     return True, f"Вы уже откликались на эту вакансию ранее: {proof_clean}"
                 proof_label = proof_clean if proof_clean.startswith("Подтверждено нейросетью:") else f"Подтверждено нейросетью: {proof_clean}"
                 if not letter_inserted:
@@ -2119,11 +2070,9 @@ def apply_with_letter_in_modal(
 
             return False, f"Отклонено нейросетью: {audit_res.audit_reason}"
 
-        # 1. Проверяем капчу до клика
         if not check_and_solve_captcha(page, "Перед началом отклика", client=llm_client, vision_model=vision_model):
             return False, "Капча на странице не была решена"
 
-        # 2. Нажимаем кнопку "Откликнуться" на странице вакансии
         if not apply_btn or not apply_btn.is_visible():
             apply_btn = page.query_selector('[data-qa="vacancy-response-link-top"]') or \
                         page.query_selector('button:has-text("Откликнуться")') or \
@@ -2132,7 +2081,7 @@ def apply_with_letter_in_modal(
                         page.query_selector('button:has-text("Отправить отклик")')
 
         if not apply_btn:
-            print("⚠️ Кнопка 'Откликнуться' не найдена.")
+            print("Кнопка 'Откликнуться' не найдена.")
             return False, "Кнопка 'Откликнуться' не найдена"
 
         before_pages = set(page.context.pages)
@@ -2145,7 +2094,6 @@ def apply_with_letter_in_modal(
         _wait_for_hh_apply_outcome(page, before_pages, timeout_ms=5500)
         update_stream(action="Открытие формы отклика...", page=page)
 
-        # 3. Проверяем, не отправился ли отклик сразу после клика (мгновенный 1-клик отклик)
         applied_badge = (
             page.query_selector('text="Вы откликнулись"') or \
             page.query_selector('[data-qa="vacancy-response-link-top-again"]') or \
@@ -2154,7 +2102,7 @@ def apply_with_letter_in_modal(
             page.query_selector('a:has-text("Отклик другим резюме")')
         )
         if applied_badge and applied_badge.is_visible():
-            print("⏳ [Фиксация события] Зафиксирован потенциальный 1-клик отклик. Отправлено на подтверждение нейросети...")
+            print("[Фиксация события] Зафиксирован потенциальный 1-клик отклик. Отправлено на подтверждение нейросети...")
             update_stream(action="Зафиксирован отклик — отправлено на подтверждение нейросети...", page=page)
             is_ok_1click, reason_1click = check_submission_with_neural_proof("1-клик отклик на странице вакансии")
             if is_ok_1click:
@@ -2162,13 +2110,12 @@ def apply_with_letter_in_modal(
                 update_stream(action=f"Отклик подтвержден нейросетью: {reason_1click}", page=page)
                 return True, reason_1click
 
-        # 4. Проверяем, не открыл ли клик внешнюю страницу/ATS работодателя в новой вкладке
         new_pages = [p for p in page.context.pages if p not in before_pages and not p.is_closed()]
         if new_pages:
             ext_tab = new_pages[-1]
             ext_tab.wait_for_load_state("domcontentloaded")
             if "hh.ru" not in ext_tab.url.lower():
-                print(f"🌐 Клик 'Откликнуться' открыл сайт работодателя: {ext_tab.url}")
+                print(f"Клик 'Откликнуться' открыл сайт работодателя: {ext_tab.url}")
                 pdf_path = f"/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_{lang}.pdf"
                 return _handle_hh_external_tab(
                     ext_tab,
@@ -2185,17 +2132,15 @@ def apply_with_letter_in_modal(
             else:
                 page = ext_tab
 
-        # 5. Проверяем капчу СРАЗУ ПОСЛЕ клика "Откликнуться" (ловит модалку капчи)
         if not check_and_solve_captcha(page, "После нажатия 'Откликнуться'", client=llm_client, vision_model=vision_model):
             return False, "Капча в модальном окне не была решена"
 
-        # 6. Проверяем предупреждение о вакансии в другом регионе
         if handle_relocation_warning(page):
             page.wait_for_timeout(1500)
             update_stream(action="Подтверждено согласие на другой регион", page=page)
             has_active_modal = _find_visible_hh_modal(page)
             if not has_active_modal:
-                print("⏳ [Фиксация события] Согласие на регион подтверждено, модалка закрыта. Отправлено на подтверждение нейросети...")
+                print("[Фиксация события] Согласие на регион подтверждено, модалка закрыта. Отправлено на подтверждение нейросети...")
                 update_stream(action="Зафиксирован отклик — отправлено на подтверждение нейросети...", page=page)
                 is_ok_reg, reason_reg = check_submission_with_neural_proof("после согласия на регион")
                 if is_ok_reg:
@@ -2205,15 +2150,13 @@ def apply_with_letter_in_modal(
         retried_closed_modal = False
         excluded_button_keys = set()
 
-        # 7. Заполнение модального окна отклика / опросника (до 4 шагов при наличии вопросов)
         for step in range(1, 5):
             if page.is_closed():
                 return False, "Вкладка отклика была закрыта"
 
-            # Проверяем, не появилась ли капча перед очередным шагом формы
             has_cap_step, cap_step_desc = is_any_captcha_on_page(page)
             if has_cap_step:
-                print(f"🛑 [Шаг {step}] На странице активна капча ({cap_step_desc}). Требуется решение перед обработкой...")
+                print(f"[Шаг {step}] На странице активна капча ({cap_step_desc}). Требуется решение перед обработкой...")
                 if not check_and_solve_captcha(page, f"Капча на шаге {step}"):
                     return False, f"Капча не решена на шаге {step}: {cap_step_desc}"
                 page.wait_for_timeout(1000)
@@ -2224,22 +2167,22 @@ def apply_with_letter_in_modal(
             if not modal and not is_full_page_response:
                 if submit_clicked_at_least_once:
                     page.wait_for_timeout(1000)
-                    print("⏳ [Фиксация события] Модальное окно закрылось после отправки. Отправлено на подтверждение нейросети...")
+                    print("[Фиксация события] Модальное окно закрылось после отправки. Отправлено на подтверждение нейросети...")
                     update_stream(action="Зафиксирован отклик — отправлено на подтверждение нейросети...", page=page)
                     is_ok_closed, reason_closed = check_submission_with_neural_proof(f"закрытие модалки шаг {step}")
                     if is_ok_closed:
                         return True, reason_closed
 
-                    print(f"⚠️ [Нейропроверка] Отклик не подтвержден нейросетью: {reason_closed}")
+                    print(f"[Нейропроверка] Отклик не подтвержден нейросетью: {reason_closed}")
                     if not retried_closed_modal and "hh.ru/vacancy/" in initial_vacancy_url.lower():
                         retried_closed_modal = True
-                        print(f"🔄 [Восстановление HH] Переоткрываем страницу вакансии для повторного визуального поиска подтверждения: {initial_vacancy_url}")
+                        print(f"[Восстановление HH] Переоткрываем страницу вакансии для повторного визуального поиска подтверждения: {initial_vacancy_url}")
                         try:
                             page.goto(initial_vacancy_url, wait_until="domcontentloaded", timeout=20000)
                             wait_for_page_stability(page, timeout_ms=4000)
                             page.wait_for_timeout(1000)
                         except Exception as e_reopen:
-                            print(f"⚠️ [Восстановление HH] Ошибка повторной загрузки вакансии: {e_reopen}")
+                            print(f"[Восстановление HH] Ошибка повторной загрузки вакансии: {e_reopen}")
 
                         is_ok_reload, reason_reload = check_submission_with_neural_proof("визуальная проверка после переоткрытия вакансии")
                         if is_ok_reload:
@@ -2249,11 +2192,11 @@ def apply_with_letter_in_modal(
                         if vac_stat_after in ("Уже откликнулись", "Приглашение"):
                             if not (submit_clicked_at_least_once or apply_clicked) and isinstance(outcome_meta, dict):
                                 outcome_meta["status"] = "already_applied"
-                            print(f"🎉 [Восстановление HH] На странице вакансии подтверждён откликнутый статус: {vac_reason_after}")
+                            print(f"[Восстановление HH] На странице вакансии подтверждён откликнутый статус: {vac_reason_after}")
                             return True, f"Отклик зафиксирован после перезагрузки ({vac_reason_after})"
                         if is_avail_after and retry_apply_btn:
                             submit_clicked_at_least_once = False
-                            print("🔄 [Восстановление HH] На свежей странице отклик не найден — повторно открываем модалку...")
+                            print("[Восстановление HH] На свежей странице отклик не найден — повторно открываем модалку...")
                             try:
                                 retry_apply_btn.scroll_into_view_if_needed()
                             except Exception:
@@ -2284,16 +2227,14 @@ def apply_with_letter_in_modal(
                     )
                     return False, f"Отклик не подтвержден нейросетью: {reason_closed}"
                 else:
-                    # Модалка не появилась — проверяем через нейросеть факт 1-клик отклика
-                    print("⏳ [Фиксация события] Модальное окно не появилось. Отправлено на подтверждение нейросети...")
+                    print("[Фиксация события] Модальное окно не появилось. Отправлено на подтверждение нейросети...")
                     update_stream(action="Зафиксирован отклик — отправлено на подтверждение нейросети...", page=page)
                     is_ok_badge, reason_badge = check_submission_with_neural_proof(f"проверка без модалки шаг {step}")
                     if is_ok_badge:
                         return True, reason_badge
 
-                    # Модальное окно могло открыться с задержкой, пока выполнялась нейропроверка
                     if step < 4 and (_find_visible_hh_modal(page) or "/vacancy_response" in (page.url or "").lower()):
-                        print("🔄 [Восстановление HH] Модальное окно отклика открылось с задержкой — переходим к обработке формы...")
+                        print("[Восстановление HH] Модальное окно отклика открылось с задержкой — переходим к обработке формы...")
                         continue
 
                     error_reporter.report_failure_incident(
@@ -2308,9 +2249,8 @@ def apply_with_letter_in_modal(
                     )
                     return False, f"Форма отклика не открылась и не подтверждена: {reason_badge}"
 
-            print(f"📋 [Шаг {step}] Обработка формы отклика / опросника...")
+            print(f"[Шаг {step}] Обработка формы отклика / опросника...")
 
-            # Проверяем переход на сторонний сайт компании из модалки
             ext_modal_btn = page.query_selector(
                 '[data-qa="vacancy-response-popup-form-link-employer"], '
                 '.bloko-modal a:has-text("Перейти"), '
@@ -2318,7 +2258,7 @@ def apply_with_letter_in_modal(
                 '.bloko-modal a[href*="http"]'
             )
             if ext_modal_btn and ext_modal_btn.is_visible():
-                print("🌐 В модальном окне HH обнаружен переход на сторонний сайт компании...")
+                print("В модальном окне HH обнаружен переход на сторонний сайт компании...")
                 before_pages = set(page.context.pages)
                 ext_modal_btn.click()
                 page.wait_for_timeout(2500)
@@ -2339,24 +2279,19 @@ def apply_with_letter_in_modal(
                         defer_external_fn=defer_external_fn,
                     )
 
-            # 1. Выбираем нужное резюме в модальном окне
             select_resume_in_modal(page, target_resume_title, llm_client=llm_client, model_name=model_name)
             update_stream(action=f"Выбрано резюме: {target_resume_title}", page=page)
 
-            # 2. Раскрываем и заполняем сопроводительное письмо
             if not letter_inserted:
                 if insert_and_submit_cover_letter(page, letter):
                     letter_inserted = True
                     update_stream(action="Сопроводительное письмо добавлено", page=page)
 
-            # 3. Прикрепляем файл резюме, если есть поле загрузки
             attach_resume_file(page, lang=lang)
 
-            # 4. Заполняем вопросы работодателя / опросник (text, number, radio, select, checkbox)
             handle_employer_questions(page, llm_client, model_name, resume_text, qa_cfg, lang=lang)
             update_stream(action="Опросник работодателя заполнен", page=page)
 
-            # 5. Нейросетевое распознавание и заполнение любых групп выбора в модалке (100% LLM, без ключевых слов)
             modal = _find_visible_hh_modal(page)
             modal_choices_filled = False
             if modal:
@@ -2365,7 +2300,6 @@ def apply_with_letter_in_modal(
                     page.wait_for_timeout(500)
                     update_stream(action="Параметры анкеты заполнены нейросетью", page=page)
 
-            # 6. Интеллектуальный поиск целевой кнопки действия (100% LLM без ключевых слов)
             submit_btn, action_type, btn_txt = resolve_modal_action_button_neural(
                 page=page,
                 modal_el=modal,
@@ -2375,15 +2309,13 @@ def apply_with_letter_in_modal(
                 excluded_button_keys=excluded_button_keys,
             )
 
-            # Pre-flight проверка готовности формы, только если после handle_employer_questions появились новые условные поля
             if modal_choices_filled:
                 detect_and_heal_form_errors(page, llm_client, model_name, resume_text, qa_cfg, lang=lang)
 
             if submit_btn and submit_btn.is_visible() and not submit_btn.is_disabled():
-                # Проверяем наличие капчи ПЕРЕД нажатием кнопки формы
                 has_cap_btn, cap_btn_desc = is_any_captcha_on_page(page)
                 if has_cap_btn:
-                    print(f"🛑 [Форма] Перед нажатием кнопки обнаружена капча ({cap_btn_desc}). Требуется решение...")
+                    print(f"[Форма] Перед нажатием кнопки обнаружена капча ({cap_btn_desc}). Требуется решение...")
                     if not check_and_solve_captcha(page, "Капча перед нажатием кнопки формы", client=llm_client, vision_model=vision_model):
                         return False, f"Капча не решена: {cap_btn_desc}"
                     page.wait_for_timeout(1000)
@@ -2396,7 +2328,7 @@ def apply_with_letter_in_modal(
                     btn_type_attr = (submit_btn.get_attribute("type") or "").strip().lower()
                 except Exception:
                     pass
-                print(f"👉 Нажимаем целевую кнопку формы: '{btn_label}' (тип: {action_type})...")
+                print(f"Нажимаем целевую кнопку формы: '{btn_label}' (тип: {action_type})...")
                 try:
                     submit_btn.scroll_into_view_if_needed()
                 except Exception:
@@ -2406,13 +2338,12 @@ def apply_with_letter_in_modal(
                     submit_btn.click(timeout=10000)
                 except Exception as e_click:
                     if dismiss_hh_promo_or_survey_modal(page, llm_client=llm_client, model_name=model_name):
-                        print(f"🔄 [HH Modal] Перекрывающее окно закрыто после сбоя клика — повторяем шаг {step}...")
+                        print(f"[HH Modal] Перекрывающее окно закрыто после сбоя клика — повторяем шаг {step}...")
                         continue
                     raise e_click
                 submit_clicked_at_least_once = True
                 update_stream(action=f"Отправка формы: '{btn_label}'", page=page)
 
-                # Ожидаем закрытия модалки / перехода / ответа сервера после клика
                 wait_for_page_stability(page, timeout_ms=4000)
                 for _ in range(6):
                     if page.is_closed():
@@ -2423,7 +2354,6 @@ def apply_with_letter_in_modal(
                         break
                     page.wait_for_timeout(450)
 
-                # Проверяем капчу сразу после отправки
                 if not check_and_solve_captcha(page, "После отправки отклика", client=llm_client, vision_model=vision_model):
                     return False, "Капча после отправки не была решена"
 
@@ -2431,10 +2361,10 @@ def apply_with_letter_in_modal(
 
                 is_broken, broken_reason = _is_broken_xml_or_empty_page(page)
                 if is_broken:
-                    print(f"⚠️ [Восстановление HH] После отправки обнаружен сбой ответа сервера: {broken_reason}")
+                    print(f"[Восстановление HH] После отправки обнаружен сбой ответа сервера: {broken_reason}")
                     if not recovered_from_broken_page and "hh.ru/vacancy/" in initial_vacancy_url.lower():
                         recovered_from_broken_page = True
-                        print(f"🔄 [Восстановление HH] Возвращаемся на страницу вакансии: {initial_vacancy_url}")
+                        print(f"[Восстановление HH] Возвращаемся на страницу вакансии: {initial_vacancy_url}")
                         try:
                             page.goto(initial_vacancy_url, wait_until="domcontentloaded", timeout=20000)
                             wait_for_page_stability(page, timeout_ms=4000)
@@ -2449,7 +2379,7 @@ def apply_with_letter_in_modal(
                                 return True, reason_rec
                             return True, f"Отклик зафиксирован после перезагрузки ({vac_reason_rec})"
                         if is_avail_rec and new_apply_btn:
-                            print("👉 [Восстановление HH] Повторно открываем форму отклика на чистой странице...")
+                            print("[Восстановление HH] Повторно открываем форму отклика на чистой странице...")
                             try:
                                 new_apply_btn.scroll_into_view_if_needed()
                             except Exception:
@@ -2474,12 +2404,9 @@ def apply_with_letter_in_modal(
                     )
                     return False, f"Сервер HH вернул некорректный ответ: {broken_reason}"
 
-                print("⏳ [Фиксация отклика] Зафиксировано нажатие кнопки отправки формы. Отправлено на подтверждение нейросети...")
+                print("[Фиксация отклика] Зафиксировано нажатие кнопки отправки формы. Отправлено на подтверждение нейросети...")
                 update_stream(action="Зафиксирован отклик — отправлено на подтверждение нейросети...", page=page)
 
-                # Проверяем подтверждение отклика строго через нейросеть:
-                # если модалка ещё открыта, не гоняем 3 одинаковых Vision-запроса подряд — делаем 1 проверку,
-                # лечим валидацию или исключаем ошибочно нажатую не-submit кнопку на следующем шаге.
                 modal_still_open = bool(_find_visible_hh_modal(page))
                 max_checks = 2 if modal_still_open else 4
                 for check_attempt in range(1, max_checks):
@@ -2491,22 +2418,21 @@ def apply_with_letter_in_modal(
                             update_stream(action=f"Отклик подтвержден: {reason}", page=page)
                             return True, reason
                         if not is_ok and last_audit_has_captcha:
-                            print(f"🛑 [Отклик остановлен] Капча на странице не была решена: {reason}")
+                            print(f"[Отклик остановлен] Капча на странице не была решена: {reason}")
                             return False, reason
 
-                        # Если нейропроверка зафиксировала ошибки валидации (строго по булеву флагу от Vision LLM):
                         if last_audit_has_validation_errors:
                             has_cap_err, _ = is_any_captcha_on_page(page)
                             if has_cap_err:
-                                print("🛑 [Нейропроверка] На странице капча — повторный клик отправки заблокирован.")
+                                print("[Нейропроверка] На странице капча — повторный клик отправки заблокирован.")
                                 if not check_and_solve_captcha(page, "Капча при ошибке валидации", client=llm_client, vision_model=vision_model):
                                     return False, "Капча не решена"
                             else:
-                                print(f"⚠️ [Self-Healing] Нейросеть зафиксировала ошибки валидации: {reason}")
+                                print(f"[Self-Healing] Нейросеть зафиксировала ошибки валидации: {reason}")
                                 if detect_and_heal_form_errors(page, llm_client, model_name, resume_text, qa_cfg, lang=lang):
                                     page.wait_for_timeout(500)
                                     if submit_btn and submit_btn.is_visible() and not submit_btn.is_disabled():
-                                        print("👉 [Self-Healing] Повторно кликаем кнопку отправки после устранения ошибок...")
+                                        print("[Self-Healing] Повторно кликаем кнопку отправки после устранения ошибок...")
                                         try:
                                             submit_btn.scroll_into_view_if_needed()
                                         except Exception:
@@ -2519,12 +2445,11 @@ def apply_with_letter_in_modal(
                                 excluded_button_keys.add((btn_qa, btn_label))
                             break
                     except Exception as e_check:
-                        print(f"⚠️ [Нейропроверка] Исключение при проверке отклика: {e_check}")
+                        print(f"[Нейропроверка] Исключение при проверке отклика: {e_check}")
 
             else:
                 modal = _find_visible_hh_modal(page)
                 if modal:
-                    # Модалка открыта! Нейросетевое заполнение опций и устранение ошибок валидации (100% LLM, без ключевых слов)
                     if handle_modal_choices_neural(page, modal, llm_client, model_name, candidate_cfg, resume_text, qa_cfg, lang=lang):
                         page.wait_for_timeout(1000)
                         if step < 4:
@@ -2535,15 +2460,14 @@ def apply_with_letter_in_modal(
                             continue
 
                     diag_msg = modal.inner_text().replace('\n', ' ')[:150]
-                    print(f"⚠️ Активна модалка без распознанной кнопки: {diag_msg}")
+                    print(f"Активна модалка без распознанной кнопки: {diag_msg}")
                     if step < 4:
-                        print(f"🔄 Пробуем следующий шаг формы (шаг {step + 1})...")
+                        print(f"Пробуем следующий шаг формы (шаг {step + 1})...")
                         continue
                     break
                 else:
                     if not is_full_page_response:
-                        # Модалка отсутствует — проверяем мгновенный 1-клик отклик строго через нейросеть
-                        print("⏳ [Фиксация отклика] Модалка отсутствует и кнопка отправки не найдена. Отправлено на подтверждение нейросети...")
+                        print("[Фиксация отклика] Модалка отсутствует и кнопка отправки не найдена. Отправлено на подтверждение нейросети...")
                         update_stream(action="Зафиксирован отклик — отправлено на подтверждение нейросети...", page=page)
                         is_ok_1click, reason_1click = check_submission_with_neural_proof("проверка экрана без модалки и submit")
                         if is_ok_1click:
@@ -2552,7 +2476,7 @@ def apply_with_letter_in_modal(
                     else:
                         is_broken_step, broken_step_reason = _is_broken_xml_or_empty_page(page)
                         if is_broken_step:
-                            print(f"⚠️ [Шаг {step}] Обнаружена сломанная страница отклика ({broken_step_reason}) — прерываем холостой цикл.")
+                            print(f"[Шаг {step}] Обнаружена сломанная страница отклика ({broken_step_reason}) — прерываем холостой цикл.")
                             error_reporter.report_failure_incident(
                                 platform="hh",
                                 source_file="search_and_apply.py",
@@ -2564,7 +2488,7 @@ def apply_with_letter_in_modal(
                                 extra={"step": step, "vacancy_title": vacancy_title},
                             )
                             return False, f"Сбой страницы отклика HH: {broken_step_reason}"
-                        print(f"⚠️ [Шаг {step}] На странице отклика ({page.url}) кнопка действия не найдена...")
+                        print(f"[Шаг {step}] На странице отклика ({page.url}) кнопка действия не найдена...")
                         if step < 4:
                             page.wait_for_timeout(1000)
                             continue
@@ -2582,7 +2506,7 @@ def apply_with_letter_in_modal(
         return False, "Форма отклика или опросник не подтвердились нейросетью после заполнения"
 
     except Exception as e:
-        print(f"⚠️ Ошибка при отклике: {e}")
+        print(f"Ошибка при отклике: {e}")
         error_reporter.report_failure_incident(
             platform="hh",
             source_file="search_and_apply.py",
@@ -2597,7 +2521,7 @@ def apply_with_letter_in_modal(
 def clear_unread_notifications(page):
     """Сбрасывает горящие бейджи отказов в сообщениях"""
     try:
-        print("🔍 Проверяем непрочитанные уведомления и отказы в меню...")
+        print("Проверяем непрочитанные уведомления и отказы в меню...")
         page.goto("https://hh.ru/applicant/negotiations", wait_until="domcontentloaded")
         page.wait_for_timeout(2000)
         check_and_solve_captcha(page)
@@ -2634,14 +2558,14 @@ def main():
             pass
 
     print("=" * 70)
-    print("🤖 Запуск ПОЛНОСТЬЮ АВТОНОМНОГО агента поиска и откликов на hh.ru (Stealth)")
-    print(f"👤 Соискатель: {candidate_cfg.get('name', 'Александр Линдеманн')}")
-    print(f"🎯 Запросы: {', '.join(queries)}")
-    print(f"⏱️ Период поиска: {search_period} (дней/режим)")
-    print(f"⚡ Режим: Полный проход всех страниц поисковой выдачи")
-    print(f"📁 Уже в истории: {len(applied_urls)} завершенных вакансий")
+    print("Запуск ПОЛНОСТЬЮ АВТОНОМНОГО агента поиска и откликов на hh.ru (Stealth)")
+    print(f"Соискатель: {candidate_cfg.get('name', 'Александр Линдеманн')}")
+    print(f"Запросы: {', '.join(queries)}")
+    print(f"Период поиска: {search_period} (дней/режим)")
+    print(f"Режим: Полный проход всех страниц поисковой выдачи")
+    print(f"Уже в истории: {len(applied_urls)} завершенных вакансий")
     if failed_urls:
-        print(f"🔄 Предыдущие неуспешные попытки отклика: {len(failed_urls)} вакансий (не пропускаем, пробуем отправить снова)")
+        print(f"Предыдущие неуспешные попытки отклика: {len(failed_urls)} вакансий (не пропускаем, пробуем отправить снова)")
     print("=" * 70)
 
     from check_llm_status import ensure_llm_ready_or_exit
@@ -2650,16 +2574,15 @@ def main():
     llm_client = get_llm_client(cfg.get("lm_studio_url"))
     applications_count = 0
 
-    # 0. Анализ прошедшей работы за 24 часа: поиск и перепроверка неуспешных откликов на HH.ru через LLM
     if "--no-retry" not in sys.argv:
         try:
             from retry_failed_agent import run_retry_failed_vacancies
-            print("\n🔍 Анализ прошедшей работы за 24 часа: перепроверка неуспешных откликов на HH.ru...")
+            print("\n Анализ прошедшей работы за 24 часа: перепроверка неуспешных откликов на HH.ru...")
             run_retry_failed_vacancies(only_platform="HeadHunter")
             settled_urls, _ = db.get_settled_and_failed_urls()
             applied_urls = set(settled_urls) | db.get_queued_vac_urls(source="hh")
         except Exception as e_retry:
-            print(f"ℹ️ Пропуск этапа повторной проверки HH: {e_retry}")
+            print(f"Пропуск этапа повторной проверки HH: {e_retry}")
 
     cleanup_stale_singleton_lock(USER_DATA_DIR)
     is_headless = os.environ.get("AGENT_HEADLESS", "1") == "1"
@@ -2746,9 +2669,9 @@ def main():
                         streamer.attach(page, context)
                     return page
             except Exception as e:
-                print(f"⚠️ Сессия или контекст браузера недоступны: {e}")
+                print(f"Сессия или контекст браузера недоступны: {e}")
 
-            print("🔄 Автоматическое восстановление сессии браузера...")
+            print("Автоматическое восстановление сессии браузера...")
             try:
                 cleanup_stale_singleton_lock(USER_DATA_DIR)
                 context = open_browser_context()
@@ -2758,44 +2681,41 @@ def main():
                     streamer.attach(page, context)
                 return page
             except Exception as e_rec:
-                print(f"⚠️ Не удалось восстановить сессию браузера: {e_rec}")
+                print(f"Не удалось восстановить сессию браузера: {e_rec}")
                 return None
 
-        # 1. Проверяем и обрабатываем входящие сообщения и чаты перед поиском
         if "--no-chats" not in sys.argv:
             try:
                 process_all_unread_chats(page, llm_client, cfg.get("model_name"), cfg.get("resume"), qa_cfg, applied_urls)
             except Exception as e_chats:
-                print(f"⚠️ Ошибка обработки сообщений в чатах: {e_chats}. Переходим к поиску вакансий...")
+                print(f"Ошибка обработки сообщений в чатах: {e_chats}. Переходим к поиску вакансий...")
 
-        # Проверяем доступность сессии браузера перед основным поиском и отправкой резюме
         page = get_valid_page()
         if not page:
-            print("❌ Критическая ошибка: не удалось инициализировать браузер для поиска вакансий.")
+            print("Критическая ошибка: не удалось инициализировать браузер для поиска вакансий.")
             return
 
-        # Проверяем авторизацию на hh.ru перед началом поиска
         checked_hh_auth = False
 
         for query in queries:
-            print(f"\n🌐 Поиск вакансий по запросу: '{query}'")
+            print(f"\n Поиск вакансий по запросу: '{query}'")
             max_pages = 30
 
             for page_idx in range(0, max_pages):
                 page = get_valid_page()
                 if not page:
-                    print("⚠️ Не удалось получить активную страницу (браузер закрыт). Завершение поиска.")
+                    print("Не удалось получить активную страницу (браузер закрыт). Завершение поиска.")
                     break
                 search_url = build_search_url(query, cfg, page_num=page_idx, period=search_period)
-                print(f"\n📄 [HH.ru | '{query}'] Страница {page_idx + 1} (из макс. {max_pages})...")
-                print(f"🔗 URL: {search_url}")
+                print(f"\n [HH.ru | '{query}'] Страница {page_idx + 1} (из макс. {max_pages})...")
+                print(f"URL: {search_url}")
 
                 try:
                     page.goto(search_url, wait_until="domcontentloaded")
                     page.wait_for_timeout(2500)
                     check_and_solve_captcha(page)
                 except Exception as e:
-                    print(f"⚠️ Ошибка загрузки страницы поиска: {e}")
+                    print(f"Ошибка загрузки страницы поиска: {e}")
                     break
 
                 if not checked_hh_auth:
@@ -2805,7 +2725,7 @@ def main():
                         hh_auth = check_hh_structure(page)
                         if hh_auth and hh_auth.status == AuthState.LOGIN_REQUIRED:
                             print("[AUTH_REQUIRED] hh")
-                            print("⚠️ [HH.RU] Вы не авторизованы на hh.ru — нажмите кнопку «Логин» рядом с этапом.")
+                            print("[HH.RU] Вы не авторизованы на hh.ru — нажмите кнопку «Логин» рядом с этапом.")
                             try:
                                 context.close()
                             except Exception:
@@ -2816,7 +2736,6 @@ def main():
                     except Exception:
                         pass
 
-                # Анализируем реальный пагинатор на странице
                 pager_buttons = page.query_selector_all('[data-qa="pager-page"]')
                 if pager_buttons:
                     detected_max = 1
@@ -2825,15 +2744,14 @@ def main():
                         if t.isdigit():
                             detected_max = max(detected_max, int(t))
                     max_pages = detected_max
-                    print(f"📊 Всего страниц в выдаче по запросу '{query}': {max_pages}")
+                    print(f"Всего страниц в выдаче по запросу '{query}': {max_pages}")
 
-                # Ищем строго реальные заголовки вакансий (без мусора вроде 'Вакансии на карте')
                 links_elements = page.query_selector_all('a[data-qa="serp-item__title"], a[data-qa="vacancy-serp__vacancy-title"]')
                 total_on_page = len(links_elements)
-                print(f"📋 Всего вакансий в выдаче на странице {page_idx + 1}: {total_on_page}")
+                print(f"Всего вакансий в выдаче на странице {page_idx + 1}: {total_on_page}")
 
                 if total_on_page == 0:
-                    print(f"🏁 Вакансии по запросу '{query}' подошли к концу (пустая страница).")
+                    print(f"Вакансии по запросу '{query}' подошли к концу (пустая страница).")
                     break
 
                 vacancy_links = []
@@ -2848,15 +2766,14 @@ def main():
                         continue
 
                     if clean_url in failed_urls:
-                        print(f"🔄 [Повторный просмотр] Вакансия с предыдущим неудачным откликом: {title} ({clean_url}) — пробуем откликнуться снова!")
+                        print(f"[Повторный просмотр] Вакансия с предыдущим неудачным откликом: {title} ({clean_url}) — пробуем откликнуться снова!")
 
-                    # Проверяем карточку прямо в поисковой выдаче на метки 'Вы откликнулись' / 'Отказ'
                     try:
                         card = el.evaluate_handle('el => el.closest("[data-qa*=\'serp-item\']") || el.closest("[data-qa*=\'vacancy-serp__vacancy\']") || el.closest("div[class*=\'serp-item\']") || el.parentElement.parentElement')
                         if card and card.as_element():
                             card_text = card.as_element().inner_text().lower()
                             if "вы откликнулись" in card_text or "отклик другим резюме" in card_text or "посмотреть отклик" in card_text:
-                                print(f"⏭️  [SERP] Ранее откликались: {title} ({clean_url})")
+                                print(f" [SERP] Ранее откликались: {title} ({clean_url})")
                                 applied_urls.add(clean_url)
                                 session_attempted_urls.add(clean_url)
                                 update_or_append_history(history, clean_url, {
@@ -2872,7 +2789,7 @@ def main():
                                 continue
 
                             if "отказ" in card_text or "вам отказали" in card_text:
-                                print(f"⏭️  [SERP] Ранее получен отказ: {title} ({clean_url})")
+                                print(f" [SERP] Ранее получен отказ: {title} ({clean_url})")
                                 applied_urls.add(clean_url)
                                 session_attempted_urls.add(clean_url)
                                 update_or_append_history(history, clean_url, {
@@ -2891,21 +2808,20 @@ def main():
 
                     vacancy_links.append({"title": title, "url": clean_url})
 
-                print(f"✨ Новых необработанных вакансий на странице {page_idx + 1}: {len(vacancy_links)}")
+                print(f"Новых необработанных вакансий на странице {page_idx + 1}: {len(vacancy_links)}")
 
-                # Если на этой странице все вакансии уже были обработаны, но есть следующие страницы
                 if len(vacancy_links) == 0:
                     if page_idx + 1 >= max_pages:
-                        print(f"🏁 Достигнута последняя доступная страница выдачи ({max_pages}). Поиск по запросу '{query}' завершен.")
+                        print(f"Достигнута последняя доступная страница выдачи ({max_pages}). Поиск по запросу '{query}' завершен.")
                         break
                     else:
-                        print(f"⏩ На странице {page_idx + 1} все вакансии уже в истории. Переходим к странице {page_idx + 2}...")
+                        print(f"На странице {page_idx + 1} все вакансии уже в истории. Переходим к странице {page_idx + 2}...")
                         continue
 
                 for idx, item in enumerate(vacancy_links, start=1):
                     page = get_valid_page()
                     if not page:
-                        print("⚠️ Не удалось получить активную страницу (браузер закрыт). Завершение поиска.")
+                        print("Не удалось получить активную страницу (браузер закрыт). Завершение поиска.")
                         break
                     if streamer and (streamer.active_page is None or getattr(streamer.active_page, "is_closed", lambda: False)() or streamer.active_page != page):
                         try:
@@ -2931,7 +2847,7 @@ def main():
                         page.wait_for_timeout(1500)
                         
                         if not check_and_solve_captcha(page):
-                            print("⚠️ Пропускаем вакансию из-за нерешенной капчи.")
+                            print("Пропускаем вакансию из-за нерешенной капчи.")
                             continue
 
                         company = "Не указана"
@@ -2954,13 +2870,12 @@ def main():
                             fallback_letter = cover_letters.get("en", cover_letters.get("ru", ""))
                         chosen_letter = format_custom_cover_letter(fallback_letter, lang=lang)
 
-                        # Внимательно анализируем статус вакансии и точную причину наличия/отсутствия кнопки отклика
                         is_available, vac_status, vac_reason, apply_btn = inspect_hh_vacancy_status(page)
 
                         clean_item_url = normalize_hh_url(item["url"])
 
                         if not is_available:
-                            print(f"⏭️  [HH.ru] Отклик невозможен ({vac_status}): {vac_reason}")
+                            print(f" [HH.ru] Отклик невозможен ({vac_status}): {vac_reason}")
                             applied_urls.add(clean_item_url)
                             session_attempted_urls.add(clean_item_url)
                             update_or_append_history(history, clean_item_url, {
@@ -2992,24 +2907,20 @@ def main():
                         verdict = analysis.get("verdict", "")
                         stats = analysis.get("llm_stats", {})
 
-                        # Если нейросеть вернула ошибку или скор не определен из-за сбоя LLM
                         if analysis.get("is_error") or score is None:
-                            print(f"🛑 [Сбой нейросети] Вакансия '{item['title']}' не была проанализирована моделью: {verdict}")
-                            print("ℹ️ Отбраковка без участия LLM запрещена — вакансия пропущена без записи в историю отказов. Повторные попытки и инцидент в реестре ошибок уже выполнены.")
+                            print(f"[Сбой нейросети] Вакансия '{item['title']}' не была проанализирована моделью: {verdict}")
+                            print("Отбраковка без участия LLM запрещена — вакансия пропущена без записи в историю отказов. Повторные попытки и инцидент в реестре ошибок уже выполнены.")
                             continue
 
                         update_stream(action=f"Скор {score}/10: {item['title'][:35]}", url=item["url"], title=item["title"], score=score)
 
-                        # Если вакансия ранее уже была одобрена (score >= min_fit_score),
-                        # сохраняем одобренный скор во избежание ложных отсевов
                         if prev_record and prev_record.get("score", 0) >= min_fit_score:
                             if score < min_fit_score:
-                                print(f"ℹ️ Сохраняем ранее подтвержденный скор {prev_record.get('score')}/10 (текущий: {score}/10)")
+                                print(f"Сохраняем ранее подтвержденный скор {prev_record.get('score')}/10 (текущий: {score}/10)")
                                 score = prev_record.get("score")
                                 if not verdict and prev_record.get("verdict"):
                                     verdict = prev_record.get("verdict")
 
-                        # Уточняем язык по результатам нейросетевого анализа
                         llm_lang = analysis.get("language")
                         if llm_lang in ["ru", "en"]:
                             lang = llm_lang
@@ -3024,14 +2935,13 @@ def main():
                         print(f"Оценка: {score}/10 | Вердикт: {verdict}")
 
                         if score >= min_fit_score:
-                            # Персонализированное сопроводительное письмо от нейросети готовим ТОЛЬКО для подходящих вакансий
                             ai_letter = analysis.get("cover_letter", "").strip()
                             if ai_letter and len(ai_letter) > 25:
                                 chosen_letter = ai_letter
-                                print(f"📝 [Нейро-письмо] Сгенерировано персональное письмо под вакансию")
+                                print(f"[Нейро-письмо] Сгенерировано персональное письмо под вакансию")
                             elif prev_record and prev_record.get("cover_letter") and len(prev_record.get("cover_letter", "").strip()) > 25:
                                 chosen_letter = prev_record.get("cover_letter").strip()
-                                print(f"📝 [Нейро-письмо] Использовано ранее подготовленное письмо под вакансию")
+                                print(f"[Нейро-письмо] Использовано ранее подготовленное письмо под вакансию")
                             else:
                                 fallback_letter = cover_letters.get(lang, cover_letters.get("ru", ""))
                                 chosen_letter = format_custom_cover_letter(fallback_letter, lang=lang)
@@ -3040,7 +2950,7 @@ def main():
                             print(f"Текст письма:\n---\n{chosen_letter}\n---")
 
                             if not page or getattr(page, "is_closed", lambda: True)():
-                                print("🔄 Страница закрыта после анализа, восстанавливаем активную вкладку...")
+                                print("Страница закрыта после анализа, восстанавливаем активную вкладку...")
                                 page = get_valid_page()
                                 if page:
                                     try:
@@ -3062,7 +2972,6 @@ def main():
                                     lang=lang,
                                 )
 
-                            # Проверяем кнопку отклика работодателя на внешнем сайте
                             ext_link = (
                                 page.query_selector('a[data-qa="vacancy-response-link-employer"]') or
                                 page.query_selector('a[data-qa="vacancy-response-link-external"]') or
@@ -3071,7 +2980,7 @@ def main():
                             )
                             if ext_link and (ext_link.get_attribute("href") or ext_link.is_visible()):
                                 ext_url = ext_link.get_attribute("href") or "внешний сайт"
-                                print(f"🌐 Вакансия требует отклика на внешнем сайте: {ext_url}")
+                                print(f"Вакансия требует отклика на внешнем сайте: {ext_url}")
                                 try:
                                     initial_pages = set(context.pages)
                                     ext_p = None
@@ -3108,7 +3017,7 @@ def main():
                                     if resolved_ext_url and resolved_ext_url != "about:blank":
                                         ok_def, def_reason = _defer_hh_external(resolved_ext_url)
                                         if ok_def:
-                                            print(f"🔀 [HH -> Отложенные] {def_reason}")
+                                            print(f"[HH -> Отложенные] {def_reason}")
                                             applied_urls.add(clean_item_url)
                                             session_attempted_urls.add(clean_item_url)
                                         else:
@@ -3194,11 +3103,11 @@ def main():
                                 except Exception:
                                     pass
                             if hh_apply_meta.get("status") == "routed_to_contacts" and success:
-                                print(f"🔀 [HH -> Отложенные] {apply_reason}")
+                                print(f"[HH -> Отложенные] {apply_reason}")
                                 applied_urls.add(clean_item_url)
                                 session_attempted_urls.add(clean_item_url)
                             elif hh_apply_meta.get("status") == "already_applied" and success:
-                                print(f"⏭️ [HH.ru] Вакансия уже в откликнутом статусе: {apply_reason}")
+                                print(f"[HH.ru] Вакансия уже в откликнутом статусе: {apply_reason}")
                                 update_or_append_history(history, clean_item_url, {
                                     "platform": "HeadHunter",
                                     "title": item["title"],
@@ -3229,7 +3138,7 @@ def main():
                                 applied_urls.add(clean_item_url)
                                 session_attempted_urls.add(clean_item_url)
                                 applications_count += 1
-                                print("✅ Отклик успешно отправлен.")
+                                print("Отклик успешно отправлен.")
                                 time.sleep(2)
                             elif hh_apply_meta.get("status") == "skipped_auth":
                                 update_or_append_history(history, clean_item_url, {
@@ -3276,12 +3185,11 @@ def main():
                             })
 
                     except Exception as e:
-                        print(f"⚠️ Ошибка при обработке вакансии: {e}")
+                        print(f"Ошибка при обработке вакансии: {e}")
                         continue
                     finally:
                         is_dry = load_config().get("dry_run", False)
                         if not is_dry:
-                            # Гарантированно закрываем все открытые дочерние вкладки только в боевом режиме
                             if context:
                                 try:
                                     for tab in list(context.pages):
@@ -3293,18 +3201,18 @@ def main():
                                 except Exception:
                                     pass
                         else:
-                            print("👁️ [DRY RUN] Вкладки сохранены открытыми для вашего анализа.")
+                            print("[DRY RUN] Вкладки сохранены открытыми для вашего анализа.")
 
         print("\n" + "=" * 70)
-        print(f"🏁 Автопилот завершил работу! Всего отправлено откликов: {applications_count}")
-        print(f"📁 Подробная история в базе данных SQLite: job_agent.db")
+        print(f"Автопилот завершил работу! Всего отправлено откликов: {applications_count}")
+        print(f"Подробная история в базе данных SQLite: job_agent.db")
         print("=" * 70)
 
         if load_config().get("dry_run", False) and "--headless" not in sys.argv:
-            print("\n" + "🛑 " * 25)
-            print("👁️ [DRY RUN] Браузер и все открытые вкладки сохранены для проверки полей!")
-            print("👉 Нажмите [Enter] в этом терминале, когда закончите просмотр, чтобы закрыть браузер...")
-            print("🛑 " * 25 + "\n")
+            print("\n" + "" * 25)
+            print("[DRY RUN] Браузер и все открытые вкладки сохранены для проверки полей!")
+            print("Нажмите [Enter] в этом терминале, когда закончите просмотр, чтобы закрыть браузер...")
+            print("" * 25 + "\n")
             try:
                 input("Нажмите [Enter] для закрытия браузера...")
             except (EOFError, KeyboardInterrupt):

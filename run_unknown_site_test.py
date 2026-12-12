@@ -17,7 +17,7 @@ def run_test():
     company = "EGYM"
 
     print("=" * 70)
-    print("🚀 ТЕСТИРОВАНИЕ ОТКЛИКА НА НЕИЗВЕСТНОМ САЙТЕ (ATS / КАРЬЕРНЫЙ ПОРТАЛ)")
+    print("ТЕСТИРОВАНИЕ ОТКЛИКА НА НЕИЗВЕСТНОМ САЙТЕ (ATS / КАРЬЕРНЫЙ ПОРТАЛ)")
     print(f"Целевой URL: {target_url}")
     print(f"Компания: {company}")
     print(f"Вакансия: {vacancy_title}")
@@ -35,7 +35,7 @@ def run_test():
     test_user_data_dir = os.path.abspath("./scratch/test_browser_data")
 
     with sync_playwright() as p:
-        print(f"\n🌐 Запуск браузера с тестовым профилем: {test_user_data_dir}...")
+        print(f"\n Запуск браузера с тестовым профилем: {test_user_data_dir}...")
         context = p.chromium.launch_persistent_context(
             user_data_dir=test_user_data_dir,
             channel="chrome",
@@ -50,17 +50,17 @@ def run_test():
         page = context.pages[0] if context.pages else context.new_page()
         Stealth().apply_stealth_sync(page)
 
-        print(f"🔗 Переход на страницу вакансии: {target_url}")
+        print(f"Переход на страницу вакансии: {target_url}")
         try:
             page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
             page.wait_for_timeout(2000)
         except Exception as e_nav:
-            print(f"⚠️ Ошибка при переходе: {e_nav}")
+            print(f"Ошибка при переходе: {e_nav}")
 
-        print(f"📄 Заголовок страницы: {page.title()}")
-        print(f"📍 Текущий URL: {page.url}")
+        print(f"Заголовок страницы: {page.title()}")
+        print(f"Текущий URL: {page.url}")
 
-        print("\n⚙️ Запуск универсального обработчика ATS (apply_to_external_site)...")
+        print("\n Запуск универсального обработчика ATS (apply_to_external_site)...")
         start_time = time.time()
         ok, ats_reason = apply_to_external_site(
             page=page,
@@ -75,7 +75,7 @@ def run_test():
         duration = round(time.time() - start_time, 2)
 
         print("\n" + "=" * 70)
-        print("📊 РЕЗУЛЬТАТ ТЕСТИРОВАНИЯ:")
+        print("РЕЗУЛЬТАТ ТЕСТИРОВАНИЯ:")
         print(f"  • Успех (ok): {ok}")
         print(f"  • Причина / Статус: {ats_reason}")
         print(f"  • Время выполнения: {duration} сек")

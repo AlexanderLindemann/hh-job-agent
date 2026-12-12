@@ -25,16 +25,6 @@ from llm import (
 
 CONFIG_PATH = os.path.abspath("./config.json")
 
-# ============================================================================
-# JavaScript: извлечение интерактивных элементов + Set-of-Marks визуальная разметка
-# ============================================================================
-# ИЗМЕНЕНИЯ v2:
-# 1. ВСЕ элементы попадают в items (включая offscreen) — у offscreen элементов ставится offscreen=true
-# 2. Визуальные метки (красные бейджики) рисуются ТОЛЬКО для видимых элементов (в viewport)
-# 3. Для radio/checkbox извлекается контекст группы: question (из fieldset/legend, aria-label, etc.)
-# 4. Для combobox извлекается role="combobox" и связанный вопрос
-# 5. Для select извлекаются options (до 20)
-# ============================================================================
 
 EXTRACT_FRAME_JS = """(startId) => {
     document.querySelectorAll('.__web_agent_mark').forEach(el => el.remove());
@@ -381,9 +371,6 @@ def _format_elements_v2(elements: List[dict], filled_ids: List[int]) -> str:
     return "\n".join(lines)
 
 
-# ============================================================================
-# Вспомогательные функции для Text-модели (выбор вариантов)
-# ============================================================================
 
 def _pick_radio_or_select_via_text_model(
     client, text_model: str, question: str, options: List[str],
@@ -396,9 +383,8 @@ def _pick_radio_or_select_via_text_model(
     if not options:
         return None
 
-    print(f"🧠 [TextBrain] Выбор варианта | Вопрос: '{question[:60]}' | Варианты: {options[:6]}")
+    print(f"[TextBrain] Выбор варианта | Вопрос: '{question[:60]}' | Варианты: {options[:6]}")
 
-    # Используем существующую функцию answer_screening_question — она уже умеет работать с options
     result = answer_screening_question(
         client=client,
         model_name=text_model,
@@ -410,22 +396,18 @@ def _pick_radio_or_select_via_text_model(
         lang=lang,
     )
 
-    # Проверяем, что результат входит в список вариантов
     if result:
         result_clean = result.strip().strip('"').strip("'")
-        # Точное совпадение
         for opt in options:
             if opt.strip().lower() == result_clean.lower():
-                print(f"🧠 [TextBrain] Выбран вариант: '{opt}'")
+                print(f"[TextBrain] Выбран вариант: '{opt}'")
                 return opt
-        # Частичное совпадение
         for opt in options:
             if result_clean.lower() in opt.lower() or opt.lower() in result_clean.lower():
-                print(f"🧠 [TextBrain] Выбран вариант (частичное): '{opt}'")
+                print(f"[TextBrain] Выбран вариант (частичное): '{opt}'")
                 return opt
 
-    # Без эвристических заглушек: при сбое LLM не гадаем и не жмём options[0]
-    print(f"⚠️ [TextBrain] Не удалось сопоставить ответ '{result}' с вариантами, пропускаем без гадания")
+    print(f"[TextBrain] Не удалось сопоставить ответ '{result}' с вариантами, пропускаем без гадания")
     return None
 
 
@@ -439,7 +421,7 @@ def _pick_checkboxes_via_text_model(
     if not options:
         return []
 
-    print(f"🧠 [TextBrain] Выбор чекбоксов | Вопрос: '{question[:60]}' | Варианты: {options[:6]}")
+    print(f"[TextBrain] Выбор чекбоксов | Вопрос: '{question[:60]}' | Варианты: {options[:6]}")
 
     result = pick_checkbox_options(
         client=client,
@@ -451,13 +433,10 @@ def _pick_checkboxes_via_text_model(
         lang=lang,
     )
 
-    print(f"🧠 [TextBrain] Чекбоксы: {result}")
+    print(f"[TextBrain] Чекбоксы: {result}")
     return result or []
 
 
-# ============================================================================
-# Обработка combobox (Ashby-style role="combobox")
-# ============================================================================
 
 def _handle_combobox(
     page, frame, loc, el_info: dict, client, text_model: str,
@@ -476,7 +455,6 @@ def _handle_combobox(
     question = el_info.get("comboboxQuestion") or el_info.get("label") or el_info.get("text") or "Unknown field"
 
     try:
-        # Шаг 1: Кликаем чтобы раскрыть combobox
         try:
             loc.scroll_into_view_if_needed(timeout=3000)
         except Exception:
@@ -484,11 +462,9 @@ def _handle_combobox(
         loc.click(timeout=5000)
         page.wait_for_timeout(1000)
 
-        # Шаг 2: Ищем toggle button рядом (для Ashby-стиля)
         eid = el_info.get("id")
         toggle_clicked = False
         try:
-            # Ищем кнопку-стрелку рядом с combobox
             toggle = frame.locator(
                 f'[data-web-agent-id="{eid}"] ~ button, '
                 f'[data-web-agent-id="{eid}"] + button, '
@@ -501,10 +477,8 @@ def _handle_combobox(
         except Exception:
             pass
 
-        # Шаг 3: Извлекаем варианты из раскрытого списка
         options = []
         try:
-            # Вариант 1: role="option" в listbox
             option_locs = frame.locator('[role="option"], [role="listbox"] li, .option, [class*="option"]')
             count = option_locs.count()
             for i in range(min(count, 25)):
@@ -519,7 +493,6 @@ def _handle_combobox(
             pass
 
         if not options:
-            # Вариант 2: li внутри ul/div рядом
             try:
                 list_items = frame.locator('[role="listbox"] [role="option"], ul[role="listbox"] li')
                 count = list_items.count()
@@ -535,7 +508,6 @@ def _handle_combobox(
                 pass
 
         if not options:
-            # Combobox не раскрылся или нет вариантов — пробуем ввести текст напрямую
             answer = answer_screening_question(
                 client=client,
                 model_name=text_model,
@@ -548,7 +520,6 @@ def _handle_combobox(
                 try:
                     loc.fill(str(answer)[:100], timeout=5000)
                     page.wait_for_timeout(500)
-                    # Нажимаем Enter чтобы подтвердить
                     loc.press("Enter", timeout=2000)
                     page.wait_for_timeout(500)
                 except Exception:
@@ -556,13 +527,11 @@ def _handle_combobox(
                 return True, f"combobox({question[:40]}) -> filled text: {str(answer)[:30]}"
             return False, f"combobox({question[:40]}) -> no options found"
 
-        # Шаг 4: Text-модель выбирает правильный вариант
         picked = _pick_radio_or_select_via_text_model(
             client, text_model, question, options, candidate_summary, qa_cfg
         )
 
         if picked:
-            # Шаг 5: Кликаем выбранный option
             clicked_option = False
             for selector_tmpl in [
                 f'[role="option"]:has-text("{picked}")',
@@ -579,12 +548,10 @@ def _handle_combobox(
                     continue
 
             if not clicked_option:
-                # Fallback: вводим текст и жмём Enter
                 try:
                     loc.fill("", timeout=2000)
                     loc.type(picked, timeout=5000)
                     page.wait_for_timeout(500)
-                    # Ждём появления опции и кликаем
                     try:
                         first_opt = frame.locator('[role="option"]').first
                         first_opt.click(timeout=3000)
@@ -604,9 +571,6 @@ def _handle_combobox(
         return False, f"combobox error: {str(e)[:60]}"
 
 
-# ============================================================================
-# Главная функция агента
-# ============================================================================
 
 def run_web_agent_apply(
     page,
@@ -686,11 +650,9 @@ def run_web_agent_apply(
                 if not solved:
                     return False, "Требуется прохождение графической капчи пользователем"
 
-            # 1. Извлекаем элементы и расставляем визуальные маркеры
             elements, frame_map, errors, page_text = _extract_page_state(active_page)
             elem_map = {e["id"]: e for e in elements}
 
-            # 2. Делаем скриншот с маркерами и сжимаем его для быстрого Vision-инференса
             screenshot_bytes = active_page.screenshot(type="jpeg", quality=75)
             active_page.evaluate(UNMARK_JS)
             b64_img = _compress_screenshot_b64(screenshot_bytes, max_width=960)
@@ -698,7 +660,7 @@ def run_web_agent_apply(
             loop_warning = ""
             if repeat_count >= 1:
                 loop_warning = (
-                    "\n⚠️ ВНИМАНИЕ: Предыдущее действие уже выполнялось и не изменило ситуацию. "
+                    "\n ВНИМАНИЕ: Предыдущее действие уже выполнялось и не изменило ситуацию. "
                     "ОБЯЗАТЕЛЬНО выбери ДРУГОЙ element_id или scroll!"
                 )
 
@@ -712,18 +674,17 @@ def run_web_agent_apply(
 
             elem_formatted = _format_elements_v2(elements, filled_ids)
 
-            # Подсчитываем offscreen и unfilled required
             offscreen_count = sum(1 for e in elements if e.get("offscreen"))
             unfilled_req = [e for e in elements if e.get("required") and not e.get("value") and e["id"] not in filled_ids]
 
             offscreen_hint = ""
             if offscreen_count > 0:
-                offscreen_hint = f"\n⬇️ {offscreen_count} элементов НЕ ВИДНЫ на скриншоте (OFFSCREEN) — прокрути вниз!"
+                offscreen_hint = f"\n {offscreen_count} элементов НЕ ВИДНЫ на скриншоте (OFFSCREEN) — прокрути вниз!"
 
             unfilled_hint = ""
             if unfilled_req:
                 labels = [e.get("label") or e.get("text") or f"id={e['id']}" for e in unfilled_req[:5]]
-                unfilled_hint = f"\n❗ Незаполненные обязательные: {', '.join(labels)}"
+                unfilled_hint = f"\n Незаполненные обязательные: {', '.join(labels)}"
 
             user_content = [
                 {
@@ -744,7 +705,6 @@ def run_web_agent_apply(
                 },
             ]
 
-            # Запрос к Vision-модели (Qwen2.5-VL-7B)
             resp = safe_chat_completion(
                 client,
                 model=vision_model,
@@ -760,7 +720,6 @@ def run_web_agent_apply(
             raw_reply = (resp.choices[0].message.content or "").strip()
             step_dur = round(time.time() - t_step, 2)
 
-            # Извлекаем JSON
             decision = None
             try:
                 clean_json = raw_reply
@@ -776,7 +735,7 @@ def run_web_agent_apply(
                 decision = None
 
             if not decision or "action" not in decision:
-                print(f"⚠️ [VisionAgent] Шаг {step} ({step_dur}с): некорректный ответ модели: {raw_reply[:120]}")
+                print(f"[VisionAgent] Шаг {step} ({step_dur}с): некорректный ответ модели: {raw_reply[:120]}")
                 history_notes.append(f"Шаг {step}: без действия")
                 continue
 
@@ -789,16 +748,16 @@ def run_web_agent_apply(
                 last_action_sig = action_sig
 
             if repeat_count >= 3:
-                print(f"🛑 [VisionAgent] Зацикливание на {action_sig}, прерываем.")
+                print(f"[VisionAgent] Зацикливание на {action_sig}, прерываем.")
                 return False, "Веб-агент зациклился на одном действии без прогресса"
 
             eid = decision.get("element_id")
             el_info = elem_map.get(eid, {}) if eid is not None else {}
             el_desc = f"[{el_info.get('tag', '')}] '{el_info.get('label') or el_info.get('text') or ''}'" if el_info else ""
-            print(f"👁️ [VisionAgent Qwen2.5-VL] Шаг {step} ({step_dur}с): {action}({decision}) {el_desc}")
+            print(f"[VisionAgent Qwen2.5-VL] Шаг {step} ({step_dur}с): {action}({decision}) {el_desc}")
 
             if action == "fill" and eid in filled_ids:
-                print(f"⚠️ [VisionAgent] Поле [{eid}] уже заполнено — блокируем повторный ввод и скроллим вниз.")
+                print(f"[VisionAgent] Поле [{eid}] уже заполнено — блокируем повторный ввод и скроллим вниз.")
                 active_page.mouse.wheel(0, 450)
                 active_page.wait_for_timeout(500)
                 history_notes.append(f"Шаг {step}: поле {eid} уже заполнено, выполнен скролл вниз")
@@ -815,15 +774,11 @@ def run_web_agent_apply(
                 return False, reason
 
             elif action == "pick_option":
-                # ============================================================
-                # НОВОЕ: делегирование выбора варианта текстовой модели
-                # ============================================================
                 q_text = decision.get("question", "") or el_info.get("groupQuestion") or el_info.get("comboboxQuestion") or el_info.get("label") or el_info.get("text") or ""
                 opt_list = decision.get("options", []) or el_info.get("groupOptions") or el_info.get("options") or []
                 input_type = decision.get("input_type", "radio")
 
                 if input_type == "combobox" and eid in frame_map:
-                    # Обработка combobox через специальную функцию
                     loc = frame_map[eid].locator(f'[data-web-agent-id="{eid}"]').first
                     ok, desc = _handle_combobox(
                         active_page, frame_map[eid], loc, el_info, client, text_model,
@@ -838,13 +793,11 @@ def run_web_agent_apply(
                     history_notes.append(f"Шаг {step}: {desc}")
 
                 elif input_type == "checkbox":
-                    # Множественный выбор чекбоксов
                     picks = _pick_checkboxes_via_text_model(
                         client, text_model, q_text, opt_list, candidate_summary, qa_cfg
                     )
                     clicked_any = False
                     for pick_text in picks:
-                        # Ищем элемент checkbox с таким текстом/label
                         for e in elements:
                             if e.get("type") != "checkbox":
                                 continue
@@ -863,7 +816,6 @@ def run_web_agent_apply(
                     history_notes.append(f"Шаг {step}: pick_checkbox({q_text[:40]}) -> {picks}")
 
                 else:
-                    # Radio — выбор одного варианта
                     if opt_list:
                         picked = _pick_radio_or_select_via_text_model(
                             client, text_model, q_text, opt_list, candidate_summary, qa_cfg
@@ -872,7 +824,6 @@ def run_web_agent_apply(
                         picked = None
 
                     if picked and eid in frame_map:
-                        # Ищем radio-кнопку с таким текстом
                         clicked_radio = False
                         for e in elements:
                             if e.get("type") not in ("radio",):
@@ -891,7 +842,6 @@ def run_web_agent_apply(
                                 break
 
                         if not clicked_radio:
-                            # Fallback: select_option для <select> элементов
                             if el_info.get("tag") == "select":
                                 try:
                                     s_loc = frame_map[eid].locator(f'[data-web-agent-id="{eid}"]').first
@@ -907,14 +857,13 @@ def run_web_agent_apply(
                             filled_fields.append(fname)
                         if eid not in filled_ids:
                             filled_ids.append(eid)
-                        history_notes.append(f"Шаг {step}: pick_radio({q_text[:40]}) -> '{picked}' {'✅' if clicked_radio else '❌'}")
+                        history_notes.append(f"Шаг {step}: pick_radio({q_text[:40]}) -> '{picked}' {'' if clicked_radio else ''}")
                     else:
                         history_notes.append(f"Шаг {step}: pick_option — нет вариантов или элемент не найден")
 
             elif action == "ask_qa":
-                # Обращение ко второй модели — Qwen3.5-9B (Текстовый мозг)
                 q_text = decision.get("question") or el_info.get("label") or el_info.get("text") or ""
-                print(f"🧠 [TextBrain Qwen3.5-9B] Ответ на вопрос: '{q_text[:60]}'")
+                print(f"[TextBrain Qwen3.5-9B] Ответ на вопрос: '{q_text[:60]}'")
                 ans = answer_screening_question(
                     client=client,
                     model_name=text_model,
@@ -948,8 +897,6 @@ def run_web_agent_apply(
 
                 try:
                     if action == "click":
-                        # Если модель по ошибке пытается сделать click на поле загрузки файла (input type=file),
-                        # автоматически перенаправляем это действие в upload_file!
                         if el_info.get("tag") == "input" and (el_info.get("type") == "file" or "resume" in (el_info.get("text", "") + el_info.get("label", "")).lower()):
                             if pdf_path and os.path.exists(pdf_path):
                                 loc.set_input_files(pdf_path, timeout=5000)
@@ -963,7 +910,6 @@ def run_web_agent_apply(
                                 history_notes.append(f"Шаг {step}: click({eid}) распознан как загрузка CV -> прикреплен {os.path.basename(pdf_path)}")
                                 continue
 
-                        # Если click на radio — автоматически делегируем через pick_option логику
                         if el_info.get("type") == "radio" and el_info.get("groupQuestion") and el_info.get("groupOptions"):
                             q_text = el_info["groupQuestion"]
                             opt_list = el_info["groupOptions"]
@@ -993,7 +939,6 @@ def run_web_agent_apply(
                             history_notes.append(f"Шаг {step}: click→pick_radio({q_text[:40]}) -> '{picked}'")
                             continue
 
-                        # Если click на combobox — делегируем через _handle_combobox
                         if (el_info.get("type") == "combobox" or
                             (el_info.get("tag") == "input" and
                              el_info.get("comboboxQuestion"))):

@@ -17,10 +17,9 @@ PROJECT_DIR = Path(__file__).resolve().parent
 
 def run_migration():
     print("=" * 70)
-    print("🚀 НАЧАЛО МИГРАЦИИ ВСЕХ ДАННЫХ В SQLITE (job_agent.db)")
+    print("НАЧАЛО МИГРАЦИИ ВСЕХ ДАННЫХ В SQLITE (job_agent.db)")
     print("=" * 70)
 
-    # 1. Создаем надежный бэкап
     timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_dir = PROJECT_DIR / "data_backups" / f"backup_pre_sqlite_{timestamp_str}"
     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -34,7 +33,7 @@ def run_migration():
         "bot_interviews.json"
     ]
     
-    print(f"\n📦 1. Создание резервной копии файлов в {backup_dir.name}...")
+    print(f"\n 1. Создание резервной копии файлов в {backup_dir.name}...")
     backed_up_count = 0
     for fname in files_to_backup:
         p = PROJECT_DIR / fname
@@ -45,15 +44,13 @@ def run_migration():
             
     print(f"   Резервная копия создана ({backed_up_count} файлов).")
 
-    # 2. Инициализируем схему БД
-    print("\n🗄️ 2. Инициализация таблиц и индексов в job_agent.db...")
+    print("\n 2. Инициализация таблиц и индексов в job_agent.db...")
     db.init_db()
 
-    # 3. Миграция applied_history.json
     hist_path = PROJECT_DIR / "applied_history.json"
     vacancies_migrated = 0
     if hist_path.exists():
-        print(f"\n📑 3. Миграция истории вакансий ({hist_path.name})...")
+        print(f"\n 3. Миграция истории вакансий ({hist_path.name})...")
         try:
             with open(hist_path, "r", encoding="utf-8") as f:
                 hist_data = json.load(f)
@@ -65,13 +62,12 @@ def run_migration():
                         vacancies_migrated += 1
                 print(f"   ✓ Успешно перенесено вакансий: {vacancies_migrated}")
         except Exception as e:
-            print(f"   ⚠️ Ошибка чтения {hist_path.name}: {e}")
+            print(f"   Ошибка чтения {hist_path.name}: {e}")
 
-    # 4. Проверка и обогащение из applications_log.csv (если там есть уникальные вакансии)
     csv_path = PROJECT_DIR / "applications_log.csv"
     csv_extra = 0
     if csv_path.exists():
-        print(f"\n📊 4. Проверка журнала ({csv_path.name})...")
+        print(f"\n 4. Проверка журнала ({csv_path.name})...")
         try:
             with open(csv_path, "r", encoding="utf-8") as f:
                 reader = csv.reader(f)
@@ -79,7 +75,6 @@ def run_migration():
                 for row in reader:
                     if not row or len(row) < 5:
                         continue
-                    # ["Дата и время", "Площадка", "Компания", "Вакансия", "Ссылка", "Оценка", "Язык", "Статус", "Причина"]
                     dt_str = row[0].strip() if len(row) > 0 else ""
                     plat = row[1].strip() if len(row) > 1 else ""
                     comp = row[2].strip() if len(row) > 2 else ""
@@ -93,7 +88,6 @@ def run_migration():
                     if not url:
                         continue
 
-                    # Проверяем наличие
                     existing = db.get_vacancy_by_url(url)
                     if not existing:
                         score_val = 0
@@ -115,13 +109,12 @@ def run_migration():
                         csv_extra += 1
             print(f"   ✓ Найдено и добавлено уникальных вакансий из CSV: {csv_extra}")
         except Exception as e:
-            print(f"   ⚠️ Ошибка чтения {csv_path.name}: {e}")
+            print(f"   Ошибка чтения {csv_path.name}: {e}")
 
-    # 5. Миграция hh_chat_states.json
     chat_path = PROJECT_DIR / "hh_chat_states.json"
     chats_migrated = 0
     if chat_path.exists():
-        print(f"\n💬 5. Миграция состояний чатов ({chat_path.name})...")
+        print(f"\n 5. Миграция состояний чатов ({chat_path.name})...")
         try:
             with open(chat_path, "r", encoding="utf-8") as f:
                 chat_data = json.load(f)
@@ -133,13 +126,12 @@ def run_migration():
                         chats_migrated += 1
                 print(f"   ✓ Успешно перенесено состояний чатов: {chats_migrated}")
         except Exception as e:
-            print(f"   ⚠️ Ошибка чтения {chat_path.name}: {e}")
+            print(f"   Ошибка чтения {chat_path.name}: {e}")
 
-    # 6. Миграция questions_from_employers.json
     q_path = PROJECT_DIR / "questions_from_employers.json"
     questions_migrated = 0
     if q_path.exists():
-        print(f"\n❓ 6. Миграция вопросов работодателей ({q_path.name})...")
+        print(f"\n 6. Миграция вопросов работодателей ({q_path.name})...")
         try:
             with open(q_path, "r", encoding="utf-8") as f:
                 q_data = json.load(f)
@@ -163,13 +155,12 @@ def run_migration():
                             questions_migrated += 1
                 print(f"   ✓ Успешно перенесено вопросов: {questions_migrated}")
         except Exception as e:
-            print(f"   ⚠️ Ошибка чтения {q_path.name}: {e}")
+            print(f"   Ошибка чтения {q_path.name}: {e}")
 
-    # 7. Миграция bot_interviews.json
     interviews_path = PROJECT_DIR / "bot_interviews.json"
     interviews_migrated = 0
     if interviews_path.exists():
-        print(f"\n🤝 7. Миграция приглашений на интервью ({interviews_path.name})...")
+        print(f"\n 7. Миграция приглашений на интервью ({interviews_path.name})...")
         try:
             with open(interviews_path, "r", encoding="utf-8") as f:
                 inv_data = json.load(f)
@@ -181,11 +172,10 @@ def run_migration():
                         interviews_migrated += 1
                 print(f"   ✓ Успешно перенесено интервью: {interviews_migrated}")
         except Exception as e:
-            print(f"   ⚠️ Ошибка чтения {interviews_path.name}: {e}")
+            print(f"   Ошибка чтения {interviews_path.name}: {e}")
 
-    # 8. Итоговая валидация базы данных
     print("\n" + "=" * 70)
-    print("✅ ИТОГОВАЯ ВАЛИДАЦИЯ ДАННЫХ В SQLITE:")
+    print("ИТОГОВАЯ ВАЛИДАЦИЯ ДАННЫХ В SQLITE:")
     print("=" * 70)
     total_vacancies = db.get_vacancies_count()
     settled, failed = db.get_settled_and_failed_urls()
@@ -201,7 +191,7 @@ def run_migration():
     print(f"• Приглашений на интервью (таблица bot_interviews):    {total_interviews}")
     print(f"• Размер файла job_agent.db:                           {db.DB_PATH.stat().st_size / (1024 * 1024):.2f} MB")
     print("=" * 70)
-    print("🎉 МИГРАЦИЯ УСПЕШНО ЗАВЕРШЕНА!")
+    print("МИГРАЦИЯ УСПЕШНО ЗАВЕРШЕНА!")
 
 if __name__ == "__main__":
     run_migration()

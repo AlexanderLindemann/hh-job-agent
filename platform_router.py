@@ -85,7 +85,7 @@ class RouteOutcome:
     """Единый структурированный результат маршрутизации и отклика."""
 
     success: bool
-    status: str  # applied | already_applied | skipped_low_score | skipped_closed | skipped_auth | skipped_telegram | llm_error | auth_required | unsupported_max | routed_to_contacts | failed
+    status: str
     platform_key: str
     platform_label: str
     reason: str
@@ -258,7 +258,7 @@ class BrowserContextManager:
         cleanup_stale_singleton_lock(target_dir)
 
         stage_label = PLATFORM_STAGE_NAMES.get(target_key, "ATS Portal")
-        print(f"🌐 [Router] Запуск нативного профиля браузера для {stage_label}: {os.path.basename(target_dir)}")
+        print(f"[Router] Запуск нативного профиля браузера для {stage_label}: {os.path.basename(target_dir)}")
         ctx = launch_auth_browser(
             self.p,
             user_data_dir=target_dir,
@@ -274,7 +274,6 @@ class BrowserContextManager:
             except Exception:
                 pass
 
-        # Подгружаем сохранённые cookies из *_auth_state.json для известных площадок
         platform_cookie_urls = {
             "hh": "https://hh.ru",
             "habr": "https://career.habr.com",
@@ -289,7 +288,6 @@ class BrowserContextManager:
             except Exception:
                 pass
 
-        # Закрываем лишние восстановленные вкладки профиля (например, старые окна Studio)
         try:
             if len(ctx.pages) > 1:
                 for extra in list(ctx.pages[1:]):
@@ -512,8 +510,8 @@ def _rescore_vacancy_on_page(
     resume_text = cfg.get("resume", "")
     min_score = int(cfg.get("min_fit_score", 7))
 
-    print(f"🧠 [Router Скоринг] Перепроверка '{title}' ({company}) [{platform_key}] через {model_name}...")
-    update_stream(action=f"🧠 Перепроверка вакансии: {title[:35]}...", url=page.url, title=f"{title} - {company}", page=page)
+    print(f"[Router Скоринг] Перепроверка '{title}' ({company}) [{platform_key}] через {model_name}...")
+    update_stream(action=f"Перепроверка вакансии: {title[:35]}...", url=page.url, title=f"{title} - {company}", page=page)
 
     if platform_key == "linkedin":
         eval_res = analyze_linkedin_vacancy(llm_client, model_name, title, company, desc_text, resume_text, candidate_cfg)
@@ -536,8 +534,8 @@ def _rescore_vacancy_on_page(
             "cover_letter": fallback_letter,
         }
 
-    print(f"⭐ [Router Скоринг] Оценка: {eval_score}/10 | Вердикт: {eval_verdict}")
-    update_stream(action=f"⭐ Скор {eval_score}/10: {title[:35]}", url=page.url, title=f"{title} - {company}", score=eval_score, page=page)
+    print(f"[Router Скоринг] Оценка: {eval_score}/10 | Вердикт: {eval_verdict}")
+    update_stream(action=f"Скор {eval_score}/10: {title[:35]}", url=page.url, title=f"{title} - {company}", score=eval_score, page=page)
 
     llm_lang = eval_res.get("language")
     effective_lang = llm_lang if llm_lang in ("ru", "en") else detect_page_language(page, fallback=fallback_lang)
@@ -755,7 +753,6 @@ def _click_hirify_contacts_and_handle_modal(page, context, llm_client, model_nam
     закрывает дисклеймер о мошенниках и дожидается подгрузки диалогового окна.
     Возвращает (external_popup_page_or_None, error_status_or_None, error_reason_or_None).
     """
-    # 1. Проверяем, не был ли отклик уже отправлен ранее на Hirify
     already_el = (
         page.query_selector('button:has-text("Отклик отправлен"), button:has-text("Вы откликнулись"), span:has-text("Вы откликнулись")')
         or page.query_selector('*:has-text("Вы уже откликнулись на эту вакансию")')
@@ -793,7 +790,7 @@ def _click_hirify_contacts_and_handle_modal(page, context, llm_client, model_nam
                     if matched and matched.get("selector"):
                         contact_btn = page.query_selector(matched["selector"])
             except Exception as e_btn:
-                print(f"ℹ️ [Hirify] Ошибка LLM поиска кнопки контактов: {e_btn}")
+                print(f"[Hirify] Ошибка LLM поиска кнопки контактов: {e_btn}")
 
         if not contact_btn or not contact_btn.is_visible():
             return None, "failed", "На странице Hirify не найдена кнопка 'Контакты' / 'Откликнуться'"
@@ -803,8 +800,8 @@ def _click_hirify_contacts_and_handle_modal(page, context, llm_client, model_nam
             btn_label = contact_btn.inner_text().strip()
         except Exception:
             pass
-        print(f"👉 [Hirify] Нажимаем кнопку '{btn_label or 'Контакты'}'...")
-        update_stream(action=f"👉 Hirify: нажимаем '{btn_label or 'Контакты'}'...", url=page.url, page=page)
+        print(f"[Hirify] Нажимаем кнопку '{btn_label or 'Контакты'}'...")
+        update_stream(action=f"Hirify: нажимаем '{btn_label or 'Контакты'}'...", url=page.url, page=page)
 
         initial_pages = set(context.pages)
         try:
@@ -831,7 +828,6 @@ def _click_hirify_contacts_and_handle_modal(page, context, llm_client, model_nam
                     pass
                 return ext_tab, None, None
 
-    # Ожидаем появления модального окна контактов
     from ats_handler import find_visible_dialog, dismiss_hirify_scam_warning
     dialog_el = None
     for _ in range(6):
@@ -840,10 +836,8 @@ def _click_hirify_contacts_and_handle_modal(page, context, llm_client, model_nam
             break
         page.wait_for_timeout(500)
 
-    # Закрываем предупреждение о мошенниках, если оно перекрывает контакты
-    dismiss_hirify_scam_warning(page, log_prefix="🛡️ [Hirify]")
+    dismiss_hirify_scam_warning(page, log_prefix="[Hirify]")
 
-    # Ждём завершения асинхронной загрузки контактов ("Загружаем контакты...")
     dialog_el = find_visible_dialog(page)
     if dialog_el:
         for _ in range(8):
@@ -854,7 +848,6 @@ def _click_hirify_contacts_and_handle_modal(page, context, llm_client, model_nam
                 break
             page.wait_for_timeout(1000)
 
-    # Проверяем, не потребовался ли вход для показа контактов
     d_txt_check = ""
     try:
         if dialog_el:
@@ -901,7 +894,7 @@ def _try_submit_hirify_internal_form(page, cover_letter: str, pdf_path: str, cfg
     if not has_internal_form:
         return None
 
-    print("📋 [Hirify] Обнаружена внутренняя форма отклика Hirify.me!")
+    print("[Hirify] Обнаружена внутренняя форма отклика Hirify.me!")
     if motivation_ta and motivation_ta.is_visible() and cover_letter:
         try:
             motivation_ta.scroll_into_view_if_needed()
@@ -911,7 +904,7 @@ def _try_submit_hirify_internal_form(page, cover_letter: str, pdf_path: str, cfg
             motivation_ta.dispatch_event("change")
             page.wait_for_timeout(600)
         except Exception as e_ta:
-            print(f"⚠️ [Hirify] Ошибка заполнения мотивации: {e_ta}")
+            print(f"[Hirify] Ошибка заполнения мотивации: {e_ta}")
 
     file_input = page.query_selector('input[type="file"]')
     if file_input and pdf_path and os.path.exists(pdf_path):
@@ -988,7 +981,7 @@ def _enqueue_external_target_to_queue(
             lang=lang,
             vac_url=vac_url or clean_target,
         )
-        print(f"📥 [Router -> Отложенные Telegram] Контакт {tg_handle} сохранён в отложенные сообщения (источник: {src})")
+        print(f"[Router -> Отложенные Telegram] Контакт {tg_handle} сохранён в отложенные сообщения (источник: {src})")
         return True, f"Контакт Telegram сохранён в отложенные сообщения: {tg_handle}"
 
     if plat == "email":
@@ -1007,7 +1000,7 @@ def _enqueue_external_target_to_queue(
             lang=lang,
             vac_url=vac_url or clean_target,
         )
-        print(f"📥 [Router -> Отложенные Email] Адрес {em} сохранён в отложенные сообщения (источник: {src})")
+        print(f"[Router -> Отложенные Email] Адрес {em} сохранён в отложенные сообщения (источник: {src})")
         return True, f"Email сохранён в отложенные сообщения: {em}"
 
     db.add_to_multichannel_queue(
@@ -1022,7 +1015,7 @@ def _enqueue_external_target_to_queue(
         lang=lang,
         vac_url=vac_url or clean_target,
     )
-    print(f"📥 [Router -> Отложенные ATS] Сторонняя ссылка сохранена в отложенные сообщения (источник: {src}): {clean_target}")
+    print(f"[Router -> Отложенные ATS] Сторонняя ссылка сохранена в отложенные сообщения (источник: {src}): {clean_target}")
     return True, f"Внешняя ссылка сохранена в отложенные сообщения: {clean_target}"
 
 
@@ -1039,7 +1032,6 @@ def _resolve_hh_external_button_url(page, hh_btn) -> str:
         if detect_platform(full_href) != "hh":
             return full_href
 
-    # Если кнопка ведет через HH-редирект (/employer_vacancy_redirect) — быстро ловим новую вкладку/URL и сразу закрываем
     ctx = page.context
     initial_pages = set(ctx.pages) if ctx else set()
     try:
@@ -1142,7 +1134,6 @@ def _handle_hirify_page(
     eff_lang = lang
     eff_verdict = ""
 
-    # Обязательный перескоринг страницы Hirify до нажатия кнопки контактов
     if rescore or eff_score <= 0:
         eval_info = _rescore_vacancy_on_page(
             platform_key="hirify",
@@ -1179,7 +1170,6 @@ def _handle_hirify_page(
                 score=eff_score, lang=eff_lang, verdict=eff_verdict,
             )
 
-    # Нажимаем на кнопку "Контакты" / "Откликнуться" и ждём раскрытия модального окна
     ext_tab, err_status, err_reason = _click_hirify_contacts_and_handle_modal(
         page=page,
         context=context,
@@ -1204,7 +1194,7 @@ def _handle_hirify_page(
         )
 
     if ext_tab is not None:
-        print(f"🌐 [Hirify] Кнопка контактов открыла внешнюю вкладку: {ext_tab.url}")
+        print(f"[Hirify] Кнопка контактов открыла внешнюю вкладку: {ext_tab.url}")
         ext_url = (ext_tab.url or "").strip()
         if defer_nested_external:
             try:
@@ -1284,7 +1274,6 @@ def _handle_hirify_page(
             visited_platforms=next_visited,
         )
 
-    # Проверяем внутреннюю форму отклика Hirify
     internal_res = _try_submit_hirify_internal_form(
         page=page,
         cover_letter=eff_letter,
@@ -1310,7 +1299,6 @@ def _handle_hirify_page(
             verdict=eff_verdict,
         )
 
-    # Извлекаем контакты из открытого модального окна и страницы
     from ats_handler import collect_hirify_dialog_channels, resolve_hirify_modal_with_llm
     extracted = extract_contacts_from_page(
         page=page,
@@ -1331,7 +1319,6 @@ def _handle_hirify_page(
     )
     resolved_urls = [u for u in resolved_urls if detect_platform(u) != "hirify"]
 
-    # Если контакты ещё скрыты за модалкой (или LLM ошибочно принял её за пейволл) — проверяем через LLM и кликаем
     if not (tgs or emails or resolved_urls):
         retry_ex, confirmed_paywall = resolve_hirify_modal_with_llm(
             page=page,
@@ -1359,10 +1346,8 @@ def _handle_hirify_page(
                 score=eff_score, lang=eff_lang, verdict=eff_verdict,
             )
 
-    print(f"📋 [Hirify] Извлечены каналы: Telegram={tgs}, Email={emails}, Ссылки={resolved_urls}")
+    print(f"[Hirify] Извлечены каналы: Telegram={tgs}, Email={emails}, Ссылки={resolved_urls}")
 
-    # В режиме отложенных сообщений не проваливаемся сразу в извлечённые ссылки/контакты,
-    # а сохраняем их в multichannel_queue для выбора и запуска на следующем шаге.
     if defer_nested_external and (tgs or emails or resolved_urls):
         queued_payload = {
             "vac_url": page.url,
@@ -1392,7 +1377,6 @@ def _handle_hirify_page(
             verdict=eff_verdict,
         )
 
-    # При наличии внешней ссылки (в прямом режиме) — сразу доводим до отклика, а дополнительные контакты ставим в очередь
     if resolved_urls and hop_count < MAX_REDIRECT_HOPS and (context_manager is not None or playwright_instance is not None):
         if tgs or emails or resolved_urls[1:]:
             db.enqueue_multichannel_items([{
@@ -1427,7 +1411,6 @@ def _handle_hirify_page(
             visited_platforms=visited_platforms,
         )
 
-    # Если найдены прямые контакты (Telegram или Email) без внешней ATS-ссылки — отправляем первый сразу
     if tgs and not resolved_urls:
         if tgs[1:] or emails:
             db.enqueue_multichannel_items([{
@@ -1557,7 +1540,6 @@ def rescue_with_universal_react(
     if any(tok in low_r for tok in ("капча", "captcha", "авторизац", "login", "закрыта", "архив")):
         return False, failure_reason
 
-    # Фиксируем поломку быстрого скрипта на площадке (чтобы разработчик/LLM узнали, даже если ReAct спасёт отклик)
     try:
         import error_reporter
         error_reporter.report_failure_incident(
@@ -1575,7 +1557,7 @@ def rescue_with_universal_react(
 
     try:
         if target_url and target_url.startswith(("http://", "https://")):
-            print(f"🔄 [ReAct Rescue] Перезагружаем чистую страницу {target_url} для универсального агента...")
+            print(f"[ReAct Rescue] Перезагружаем чистую страницу {target_url} для универсального агента...")
             try:
                 page.goto(target_url, wait_until="domcontentloaded", timeout=20000)
                 browser_resilience.wait_for_page_stability(page, timeout_ms=4000)
@@ -1589,7 +1571,7 @@ def rescue_with_universal_react(
         eff_pdf = pdf_path or cv_files.get(lang) or cv_files.get("ru", "")
         dry_run = bool(cfg.get("dry_run", False))
 
-        print(f"🤖 [ReAct Rescue] Запуск Universal ReAct Agent для спасения отклика на {platform_key}...")
+        print(f"[ReAct Rescue] Запуск Universal ReAct Agent для спасения отклика на {platform_key}...")
         react_meta: Dict[str, Any] = outcome_meta if isinstance(outcome_meta, dict) else {}
         ok_r, reason_r = run_universal_react_agent(
             page=page,
@@ -1877,15 +1859,13 @@ def _extract_linkedin_post_content_and_contacts(
                 company=company,
             )
         except Exception as e_ex:
-            print(f"⚠️ [LinkedIn Post] Ошибка LLM при извлечении контактов/ссылок: {e_ex}")
+            print(f"[LinkedIn Post] Ошибка LLM при извлечении контактов/ссылок: {e_ex}")
 
     organized = organize_extracted_contacts(contacts_raw, candidate_cfg=candidate_cfg)
     tgs = list(organized.get("telegrams") or [])
     emails = list(organized.get("emails") or [])
     ext_urls = list(organized.get("external_urls") or [])
 
-    # Если LLM классифицировал ссылку на вакансию/сокращатель LinkedIn (linkedin.com/jobs/ или lnkd.in) как 'linkedin'/'other',
-    # сохраняем её как внешнюю цель для очереди ATS (исключая профили /in/ и сам текущий пост).
     for other_item in (organized.get("other") or []):
         if not isinstance(other_item, dict):
             continue
@@ -1897,7 +1877,6 @@ def _extract_linkedin_post_content_and_contacts(
             if not curr_canon or db.canonical_url(acc) != curr_canon:
                 ext_urls.append(acc)
 
-    # Прямые mailto:/t.me ссылки из DOM поста, если LLM ничего не вернул
     if not tgs and not emails and not ext_urls:
         cand_em = (candidate_cfg.get("email") or "").strip().lower()
         for lk in dom_links:
@@ -1960,7 +1939,7 @@ def _enqueue_extracted_contacts_for_post(
     }
     added = db.enqueue_multichannel_items([payload], source=queue_source or "linkedin")
     summary = f"ATS={len(ext_urls)}, Email={len(emails)}, TG={len(tgs)}"
-    print(f"📥 [LinkedIn Post -> Отложенные] Сохранено контактов/ссылок ({added}): {summary}")
+    print(f"[LinkedIn Post -> Отложенные] Сохранено контактов/ссылок ({added}): {summary}")
     return added, summary
 
 
@@ -2103,7 +2082,6 @@ def _post_comment_on_linkedin_post(
 
     editor = _find_visible_editor()
     if not editor:
-        # После загрузки по commit SDUI-редактор TipTap может гидрироваться с задержкой
         for _ in range(4):
             page.wait_for_timeout(600)
             editor = _find_visible_editor()
@@ -2265,7 +2243,6 @@ def _post_comment_on_linkedin_post(
     except Exception:
         submit_btn.evaluate("e => e.click()")
 
-    # Верифицируем публикацию по очистке редактора или появлению текста в списке комментариев
     verified = False
     prefix = re.sub(r"\s+", " ", clean_text).lower()[:40]
     for _ in range(8):
@@ -2327,7 +2304,7 @@ def _handle_linkedin_post_page(
         raw_def = cfg.get("cover_letters", {}).get(lang) or cfg.get("cover_letters", {}).get("ru", "")
         eff_letter = format_custom_cover_letter(raw_def, lang=lang)
 
-    update_stream(action="🔎 LinkedIn Post: извлечение ссылок и контактов...", url=curr_url, page=page)
+    update_stream(action="LinkedIn Post: извлечение ссылок и контактов...", url=curr_url, page=page)
     contacts = _extract_linkedin_post_content_and_contacts(
         page=page,
         curr_url=curr_url,
@@ -2371,7 +2348,7 @@ def _handle_linkedin_post_page(
             verdict=verdict,
         )
 
-    update_stream(action="💬 LinkedIn Post: отправка сопроводительного в комментарий...", url=curr_url, page=page)
+    update_stream(action="LinkedIn Post: отправка сопроводительного в комментарий...", url=curr_url, page=page)
     ok_cmt, cmt_reason, comments_closed = _post_comment_on_linkedin_post(
         page=page,
         comment_text=eff_letter,
@@ -2529,7 +2506,6 @@ def _dispatch_on_open_page_impl(
     curr_url = (page.url or "").strip()
     platform_key = detect_platform(curr_url)
 
-    # Защита от бесконечной рекурсии при переходах между сайтами
     if hop_count > MAX_REDIRECT_HOPS:
         return RouteOutcome(
             success=False,
@@ -2545,7 +2521,6 @@ def _dispatch_on_open_page_impl(
             cover_letter=cover_letter,
         )
 
-    # 1. Быстрая отсечка неподдерживаемых мессенджеров и каналов
     page_title_l = ""
     content_lower = ""
     try:
@@ -2618,7 +2593,6 @@ def _dispatch_on_open_page_impl(
     effective_score = int(score or 0)
     effective_verdict = ""
 
-    # 2. Специальная обработка агрегатора Hirify
     if platform_key == "hirify":
         auth_ok, auth_err = _ensure_platform_auth("hirify", page, page.context)
         if not auth_ok:
@@ -2656,7 +2630,6 @@ def _dispatch_on_open_page_impl(
             queue_source=queue_source or "hirify",
         )
 
-    # 3. Для известных платформ — сначала проверяем авторизацию и статус вакансии ДО скоринга
     if platform_key in KNOWN_APPLY_PLATFORMS:
         auth_ok, auth_err = _ensure_platform_auth(platform_key, page, page.context)
         if not auth_ok:
@@ -2673,7 +2646,6 @@ def _dispatch_on_open_page_impl(
                 lang=effective_lang,
             )
 
-        # Ранняя проверка "Уже откликнулись / В архиве / Закрыта" на HH, Habr, GetMatch до вызова скоринга LLM
         preselected_btn = None
         if platform_key == "hh":
             from search_and_apply import inspect_hh_vacancy_status
@@ -2693,7 +2665,6 @@ def _dispatch_on_open_page_impl(
                     lang=effective_lang,
                 )
         elif platform_key in ("habr", "getmatch"):
-            # На Хабре и GetMatch сначала проверяем, не в архиве ли вакансия и нет ли уже отклика
             if platform_key == "habr":
                 habr_arch = (
                     page.query_selector('.vacancy-archived, [class*="archived" i]')
@@ -2755,12 +2726,6 @@ def _dispatch_on_open_page_impl(
     prior_letter = effective_letter
     min_score = int(cfg.get("min_fit_score", 7))
 
-    # 4. Перескоринг полной страницы вакансии:
-    # - Для сторонних сайтов/форм (external) доверяем уже полученной оценке (score > 0), перепроверяем только score <= 0.
-    # - Для постов LinkedIn, уже получивших проходной скор (>= min_fit_score) ранее, перескоринг не отбрасывает пост:
-    #   сохраняем исходное сопроводительное для комментария и для ссылок/контактов внутри поста.
-    # - Для прочих известных площадок (hh, habr, getmatch, linkedin /jobs/) перепроверяем, но если на LinkedIn
-    #   при исходном score >= min_fit_score перепроверка не дала совпадения — проверяем ссылки/контакты в тексте.
     if platform_key == "external":
         should_score = (effective_score <= 0)
     elif is_li_post and effective_score >= min_score:
@@ -2857,9 +2822,8 @@ def _dispatch_on_open_page_impl(
                 verdict=effective_verdict,
             )
     elif is_li_post and effective_score >= min_score:
-        print(f"✅ [Router] Пост LinkedIn уже имеет проходной скор ({effective_score}/{min_score}), используем сохранённое сопроводительное для комментария и ссылок.")
+        print(f"[Router] Пост LinkedIn уже имеет проходной скор ({effective_score}/{min_score}), используем сохранённое сопроводительное для комментария и ссылок.")
     elif platform_key == "external" and effective_score > 0:
-        # Доверяем ранее выставленной оценке, но синхронизируем язык CV/письма с языком самой формы
         min_score = int(cfg.get("min_fit_score", 7))
         if enforce_min_score and effective_score < min_score:
             return RouteOutcome(
@@ -2883,9 +2847,8 @@ def _dispatch_on_open_page_impl(
                 effective_letter = cfg.get("cover_letters", {}).get("en", effective_letter)
             elif effective_lang == "ru" and not letter_has_cyr:
                 effective_letter = cfg.get("cover_letters", {}).get("ru", effective_letter)
-        print(f"✅ [Router] Сторонняя форма уже оценена ({effective_score}/10), перескоринг пропущен (язык формы: {effective_lang.upper()}).")
+        print(f"[Router] Сторонняя форма уже оценена ({effective_score}/10), перескоринг пропущен (язык формы: {effective_lang.upper()}).")
 
-    # Callback для внешних переходов, открытых кнопкой внутри HH/Habr/GetMatch/LinkedIn
     def _external_callback(page, candidate_cfg, cover_letter, pdf_path, qa_cfg=None, vacancy_title="", company="", playwright_instance=None, lang=None, outcome_meta=None):
         next_visited = set(visited)
         next_visited.add(platform_key)
@@ -2913,8 +2876,6 @@ def _dispatch_on_open_page_impl(
             outcome_meta["final_url"] = res.final_url
         return res.success, res.reason
 
-    # Callback для сохранения вложенной внешней ссылки в очередь 'Отложенные сообщения'
-    # вместо немедленного запуска ReAct по стороннему сайту
     def _defer_external_callback(ext_target_url: str) -> Tuple[bool, str]:
         return _enqueue_external_target_to_queue(
             target_url=ext_target_url,
@@ -2930,9 +2891,8 @@ def _dispatch_on_open_page_impl(
 
     defer_cb = _defer_external_callback if defer_nested_external else None
 
-    # 5. Вызов специализированного адаптера площадки (БЕЗ фолбэка в ReAct при сбое!)
     if platform_key == "hh" and "hh" not in visited:
-        print(f"💼 [Router] Запуск специализированного адаптера HeadHunter для {curr_url}")
+        print(f"[Router] Запуск специализированного адаптера HeadHunter для {curr_url}")
         from search_and_apply import (
             apply_with_letter_in_modal,
             inspect_hh_vacancy_status,
@@ -3063,7 +3023,7 @@ def _dispatch_on_open_page_impl(
         )
 
     if platform_key == "habr" and "habr" not in visited:
-        print(f"💼 [Router] Запуск специализированного адаптера Хабр Карьеры для {curr_url}")
+        print(f"[Router] Запуск специализированного адаптера Хабр Карьеры для {curr_url}")
         from habr_agent import submit_habr_application_on_page
         from llm import get_llm_client
 
@@ -3135,7 +3095,7 @@ def _dispatch_on_open_page_impl(
         )
 
     if platform_key == "getmatch" and "getmatch" not in visited:
-        print(f"💼 [Router] Запуск специализированного адаптера GetMatch для {curr_url}")
+        print(f"[Router] Запуск специализированного адаптера GetMatch для {curr_url}")
         from getmatch_agent import submit_getmatch_application_on_page
         from llm import get_llm_client
 
@@ -3208,7 +3168,7 @@ def _dispatch_on_open_page_impl(
 
     if platform_key == "linkedin" and "linkedin" not in visited:
         if is_li_post:
-            print(f"📝 [Router] Обнаружен пост LinkedIn — сохраняем контакты/ссылки и оставляем комментарий: {curr_url}")
+            print(f"[Router] Обнаружен пост LinkedIn — сохраняем контакты/ссылки и оставляем комментарий: {curr_url}")
             return _handle_linkedin_post_page(
                 page=page,
                 curr_url=curr_url,
@@ -3223,7 +3183,7 @@ def _dispatch_on_open_page_impl(
                 verdict=effective_verdict,
                 queue_source=queue_source or "linkedin",
             )
-        print(f"💼 [Router] Запуск специализированного адаптера LinkedIn для {curr_url}")
+        print(f"[Router] Запуск специализированного адаптера LinkedIn для {curr_url}")
         li_lang = "en" if "Aleksandr_Lindemann_CV_en" in (effective_pdf or "") else effective_lang
         ok_li, reason_li, li_logs = handle_linkedin_page_apply(
             page=page,
@@ -3295,7 +3255,6 @@ def _dispatch_on_open_page_impl(
             lang=effective_lang,
         )
 
-    # 6. Универсальный ReAct Agent для любых незнакомых внешних сайтов
     dry_run = bool(cfg.get("dry_run", False))
     redirect_holder: Dict[str, RouteOutcome] = {}
 
@@ -3373,7 +3332,7 @@ def _dispatch_on_open_page_impl(
         redirect_holder["outcome"] = out_r
         return out_r.success, out_r.reason
 
-    print(f"🤖 [Router -> Universal ReAct] Запуск универсального агента (язык: {effective_lang.upper()}) на {curr_url}")
+    print(f"[Router -> Universal ReAct] Запуск универсального агента (язык: {effective_lang.upper()}) на {curr_url}")
     react_meta: Dict[str, Any] = {}
     ok_ext, reason_ext = run_universal_react_agent(
         page=page,
@@ -3426,7 +3385,6 @@ def _stabilize_and_get_final_url(page, fallback_url: str) -> str:
     """Дожидается возможных клиентских JS/meta-редиректов и возвращает фактический URL страницы."""
     cur_url = (getattr(page, "url", "") or fallback_url).strip()
     try:
-        # Если страница выглядит как прокладка-редирект или содержит meta refresh — даём до 2 сек на переход
         has_meta_refresh = bool(page.evaluate("""() => {
             return Boolean(document.querySelector('meta[http-equiv="refresh" i]'));
         }"""))
@@ -3485,7 +3443,6 @@ def route_and_apply(
     if not clean_url.startswith(("http://", "https://", "mailto:", "tg://")):
         clean_url = "https://" + clean_url
 
-    # Исправляем битые ссылки агрегаторов с дублирующимся '?'
     if clean_url.count("?") > 1:
         clean_url = re.sub(r"(\?[^?]*)\?", r"\1&", clean_url)
 
@@ -3510,7 +3467,7 @@ def route_and_apply(
                 if is_hirify_redirect_url(current_url):
                     pre_resolved = resolve_hirify_redirect_url(None, current_url)
                     if pre_resolved and pre_resolved != current_url:
-                        print(f"🔀 [Router] Раскрыт Hirify-редирект до запуска браузера: {current_url} -> {pre_resolved}")
+                        print(f"[Router] Раскрыт Hirify-редирект до запуска браузера: {current_url} -> {pre_resolved}")
                         current_url = pre_resolved
             except Exception:
                 pass
@@ -3619,7 +3576,7 @@ def route_and_apply(
             seen_urls.add(current_url)
             ctx, page = context_manager.get_page_for(current_platform)
             update_stream(
-                action=f"🌐 Переход ({PLATFORM_STAGE_NAMES.get(current_platform, 'ATS')}): {company or current_url[:40]}...",
+                action=f"Переход ({PLATFORM_STAGE_NAMES.get(current_platform, 'ATS')}): {company or current_url[:40]}...",
                 url=current_url,
                 title=f"{vacancy_title} - {company}" if vacancy_title else current_url,
                 score=score if score > 0 else None,
@@ -3635,8 +3592,6 @@ def route_and_apply(
             )
             context_manager.page = page
 
-            # ВАЖНО: даже если navigate_and_verify вернул ошибку (например, HTTP 403 при редиректе на hh.ru
-            # из неавторизованного ats_browser_data), проверяем фактический URL после редиректов!
             landed_url = ""
             if page is not None:
                 try:
@@ -3661,7 +3616,7 @@ def route_and_apply(
                 )
                 if switched_platform and landed_url not in seen_urls and step_idx + 1 < max_chain_steps:
                     print(
-                        f"🔀 [Router] Редирект (шаг {step_idx + 1}): {current_url} -> {landed_url} "
+                        f"[Router] Редирект (шаг {step_idx + 1}): {current_url} -> {landed_url} "
                         f"({PLATFORM_STAGE_NAMES.get(landed_platform, landed_platform)}). Переключаем профиль..."
                     )
                     current_url = landed_url
@@ -3689,7 +3644,7 @@ def route_and_apply(
             final_platform = detect_platform(final_url)
 
             update_stream(
-                action=f"📄 Открыта страница: {company or PLATFORM_STAGE_NAMES.get(final_platform, 'ATS')}",
+                action=f"Открыта страница: {company or PLATFORM_STAGE_NAMES.get(final_platform, 'ATS')}",
                 url=page.url,
                 title=f"{vacancy_title} - {company}" if vacancy_title else page.url,
                 page=page,

@@ -69,7 +69,7 @@ TARGET_EMAILS = [
 
 def reapply_emails(cfg):
     print("\n" + "=" * 70)
-    print("🚀 ТОЧЕЧНАЯ ОТПРАВКА ОТКЛИКОВ НА EMAIL ЧЕРЕЗ GMAIL WEB")
+    print("ТОЧЕЧНАЯ ОТПРАВКА ОТКЛИКОВ НА EMAIL ЧЕРЕЗ GMAIL WEB")
     print("=" * 70)
 
     cv_files = cfg.get("cv_files", {})
@@ -102,13 +102,12 @@ def reapply_emails(cfg):
                 lang = item["lang"]
 
                 print("\n" + "-" * 60)
-                print(f"🎯 Отправка: {comp} — {vac} -> {to_email}")
+                print(f"Отправка: {comp} — {vac} -> {to_email}")
                 print("-" * 60)
 
                 letter = cfg.get("cover_letters", {}).get(lang, cfg.get("cover_letters", {}).get("ru", ""))
                 pdf_path = default_pdf_en if lang == "en" else default_pdf_ru
 
-                # Открываем вкладку Gmail
                 gmail_page = ctx.new_page()
                 stealth = Stealth()
                 stealth.apply_stealth_sync(gmail_page)
@@ -154,18 +153,18 @@ def reapply_emails(cfg):
                 save_json(HISTORY_PATH, history)
 
                 if success:
-                    print(f"✅ УСПЕШНО: Письмо для {comp} ({to_email}) доставлено!")
+                    print(f"УСПЕШНО: Письмо для {comp} ({to_email}) доставлено!")
                 else:
-                    print(f"⚠️ Не отправлено: {reason}")
+                    print(f"Не отправлено: {reason}")
 
                 time.sleep(4)
 
         finally:
             if cfg.get("dry_run", False):
-                print("\n" + "🛑 " * 25)
-                print("👁️ [DRY RUN] Браузер и вкладки сохранены для проверки полей!")
-                print("👉 Нажмите [Enter] для закрытия браузера...")
-                print("🛑 " * 25 + "\n")
+                print("\n" + "" * 25)
+                print("[DRY RUN] Браузер и вкладки сохранены для проверки полей!")
+                print("Нажмите [Enter] для закрытия браузера...")
+                print("" * 25 + "\n")
                 try:
                     input("Нажмите [Enter] для закрытия браузера...")
                 except (EOFError, KeyboardInterrupt):
@@ -187,7 +186,7 @@ def extract_all_contacts_from_page(page, dialog_el=None):
 
 def reapply_andersen_lab(cfg):
     print("\n" + "=" * 70)
-    print("🚀 ТОЧЕЧНАЯ ОБРАБОТКА ВАКАНСИИ ANDERSEN LAB НА HIRIFY.ME")
+    print("ТОЧЕЧНАЯ ОБРАБОТКА ВАКАНСИИ ANDERSEN LAB НА HIRIFY.ME")
     print("=" * 70)
 
     vac_url = "https://hirify.me/jobs/1212609-java-developer-fintech"
@@ -224,13 +223,12 @@ def reapply_andersen_lab(cfg):
             stealth.apply_stealth_sync(page)
             streamer.attach(page, ctx)
 
-            print(f"🌐 Открываем страницу: {vac_url}")
+            print(f"Открываем страницу: {vac_url}")
             page.goto(vac_url, wait_until="domcontentloaded", timeout=35000)
             page.wait_for_timeout(3500)
             dismiss_cookie_banners(page)
             solve_robot_verification_or_captcha(page)
 
-            # Ищем кнопку "Откликнуться" или "Контакты" (включая английскую локализацию и дата-атрибуты)
             contact_btn = (
                 page.query_selector('button:has-text("Откликнуться"), a:has-text("Откликнуться"), button:has-text("Контакты"), a:has-text("Контакты")') or
                 page.query_selector('button:has-text("Apply"), a:has-text("Apply"), button:has-text("Contacts"), a:has-text("Contacts"), button:has-text("Contact"), a:has-text("Contact")') or
@@ -238,7 +236,7 @@ def reapply_andersen_lab(cfg):
             )
 
             if not contact_btn:
-                print("🧠 [LLM] Кнопка не найдена по тексту. Запрашиваем интерактивные элементы...")
+                print("[LLM] Кнопка не найдена по тексту. Запрашиваем интерактивные элементы...")
                 dom_items = extract_interactive_dom_elements(page)
                 decision = llm_analyze_modal_action(
                     client=llm_client,
@@ -253,14 +251,14 @@ def reapply_andersen_lab(cfg):
                     if matched and matched.get("selector"):
                         contact_btn = page.query_selector(matched["selector"])
                         if contact_btn:
-                            print(f"🧠 [LLM Навигатор] Найдена кнопка #{tid}: '{matched.get('text')}'")
+                            print(f"[LLM Навигатор] Найдена кнопка #{tid}: '{matched.get('text')}'")
 
             if not contact_btn:
-                print("⚠️ Кнопка контактов не обнаружена.")
+                print("Кнопка контактов не обнаружена.")
                 return
 
             btn_txt = contact_btn.inner_text().strip()
-            print(f"👉 Нажимаем кнопку '{btn_txt}'...")
+            print(f"Нажимаем кнопку '{btn_txt}'...")
             try:
                 contact_btn.click(timeout=4000)
             except Exception:
@@ -272,7 +270,7 @@ def reapply_andersen_lab(cfg):
             contacts = extract_all_contacts_from_page(page, dialog_el)
 
             if not (contacts["tg"] or contacts["email"] or contacts["links"]):
-                print(f"🧠 Контакты сразу не появились в окне. Подключаем {model_name} для анализа следующего действия...")
+                print(f"Контакты сразу не появились в окне. Подключаем {model_name} для анализа следующего действия...")
                 dom_items = extract_interactive_dom_elements(page)
                 d_snippet = dialog_el.inner_text() if (dialog_el and dialog_el.is_visible()) else page.inner_text("body")[:1200]
                 decision = llm_analyze_modal_action(
@@ -286,7 +284,7 @@ def reapply_andersen_lab(cfg):
                     tid = decision.get("click_target_id")
                     matched = next((it for it in dom_items if it.get("id") == tid), None)
                     if matched and matched.get("selector"):
-                        print(f"👉 [LLM Навигатор] Нажимаем кнопку #{tid}: '{matched.get('text')}' ({decision.get('reason')})...")
+                        print(f"[LLM Навигатор] Нажимаем кнопку #{tid}: '{matched.get('text')}' ({decision.get('reason')})...")
                         try:
                             page.evaluate(f"document.querySelector('{matched['selector']}').click()")
                         except Exception:
@@ -297,26 +295,24 @@ def reapply_andersen_lab(cfg):
                         dialog_el = page.query_selector('[role="dialog"], [data-state="open"], .apply-modal, .modal, div[class*="modal"]')
                         contacts = extract_all_contacts_from_page(page, dialog_el)
 
-            print(f"🎯 Извлеченные контакты: TG: {contacts['tg']} | Email: {contacts['email']} | Ссылки: {contacts['links']}")
+            print(f"Извлеченные контакты: TG: {contacts['tg']} | Email: {contacts['email']} | Ссылки: {contacts['links']}")
 
             applied = False
             final_reason = ""
 
-            # 1. Если есть форма внутри Hirify
             motivation_ta = page.query_selector('#vacancy-application-cover-letter, textarea.apply-textarea, [role="dialog"] textarea')
             hirify_submit = page.query_selector('button:has-text("Отправить отклик"), button:has-text("Submit application"), [role="dialog"] button:has-text("Отправить")')
             if motivation_ta and motivation_ta.is_visible() and hirify_submit and hirify_submit.is_visible():
-                print("📝 Обнаружена внутренняя форма отклика Hirify. Заполняем сопроводительное...")
+                print("Обнаружена внутренняя форма отклика Hirify. Заполняем сопроводительное...")
                 motivation_ta.fill(chosen_letter)
                 hirify_submit.click()
                 page.wait_for_timeout(3000)
                 applied = True
                 final_reason = "Отклик отправлен через внутреннюю форму Hirify.me"
 
-            # 2. Если есть внешние ссылки (ATS / сайт компании)
             if not applied and contacts["links"]:
                 ext_url = contacts["links"][0]
-                print(f"🌐 Открываем сайт компании: {ext_url}")
+                print(f"Открываем сайт компании: {ext_url}")
                 ats_tab = ctx.new_page()
                 try:
                     ats_tab.goto(ext_url, wait_until="domcontentloaded", timeout=30000)
@@ -346,16 +342,15 @@ def reapply_andersen_lab(cfg):
                         except Exception:
                             pass
                     else:
-                        print(f"👁️ [DRY RUN] Вкладка {ats_tab.url} оставлена открытой для проверки.")
+                        print(f"[DRY RUN] Вкладка {ats_tab.url} оставлена открытой для проверки.")
                         try:
                             ats_tab.bring_to_front()
                         except Exception:
                             pass
 
-            # 3. Если есть Email
             if not applied and contacts["email"]:
                 em = contacts["email"][0]
-                print(f"📧 Отправляем отклик на почту: {em}")
+                print(f"Отправляем отклик на почту: {em}")
                 gmail_tab = ctx.new_page()
                 try:
                     suc, g_msg = _execute_gmail_flow_on_page(
@@ -377,10 +372,9 @@ def reapply_andersen_lab(cfg):
                     except Exception:
                         pass
 
-            # 4. Если есть Telegram
             if not applied and contacts["tg"]:
                 tg_u = contacts["tg"][0]
-                print(f"💬 Отправляем отклик в Telegram: {tg_u}")
+                print(f"Отправляем отклик в Telegram: {tg_u}")
                 suc, tg_msg = send_telegram_message(
                     contact_str=tg_u,
                     message_text=chosen_letter,
@@ -427,16 +421,16 @@ def reapply_andersen_lab(cfg):
             save_json(HISTORY_PATH, history)
 
             if applied:
-                print(f"✅ УСПЕШНО: Отклик для Andersen Lab завершен ({final_reason})!")
+                print(f"УСПЕШНО: Отклик для Andersen Lab завершен ({final_reason})!")
             else:
-                print(f"⚠️ Andersen Lab: {final_reason}")
+                print(f"Andersen Lab: {final_reason}")
 
         finally:
             if cfg.get("dry_run", False):
-                print("\n" + "🛑 " * 25)
-                print("👁️ [DRY RUN] Браузер и вкладки сохранены для проверки полей!")
-                print("👉 Нажмите [Enter] для закрытия браузера...")
-                print("🛑 " * 25 + "\n")
+                print("\n" + "" * 25)
+                print("[DRY RUN] Браузер и вкладки сохранены для проверки полей!")
+                print("Нажмите [Enter] для закрытия браузера...")
+                print("" * 25 + "\n")
                 try:
                     input("Нажмите [Enter] для закрытия браузера...")
                 except (EOFError, KeyboardInterrupt):

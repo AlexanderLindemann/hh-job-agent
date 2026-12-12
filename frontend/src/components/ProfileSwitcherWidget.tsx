@@ -43,7 +43,6 @@ export const ProfileSwitcherWidget: React.FC<ProfileSwitcherWidgetProps> = ({
         setData(json)
       }
     } catch {
-      // ignore
     }
   }, [])
 

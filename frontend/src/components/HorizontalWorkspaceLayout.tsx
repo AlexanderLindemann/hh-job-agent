@@ -63,7 +63,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
     }
   }, [activeView, isMobile])
 
-  // Split ratio for Left/Right outer block width (percentage, 25% - 75%)
   const [splitRatio, setSplitRatio] = useState<number>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY)
@@ -87,7 +86,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
   const activeViewRef = useRef(activeView)
   activeViewRef.current = activeView
 
-  // Navigation buttons auto-expand & minimize states
   const [isStatsExpanded, setIsStatsExpanded] = useState(false)
   const [isStatsHovered, setIsStatsHovered] = useState(false)
   const statsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -100,11 +98,9 @@ export const HorizontalWorkspaceLayout = forwardRef<
   const prevBrowserActiveRef = useRef(isBrowserActive)
   const isInitialMountRef = useRef(true)
 
-  // Smooth scroll race-condition guard
   const isProgrammaticScrollRef = useRef(false)
   const scrollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  // Auto-expand label upon view switch or active browser change, then smoothly auto-minimize after 2.8s
   useEffect(() => {
     const isInitial = isInitialMountRef.current
     isInitialMountRef.current = false
@@ -129,7 +125,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
     prevBrowserActiveRef.current = isBrowserActive
   }, [activeView, isBrowserActive])
 
-  // Cleanup timers on unmount
   useEffect(() => {
     return () => {
       if (statsTimerRef.current) clearTimeout(statsTimerRef.current)
@@ -167,14 +162,12 @@ export const HorizontalWorkspaceLayout = forwardRef<
   const showStatsFull = isStatsExpanded || isStatsHovered
   const showBrowserFull = isBrowserExpanded || isBrowserHovered
 
-  // Persist split ratio
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, splitRatio.toFixed(2))
     } catch {}
   }, [splitRatio])
 
-  // Drag listeners with requestAnimationFrame and strict scroll synchronization
   useEffect(() => {
     if (!isDragging) return
 
@@ -192,28 +185,21 @@ export const HorizontalWorkspaceLayout = forwardRef<
 
         const relativeX = e.clientX - rect.left
 
-        // Calculate safe percentage limits based on pixel minimums
         const safeMinPct = Math.max(MIN_RATIO, (MIN_LEFT_PX / viewportW) * 100)
         const safeMaxPct = Math.min(MAX_RATIO, ((viewportW - MIN_LOGS_PX) / viewportW) * 100)
         const actualMin = Math.min(safeMinPct, safeMaxPct)
         const actualMax = Math.max(safeMinPct, safeMaxPct)
 
         if (dragTargetRef.current === 'div1') {
-          // Divider 1: between Stats (left) and Logs (right)
           const pct = (relativeX / viewportW) * 100
           const clamped = Math.min(Math.max(pct, actualMin), actualMax)
           setSplitRatio(clamped)
-          // In View 1, scroll position must stay locked at 0
           containerRef.current.scrollLeft = 0
         } else if (dragTargetRef.current === 'div2') {
-          // Divider 2: between Logs (left) and Browser (right)
-          // In View 2, Logs is on the left (relativeX), Browser is on the right
-          // Logs width = 100 - splitRatio = (relativeX / viewportW) * 100
           const pct = (relativeX / viewportW) * 100
           const clampedRatio = Math.min(Math.max(100 - pct, actualMin), actualMax)
           setSplitRatio(clampedRatio)
 
-          // CRITICAL: Synchronously lock scrollLeft to new Stats width so Logs stays pinned to screen left
           const newOffset = (viewportW * clampedRatio) / 100
           containerRef.current.scrollLeft = newOffset
         }
@@ -231,7 +217,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
       document.body.style.cursor = ''
       document.body.style.userSelect = ''
 
-      // Sync scrollLeft one last time to ensure exact settling
       if (containerRef.current) {
         const w = containerRef.current.clientWidth
         if (activeViewRef.current === 'browser') {
@@ -259,7 +244,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
     }
   }, [isDragging])
 
-  // Synchronize scrollLeft on window resize
   useEffect(() => {
     const handleResize = () => {
       if (!containerRef.current) return
@@ -428,12 +412,10 @@ export const HorizontalWorkspaceLayout = forwardRef<
 
   return (
     <div className={`relative w-full h-full min-h-0 select-none overflow-hidden ${className}`}>
-      {/* Invisible overlay while dragging to prevent pointer loss across iframes or images */}
       {isDragging && (
         <div className="fixed inset-0 z-50 cursor-col-resize select-none" />
       )}
 
-      {/* Horizontal Scroll Track containing EXACTLY THREE BLOCKS */}
       <div
         ref={containerRef}
         onScroll={handleScroll}
@@ -445,7 +427,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
           scrollBehavior: isDragging ? 'auto' : undefined
         }}
       >
-        {/* BLOCK 1: Статистика & Пайплайн */}
         <div
           style={{ width: `${statsWidthPct}%`, minWidth: `${MIN_LEFT_PX}px` }}
           className="h-full shrink-0 snap-start flex flex-col min-h-0 overflow-hidden pr-3 pb-2"
@@ -453,7 +434,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
           {statsPanel}
         </div>
 
-        {/* DIVIDER 1: Ресайзер между Статистикой и Логами */}
         <div
           role="separator"
           tabIndex={0}
@@ -468,7 +448,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
           className="hidden lg:flex flex-col items-center justify-center self-stretch w-4 -mx-2 shrink-0 cursor-col-resize select-none group z-20 focus:outline-none relative before:absolute before:inset-y-0 before:-left-2 before:-right-2 before:cursor-col-resize"
           title={`Потяните для изменения размера (двойной клик — сброс ${Math.round(DEFAULT_RATIO)}%)`}
         >
-          {/* Continuous vertical guide line */}
           <div
             className={`w-px h-full transition-colors duration-150 ${
               isDragging && dragTargetRef.current === 'div1'
@@ -477,7 +456,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
             }`}
           />
 
-          {/* Grab Handle Bar */}
           <div
             className={`absolute top-1/2 -translate-y-1/2 py-3 px-1 flex flex-col items-center justify-center gap-1 border transition-colors shadow-sm ${
               isDragging && dragTargetRef.current === 'div1'
@@ -502,7 +480,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
             />
           </div>
 
-          {/* Live Percentage Badge during Drag */}
           {isDragging && dragTargetRef.current === 'div1' && (
             <div className="absolute top-[calc(50%+36px)] left-1/2 -translate-x-1/2 bg-neutral-900 border border-neutral-700 text-neutral-200 font-mono text-[10px] px-1.5 py-0.5 whitespace-nowrap shadow-md pointer-events-none z-30">
               {Math.round(splitRatio)}% / {100 - Math.round(splitRatio)}%
@@ -510,7 +487,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
           )}
         </div>
 
-        {/* BLOCK 2: Логи, Q&A и Интервью (ЕДИНСТВЕННЫЙ БЛОК ЛОГОВ В СИСТЕМЕ) */}
         <div
           style={{ width: `${logsWidthPct}%`, minWidth: `${MIN_LOGS_PX}px` }}
           className={`h-full shrink-0 snap-start overflow-hidden flex flex-col min-w-0 ${
@@ -524,7 +500,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
           {logsPanel}
         </div>
 
-        {/* DIVIDER 2: Ресайзер между Логами и Браузером */}
         <div
           role="separator"
           tabIndex={0}
@@ -539,7 +514,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
           className="hidden lg:flex flex-col items-center justify-center self-stretch w-4 -mx-2 shrink-0 cursor-col-resize select-none group z-20 focus:outline-none relative before:absolute before:inset-y-0 before:-left-2 before:-right-2 before:cursor-col-resize"
           title={`Потяните для изменения размера (двойной клик — сброс ${Math.round(DEFAULT_RATIO)}%)`}
         >
-          {/* Continuous vertical guide line */}
           <div
             className={`w-px h-full transition-colors duration-150 ${
               isDragging && dragTargetRef.current === 'div2'
@@ -548,7 +522,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
             }`}
           />
 
-          {/* Grab Handle Bar */}
           <div
             className={`absolute top-1/2 -translate-y-1/2 py-3 px-1 flex flex-col items-center justify-center gap-1 border transition-colors shadow-sm ${
               isDragging && dragTargetRef.current === 'div2'
@@ -573,7 +546,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
             />
           </div>
 
-          {/* Live Percentage Badge during Drag */}
           {isDragging && dragTargetRef.current === 'div2' && (
             <div className="absolute top-[calc(50%+36px)] left-1/2 -translate-x-1/2 bg-neutral-900 border border-neutral-700 text-neutral-200 font-mono text-[10px] px-1.5 py-0.5 whitespace-nowrap shadow-md pointer-events-none z-30">
               {100 - Math.round(splitRatio)}% / {Math.round(splitRatio)}%
@@ -581,7 +553,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
           )}
         </div>
 
-        {/* BLOCK 3: Окно Браузера Агента */}
         <div
           style={{ width: `${browserWidthPct}%`, minWidth: `${MIN_BROWSER_PX}px` }}
           className="h-full shrink-0 overflow-hidden flex flex-col pl-3 pr-1"
@@ -590,7 +561,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
         </div>
       </div>
 
-      {/* Floating Edge Navigation Button: Браузер (белая кнопка справа) */}
       {activeView === 'stats' && (
         <button
           type="button"
@@ -606,7 +576,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
           title={showBrowserFull ? 'Перейти к окну браузера агента' : 'Браузер'}
           aria-label="Браузер"
         >
-          {/* Softly Sliding & Fading Text Label */}
           <div
             className={`overflow-hidden whitespace-nowrap flex items-center pl-3 shrink-0 gap-1.5 ${
               showBrowserFull
@@ -622,7 +591,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
             </span>
           </div>
 
-          {/* Dedicated Fixed Anchor Slot for the Arrow (NEVER MOVES OR JUMPS) */}
           <div className="w-8 h-full flex items-center justify-center shrink-0 ml-auto relative">
             {isBrowserActive && !showBrowserFull && (
               <span className="absolute top-2 right-2 w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
@@ -632,7 +600,6 @@ export const HorizontalWorkspaceLayout = forwardRef<
         </button>
       )}
 
-      {/* Floating Edge Navigation Button: Статистика (белая кнопка слева, когда находимся в браузере) */}
       {activeView === 'browser' && (
         <button
           type="button"
@@ -648,12 +615,10 @@ export const HorizontalWorkspaceLayout = forwardRef<
           title={showStatsFull ? 'Вернуться к статистике' : 'Статистика'}
           aria-label="Статистика"
         >
-          {/* Dedicated Fixed Anchor Slot for the Arrow (NEVER MOVES OR JUMPS) */}
           <div className="w-8 h-full flex items-center justify-center shrink-0">
             <ChevronLeft className="w-4 h-4 stroke-[2.5] text-neutral-950 transition-transform duration-200 group-hover:-translate-x-0.5" />
           </div>
 
-          {/* Softly Sliding & Fading Text Label */}
           <div
             className={`overflow-hidden whitespace-nowrap flex items-center pr-3 shrink-0 ${
               showStatsFull

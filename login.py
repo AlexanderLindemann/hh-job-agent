@@ -13,12 +13,11 @@ USER_DATA_DIR = os.path.abspath("./browser_data")
 
 def run_login():
     print("=" * 70)
-    print("🚀 Запуск браузера для авторизации на hh.ru...")
-    print(f"📁 Сессия будет сохранена в: {USER_DATA_DIR}")
+    print("Запуск браузера для авторизации на hh.ru...")
+    print(f"Сессия будет сохранена в: {USER_DATA_DIR}")
     print("=" * 70)
 
     cleanup_stale_singleton_lock(USER_DATA_DIR)
-    # Окно авторизации hh.ru по умолчанию ВСЕГДА открывается в отдельном видимом окне (headful)
     is_headless = False
     if "--headless" in sys.argv:
         is_headless = True
@@ -35,14 +34,14 @@ def run_login():
 
         page = context.pages[0] if context.pages else context.new_page()
         target_login_url = "https://hh.ru/account/login?role=applicant&backurl=%2F"
-        print(f"🌐 Открываем {target_login_url}...")
+        print(f"Открываем {target_login_url}...")
         try:
             page.goto(target_login_url, wait_until="commit", timeout=4000)
         except Exception as e:
             if "Timeout" in str(e):
-                print("ℹ️ Страница входа загружается в окне Chrome...")
+                print("Страница входа загружается в окне Chrome...")
             else:
-                print(f"⚠️ Загрузка: {e}")
+                print(f"Загрузка: {e}")
 
         success = smart_auth_login_watcher(
             page=page,

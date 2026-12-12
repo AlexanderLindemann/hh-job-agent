@@ -271,7 +271,6 @@ def wait_for_page_ready(
             _maybe_refresh_streamer_if_idle(page)
             return True, "ok"
         last_reason = reason
-        # На системной странице ошибки, HTTP 403/404 или пустой странице ждать гидратации бессмысленно
         if any(k in reason.lower() for k in ["chrome-error", "http ошибка", "сетевая ошибка", "403 forbidden", "закрыта", "пустая страница"]):
             return False, reason
         try:
@@ -279,7 +278,6 @@ def wait_for_page_ready(
         except Exception:
             time.sleep(poll_interval_ms / 1000.0)
 
-    # Финальная мягкая проверка: если спиннер исчез, но текста меньше порога — возвращаем факт состояния
     _maybe_refresh_streamer_if_idle(page)
     ok_final, final_reason = is_page_loaded(page, min_text_len=0, check_spinners=True)
     return (ok_final, final_reason if not ok_final else "ok") if min_text_len == 0 else (False, last_reason)
@@ -324,7 +322,7 @@ def navigate_and_verify(
                     return False, cur_page, f"Страница недоступна ({last_reason})"
                 if attempt < max_attempts:
                     wait_sec = 3 * attempt
-                    print(f"⚠️ Ответ {last_reason} при загрузке {label} {url} (попытка {attempt}/{max_attempts}). Повтор через {wait_sec}с...")
+                    print(f"Ответ {last_reason} при загрузке {label} {url} (попытка {attempt}/{max_attempts}). Повтор через {wait_sec}с...")
                     time.sleep(wait_sec)
                     continue
                 return False, cur_page, last_reason
@@ -346,7 +344,7 @@ def navigate_and_verify(
             if any(k in ready_reason.lower() for k in ["chrome-error", "сетевая ошибка", "пустая страница"]):
                 if attempt < max_attempts:
                     wait_sec = 5 * attempt
-                    print(f"⚠️ {label.capitalize()} не загрузилась ({ready_reason}) {url} (попытка {attempt}/{max_attempts}). Повтор через {wait_sec}с...")
+                    print(f"{label.capitalize()} не загрузилась ({ready_reason}) {url} (попытка {attempt}/{max_attempts}). Повтор через {wait_sec}с...")
                     time.sleep(wait_sec)
                     continue
             return False, cur_page, ready_reason
@@ -358,7 +356,7 @@ def navigate_and_verify(
 
             if commit_fallback and "timeout" in err_low and wait_until != "commit":
                 try:
-                    print(f"⏱️ Таймаут {wait_until} для {url}, пробуем загрузку по commit...")
+                    print(f"Таймаут {wait_until} для {url}, пробуем загрузку по commit...")
                     cur_page.goto(url, wait_until="commit", timeout=timeout_ms)
                     wait_for_page_stability(cur_page, timeout_ms=4000)
                     ok_c, reason_c = is_page_loaded(cur_page, min_text_len=min_text_len, check_spinners=False)
@@ -372,11 +370,11 @@ def navigate_and_verify(
             is_stale = is_navigation_or_stale_error(e) or "closed" in err_low or "target" in err_low
             if attempt < max_attempts and (is_net or is_stale):
                 wait_sec = 5 * attempt if is_net else 2
-                print(f"⚠️ Ошибка загрузки {label} {url} (попытка {attempt}/{max_attempts}): {e}. Повтор через {wait_sec}с...")
+                print(f"Ошибка загрузки {label} {url} (попытка {attempt}/{max_attempts}): {e}. Повтор через {wait_sec}с...")
                 time.sleep(wait_sec)
                 continue
 
-            print(f"⚠️ Ошибка загрузки {label} {url}: {last_reason}")
+            print(f"Ошибка загрузки {label} {url}: {last_reason}")
             return False, resolve_page(), last_reason
 
     return False, cur_page, last_reason
@@ -390,7 +388,6 @@ def patch_playwright_resilience():
     if _IS_PATCHED:
         return
 
-    # --- 1. Патчим Page ---
     _orig_page_query_selector = Page.query_selector
     _orig_page_query_selector_all = Page.query_selector_all
     _orig_page_inner_text = Page.inner_text
@@ -475,7 +472,6 @@ def patch_playwright_resilience():
     Page.evaluate = resilient_page_evaluate
     Page.wait_for_timeout = resilient_page_wait_for_timeout
 
-    # --- 2. Патчим ElementHandle ---
     _orig_el_query_selector = ElementHandle.query_selector
     _orig_el_query_selector_all = ElementHandle.query_selector_all
     _orig_el_is_visible = ElementHandle.is_visible
@@ -555,7 +551,6 @@ def patch_playwright_resilience():
     ElementHandle.get_attribute = resilient_el_get_attribute
     ElementHandle.scroll_into_view_if_needed = resilient_el_scroll
 
-    # --- 3. Патчим Locator ---
     _orig_loc_is_visible = Locator.is_visible
     _orig_loc_inner_text = Locator.inner_text
     _orig_loc_count = Locator.count
@@ -593,5 +588,4 @@ def patch_playwright_resilience():
 
     _IS_PATCHED = True
 
-# Автоматически активируем патч при импорте модуля
 patch_playwright_resilience()

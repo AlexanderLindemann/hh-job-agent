@@ -7,10 +7,6 @@ WEB_URL="${JOB_AGENT_WEB_URL:-https://hh-job-agent.vercel.app}"
 
 echo "==> HH Job Agent: установка локального моста..."
 
-# Мост ВСЕГДА ставится в ~/hh-job-agent — вне защищённых macOS папок (Desktop/Documents/Downloads).
-# Обработчик hhagent:// запускается через LaunchServices (HHJobAgentBridge.app), который не имеет
-# TCC-доступа к защищённым папкам: python3 не сможет прочитать файлы проекта и автопробуждение
-# через hhagent://start не сработает. Поэтому текущая папка и ~/Desktop больше не используются.
 APP_DIR="$HOME/hh-job-agent"
 if [ -f "$APP_DIR/app_server.py" ] && [ -f "$APP_DIR/bridge_launcher.py" ]; then
   echo "==> Использование существующей установки в $APP_DIR..."
@@ -31,7 +27,6 @@ if [ -d ".git" ] && [ -f "./bridge_launcher.py" ]; then
   git pull --ff-only origin "$BRANCH" >/dev/null 2>&1 || true
 fi
 
-# Поиск Python 3
 PYTHON_BIN=""
 for cand in python3 python; do
   if command -v "$cand" >/dev/null 2>&1; then
@@ -58,7 +53,6 @@ echo "==> Установка зависимостей Python..."
 echo "==> Установка браузера Chromium для Playwright..."
 "$VENV_PY" -m playwright install chromium
 
-# frontend/dist не хранится в git — собираем его, чтобы QR-доступ с телефона работал сразу
 if [ -d "frontend" ] && command -v npm >/dev/null 2>&1; then
   echo "==> Сборка интерфейса (frontend/dist) для QR-доступа..."
   (cd frontend && npm install --silent && npm run build) || \
@@ -71,4 +65,4 @@ echo "==> Регистрация протокола hhagent://..."
 echo "==> Запуск локального моста и открытие $WEB_URL..."
 JOB_AGENT_WEB_URL="$WEB_URL" "$VENV_PY" bridge_launcher.py --open
 
-echo "✅ Готово! Браузер открыт и подключён автоматически."
+echo "Готово! Браузер открыт и подключён автоматически."

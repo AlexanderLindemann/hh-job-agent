@@ -1,7 +1,6 @@
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-# Подхватываем свежий PATH из реестра (если Python/Git только что установили без перезапуска PowerShell)
 $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
 $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
 $env:Path = (@($machinePath, $userPath, $env:Path) | Where-Object { $_ }) -join ";"
@@ -30,8 +29,6 @@ function Invoke-NativeChecked {
 
 Write-Host "==> HH Job Agent: установка локального моста (Windows)..."
 
-# Мост ВСЕГДА ставится в ~/hh-job-agent — единая предсказуемая папка на всех ОС.
-# На macOS это также обход TCC-защиты Desktop/Documents/Downloads для обработчика hhagent://.
 $AppDir = Join-Path $HOME "hh-job-agent"
 if ((Test-Path (Join-Path $AppDir "app_server.py")) -and (Test-Path (Join-Path $AppDir "bridge_launcher.py"))) {
     Write-Host "==> Использование существующей установки в $AppDir..."
@@ -53,7 +50,6 @@ if ((Test-Path ".git") -and (Test-Path ".\bridge_launcher.py") -and (Get-Command
     $ErrorActionPreference = $prevPref
 }
 
-# Ищем рабочий Python 3.10+ (в PATH и в стандартных папках установки Windows, отсеивая заглушку Microsoft Store)
 function Resolve-Python310 {
     $candidates = @()
     foreach ($cmd in @("python", "python3", "py")) {
@@ -124,7 +120,6 @@ Invoke-NativeChecked $VenvPy -m pip install -r requirements.txt -q
 Write-Host "==> Установка браузера Chromium для Playwright..."
 Invoke-NativeChecked $VenvPy -m playwright install chromium
 
-# frontend/dist не хранится в git — собираем его, чтобы QR-доступ с телефона работал сразу
 if ((Test-Path ".\frontend\package.json") -and (Get-Command npm -ErrorAction SilentlyContinue)) {
     Write-Host "==> Сборка интерфейса (frontend/dist) для QR-доступа..."
     Push-Location frontend

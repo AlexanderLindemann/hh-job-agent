@@ -13,12 +13,11 @@ GETMATCH_USER_DATA_DIR = os.path.abspath("./getmatch_browser_data")
 
 def run_login():
     print("=" * 70)
-    print("🚀 Запуск браузера для авторизации на getmatch.ru...")
-    print(f"📁 Сессия будет сохранена в: {GETMATCH_USER_DATA_DIR}")
+    print("Запуск браузера для авторизации на getmatch.ru...")
+    print(f"Сессия будет сохранена в: {GETMATCH_USER_DATA_DIR}")
     print("=" * 70)
 
     cleanup_stale_singleton_lock(GETMATCH_USER_DATA_DIR)
-    # Окно авторизации GetMatch по умолчанию ВСЕГДА открывается в отдельном видимом окне (headful)
     is_headless = False
     if "--headless" in sys.argv:
         is_headless = True
@@ -38,9 +37,9 @@ def run_login():
             page.goto("https://getmatch.ru", wait_until="commit", timeout=4000)
         except Exception as e:
             if "Timeout" in str(e):
-                print("ℹ️ Страница входа загружается в окне Chrome...")
+                print("Страница входа загружается в окне Chrome...")
             else:
-                print(f"⚠️ Загрузка: {e}")
+                print(f"Загрузка: {e}")
 
         success = smart_auth_login_watcher(
             page=page,

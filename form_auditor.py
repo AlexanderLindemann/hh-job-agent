@@ -336,7 +336,7 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
     try:
         return page.evaluate(js_extract, modal)
     except Exception as e:
-        print(f"⚠️ [Form Auditor] Ошибка извлечения полей шага: {e}")
+        print(f"[Form Auditor] Ошибка извлечения полей шага: {e}")
         return []
 
 def neural_audit_step_fields(
@@ -442,7 +442,7 @@ Respond strictly in valid JSON only:"""
             summary = data.get("audit_summary", "Audit finished")
             return all_valid, corrections, summary
     except Exception as e:
-        print(f"⚠️ [Form Auditor] Ошибка LLM-аудита: {e}")
+        print(f"[Form Auditor] Ошибка LLM-аудита: {e}")
 
     return True, [], "Семантический аудит завершен"
 
@@ -466,7 +466,6 @@ def audit_step_visually(
     if not llm_client or not vision_model:
         return True, [], "Vision-аудит пропущен (нет клиента)"
 
-    # DOM Ground-Truth проверка на реальные ошибки формы
     dom_check = {}
     try:
         dom_check = page.evaluate("""(modal) => {
@@ -518,7 +517,7 @@ def audit_step_visually(
             return True, [], "Не удалось получить скриншот для визуального аудита"
         b64_img = prepare_high_quality_screenshot_b64(screenshot_bytes)
     except Exception as e_ss:
-        print(f"⚠️ [Form Auditor Vision] Не удалось получить скриншот: {e_ss}")
+        print(f"[Form Auditor Vision] Не удалось получить скриншот: {e_ss}")
         return True, [], f"Ошибка получения скриншота: {e_ss}"
 
     v_prompt = """You are an objective computer vision form validation auditor.
@@ -568,7 +567,6 @@ Respond strictly in valid JSON:
             err_descs = data.get("error_descriptions", [])
             summary = data.get("summary", "Vision-аудит завершен")
 
-            # Фильтрация известных галлюцинаций компьютерного зрения, если DOM подтверждает отсутствие ошибок
             dom_errors = dom_check.get("dom_errors", [])
             next_enabled = dom_check.get("next_enabled", True)
             
@@ -581,10 +579,9 @@ Respond strictly in valid JSON:
                     "might need", "could be", "has a value but", "optional", "informational"
                 ])
                 if is_false_pos and len(dom_errors) == 0:
-                    print(f"  ℹ️ [Vision Filter] Отклонена ложная визуальная ошибка: '{err}' (DOM чист, кнопка продолжения активна)")
+                    print(f"  [Vision Filter] Отклонена ложная визуальная ошибка: '{err}' (DOM чист, кнопка продолжения активна)")
                     continue
 
-                # Если зрение заявляет, что поле пустое или чекбокс не отмечен, сверяем с реальным DOM (включая <select>, combobox и checkbox)
                 mentions_checkbox = any(w in err_lower for w in ("checkbox", "unchecked", "not checked", "чекбокс", "не отмечен", "consent", "agree", "terms", "privacy"))
                 if ("is empty" in err_lower or "empty" in err_lower or "blank" in err_lower or "unselected" in err_lower or mentions_checkbox) and len(dom_errors) == 0:
                     has_real_empty = page.evaluate("""([modal, checkAnyCheckbox]) => {
@@ -686,7 +683,7 @@ Respond strictly in valid JSON:
                         return emptyBtnGroup;
                     }""", [container, mentions_checkbox])
                     if not has_real_empty:
-                        print(f"  ℹ️ [Vision Filter] Отклонена ложная визуальная ошибка: '{err}' (в DOM все обязательные поля заполнены)")
+                        print(f"  [Vision Filter] Отклонена ложная визуальная ошибка: '{err}' (в DOM все обязательные поля заполнены)")
                         continue
 
                 clean_err_descs.append(err)
@@ -697,7 +694,7 @@ Respond strictly in valid JSON:
 
             return is_clean, clean_err_descs, summary
     except Exception as e_vis:
-        print(f"⚠️ [Form Auditor Vision] Ошибка Vision-анализа: {e_vis}")
+        print(f"[Form Auditor Vision] Ошибка Vision-анализа: {e_vis}")
 
     return True, [], "Визуальный аудит завершен"
 
@@ -723,8 +720,6 @@ def apply_correction_to_dom(page, modal, field_info: Dict[str, Any], correct_val
 
             if inp and inp.is_visible():
                 val_to_fill = str(correct_value).strip()
-                # Если это поле ввода номера телефона и на форме есть отдельный селект кода страны,
-                # оставляем только номер абонента (без дублирования +84 или +7)
                 if any(pk in q.lower() for pk in ["phone", "mobile", "телефон"]) or inp.get_attribute("type") == "tel":
                     has_country_sel = modal.query_selector('select')
                     if has_country_sel:
@@ -740,7 +735,7 @@ def apply_correction_to_dom(page, modal, field_info: Dict[str, Any], correct_val
                 except Exception:
                     pass
                 page.wait_for_timeout(200)
-                print(f"  🔧 [Нейро-правка] Инпут '{q[:40]}' -> '{val_to_fill}'")
+                print(f"  [Нейро-правка] Инпут '{q[:40]}' -> '{val_to_fill}'")
                 return True
 
         elif kind == "radio":
@@ -821,7 +816,7 @@ def apply_correction_to_dom(page, modal, field_info: Dict[str, Any], correct_val
                         el.dispatchEvent(new Event('change', { bubbles: true }));
                     }""", r)
                     page.wait_for_timeout(200)
-                    print(f"  🔘 [Нейро-выбор] Радио '{q[:40]}' -> '{r_lbl or correct_value}'")
+                    print(f"  [Нейро-выбор] Радио '{q[:40]}' -> '{r_lbl or correct_value}'")
                     return True
 
         elif kind == "select":
@@ -845,7 +840,6 @@ def apply_correction_to_dom(page, modal, field_info: Dict[str, Any], correct_val
                     if target_str in o_text.lower() or o_text.lower() in target_str:
                         chosen_opt = o_text
                         break
-                # Для телефонных кодов (+84 / Vietnam или +7 / Russia)
                 if not chosen_opt:
                     if "+84" in target_str or "vietnam" in target_str:
                         for o in options:
@@ -868,7 +862,7 @@ def apply_correction_to_dom(page, modal, field_info: Dict[str, Any], correct_val
                     except Exception:
                         pass
                     page.wait_for_timeout(300)
-                    print(f"  🔽 [Нейро-селект] '{q[:40]}' -> '{chosen_opt}'")
+                    print(f"  [Нейро-селект] '{q[:40]}' -> '{chosen_opt}'")
                     return True
                 else:
                     try:
@@ -881,7 +875,7 @@ def apply_correction_to_dom(page, modal, field_info: Dict[str, Any], correct_val
                     except Exception:
                         pass
                     page.wait_for_timeout(200)
-                    print(f"  🔽 [Нейро-селект] '{q[:40]}' -> '{correct_value}'")
+                    print(f"  [Нейро-селект] '{q[:40]}' -> '{correct_value}'")
                     return True
 
         elif kind == "textarea":
@@ -898,7 +892,7 @@ def apply_correction_to_dom(page, modal, field_info: Dict[str, Any], correct_val
                 ta.fill("")
                 ta.fill(str(correct_value))
                 page.wait_for_timeout(200)
-                print(f"  ✍️ [Нейро-текст] '{q[:40]}' обновлено")
+                print(f"  [Нейро-текст] '{q[:40]}' обновлено")
                 return True
 
         elif kind == "checkbox":
@@ -917,12 +911,12 @@ def apply_correction_to_dom(page, modal, field_info: Dict[str, Any], correct_val
                 if is_curr != should_be_checked:
                     cb.click()
                     page.wait_for_timeout(200)
-                    print(f"  ☑️ [Нейро-чекбокс] '{q[:40]}' -> {'Checked' if should_be_checked else 'Unchecked'}")
+                    print(f"  [Нейро-чекбокс] '{q[:40]}' -> {'Checked' if should_be_checked else 'Unchecked'}")
                     return True
                 return True
 
     except Exception as e:
-        print(f"⚠️ [Form Auditor] Не удалось применить решение в поле '{q[:30]}': {e}")
+        print(f"[Form Auditor] Не удалось применить решение в поле '{q[:30]}': {e}")
 
     return False
 
@@ -971,27 +965,23 @@ def audit_and_verify_step_fields(
     6. Только при взаимном одобрении Семантики и Зрения дает добро на переход к следующему шагу.
     """
     step_logs: List[str] = []
-    print(f"\n🧠 [AI-Аудит шага {step_num}] Запуск глубокой нейросетевой верификации (Семантика + Компьютерное зрение)...")
-    step_logs.append(f"🧠 [Шаг {step_num}] Запуск семантического и визуального аудита формы...")
+    print(f"\n [AI-Аудит шага {step_num}] Запуск глубокой нейросетевой верификации (Семантика + Компьютерное зрение)...")
+    step_logs.append(f"[Шаг {step_num}] Запуск семантического и визуального аудита формы...")
 
-    # Прокручиваем модальное окно для инициализации динамических списков
     ensure_modal_scrolled_and_ready(page, container)
 
-    # Извлекаем структуру элементов формы
     fields = extract_modal_fields_state(page, container)
     if not fields:
-        print(f"ℹ️ [AI-Аудит шага {step_num}] На экране нет интерактивных вопросов (шаг ознакомления/Review).")
-        # Проверяем зрение на экране Review
+        print(f"[AI-Аудит шага {step_num}] На экране нет интерактивных вопросов (шаг ознакомления/Review).")
         is_clean, vis_errs, vis_summary = audit_step_visually(page, llm_client, vision_model, container=container)
         if not is_clean:
-            step_logs.append(f"❌ Зрение выявило ошибку на экране Review: {'; '.join(vis_errs)}")
+            step_logs.append(f"Зрение выявило ошибку на экране Review: {'; '.join(vis_errs)}")
             return False, f"Визуальные ошибки на шаге Review: {'; '.join(vis_errs)}", step_logs
         return True, "Шаг без полей успешно верифицирован", step_logs
 
-    print(f"📋 [AI-Аудит шага {step_num}] Обнаружено {len(fields)} полей/вопросов на текущем экране.")
+    print(f"[AI-Аудит шага {step_num}] Обнаружено {len(fields)} полей/вопросов на текущем экране.")
 
-    # 1. СЕМАНТИЧЕСКИЙ АУДИТ И ВЫЯВЛЕНИЕ ПРОТИВОРЕЧИЙ ЧЕРЕЗ QWEN LLM
-    print(f"🤖 [Семантика шага {step_num}] Смысловой аудит всех полей против резюме и базы Q&A...")
+    print(f"[Семантика шага {step_num}] Смысловой аудит всех полей против резюме и базы Q&A...")
     all_valid, corrections, summary = neural_audit_step_fields(
         fields_to_verify=fields,
         candidate_cfg=candidate_cfg,
@@ -1003,7 +993,7 @@ def audit_and_verify_step_fields(
     )
 
     if not all_valid and corrections:
-        print(f"⚠️ [Семантика шага {step_num}] Выявлено {len(corrections)} смысловых несоответствий. Применяем правки...")
+        print(f"[Семантика шага {step_num}] Выявлено {len(corrections)} смысловых несоответствий. Применяем правки...")
         kind_order = {"select": 0, "radio": 1, "input": 2, "textarea": 3, "checkbox": 4}
         def get_kind(corr):
             f_idx = corr.get("field_index")
@@ -1025,7 +1015,7 @@ def audit_and_verify_step_fields(
                 target_f = next((f for f in fields if q_corr.lower() in f.get("question", "").lower() or f.get("question", "").lower() in q_corr.lower()), None)
 
             if target_f and correct_val:
-                print(f"  🔧 [Нейро-исправление] '{target_f.get('question')[:40]}' -> '{correct_val}' ({reason})")
+                print(f"  [Нейро-исправление] '{target_f.get('question')[:40]}' -> '{correct_val}' ({reason})")
                 apply_correction_to_dom(page, container, target_f, correct_val)
                 step_logs.append(f"• Исправлено поле '{target_f.get('question')[:30]}': '{correct_val}' ({reason})")
                 try:
@@ -1046,7 +1036,6 @@ def audit_and_verify_step_fields(
 
         page.wait_for_timeout(300)
 
-        # Автоматическая защита от сброса зависимых полей (например, при смене страны селекта очищается инпут телефона)
         for f in fields:
             if f.get("kind") == "input":
                 q_lbl = (f.get("question") or "").lower()
@@ -1076,18 +1065,16 @@ def audit_and_verify_step_fields(
                                 inp.dispatch_event("blur")
                             except Exception:
                                 pass
-                            print(f"  🔧 [Авто-восстановление] Восстановлен телефон ({lang.upper()}): '{target_digits}'")
+                            print(f"  [Авто-восстановление] Восстановлен телефон ({lang.upper()}): '{target_digits}'")
 
-    # 2. МУЛЬТИМОДАЛЬНЫЙ ВИЗУАЛЬНЫЙ АУДИТ ЧЕРЕЗ КОМПЬЮТЕРНОЕ ЗРЕНИЕ (Qwen2.5-VL)
-    print(f"👁️ [Зрение шага {step_num}] Проверка экрана через компьютерное зрение Qwen2.5-VL...")
+    print(f"[Зрение шага {step_num}] Проверка экрана через компьютерное зрение Qwen2.5-VL...")
     page.wait_for_timeout(400)
     is_vis_clean, vis_errs, vis_summary = audit_step_visually(page, llm_client, vision_model, container=container)
 
     if not is_vis_clean and vis_errs:
-        print(f"⚠️ [Зрение шага {step_num}] Компьютерное зрение обнаружило визуальные дефекты: {'; '.join(vis_errs)}")
-        step_logs.append(f"⚠️ Компьютерное зрение зафиксировало визуальные ошибки: {'; '.join(vis_errs)} ({vis_summary})")
+        print(f"[Зрение шага {step_num}] Компьютерное зрение обнаружило визуальные дефекты: {'; '.join(vis_errs)}")
+        step_logs.append(f"Компьютерное зрение зафиксировало визуальные ошибки: {'; '.join(vis_errs)} ({vis_summary})")
         
-        # Попытка интеллектуального авто-устранения визуального дефекта
         recovered = False
         err_str = " ".join(vis_errs).lower()
         if any(w in err_str for w in ["phone", "телефон", "mobile"]):
@@ -1104,28 +1091,26 @@ def audit_and_verify_step_fields(
                         p_inp.dispatch_event("blur")
                     except Exception:
                         pass
-                    print(f"  🔧 [Зрение-восстановление] Заполнен телефон ({lang.upper()}): '{target_digits}'")
+                    print(f"  [Зрение-восстановление] Заполнен телефон ({lang.upper()}): '{target_digits}'")
                     recovered = True
                     break
 
         page.wait_for_timeout(500)
         if recovered:
-            print(f"👁️ [Зрение шага {step_num}] Повторная проверка экрана после устранения дефекта...")
+            print(f"[Зрение шага {step_num}] Повторная проверка экрана после устранения дефекта...")
             is_vis_clean, vis_errs, vis_summary = audit_step_visually(page, llm_client, vision_model, container=container)
             if is_vis_clean:
-                print(f"✅ [Зрение шага {step_num}] Дефект успешно устранен! Экран визуально чист.")
-                step_logs.append("✅ Визуальный дефект успешно устранен и подтвержден зрением.")
+                print(f"[Зрение шага {step_num}] Дефект успешно устранен! Экран визуально чист.")
+                step_logs.append("Визуальный дефект успешно устранен и подтвержден зрением.")
 
         if not is_vis_clean and vis_errs:
-            print(f"❌ [Зрение шага {step_num}] Ошибки не удалось устранить: {'; '.join(vis_errs)}")
+            print(f"[Зрение шага {step_num}] Ошибки не удалось устранить: {'; '.join(vis_errs)}")
             return False, f"Визуальные ошибки валидации: {'; '.join(vis_errs)}", step_logs
 
-    # 3. УСПЕШНОЕ ДВУХФАКТОРНОЕ ПОДТВЕРЖДЕНИЕ
-    print(f"✅ [Верификация шага {step_num}] ПОЛНОЕ СООТВЕТСТВИЕ ПОДТВЕРЖДЕНО! Семантика и Компьютерное зрение дали добро.")
-    step_logs.append(f"✅ [Шаг {step_num}] Все {len(fields)} полей успешно верифицированы нейросетью и компьютерным зрением.")
+    print(f"[Верификация шага {step_num}] ПОЛНОЕ СООТВЕТСТВИЕ ПОДТВЕРЖДЕНО! Семантика и Компьютерное зрение дали добро.")
+    step_logs.append(f"[Шаг {step_num}] Все {len(fields)} полей успешно верифицированы нейросетью и компьютерным зрением.")
     return True, "Все поля подтверждены нейросетью и зрением", step_logs
 
-# Экспорт универсального алиаса для шаговой обработки формы
 process_and_fill_step_neural = audit_and_verify_step_fields
 
 def neural_select_modal_action_button(
@@ -1179,7 +1164,6 @@ def neural_select_modal_action_button(
     if not candidates:
         return None, "none", "Кнопки действия не найдены в диалоге"
 
-    # Если осталась ровно 1 кнопка
     if len(candidates) == 1:
         c = candidates[0]
         txt = (c["text"] + " " + c["aria_label"]).lower()
@@ -1218,9 +1202,8 @@ Respond ONLY in valid JSON:
         if isinstance(sel_idx, int) and 0 <= sel_idx < len(handles):
             return handles[sel_idx], parsed.get("action_type", "next"), parsed.get("reason", "Выбрано нейросетью")
     except Exception as e_llm:
-        print(f"⚠️ [Neural Button Selector] Ошибка LLM ({e_llm}), используем геометрический fallback...")
+        print(f"[Neural Button Selector] Ошибка LLM ({e_llm}), используем геометрический fallback...")
 
-    # Геометрический fallback: самая правая кнопка в футере, исключая 'назад/back'
     footer_candidates = [c for c in candidates if c.get("is_in_footer")] or candidates
     forward_candidates = [c for c in footer_candidates if not any(b in (c["text"] + " " + c["aria_label"]).lower() for b in ["back", "назад", "cancel", "отмена"])]
     target_c = forward_candidates[-1] if forward_candidates else candidates[-1]
@@ -1270,7 +1253,6 @@ def neural_select_job_apply_button(
         except Exception:
             continue
 
-    # Извлекаем видимые статус-индикаторы и бейджи в шапке (если есть)
     status_badges = []
     try:
         status_badges = page.evaluate('''() => {
@@ -1327,7 +1309,7 @@ Respond ONLY in JSON format:
         elif apply_type in ("easy_apply", "external_apply") and handles:
             return handles[0], apply_type, reason
     except Exception as e_llm:
-        print(f"⚠️ [Neural Apply Selector] Ошибка LLM ({e_llm}), используем резервный поиск...")
+        print(f"[Neural Apply Selector] Ошибка LLM ({e_llm}), используем резервный поиск...")
 
     for idx, c in enumerate(candidates):
         combined = (c["text"] + " " + c["aria_label"]).lower()
@@ -1454,7 +1436,6 @@ def compute_focus_clip_for_eids(
         vx2 = min(max_w, max(vx1 + 420.0, float(doc_bounds["maxX"]) + 40.0))
         vy1 = max(0.0, min(rel_min_y - pad_top, max_h - 140.0))
         vy2 = min(max_h, max(vy1 + 170.0, rel_max_y + pad_bottom))
-        # Ограничиваем высоту клипа до ~520px, чтобы 2.5x зум не размывался
         if vy2 - vy1 > 520.0:
             vy2 = min(max_h, vy1 + 520.0)
         clip_w = round(max(40.0, min(max_w - vx1, vx2 - vx1)), 1)
@@ -1552,7 +1533,6 @@ def _build_zoomed_comparison_png_b64(
         from PIL import Image, ImageDraw
 
         img_a = Image.open(io.BytesIO(after_crop_bytes)).convert("RGB")
-        # Не раздуваем итоговый PNG сверх ~1150px на панель
         eff_scale = min(scale, 1150.0 / max(1, img_a.width))
         eff_scale = max(1.0, eff_scale)
         aw, ah = int(img_a.width * eff_scale), int(img_a.height * eff_scale)
@@ -1591,8 +1571,6 @@ def _build_zoomed_comparison_png_b64(
             draw = ImageDraw.Draw(canvas)
             draw.text((8, 7), "ZOOMED TARGET REGION (AFTER)", fill=(160, 230, 180))
 
-        # Если доступен ещё и отдельный unchecked_ref при наличии BEFORE != AFTER, добавим полоску сверху не нужно —
-        # но если want extra baseline при ретрае, left_img уже является UNCHECKED REFERENCE!
         buf = io.BytesIO()
         canvas.save(buf, format="PNG", optimize=True)
         return base64.b64encode(buf.getvalue()).decode("utf-8")
@@ -1703,7 +1681,6 @@ def verify_microbatch_visually(
             except Exception:
                 after_crop_bytes = None
             if after_crop_bytes:
-                # Если среди действий есть TOGGLE_CHECK и нет эталона пустого чекбокса — попробуем снять нетронутый соседний чекбокс
                 has_toggle = any((a.get("action_name") or "").upper() == "TOGGLE_CHECK" for a in executed_actions)
                 eff_unchecked_ref = unchecked_ref_bytes
                 if has_toggle and not eff_unchecked_ref:
@@ -1827,13 +1804,13 @@ Respond strictly in valid JSON:
         content = resp.choices[0].message.content if hasattr(resp, "choices") else str(resp)
         data = parse_general_json(content)
         if not isinstance(data, dict) or not isinstance(data.get("items"), list):
-            print(f"⚠️ [VISION CHECK] Не удалось разобрать JSON ответа Vision ({len(content or '')} символов)")
+            print(f"[VISION CHECK] Не удалось разобрать JSON ответа Vision ({len(content or '')} символов)")
             return None
         if screenshot_sha256:
             data["_screenshot_sha256"] = screenshot_sha256
         return data
     except Exception as e_vis:
-        print(f"⚠️ [VISION CHECK] Ошибка вызова Vision: {str(e_vis)[:80]}")
+        print(f"[VISION CHECK] Ошибка вызова Vision: {str(e_vis)[:80]}")
         return None
 
 

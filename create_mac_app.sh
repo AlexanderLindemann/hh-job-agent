@@ -5,17 +5,15 @@ PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_DIR="$PROJECT_DIR/Job Agent.app"
 OLD_APP_DIR="$PROJECT_DIR/HH Job Agent.app"
 
-echo "🔨 Создание macOS приложения: $APP_DIR"
+echo "Создание macOS приложения: $APP_DIR"
 
-# Удаляем старое приложение HH Job Agent.app, если оно существует
 if [ -d "$OLD_APP_DIR" ]; then
-    echo "🧹 Удаление старого бандла: $OLD_APP_DIR"
+    echo "Удаление старого бандла: $OLD_APP_DIR"
     rm -rf "$OLD_APP_DIR"
 fi
 
-# Убедимся, что иконка собрана
 if [ ! -f "$PROJECT_DIR/assets/AppIcon.icns" ]; then
-    echo "🎨 Сборка иконки приложения через assets/generate_icon.py..."
+    echo "Сборка иконки приложения через assets/generate_icon.py..."
     python3 "$PROJECT_DIR/assets/generate_icon.py"
 fi
 
@@ -23,7 +21,6 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS"
 mkdir -p "$APP_DIR/Contents/Resources"
 
-# Копируем скомпилированную иконку в ресурсы бандла
 cp "$PROJECT_DIR/assets/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
 cat <<'EOF' > "$APP_DIR/Contents/MacOS/launcher"
@@ -82,9 +79,8 @@ cat <<'EOF' > "$APP_DIR/Contents/Info.plist"
 </plist>
 EOF
 
-# Мгновенное применение иконки в Finder через Cocoa API (NSWorkspace.setIcon)
 if [ -f "$PROJECT_DIR/assets/icon_1024.png" ]; then
-    echo "🌟 Установка иконки бандла в Finder..."
+    echo "Установка иконки бандла в Finder..."
     swift -e "
 import Cocoa
 let img = NSImage(contentsOfFile: \"$PROJECT_DIR/assets/icon_1024.png\")
@@ -92,8 +88,7 @@ _ = NSWorkspace.shared.setIcon(img, forFile: \"$APP_DIR\", options: [])
 " 2>/dev/null || true
 fi
 
-# Регистрация бандла в LaunchServices macOS
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" 2>/dev/null || true
 touch "$APP_DIR"
 
-echo "✅ Приложение успешно создано: $APP_DIR"
+echo "Приложение успешно создано: $APP_DIR"

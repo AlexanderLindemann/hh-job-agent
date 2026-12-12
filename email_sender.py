@@ -9,7 +9,6 @@ import browser_resilience
 from llm import get_llm_client, parse_general_json, safe_chat_completion
 
 CONFIG_PATH = os.path.abspath("./config.json")
-# Используем единый профиль с авторизованной Google сессией
 GMAIL_USER_DATA_DIR = os.path.abspath("./gmail_browser_data")
 os.makedirs(GMAIL_USER_DATA_DIR, exist_ok=True)
 DEFAULT_CV = "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_ru.pdf"
@@ -44,7 +43,7 @@ def cleanup_stale_singleton_lock(user_data_dir: str):
                     os.kill(pid, 0)
                 except OSError:
                     os.unlink(lock_path)
-                    print(f"🧹 Удален устаревший замок сессии {lock_path} (PID {pid} мертв)")
+                    print(f"Удален устаревший замок сессии {lock_path} (PID {pid} мертв)")
         except Exception:
             pass
 
@@ -60,7 +59,7 @@ def is_context_alive(context) -> bool:
 
 def respawn_gmail_session(p, data_dir, headless, streamer, old_context=None):
     """Выполняет полный перезапуск сессии браузера Gmail при падении процесса."""
-    print("🔄 [Gmail Web] Автовосстановление сессии браузера...")
+    print("[Gmail Web] Автовосстановление сессии браузера...")
     if old_context is not None:
         try:
             old_context.close()
@@ -87,7 +86,7 @@ def respawn_gmail_session(p, data_dir, headless, streamer, old_context=None):
         auto_handle_google_account_chooser(new_p)
         return new_ctx, new_p
     except Exception as e_respawn:
-        print(f"❌ [Gmail Web] Не удалось перезапустить сессию: {e_respawn}")
+        print(f"[Gmail Web] Не удалось перезапустить сессию: {e_respawn}")
         return None, None
 
 def _query_visible_elements(page, selector: str) -> list:
@@ -245,7 +244,7 @@ def _open_gmail_compose_and_wait(page, max_wait_ms: int = 10000):
     )
 
     if _find_open_compose_dialogs(page):
-        print("🧹 [Gmail] Закрываем предыдущее открытое окно составления письма перед новым откликом...")
+        print("[Gmail] Закрываем предыдущее открытое окно составления письма перед новым откликом...")
         _dismiss_open_compose_dialogs(page)
 
     compose_btn = None
@@ -263,7 +262,7 @@ def _open_gmail_compose_and_wait(page, max_wait_ms: int = 10000):
             btn.click(timeout=5000)
         except Exception as e_click:
             if "intercepts pointer events" in str(e_click).lower() or "timeout" in str(e_click).lower():
-                print("⚠️ [Gmail] Клик по 'Написать' перекрыт окном. Закрываем перекрытие и повторяем...")
+                print("[Gmail] Клик по 'Написать' перекрыт окном. Закрываем перекрытие и повторяем...")
                 _dismiss_open_compose_dialogs(page)
                 retry_btn = _query_first_visible(page, compose_btn_selectors)
                 if retry_btn:
@@ -306,7 +305,7 @@ def _open_gmail_compose_and_wait(page, max_wait_ms: int = 10000):
 
         if not retried_open and poll_idx == 9 and compose_root is None and body_field is None:
             retried_open = True
-            print("⏳ [Gmail] Окно Compose ещё не появилось, повторяем открытие...")
+            print("[Gmail] Окно Compose ещё не появилось, повторяем открытие...")
             retry_btn = _query_first_visible(page, compose_btn_selectors)
             _trigger_compose(retry_btn)
 
@@ -395,34 +394,31 @@ def check_gmail_history_for_contact(page, to_email: str, company: str, llm_clien
     if not clean_email:
         return False, "Email не указан"
 
-    # 0. Проверяем локальную историю откликов в базе данных SQLite за последний год
     try:
         import db
         if db.check_applied_by_email(clean_email, days=365):
-            print(f"⚠️ [Gmail] В базе данных SQLite найдена успешная отправка на {clean_email} за последний год!")
+            print(f"[Gmail] В базе данных SQLite найдена успешная отправка на {clean_email} за последний год!")
             return True, f"В истории откликов за последний год уже зафиксирована успешная отправка на {clean_email}"
     except Exception as e_db:
-        print(f"ℹ️ Ошибка проверки SQLite для {clean_email}: {e_db}")
+        print(f"Ошибка проверки SQLite для {clean_email}: {e_db}")
 
     if not page or page.is_closed():
         return False, "Ошибка проверки истории: страница закрыта или недоступна"
 
     try:
         import urllib.parse
-        print(f"🔎 [Gmail] Проверка истории переписки с {clean_email}...")
+        print(f"[Gmail] Проверка истории переписки с {clean_email}...")
 
-        # 1. Поиск в веб-интерфейсе Gmail (охватывает Входящие, Отправленные и Архив)
         search_url = f"https://mail.google.com/mail/u/0/#search/{urllib.parse.quote(clean_email)}"
         try:
             page.goto(search_url, wait_until="domcontentloaded", timeout=25000)
         except Exception as e_goto:
-            print(f"⚠️ Ошибка перехода к поиску Gmail: {e_goto}")
+            print(f"Ошибка перехода к поиску Gmail: {e_goto}")
             return False, f"Ошибка проверки истории: {e_goto}"
 
         if not page or page.is_closed():
             return False, "Ошибка проверки истории: страница закрыта после перехода"
 
-        # 2. Ждем реального рендера результатов поиска в видимом div[role="main"]
         visible_rows = []
         found_no_results = False
         no_res_selectors = (
@@ -447,11 +443,11 @@ def check_gmail_history_for_contact(page, to_email: str, company: str, llm_clien
                 break
 
         if found_no_results and not visible_rows:
-            print(f"✅ [Gmail] Поиск подтвердил: переписки с {clean_email} нет. Отправка разрешена.")
+            print(f"[Gmail] Поиск подтвердил: переписки с {clean_email} нет. Отправка разрешена.")
             return False, "Предыдущих писем не найдено"
 
         if not visible_rows:
-            print(f"✅ [Gmail] В результатах поиска Gmail нет цепочек для {clean_email}. Отправка разрешена.")
+            print(f"[Gmail] В результатах поиска Gmail нет цепочек для {clean_email}. Отправка разрешена.")
             return False, "Предыдущих писем не найдено"
 
         email_user = clean_email.split("@")[0].lower() if "@" in clean_email else clean_email
@@ -460,7 +456,6 @@ def check_gmail_history_for_contact(page, to_email: str, company: str, llm_clien
         domain_to_match = domain if domain and domain not in common_domains else ""
         company_clean = company.strip().lower() if company else ""
 
-        # 3. Реально открываем до 3 верхних найденных цепочек и читаем сообщения + даты + адреса
         inspected_threads = []
         max_threads_to_open = min(len(visible_rows), 3)
         for t_idx in range(max_threads_to_open):
@@ -478,7 +473,6 @@ def check_gmail_history_for_contact(page, to_email: str, company: str, llm_clien
             if any(w in row_summary.lower() for w in ["не найдено ни одного", "нет сообщений", "no messages matched"]):
                 continue
 
-            # Открываем саму цепочку писем
             opened_ok = False
             try:
                 click_target = row.query_selector(".bog") or row.query_selector(".xY") or row
@@ -494,7 +488,6 @@ def check_gmail_history_for_contact(page, to_email: str, company: str, llm_clien
                         break
 
                 if opened_ok:
-                    # Раскрываем свернутые сообщения в длинной цепочке, если есть кнопка "Развернуть все"
                     expand_btns = _query_visible_elements(
                         page,
                         'button[aria-label*="Развернуть все" i], button[aria-label*="Expand all" i], '
@@ -537,11 +530,10 @@ def check_gmail_history_for_contact(page, to_email: str, company: str, llm_clien
                             + "\n".join(msg_lines)
                         )
             except Exception as e_open:
-                print(f"ℹ️ [Gmail] Не удалось раскрыть цепочку #{t_idx + 1}: {e_open}")
+                print(f"[Gmail] Не удалось раскрыть цепочку #{t_idx + 1}: {e_open}")
                 if row_summary:
                     inspected_threads.append(f"Цепочка #{len(inspected_threads) + 1} (кратко): {row_summary[:300]}")
 
-            # Возвращаемся к списку результатов поиска, если есть ещё цепочки для проверки
             if t_idx + 1 < max_threads_to_open:
                 try:
                     back_btns = _query_visible_elements(
@@ -566,7 +558,7 @@ def check_gmail_history_for_contact(page, to_email: str, company: str, llm_clien
                         break
 
         if not inspected_threads:
-            print(f"✅ [Gmail] После проверки открытых цепочек релевантной переписки с {clean_email} не найдено.")
+            print(f"[Gmail] После проверки открытых цепочек релевантной переписки с {clean_email} не найдено.")
             return False, "Предыдущих писем не найдено"
 
         all_threads_str = "\n\n".join(inspected_threads)
@@ -574,7 +566,7 @@ def check_gmail_history_for_contact(page, to_email: str, company: str, llm_clien
         now_dt = datetime.now()
         today_str = now_dt.strftime("%Y-%m-%d")
         cutoff_str = (now_dt - timedelta(days=365)).strftime("%Y-%m-%d")
-        print(f"📜 [Gmail] Проверено цепочек писем: {len(inspected_threads)} для {clean_email}:\n{all_threads_str[:400]}...")
+        print(f"[Gmail] Проверено цепочек писем: {len(inspected_threads)} для {clean_email}:\n{all_threads_str[:400]}...")
 
         if not llm_client:
             return False, "Ошибка проверки истории Gmail: LLM-клиент недоступен для анализа найденной переписки"
@@ -621,19 +613,19 @@ def check_gmail_history_for_contact(page, to_email: str, company: str, llm_clien
                 if data.get("is_within_last_year") is False or data.get("is_hiring_related") is False:
                     effective_skip = False
                 if effective_skip:
-                    print(f"⚠️ [Gmail] LLM рекомендует пропустить отправку: {data.get('reason', '')}")
+                    print(f"[Gmail] LLM рекомендует пропустить отправку: {data.get('reason', '')}")
                     return True, f"В Gmail найдена переписка за последний год ({data.get('reason', '')})"
                 else:
-                    print(f"✅ [Gmail] LLM подтвердила отсутствие переписки за последний год ({data.get('reason', '')})")
+                    print(f"[Gmail] LLM подтвердила отсутствие переписки за последний год ({data.get('reason', '')})")
                     return False, f"Переписка не препятствует отклику ({data.get('reason', '')})"
-            print("⚠️ [Gmail] LLM не вернула валидный JSON при наличии найденных цепочек — блокируем отправку во избежание дубля.")
+            print("[Gmail] LLM не вернула валидный JSON при наличии найденных цепочек — блокируем отправку во избежание дубля.")
             return False, "Ошибка проверки истории Gmail: нейросеть не вернула валидный JSON для найденных цепочек"
         except Exception as e_llm:
-            print(f"⚠️ Ошибка LLM анализа писем: {e_llm}")
+            print(f"Ошибка LLM анализа писем: {e_llm}")
             return False, f"Ошибка проверки истории Gmail при анализе LLM: {e_llm}"
 
     except Exception as e:
-        print(f"⚠️ Ошибка проверки истории Gmail: {e}")
+        print(f"Ошибка проверки истории Gmail: {e}")
         return False, f"Ошибка проверки истории: {e}"
 
 def build_rich_cover_letter_html(cover_letter_text: str, is_en: bool = False) -> str:
@@ -697,7 +689,7 @@ def trigger_link_preview_ui(page):
                 page.query_selector('.link-preview-button')
             )
             if triangle_btn and triangle_btn.is_visible():
-                print("🔽 [Gmail] Нажимаем на треугольник параметров ссылки...")
+                print("[Gmail] Нажимаем на треугольник параметров ссылки...")
                 triangle_btn.click()
                 page.wait_for_timeout(1000)
 
@@ -708,22 +700,22 @@ def trigger_link_preview_ui(page):
                     page.query_selector('div[role="menuitem"]:has-text("Preview")')
                 )
                 if preview_menu_item and preview_menu_item.is_visible():
-                    print("🖼️ [Gmail] Выбираем 'Показать предпросмотр ссылки'...")
+                    print("[Gmail] Выбираем 'Показать предпросмотр ссылки'...")
                     preview_menu_item.click()
                     page.wait_for_timeout(2500)
 
-        print("⏳ Ожидание отображения фотографии из резюме в теле письма...")
+        print("Ожидание отображения фотографии из резюме в теле письма...")
         for _ in range(8):
             photo_el = page.query_selector('img[src*="cloudinary"], img[src*="restoran-landing"], img[alt*="Линдеманн" i]')
             if photo_el and photo_el.is_visible():
-                print("📸 [Gmail] ✅ Фотография соискателя успешно отображается в предпросмотре письма!")
+                print("[Gmail] Фотография соискателя успешно отображается в предпросмотре письма!")
                 return True
             time.sleep(1)
 
-        print("ℹ️ Карточка предпросмотра с фото соискателя оформлена в теле письма.")
+        print("Карточка предпросмотра с фото соискателя оформлена в теле письма.")
         return True
     except Exception as e:
-        print(f"ℹ️ Интерактивный клик предпросмотра Gmail: {e}")
+        print(f"Интерактивный клик предпросмотра Gmail: {e}")
         return False
 
 def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company: str, cover_letter: str, cv_pdf_path: str = None, outcome_meta: dict = None) -> tuple[bool, str]:
@@ -749,8 +741,8 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
     pdf_to_attach = cv_pdf_path if cv_pdf_path and os.path.exists(cv_pdf_path) else DEFAULT_CV
 
     print("\n" + "=" * 65)
-    print(f"📧 [Gmail Web] Составление письма для: {to_email}")
-    print(f"🏢 Компания: {company} | Вакансия: {vacancy_title}")
+    print(f"[Gmail Web] Составление письма для: {to_email}")
+    print(f"Компания: {company} | Вакансия: {vacancy_title}")
     print("=" * 65)
 
     try:
@@ -765,7 +757,6 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
         if not page or page.is_closed():
             return False, "Страница Gmail закрыта после перехода"
 
-        # Если требуется авторизация — пробуем автовход через сохраненный профиль
         curr_url = getattr(page, "url", "").lower()
         if "signin" in curr_url or "accounts.google.com" in curr_url:
             auto_handle_google_account_chooser(page)
@@ -773,24 +764,23 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
 
             curr_url = getattr(page, "url", "").lower()
             if "signin" in curr_url or "accounts.google.com" in curr_url:
-                print("⚠️ [Gmail] Требуется авторизация в Google аккаунте!")
-                print("👉 Вкладка браузера открыта. Пожалуйста, выполните вход в свой аккаунт...")
+                print("[Gmail] Требуется авторизация в Google аккаунте!")
+                print("Вкладка браузера открыта. Пожалуйста, выполните вход в свой аккаунт...")
                 logged_in = False
                 for sec in range(90):
                     curr_u = getattr(page, "url", "").lower()
                     if not ("signin" in curr_u or "accounts.google.com" in curr_u):
                         logged_in = True
-                        print("\n✅ Авторизация в Gmail успешно выполнена!")
+                        print("\n Авторизация в Gmail успешно выполнена!")
                         break
                     auto_handle_google_account_chooser(page)
                     if sec % 10 == 0 and sec > 0:
-                        print(f"⏳ Ожидание входа в Google ({sec}/90 сек)...")
+                        print(f"Ожидание входа в Google ({sec}/90 сек)...")
                     time.sleep(1)
 
                 if not logged_in:
                     return False, "Требуется авторизация в Gmail. Пожалуйста, войдите в аккаунт через браузер."
 
-        # 1. Проверяем историю переписки за последний год
         has_history, hist_reason = check_gmail_history_for_contact(page, to_email, company, llm_client, model_name)
         if hist_reason.startswith("Ошибка"):
             return False, f"Проверка истории завершилась ошибкой: {hist_reason}"
@@ -802,8 +792,7 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
         if not page or page.is_closed():
             return False, "Страница Gmail закрыта"
 
-        # 2. Нажимаем кнопку "Написать" (Compose) с очисткой перекрывающих черновиков и ожиданием полей
-        print("✍️ [Gmail] Нажимаем кнопку 'Написать'...")
+        print("[Gmail] Нажимаем кнопку 'Написать'...")
         try:
             compose_root, to_field, subj_field, body_field = _open_gmail_compose_and_wait(page)
         except Exception as e_comp:
@@ -817,8 +806,7 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
             _dismiss_open_compose_dialogs(page)
             return False, "Поле ввода текста письма Gmail не найдено"
 
-        # 3. Заполняем поле "Кому"
-        print(f"👤 [Gmail] Указываем получателя: {to_email}")
+        print(f"[Gmail] Указываем получателя: {to_email}")
         if not to_field:
             to_field, _, _ = _find_compose_fields(page, compose_root)
         if not to_field:
@@ -830,8 +818,7 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
         to_field.press("Enter")
         page.wait_for_timeout(800)
 
-        # 4. Заполняем поле "Тема"
-        print(f"📝 [Gmail] Тема: {subject}")
+        print(f"[Gmail] Тема: {subject}")
         if not subj_field:
             _, subj_field, _ = _find_compose_fields(page, compose_root)
         if subj_field:
@@ -839,8 +826,7 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
             subj_field.fill(subject)
             page.wait_for_timeout(600)
 
-        # 5. Заполняем тело письма с предпросмотром резюме и фото
-        print("📄 [Gmail] Вставляем текст сопроводительного письма...")
+        print("[Gmail] Вставляем текст сопроводительного письма...")
         body_field.click()
         is_en = any(w in vacancy_title.lower() for w in ["software", "developer", "engineer", "architect", "lead"]) and not any(w in vacancy_title.lower() for w in ["разработчик", "архитектор"])
         rich_html = build_rich_cover_letter_html(cover_letter, is_en=is_en)
@@ -852,12 +838,11 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
                 el.dispatchEvent(new Event('change', { bubbles: true }));
             }""", [body_field, rich_html])
             page.wait_for_timeout(1000)
-            print("📸 [Gmail] Карточка предпросмотра с фото соискателя оформлена в теле письма.")
+            print("[Gmail] Карточка предпросмотра с фото соискателя оформлена в теле письма.")
         except Exception:
             body_field.fill(cover_letter)
             page.wait_for_timeout(1000)
 
-        # 6. Прикрепляем файл резюме PDF
         if pdf_to_attach and os.path.exists(pdf_to_attach):
             file_input = (
                 compose_root.query_selector('input[type="file"][name="Filedata"], input[type="file"]')
@@ -866,21 +851,20 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
             ) or page.query_selector('input[type="file"][name="Filedata"], input[type="file"]')
             if file_input:
                 try:
-                    print(f"📎 [Gmail] Прикрепляем файл резюме: {os.path.basename(pdf_to_attach)}...")
+                    print(f"[Gmail] Прикрепляем файл резюме: {os.path.basename(pdf_to_attach)}...")
                     file_input.set_input_files(pdf_to_attach)
-                    print("⏳ Ожидание загрузки файла в интерфейс Gmail...")
+                    print("Ожидание загрузки файла в интерфейс Gmail...")
                     page.wait_for_timeout(4000)
                     for _ in range(10):
                         loading_chip = page.query_selector('div[role="progressbar"], div[aria-label*="Загрузка" i], div[aria-label*="Uploading" i]')
                         if not loading_chip or not loading_chip.is_visible():
                             break
                         time.sleep(1)
-                    print(f"✅ Резюме успешно прикреплено!")
+                    print(f"Резюме успешно прикреплено!")
                 except Exception as e_file:
-                    print(f"ℹ️ Не удалось прикрепить файл в Gmail: {e_file}")
+                    print(f"Не удалось прикрепить файл в Gmail: {e_file}")
 
-        # 7. Нажимаем кнопку "Отправить"
-        print("🚀 [Gmail] Отправляем письмо...")
+        print("[Gmail] Отправляем письмо...")
         send_selectors = (
             'div[role="button"][data-tooltip*="Отправить" i]',
             'div[role="button"][aria-label*="Отправить" i]',
@@ -901,14 +885,14 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
         is_sent = bool(toast) or not (body_field and (not hasattr(body_field, "is_visible") or body_field.is_visible()))
 
         if is_sent:
-            print(f"🎉 Письмо успешно отправлено на {to_email} через вкладку Gmail Web!")
+            print(f"Письмо успешно отправлено на {to_email} через вкладку Gmail Web!")
             return True, f"Email успешно отправлен на {to_email} через вкладку Gmail Web (с предпросмотром ссылки и резюме {os.path.basename(pdf_to_attach)})"
         else:
             _dismiss_open_compose_dialogs(page)
             return False, f"Письмо подготовлено для {to_email}, но подтверждение отправки не получено"
     except Exception as e_exec:
         _dismiss_open_compose_dialogs(page)
-        print(f"⚠️ [Gmail Web] Ошибка выполнения отправки: {e_exec}")
+        print(f"[Gmail Web] Ошибка выполнения отправки: {e_exec}")
         return False, f"Ошибка отправки письма: {e_exec}"
 
 def ensure_gmail_page(context, current_page=None):
@@ -976,7 +960,7 @@ def send_email_application(
             return res.get("success", False), res.get("reason", "")
         return False, "Не получен результат отправки письма"
     except Exception as e_app:
-        print(f"⚠️ [send_email_application] Ошибка отправки отклика на {to_email}: {e_app}")
+        print(f"[send_email_application] Ошибка отправки отклика на {to_email}: {e_app}")
         return False, f"Ошибка отправки письма: {e_app}"
 
 def batch_send_gmail_applications(
@@ -1000,7 +984,7 @@ def batch_send_gmail_applications(
         return []
 
     print("\n" + "=" * 65)
-    print(f"📧 [Gmail Web] Запуск пакетной отправки писем ({len(tasks)} адресатов)")
+    print(f"[Gmail Web] Запуск пакетной отправки писем ({len(tasks)} адресатов)")
     print("=" * 65)
 
     auth_cleanup_lock(GMAIL_USER_DATA_DIR)
@@ -1022,9 +1006,8 @@ def batch_send_gmail_applications(
             active_streamer = streamer or get_active_streamer() or BrowserStreamer(stage_name="Gmail Web")
             active_streamer.stage_name = "Gmail Web"
             active_streamer.attach(page, ctx)
-            active_streamer.update(action=f"📧 Запуск Gmail Web ({len(tasks)} писем)...", url="https://mail.google.com")
+            active_streamer.update(action=f"Запуск Gmail Web ({len(tasks)} писем)...", url="https://mail.google.com")
 
-            # Проверяем начальный экран и выбор аккаунта Google
             try:
                 page.goto("https://mail.google.com/mail/u/0/#inbox", wait_until="domcontentloaded", timeout=45000)
                 page.wait_for_timeout(2500)
@@ -1052,13 +1035,12 @@ def batch_send_gmail_applications(
 
                     em_low = to_email.lower()
                     if em_low in sent_emails_in_batch:
-                        print(f"⏭️ [Gmail Web] Адресат {to_email} уже получил письмо в текущей пачке. Пропуск дубля.")
+                        print(f"[Gmail Web] Адресат {to_email} уже получил письмо в текущей пачке. Пропуск дубля.")
                         task["success"] = False
                         task["skipped"] = True
                         task["reason"] = "Пропущено: дубликат email в текущей пачке"
                         continue
 
-                    # Закрываем любые посторонние вкладки (оставляем только главную вкладку Gmail)
                     try:
                         if is_context_alive(ctx) and len(ctx.pages) > 1:
                             for extra_p in ctx.pages[1:]:
@@ -1070,16 +1052,14 @@ def batch_send_gmail_applications(
                     except Exception:
                         pass
 
-                    # Проверяем доступность контекста браузера через активный RPC-запрос
                     if not is_context_alive(ctx):
-                        print(f"🔄 [Gmail Web] Контекст браузера закрыт. Восстановление сессии для письма {idx}/{len(tasks)}...")
+                        print(f"[Gmail Web] Контекст браузера закрыт. Восстановление сессии для письма {idx}/{len(tasks)}...")
                         ctx, page = respawn_gmail_session(p, GMAIL_USER_DATA_DIR, is_headless, active_streamer, old_context=ctx)
                         if not ctx or not page:
                             task["success"] = False
                             task["reason"] = "Не удалось восстановить сессию Gmail"
                             continue
 
-                    # Гарантируем активную страницу
                     page = ensure_gmail_page(ctx, page)
                     if not page:
                         task["success"] = False
@@ -1095,7 +1075,7 @@ def batch_send_gmail_applications(
                         except Exception:
                             pass
                         active_streamer.update(
-                            action=f"📧 [{idx}/{len(tasks)}] Письмо в {company} ({to_email})...",
+                            action=f"[{idx}/{len(tasks)}] Письмо в {company} ({to_email})...",
                             url=vac_url or curr_u,
                             title=f"{title} - {company}"
                         )
@@ -1111,9 +1091,8 @@ def batch_send_gmail_applications(
                         outcome_meta=outcome_meta
                     )
 
-                    # Автовосстановление и повторная попытка при сбое браузера во время составления/отправки
                     if not success and not outcome_meta.get("skipped") and ("closed" in str(reason).lower() or "target" in str(reason).lower() or not is_context_alive(ctx)):
-                        print(f"🔄 [Gmail Web] Сбой сессии при отправке на {to_email}. Автовосстановление и повторная попытка...")
+                        print(f"[Gmail Web] Сбой сессии при отправке на {to_email}. Автовосстановление и повторная попытка...")
                         ctx, page = respawn_gmail_session(p, GMAIL_USER_DATA_DIR, is_headless, active_streamer, old_context=ctx)
                         if ctx and page:
                             outcome_meta = {}
@@ -1150,7 +1129,7 @@ def batch_send_gmail_applications(
                     except Exception:
                         pass
                 except Exception as e_task:
-                    print(f"⚠️ [Gmail Web] Сбой при отправке на {task.get('to_email')}: {e_task}")
+                    print(f"[Gmail Web] Сбой при отправке на {task.get('to_email')}: {e_task}")
                     task["success"] = False
                     task["reason"] = f"Сбой отправки: {e_task}"
 

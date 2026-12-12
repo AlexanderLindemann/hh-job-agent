@@ -75,7 +75,6 @@ export const ResumeSummaryWidget: React.FC<ResumeSummaryWidgetProps> = ({
         setData(json)
       }
     } catch {
-      // ignore transient network errors
     }
   }, [])
 
@@ -250,7 +249,6 @@ export const ResumeSummaryWidget: React.FC<ResumeSummaryWidgetProps> = ({
         className="p-0 bg-[#0c0c0f] text-neutral-100 rounded-2xl border border-white/25 shadow-[0_24px_64px_rgba(0,0,0,0.85)] max-w-3xl w-[92vw] max-h-[86vh] m-auto font-sans outline-none overflow-hidden"
       >
         <div className="flex flex-col max-h-[calc(86vh-2px)] px-6 py-6">
-          {/* Clean Header: specialty title only, zero vertical shift on edit */}
           <div className="pb-5 shrink-0">
             <div className="flex items-center justify-between gap-3 min-h-[28px]">
               {editingKey === 'resume_title' ? (
@@ -283,7 +281,6 @@ export const ResumeSummaryWidget: React.FC<ResumeSummaryWidgetProps> = ({
             </div>
           </div>
 
-          {/* Scrollable Airy Body */}
           <div className="flex-1 min-h-0 overflow-y-auto scroll-dark space-y-5 pr-1">
             {saveError && (
               <div className="px-4 py-2 rounded-xl bg-red-500/10 text-xs text-red-300" role="alert">
@@ -297,10 +294,8 @@ export const ResumeSummaryWidget: React.FC<ResumeSummaryWidgetProps> = ({
               </div>
             ) : (
               <>
-                {/* Search Queries, Tone & Filtering */}
                 <section className="p-4 rounded-2xl bg-white/[0.03] space-y-4">
                   <div className="flex flex-wrap items-center gap-2 text-xs">
-                    {/* Target query pill (fixed h-8 so edit never shifts layout) */}
                     <div className="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg bg-white/[0.08] text-white">
                       {editingKey === 'target_query' ? (
                         <input
@@ -324,7 +319,6 @@ export const ResumeSummaryWidget: React.FC<ResumeSummaryWidgetProps> = ({
                       />
                     </div>
 
-                    {/* City pill (fixed h-8) */}
                     <div className="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg bg-white/[0.04] text-neutral-300">
                       {editingKey === 'city' ? (
                         <input
@@ -348,7 +342,6 @@ export const ResumeSummaryWidget: React.FC<ResumeSummaryWidgetProps> = ({
                       />
                     </div>
 
-                    {/* Remote format toggle (fixed h-8) */}
                     <button
                       type="button"
                       disabled={isSaving}
@@ -358,7 +351,6 @@ export const ResumeSummaryWidget: React.FC<ResumeSummaryWidgetProps> = ({
                       {data?.only_remote ? 'Только удалённо' : 'Любой формат'}
                     </button>
 
-                    {/* Min fit score pill (fixed h-8) */}
                     <div className="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg bg-white/[0.04] text-neutral-300">
                       {editingKey === 'min_fit_score' ? (
                         <input
@@ -388,7 +380,6 @@ export const ResumeSummaryWidget: React.FC<ResumeSummaryWidgetProps> = ({
                     </div>
                   </div>
 
-                  {/* RU Keywords */}
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2 min-h-[24px]">
                       <span className="text-xs text-neutral-400">Ключевые слова (RU)</span>
@@ -445,7 +436,6 @@ export const ResumeSummaryWidget: React.FC<ResumeSummaryWidgetProps> = ({
                     )}
                   </div>
 
-                  {/* EN Keywords */}
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2 min-h-[24px]">
                       <span className="text-xs text-neutral-400">Ключевые слова (EN)</span>
@@ -502,7 +492,6 @@ export const ResumeSummaryWidget: React.FC<ResumeSummaryWidgetProps> = ({
                     )}
                   </div>
 
-                  {/* Cover Letter Tone */}
                   <div className="space-y-2 pt-1">
                     <div className="flex items-center justify-between gap-2 min-h-[24px]">
                       <span className="text-xs text-neutral-400">Тон и акценты писем</span>
@@ -538,7 +527,6 @@ export const ResumeSummaryWidget: React.FC<ResumeSummaryWidgetProps> = ({
                   </div>
                 </section>
 
-                {/* General Candidate Data (synced with Q&A, fixed cell height — zero shift) */}
                 <section className="p-4 rounded-2xl bg-white/[0.03] space-y-3">
                   <div className="text-xs text-neutral-400">Общие данные соискателя</div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -602,7 +590,6 @@ export const ResumeSummaryWidget: React.FC<ResumeSummaryWidgetProps> = ({
                   </div>
                 </section>
 
-                {/* Cover Letter Templates (RU / EN) */}
                 <section className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {(['ru', 'en'] as const).map((langKey) => {
                     const tpl = data?.cover_letters?.[langKey] || ''
@@ -645,7 +632,6 @@ export const ResumeSummaryWidget: React.FC<ResumeSummaryWidgetProps> = ({
                   })}
                 </section>
 
-                {/* Structured LLM Profile Digests */}
                 {(data?.resume_structured_ru || data?.resume_short) && (
                   <section className="p-4 rounded-2xl bg-white/[0.03] space-y-2">
                     <div className="flex items-center justify-between gap-2 min-h-[24px]">
@@ -723,7 +709,6 @@ export const ResumeSummaryWidget: React.FC<ResumeSummaryWidgetProps> = ({
                   </section>
                 )}
 
-                {/* Generated Vacancy Validation Prompts (RU domestic / EN international) */}
                 {(
                   [
                     {
@@ -787,7 +772,6 @@ export const ResumeSummaryWidget: React.FC<ResumeSummaryWidgetProps> = ({
             )}
           </div>
 
-          {/* Clean Footer: subtle 'Сохранено' left of Update Resume, no Q&A counter */}
           <div className="pt-5 flex items-center justify-end gap-3 shrink-0">
             <span
               aria-live="polite"

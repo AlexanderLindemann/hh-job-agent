@@ -70,7 +70,6 @@ export function bootstrapBridgeFromUrl(): void {
       window.history.replaceState(null, '', cleanUrl)
     }
   } catch {
-    // ignore storage/URL errors
   }
 }
 
@@ -95,7 +94,6 @@ export function setCustomApiBase(url: string): void {
       localStorage.setItem(API_BASE_STORAGE_KEY, normalized)
     }
   } catch {
-    // ignore
   }
 }
 
@@ -118,7 +116,6 @@ export function setBridgeToken(token: string): void {
       localStorage.setItem(BRIDGE_TOKEN_STORAGE_KEY, trimmed)
     }
   } catch {
-    // ignore
   }
 }
 
@@ -276,7 +273,6 @@ export async function readNdjsonStream<T = Record<string, unknown>>(
       try {
         onEvent(JSON.parse(trimmed) as T)
       } catch {
-        // ignore incomplete chunk
       }
     }
   }
@@ -284,7 +280,6 @@ export async function readNdjsonStream<T = Record<string, unknown>>(
     try {
       onEvent(JSON.parse(buffer.trim()) as T)
     } catch {
-      // ignore trailing noise
     }
   }
 }

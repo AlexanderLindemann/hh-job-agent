@@ -153,7 +153,6 @@ class BrowserStreamer:
         self._playwright_thread_id: int = threading.get_ident()
         _active_streamer = self
 
-        # Фоновый поток для неблокирующей плавной отправки кадров
         self.sender_thread = threading.Thread(target=self._sender_loop, daemon=True)
         self.sender_thread.start()
 
@@ -325,7 +324,6 @@ class BrowserStreamer:
                         self.has_new_data = True
                         self._refresh_requested = False
 
-                # Подтверждаем получение кадра CDP для непрерывного потока
                 if session_id and self.cdp_session and self.session_generation == current_gen:
                     try:
                         session.send("Page.screencastFrameAck", {"sessionId": session_id})
@@ -347,9 +345,9 @@ class BrowserStreamer:
                 "maxHeight": 1280,
                 "everyNthFrame": 1
             })
-            print("🎥 [STREAM] CDP Screencast активирован (аппаратный захват кадров, до 5 FPS в UI).")
+            print("[STREAM] CDP Screencast активирован (аппаратный захват кадров, до 5 FPS в UI).")
         except Exception as e:
-            print(f"ℹ️ [STREAM] CDP Screencast недоступен ({e}), используется режим снимков.")
+            print(f"[STREAM] CDP Screencast недоступен ({e}), используется режим снимков.")
 
     def attach(self, page, context=None, target_url: str = None):
         """Подключает стример к переданной странице Playwright."""
@@ -363,7 +361,7 @@ class BrowserStreamer:
                 return
 
             if self.is_page_locked and self.active_page and not getattr(self.active_page, "is_closed", lambda: True)() and self.active_page != page:
-                print(f"🔒 [STREAM] Стример заблокирован на активной форме/капче. Переключение на другую страницу проигнорировано.")
+                print(f"[STREAM] Стример заблокирован на активной форме/капче. Переключение на другую страницу проигнорировано.")
                 return
 
             self._playwright_thread_id = threading.get_ident()
@@ -377,14 +375,12 @@ class BrowserStreamer:
                     self.current_url = target_url
                     self.has_new_data = True
 
-            # Автоматическое отслеживание открытия новых вкладок (вешаем не более 1 раза на контекст)
             def handle_new_page(new_p):
                 if self.is_page_locked:
-                    print(f"🔒 [STREAM] Стример заблокирован на капче/форме. Новая вкладка {getattr(new_p, 'url', '')} проигнорирована.")
+                    print(f"[STREAM] Стример заблокирован на капче/форме. Новая вкладка {getattr(new_p, 'url', '')} проигнорирована.")
                     return
                 try:
                     curr_url = getattr(new_p, "url", "") or ""
-                    # Если открылась пустая вкладка (about:blank), ждем загрузки реального URL
                     if not curr_url or "about:blank" in curr_url:
                         def on_dom(target=new_p):
                             try:
@@ -392,7 +388,7 @@ class BrowserStreamer:
                                     return
                                 t_url = target.url or ""
                                 if t_url and "about:blank" not in t_url:
-                                    print(f"📑 [STREAM] Вкладка загрузила URL: {t_url}. Переключение стримера...")
+                                    print(f"[STREAM] Вкладка загрузила URL: {t_url}. Переключение стримера...")
                                     self.attach(target, context)
                             except Exception:
                                 pass
@@ -400,7 +396,7 @@ class BrowserStreamer:
                         return
                 except Exception:
                     pass
-                print(f"📑 [STREAM] Открыта новая вкладка: {getattr(new_p, 'url', '')}. Переключение стримера...")
+                print(f"[STREAM] Открыта новая вкладка: {getattr(new_p, 'url', '')}. Переключение стримера...")
                 self.attach(new_p, context)
 
             try:
@@ -410,10 +406,8 @@ class BrowserStreamer:
             except Exception:
                 pass
 
-            # Подключаем CDP Screencast для аппаратного видеопотока
             self._init_cdp(page)
 
-            # Обновляем текущий URL и делаем стартовый снимок если CDP не активен
             try:
                 curr_url = getattr(page, "url", "") or ""
                 if curr_url and "about:blank" not in curr_url:
@@ -424,10 +418,10 @@ class BrowserStreamer:
                     self.snap_and_send(page, f"Открытие: {target_url or curr_url}")
             except Exception:
                 pass
-            print("🎥 [STREAM] Сессия трансляции экрана активирована в Studio.")
+            print("[STREAM] Сессия трансляции экрана активирована в Studio.")
 
         except Exception as e:
-            print(f"⚠️ [STREAM] Ошибка инициализации стримера: {e}")
+            print(f"[STREAM] Ошибка инициализации стримера: {e}")
 
     def update(self, action: str = None, url: str = None, title: str = None, score: float = None):
         """Обновляет статус действия и URL для трансляции в интерфейс."""
@@ -510,7 +504,6 @@ class BrowserStreamer:
                 x = event_data.get("x", 0)
                 y = event_data.get("y", 0)
                 self.active_page.mouse.click(x, y)
-                # Быстрый снимок сразу после клика для мгновенного отклика UI
                 time.sleep(0.08)
                 self.snap_and_send(self.active_page, f"Клик пользователя ({x}, {y})")
                 return True
@@ -535,7 +528,6 @@ class BrowserStreamer:
                 x = event_data.get("x")
                 y = event_data.get("y")
                 
-                # Позиционируем мышь, если координаты переданы, иначе по центру экрана (чтобы не попадать в fixed header)
                 if x is not None and y is not None:
                     try:
                         self.active_page.mouse.move(x, y)
@@ -549,13 +541,11 @@ class BrowserStreamer:
                     except Exception:
                         pass
 
-                # 1. Посылаем wheel событие в активный элемент под курсором
                 try:
                     self.active_page.mouse.wheel(delta_x, delta_y)
                 except Exception:
                     pass
 
-                # 2. Гарантированный fallback через window.scrollBy
                 try:
                     self.active_page.evaluate(f"window.scrollBy({delta_x}, {delta_y})")
                 except Exception:
@@ -566,7 +556,7 @@ class BrowserStreamer:
                 return True
 
         except Exception as e:
-            print(f"⚠️ [STREAM] Ошибка выполнения интерактивного действия ({ev_type}): {e}")
+            print(f"[STREAM] Ошибка выполнения интерактивного действия ({ev_type}): {e}")
             return False
 
         return False
@@ -577,7 +567,6 @@ class BrowserStreamer:
             payload = None
             now = time.time()
             with self.lock:
-                # Если давно (>= 3с) не приходило новых кадров, помечаем необходимость фонового рефреша
                 if (
                     self.is_active
                     and not self.is_screencast_paused
@@ -586,7 +575,6 @@ class BrowserStreamer:
                 ):
                     self._refresh_requested = True
 
-                # Отправляем при наличии новых данных или каждые 2.0 секунды для keepalive синхронизации состояния
                 if self.has_new_data or (now - self.last_sent_time > 2.0 and self.latest_frame):
                     payload = {
                         "frame": self.latest_frame,
@@ -625,7 +613,7 @@ class BrowserStreamer:
                 except Exception:
                     pass
 
-            time.sleep(0.18)  # ~5 FPS: плавное видео без перегрузки CPU и сети
+            time.sleep(0.18)
 
     def process_interactions(self, page=None) -> int:
         """
@@ -669,11 +657,11 @@ class BrowserStreamer:
                     if text:
                         try:
                             from captcha_solver import fill_and_submit_text_captcha
-                            print(f"⌨️ [Streamer] Получен ввод капчи из интерфейса: '{text}'. Заполняем форму...")
+                            print(f"[Streamer] Получен ввод капчи из интерфейса: '{text}'. Заполняем форму...")
                             fill_and_submit_text_captcha(target_page, text)
                             executed += 1
                         except Exception as e_cap:
-                            print(f"⚠️ [Streamer] Ошибка при вводе капчи: {e_cap}")
+                            print(f"[Streamer] Ошибка при вводе капчи: {e_cap}")
                 elif ev_type == "key":
                     key = ev.get("key", "")
                     if key:
@@ -684,7 +672,7 @@ class BrowserStreamer:
                     target_page.mouse.wheel(0, delta_y)
                     executed += 1
             except Exception as e:
-                print(f"⚠️ [STREAM] Ошибка выполнения действия ({ev_type}): {e}")
+                print(f"[STREAM] Ошибка выполнения действия ({ev_type}): {e}")
 
         if executed > 0:
             try:

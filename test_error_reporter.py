@@ -68,7 +68,6 @@ def test_llm_clustering_verification_and_regression_lifecycle():
 
                 with patch("llm.get_llm_client", return_value=object()), \
                      patch("llm.safe_chat_completion", side_effect=llm_replies):
-                    # 1-й сбой: новая корневая причина
                     rec1 = error_reporter.report_failure_incident(
                         platform="hh",
                         source_file="search_and_apply.py",
@@ -84,7 +83,6 @@ def test_llm_clustering_verification_and_regression_lifecycle():
                     assert rec1["occurrence_count"] == 1
                     assert not report_file.exists()
 
-                    # 2-й сбой с другой формулировкой — LLM объединяет в ту же корневую причину!
                     rec2 = error_reporter.report_failure_incident(
                         platform="hh",
                         source_file="search_and_apply.py",
@@ -100,7 +98,6 @@ def test_llm_clustering_verification_and_regression_lifecycle():
                     assert rec2["occurrence_count"] == 2
                     assert report_file.exists()
 
-                    # Проверяем API: перевод в 'verifying', затем подтверждение в 'verified'
                     from fastapi.testclient import TestClient
                     import app_server
                     client = TestClient(app_server.app)
@@ -120,7 +117,6 @@ def test_llm_clustering_verification_and_regression_lifecycle():
                     assert '"disabled": false' not in prompt_text
                     assert "```python" not in prompt_text
 
-                    # Без текста от нейросети о внесённой правке закрыть инцидент нельзя
                     r_bad = client.post("/api/recurring_errors/resolve", json={
                         "error_signature": rec2["error_signature"],
                         "resolution_note": "ok",
@@ -138,7 +134,6 @@ def test_llm_clustering_verification_and_regression_lifecycle():
                     assert data_res["verifying_items"][0]["status"] == "verifying"
                     assert data_res["verifying_items"][0]["resolution_note"] == "Закрываем баннер куки до клика в apply_with_letter_in_modal"
 
-                    # Имитируем прошедшие 26 часов и 5 обработанных HH-вакансий без сбоев
                     past_resolved = (datetime.now() - timedelta(hours=26)).isoformat()
                     after_resolved = (datetime.now() - timedelta(hours=1)).isoformat()
                     with db.get_connection() as conn:
@@ -162,8 +157,6 @@ def test_llm_clustering_verification_and_regression_lifecycle():
                     assert data_ver["verifying_items"][0]["status"] == "verified"
                     assert data_ver["verifying_items"][0]["runs_since_resolved"] == 5
 
-                    # Проверяем регрессию: если ошибка случилась снова ПОСЛЕ подтверждения правки,
-                    # она сразу появляется в активном списке и в промпте появляется блок регрессии!
                     rec3 = error_reporter.report_failure_incident(
                         platform="hh",
                         source_file="search_and_apply.py",
@@ -188,7 +181,6 @@ def test_llm_clustering_verification_and_regression_lifecycle():
                     assert "Попытка #1" in reg_item["prompt"]
                     assert "Закрываем баннер куки до клика в apply_with_letter_in_modal" in reg_item["prompt"]
 
-                    # Проверяем dismiss после повторного resolve
                     client.post("/api/recurring_errors/resolve", json={
                         "error_signature": rec2["error_signature"],
                         "resolution_note": "Удалили устаревший клик и добавили wait_for_selector",
@@ -199,7 +191,6 @@ def test_llm_clustering_verification_and_regression_lifecycle():
 
                 browser.close()
 
-            # Проверяем универсальный захват из logger.py для любых сайтов + дедупликацию по URL
             import logger
             with error_reporter._DEDUP_LOCK:
                 error_reporter._RECENT_REPORTED_KEYS.clear()
@@ -228,7 +219,6 @@ def test_llm_clustering_verification_and_regression_lifecycle():
                     status="НЕ УДАЛОСЬ ОТКЛИКНУТЬСЯ",
                     reason="Submit button not found",
                 )
-                # Повторный вызов для ТОГО ЖЕ URL в течение 60 сек дедуплицируется (count остаётся 1)
                 logger.log_application(
                     platform="External ATS",
                     title="Java Dev",
@@ -239,7 +229,6 @@ def test_llm_clustering_verification_and_regression_lifecycle():
                     status="НЕ УДАЛОСЬ ОТКЛИКНУТЬСЯ",
                     reason="Submit button not found",
                 )
-                # Второй сбой на ДРУГОЙ вакансии того же внешнего домена -> count = 2, platform = external:boards.greenhouse.io
                 logger.log_application(
                     platform="External ATS",
                     title="Kotlin Dev",
@@ -256,8 +245,6 @@ def test_llm_clustering_verification_and_regression_lifecycle():
                 for i in ext_incidents
             ), f"Expected external:boards.greenhouse.io recurring incident, got: {ext_incidents}"
 
-            # Проверяем, что недоступный внешний сайт (is_actionable_incident=false от LLM) НЕ записывается в инциденты
-            # и что chrome-error://chromewebdata/ никогда не становится external:chromewebdata
             assert error_reporter._canonical_platform_label("external", "chrome-error://chromewebdata/") == "external"
             with error_reporter._DEDUP_LOCK:
                 error_reporter._RECENT_REPORTED_KEYS.clear()
@@ -283,7 +270,6 @@ def test_llm_clustering_verification_and_regression_lifecycle():
             all_open = db.get_recurring_error_incidents(min_occurrences=1, status="open")
             assert not any("yandex.ru" in str(i.get("platform", "")) or "missing-4887" in str(i.get("sample_urls", "")) for i in all_open)
 
-            # Проверяем _compact_dom_snapshot: сохраняет alerts/headings/buttons, убирает дубль url и пустые поля
             comp = error_reporter._compact_dom_snapshot(
                 {
                     "url": "https://hh.ru/vacancy/111",
@@ -313,4 +299,4 @@ def test_llm_clustering_verification_and_regression_lifecycle():
 
 if __name__ == "__main__":
     test_llm_clustering_verification_and_regression_lifecycle()
-    print("✅ All error reporter LLM clustering & verification lifecycle tests passed!")
+    print("All error reporter LLM clustering & verification lifecycle tests passed!")

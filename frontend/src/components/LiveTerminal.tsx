@@ -26,7 +26,6 @@ interface LiveTerminalProps {
   onSendInput?: (input: string) => void
 }
 
-// Fallback stage numbering for default stages
 const KNOWN_STAGE_NUMBERS: Record<string, number> = {
   retry_failed: 1,
   'повтор неуспешных откликов': 1,
@@ -52,7 +51,6 @@ const KNOWN_STAGE_NUMBERS: Record<string, number> = {
   'linkedin (easy apply & ats)': 9,
 }
 
-// Determines the 1-based stage number
 function resolveStageNumber(
   stageStr?: string | null,
   text?: string,
@@ -60,16 +58,13 @@ function resolveStageNumber(
 ): number | null {
   if (stageStr) {
     const s = stageStr.trim().toLowerCase()
-    // Deferred and custom URL stages do not belong to numbered pipeline stages 1..9
     if (s.startsWith('deferred') || s.startsWith('custom_url')) {
       return null
     }
-    // Already numeric
     const asNum = parseInt(s, 10)
     if (!isNaN(asNum) && String(asNum) === s) {
       return asNum
     }
-    // Search in current stages list
     if (stages && stages.length > 0) {
       const idx = stages.findIndex(
         (st) =>
@@ -79,13 +74,11 @@ function resolveStageNumber(
       )
       if (idx !== -1) return idx + 1
     }
-    // Search in known stage map
     if (KNOWN_STAGE_NUMBERS[s] !== undefined) {
       return KNOWN_STAGE_NUMBERS[s]
     }
   }
 
-  // Deduce stage from platform names in text if stage is empty/unspecified
   if (text) {
     const t = text.toLowerCase()
     if (t.includes('hh.ru') || t.includes('headhunter') || t.includes('[hh]')) {
@@ -106,7 +99,6 @@ function resolveStageNumber(
   return null
 }
 
-// Check if a line is solely a separator (dashes, equals, etc.)
 function isSeparatorLine(text: string): boolean {
   if (!text) return true
   const trimmed = text.trim()
@@ -114,7 +106,6 @@ function isSeparatorLine(text: string): boolean {
   return /^[-=_~*─—]{3,}$/.test(trimmed)
 }
 
-// Formats chat follow-up reminder notices into concise single line: "Company: отправлено DD.MM.YYYY — напоминать рано"
 function formatFollowupNotice(text: string): string {
   const m = text.match(/\[(.*?)\s*\|.*?\]\s*Отклик отправлен\s*(\d+)\s*дн\.\s*назад.*?Следующая проверка:\s*([0-9]{2}\.[0-9]{2}\.[0-9]{4})/i)
   if (m) {
@@ -128,53 +119,43 @@ function formatFollowupNotice(text: string): string {
   return text
 }
 
-// Strips ALL emojis, pictographs, dingbats, and redundant bracketed platform names
 function cleanLogText(text: string): string {
   if (!text) return ''
   let cleaned = text
 
-  // 1. Remove all emojis, pictographs, dingbats, and decorative symbols
   cleaned = cleaned
     .replace(/\p{Extended_Pictographic}/gu, '')
     .replace(/[\u{1F1E6}-\u{1F1FF}\u{FE00}-\u{FE0F}\u{200D}\u{2600}-\u{27BF}\u{2B50}\u{2B55}\u{2934}\u{2935}\u{2139}\u{3030}\u{25AA}-\u{25FE}]/gu, '')
 
-  // 2. Format follow-up notice if present
   cleaned = formatFollowupNotice(cleaned)
 
-  // 3. Handle [Platform | 'query'] patterns -> ['query']
   cleaned = cleaned.replace(
     /\[(hh\.ru|hh|headhunter|habr\s*career|habr|хабр|getmatch|hirify\.me|hirify|telegram|телеграм|gmail|linkedin)\s*\|\s*([^\]]+)\]/gi,
     '[$2]'
   )
 
-  // 4. Remove standalone [Platform] brackets
   cleaned = cleaned.replace(
     /\[(hh\.ru|hh|headhunter|habr\s*career|habr|хабр|getmatch|hirify\.me|hirify|telegram|телеграм|gmail|linkedin|smart\s*retry)\]\s*/gi,
     ''
   )
 
-  // 5. Remove any raw file log timestamps or level prefixes: [YYYY-MM-DD HH:MM:SS] [hh] [INFO]
   cleaned = cleaned.replace(/^\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\]\s*(?:\[[^\]]+\]\s*)*(?:\[(INFO|WARNING|ERROR|SUCCESS)\]\s*)?/i, '')
 
-  // 6. Clean redundant trailing verdict in [ЛОГ] lines: [ЛОГ] ... -> ПРОПУЩЕНО (не Java) (long text...)
   if (cleaned.startsWith('[ЛОГ') || cleaned.includes('[ЛОГ]')) {
     cleaned = cleaned.replace(/\s*\([^)]*(?:ваканси|требует|опыт|стек|навык|резюме|соискател|кандидат|разработ)[^)]*\)$/i, '')
   }
 
-  // 7. Clean up leftover double spaces and leading spaces
   cleaned = cleaned.replace(/^[ \t]+/, '').replace(/[ \t]{2,}/g, ' ')
 
   return cleaned
 }
 
-// Determines the correct descriptive neural module name based on context and task
 function getLlmModuleName(rawText: string, _stageNum: number | null, stageStr?: string | null): string {
   const t = rawText.toLowerCase()
   const s = (stageStr || '').toLowerCase()
   const taskMatch = rawText.match(/task=([^\s]+)/i)
   const task = (taskMatch ? taskMatch[1] : '').toLowerCase()
 
-  // 1. Explicit task= mappings (always evaluated BEFORE any text/stage fallbacks)
   if (task === 'vacancy_market_classification') {
     return '[Классификатор рынка]'
   }
@@ -247,7 +228,6 @@ function getLlmModuleName(rawText: string, _stageNum: number | null, stageStr?: 
     return '[Веб-аудит]'
   }
 
-  // 2. Fallback matching by spaced Russian task names / text / stage context
   if (t.includes('оценка соответствия')) {
     return '[Модуль соответствия]'
   }
@@ -283,17 +263,14 @@ function getLlmModuleName(rawText: string, _stageNum: number | null, stageStr?: 
   return '[Нейросеть]'
 }
 
-// Semantic level detection (guarantees error/warning logs get proper coloring)
 function getEffectiveLevel(log: LogEntry): 'error' | 'warning' | 'success' | 'stage_start' | 'info' {
   const t = (log?.text || '').toLowerCase()
 
-  // Follow-up notices are calm neutral info, never bright green
   if (t.includes('напоминать рано') || t.includes('напоминание рано')) {
     return 'info'
   }
 
   if (log.level === 'error' || log.level === 'warning' || log.level === 'success' || log.level === 'stage_start') {
-    // If backend marked "напоминать рано" as success, override to info:
     if (log.level === 'success' && (t.includes('напоминать рано') || t.includes('напоминание рано'))) {
       return 'info'
     }
@@ -305,22 +282,21 @@ function getEffectiveLevel(log: LogEntry): 'error' | 'warning' | 'success' | 'st
   if (t.startsWith('[ok]') || t.includes(': подтверждено')) {
     return 'success'
   }
-  if (t.includes('❌') || t.includes('ошибка') || t.includes('error') || t.includes('exception') || t.includes('failed')) {
+  if (t.includes('ошибка') || t.includes('error') || t.includes('exception') || t.includes('failed')) {
     return 'error'
   }
-  if (t.includes('⚠️') || t.includes('внимание') || t.includes('warning')) {
+  if (t.includes('внимание') || t.includes('warning')) {
     return 'warning'
   }
-  if (t.includes('✅') || t.includes('успешно') || t.includes('success')) {
+  if (t.includes('успешно') || t.includes('success')) {
     return 'success'
   }
-  if (t.startsWith('▶️') || t.includes('начало этапа') || t.startsWith('этап ') || t.startsWith('этап:')) {
+  if (t.includes('начало этапа') || t.startsWith('этап ') || t.startsWith('этап:')) {
     return 'stage_start'
   }
   return 'info'
 }
 
-// Serious, calm, mature colors for timestamps corresponding to filter / level
 function getTimestampColor(level: 'error' | 'warning' | 'success' | 'stage_start' | 'info'): string {
   switch (level) {
     case 'error':
@@ -336,16 +312,13 @@ function getTimestampColor(level: 'error' | 'warning' | 'success' | 'stage_start
   }
 }
 
-// Mature styling for log line container and text
 function getLogClass(level: 'error' | 'warning' | 'success' | 'stage_start' | 'info', text: string = ''): string {
   if (text.startsWith('> ') || text.startsWith('❯ ')) {
     return 'text-[#86e2ab] font-medium bg-neutral-950/70 border-l-2 border-[#225739]'
   }
-  // Vacancy line: bold font to cleanly separate jobs without horizontal dash lines
   if (text.startsWith('Вакансия:') || text.match(/^\[\d+\]\s*Вакансия:/i) || text.includes('Вакансия:')) {
     return 'font-bold text-white bg-neutral-900/60 px-1 py-1 mt-1 border-l-2 border-neutral-600'
   }
-  // Stage header: bold distinctive styling
   if (text.startsWith('ЭТАП') || text.startsWith('Этап') || level === 'stage_start' || text.startsWith('Начало этапа:')) {
     return 'font-bold text-neutral-100 bg-neutral-850 px-1.5 py-1 mt-2 border-l-2 border-neutral-400'
   }
@@ -361,7 +334,6 @@ function getLogClass(level: 'error' | 'warning' | 'success' | 'stage_start' | 'i
   }
 }
 
-// Parsed evaluation log data
 interface EvaluationInfo {
   isEvaluation: boolean
   scoreText: string
@@ -371,7 +343,6 @@ interface EvaluationInfo {
 
 function parseEvaluationLog(cleanText: string): EvaluationInfo {
   const lower = cleanText.toLowerCase()
-  // Do not treat skip notices or comparisons as evaluation cards
   if (lower.includes('пропуск') || lower.includes('пропускаем') || lower.includes('ниже порога') || lower.includes('<')) {
     return { isEvaluation: false, scoreText: '', verdictPreview: '', fullVerdict: '' }
   }
@@ -391,7 +362,6 @@ function parseEvaluationLog(cleanText: string): EvaluationInfo {
     }
   }
 
-  // Extract verdict / reason
   let fullVerdict = ''
   const verdictMatch = cleanText.match(/(?:вердикт|verdict)[\s:]*(.+)/i)
   if (verdictMatch) {
@@ -403,7 +373,6 @@ function parseEvaluationLog(cleanText: string): EvaluationInfo {
     }
   }
 
-  // Must have a real meaningful verdict of at least 4 characters to be an evaluation card
   if (!fullVerdict || fullVerdict.length < 4) {
     return { isEvaluation: false, scoreText: '', verdictPreview: '', fullVerdict: '' }
   }
@@ -418,7 +387,6 @@ function parseEvaluationLog(cleanText: string): EvaluationInfo {
   }
 }
 
-// Parsed vacancy header info
 interface VacancyInfo {
   isVacancyHeader: boolean
   prefix?: string
@@ -430,7 +398,6 @@ function parseVacancyHeader(cleanText: string): VacancyInfo | null {
   if (!cleanText) return null
   const trimmed = cleanText.trim()
 
-  // Match "[3] Вакансия: ...", "#1 Вакансия: ...", "#1Вакансия: ...", or "Вакансия: ..."
   const m1 = trimmed.match(/^(?:\[([^\]]+)\]\s*|#?(\d+)\s*)?Вакансия:\s*(.+)$/i)
   if (m1) {
     let prefix = ''
@@ -442,7 +409,6 @@ function parseVacancyHeader(cleanText: string): VacancyInfo | null {
     }
     const rest = m1[3].trim()
 
-    // Check if title has company like "Title | Компания: ..."
     const compMatch = rest.match(/^(.+?)\s*\|\s*Компания:\s*(.+)$/i)
     if (compMatch) {
       return {
@@ -459,7 +425,6 @@ function parseVacancyHeader(cleanText: string): VacancyInfo | null {
     }
   }
 
-  // Match "Компания: ... | Вакансия: ..."
   const m2 = trimmed.match(/^Компания:\s*([^|]+)\s*\|\s*Вакансия:\s*(.+)$/i)
   if (m2) {
     return {
@@ -469,7 +434,6 @@ function parseVacancyHeader(cleanText: string): VacancyInfo | null {
     }
   }
 
-  // Match "[Стр. ... | Вакансия ...] ... "
   const m3 = trimmed.match(/^\[(Стр\.[^\]]+)\]\s*(.+)$/i)
   if (m3 && m3[1].toLowerCase().includes('ваканси')) {
     return {
@@ -576,24 +540,19 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
   const [history, setHistory] = useState<string[]>([])
   const [historyIndex, setHistoryIndex] = useState<number>(-1)
 
-  // Expandable reason state for evaluation logs
   const [expandedLogKeys, setExpandedLogKeys] = useState<Record<string, boolean>>({})
 
-  // Flag and refs to distinguish programmatic pin-to-bottom from deliberate user scroll up
   const isProgrammaticScrollRef = useRef<boolean>(false)
   const lastScrollTopRef = useRef<number>(0)
   const autoScrollEnabledRef = useRef<boolean>(true)
   const userScrolledUpRef = useRef<boolean>(false)
 
-  // Smooth appearance streaming buffer
   const [displayedLogs, setDisplayedLogs] = useState<LogEntry[]>([])
   const pendingLogsRef = useRef<LogEntry[]>([])
   const isPacingRef = useRef<boolean>(false)
   const prevLogsLengthRef = useRef<number>(0)
 
-  // Sync incoming logs with smooth pacing queue to avoid abrupt jumps
   useEffect(() => {
-    // If cleared
     if (logs.length === 0) {
       setDisplayedLogs([])
       pendingLogsRef.current = []
@@ -604,7 +563,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
       return
     }
 
-    // Initial load or bulk batch: display immediately without artificial delay
     if (prevLogsLengthRef.current === 0 || logs.length - prevLogsLengthRef.current > 8) {
       setDisplayedLogs(logs)
       pendingLogsRef.current = []
@@ -612,13 +570,11 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
       return
     }
 
-    // Incremental live streaming logs arrived
     if (logs.length > prevLogsLengthRef.current) {
       const incoming = logs.slice(prevLogsLengthRef.current)
       prevLogsLengthRef.current = logs.length
       pendingLogsRef.current.push(...incoming)
 
-      // Start smooth drain loop if not already running
       if (!isPacingRef.current) {
         isPacingRef.current = true
 
@@ -652,10 +608,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
     }
   }, [logs])
 
-  // Transform and consolidate logs:
-  // 1. Removes separator lines (-------------------)
-  // 2. Replaces [LLM_LIVE_START], [LLM_LIVE_END] and "Быстрая оценка..." with single module line
-  // 3. Detects evaluation logs for single-line accordion
   const processedLogs = useMemo<ProcessedLogItem[]>(() => {
     const result: ProcessedLogItem[] = []
 
@@ -663,12 +615,10 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
       const log = displayedLogs[i]
       const rawText = log.text || ''
 
-      // Skip separator lines completely
       if (isSeparatorLine(rawText)) {
         continue
       }
 
-      // Skip redundant "Быстрая оценка соответствия..." line because LLM module line represents it
       if (
         rawText.includes('Быстрая оценка соответствия через') ||
         rawText.includes('Оценка соответствия через')
@@ -676,7 +626,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
         continue
       }
 
-      // Skip redundant [ЛОГ] and [ЛОГ ОБНОВЛЕН] lines because verdict, score and status are already displayed in evaluation card and status line
       if (
         rawText.startsWith('[ЛОГ') ||
         rawText.includes('[ЛОГ]') ||
@@ -685,7 +634,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
         continue
       }
 
-      // Skip redundant "Компания: ... | Язык вакансии ... | Резюме: ..." line
       if (
         rawText.includes('Язык вакансии') ||
         (rawText.includes('Компания:') && rawText.includes('Резюме:'))
@@ -695,13 +643,11 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
 
       const stageNum = resolveStageNumber(log.stage, rawText, stages)
 
-      // Check if it's an LLM Live telemetry event
       if (rawText.includes('[LLM_LIVE_START]')) {
         const modelMatch = rawText.match(/model=([^\s]+)/)
         const model = modelMatch ? modelMatch[1] : 'qwen/qwen3.5-9b'
         const moduleName = getLlmModuleName(rawText, stageNum, log.stage)
 
-        // Look ahead for matching [LLM_LIVE_END]
         let foundEnd: LogEntry | null = null
         for (let j = i + 1; j < displayedLogs.length; j++) {
           const nextText = displayedLogs[j]?.text || ''
@@ -737,7 +683,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
             llmDetails: details
           })
         } else {
-          // Model is actively thinking right now: shimmering dots
           result.push({
             key: `llm-${log.timestamp}-${i}`,
             log,
@@ -756,12 +701,10 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
         continue
       }
 
-      // Skip raw [LLM_LIVE_END] because it is merged into the START entry above
       if (rawText.includes('[LLM_LIVE_END]')) {
         continue
       }
 
-      // Skip redundant model timing line that duplicates [Модуль ...] (<time>с, <speed> ток/с)
       if (rawText.match(/Время:\s*[0-9\.]+с\s*\|\s*Скорость:\s*[0-9\.]+\s*ток\/сек/i)) {
         continue
       }
@@ -771,7 +714,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
         continue
       }
 
-      // Also skip [ЛОГ] or redundant company/resume line if it passed through cleanLogText
       if (
         cleanText.startsWith('[ЛОГ') ||
         cleanText.includes('[ЛОГ]') ||
@@ -803,7 +745,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
     return result
   }, [displayedLogs, stages])
 
-  // Filter logs based on active filter level and search query
   const filteredLogs = useMemo(() => {
     return processedLogs.filter((item) => {
       if (filterLevel !== 'all' && item.effectiveLvl !== filterLevel) {
@@ -826,7 +767,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
     userScrolledUpRef.current = isUserScrolledUp
   }, [autoScroll, isUserScrolledUp])
 
-  // Detect deliberate user upward scroll; ignore scrollHeight growth when logs arrive in bursts
   const handleScroll = useCallback(() => {
     const el = scrollContainerRef.current
     if (!el) return
@@ -836,17 +776,14 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
     if (isProgrammaticScrollRef.current) return
 
     const distanceFromBottom = el.scrollHeight - curTop - el.clientHeight
-    // Within 80px of bottom: pinned at bottom, keep auto-scroll ON
     if (distanceFromBottom <= 80) {
       setIsUserScrolledUp(false)
       setAutoScroll(true)
     } else if (curTop < prevTop - 2 && distanceFromBottom > 120) {
-      // Pause auto-scroll only when the user actively scrolled UP
       setIsUserScrolledUp(true)
     }
   }, [])
 
-  // Snap terminal scroll cleanly to the latest log line
   const scrollToBottom = useCallback(() => {
     const el = scrollContainerRef.current
     if (!el) return
@@ -862,13 +799,11 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
     })
   }, [])
 
-  // Pin to bottom synchronously on any log update while auto-scroll is active
   useLayoutEffect(() => {
     if (!autoScroll || isUserScrolledUp) return
     scrollToBottom()
   }, [filteredLogs, autoScroll, isUserScrolledUp, scrollToBottom])
 
-  // Keep pinned to bottom when inner content height or container size changes (bursts, wrapping, resize)
   useEffect(() => {
     const container = scrollContainerRef.current
     const content = contentRef.current
@@ -884,7 +819,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
     return () => ro.disconnect()
   }, [scrollToBottom])
 
-  // Focus input automatically when stage starts running
   useEffect(() => {
     if (isRunning && inputRef.current) {
       inputRef.current.focus()
@@ -903,7 +837,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
     }
   }
 
-  // Roving tabindex fallback for role="toolbar" when native focusgroup is unsupported
   useEffect(() => {
     const bar = toolbarRef.current
     if (!bar || 'focusGroup' in HTMLElement.prototype) return
@@ -1011,14 +944,11 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
 
   return (
     <div className={`flex flex-col w-full max-w-full h-full min-h-0 bg-neutral-900 rounded-none font-mono text-xs overflow-hidden ${className}`}>
-      {/* Live region for toolbar action announcements */}
       <p role="status" className="sr-only">
         {statusMessage}
       </p>
 
-      {/* Header Toolbar: Single-row, container-responsive filters + right-aligned action icons */}
       <div className="logs-toolbar-container w-full flex flex-nowrap items-center gap-1.5 px-2 sm:px-2.5 py-1.5 bg-neutral-950 border-b border-neutral-800/80 text-neutral-400 shrink-0">
-        {/* Desktop search input */}
         <input
           type="text"
           placeholder="Поиск в логах..."
@@ -1028,7 +958,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
           className="hidden lg:block logs-search-input bg-neutral-900 border border-neutral-800 text-neutral-200 placeholder-neutral-500 px-2.5 py-1 text-xs focus:outline-none focus:border-neutral-600 font-sans rounded-none"
         />
 
-        {/* Mobile search cube button or expanded input */}
         {isMobileSearchOpen ? (
           <div className="flex lg:hidden items-center gap-1 flex-1 min-w-0">
             <input
@@ -1088,7 +1017,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
             isMobileSearchOpen ? 'shrink-0 lg:flex-1' : 'flex-1'
           }`}
         >
-          {/* Status Filtering */}
           <div
             role="group"
             aria-label="Фильтр по уровню"
@@ -1141,7 +1069,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
             </button>
           </div>
 
-          {/* Right Action Icons: Auto Scroll, Copy, Clear — always on the right in the same row */}
           <div className="flex flex-nowrap items-center gap-1 shrink-0 ml-auto">
             <span role="separator" aria-orientation="vertical" className="logs-toolbar-separator mr-0.5" />
 
@@ -1194,7 +1121,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
         </div>
       </div>
 
-      {/* Terminal Output Container with instant bottom-pinning & non-jumping flow */}
       <div className="relative flex-1 min-h-0 w-full overflow-hidden">
         <div
           id="logs-output"
@@ -1214,7 +1140,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
             filteredLogs.map((item) => {
               const { key, log, effectiveLvl, stageNum, cleanText, evalInfo, vacancyInfo, isLlmLog, llmModuleName, llmModel, isThinking, llmDetails } = item
 
-              // 1. LLM Live Evaluation Log: Unified [Модуль соответствия] / [Модуль диалогов] with shimmering loading dots
               if (isLlmLog) {
                 return (
                   <div
@@ -1254,7 +1179,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
                 )
               }
 
-              // 2. Vacancy Header Line: Clean single line without backgrounds or borders, ellipsis if too long
               if (vacancyInfo && vacancyInfo.isVacancyHeader) {
                 return (
                   <div
@@ -1293,7 +1217,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
                 )
               }
 
-              // 3. Evaluation / Verdict Log: Strictly ONE line when collapsed, unfolds on click, clean blue dots without backgrounds/borders
               if (evalInfo.isEvaluation) {
                 const isExpanded = !!expandedLogKeys[key]
 
@@ -1336,7 +1259,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
                         </>
                       )}
 
-                      {/* Clean Blue Expander Dots - No boxes, no borders, no backgrounds */}
                       <span
                         className="text-sky-400 hover:text-sky-300 font-bold ml-1 cursor-pointer shrink-0 select-none tracking-widest text-xs"
                         title={isExpanded ? 'Свернуть в одну строку' : 'Развернуть полный вердикт'}
@@ -1348,7 +1270,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
                 )
               }
 
-              // 3.5 Action & Vision Status Lines (clean colored dot + uppercase action + concise rest)
               if (item.actionStatusInfo) {
                 const { status, action, rest } = item.actionStatusInfo
                 const dotColor =
@@ -1411,7 +1332,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
                 )
               }
 
-              // 4. Standard Clean Log Line (Emoji-free, stage digit only, no divider lines)
               return (
                 <div
                   key={key}
@@ -1440,7 +1360,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
           </div>
         </div>
 
-        {/* Floating pill when user scrolled up: only appears if user scrolled far up */}
         {isUserScrolledUp && (
           <div className="absolute bottom-2.5 right-3 z-10">
             <button
@@ -1460,7 +1379,6 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
         )}
       </div>
 
-      {/* Terminal Command Input Prompt (Interactive Stdin / Command Prompt) */}
       <form
         onSubmit={handleSubmit}
         className="w-full flex items-center gap-2 px-3 py-1.5 bg-neutral-950 border-t border-neutral-800 shrink-0 select-none"

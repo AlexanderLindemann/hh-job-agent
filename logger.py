@@ -110,7 +110,7 @@ def log_application(
         )
         return res
     except Exception as e_db:
-        print(f"⚠️ Ошибка сохранения в SQLite (log_application): {e_db}")
+        print(f"Ошибка сохранения в SQLite (log_application): {e_db}")
         return {}
 
 def update_application_log(
@@ -154,7 +154,7 @@ def update_application_log(
         )
         return res
     except Exception as e_db:
-        print(f"⚠️ Ошибка обновления в SQLite (update_application_log): {e_db}")
+        print(f"Ошибка обновления в SQLite (update_application_log): {e_db}")
         return {}
 
 def export_vacancies_to_csv(filepath: str = "vacancies_export.csv"):

@@ -516,7 +516,6 @@ def get_resume_summary(data_dir: Path) -> Dict[str, Any]:
             continue
         clean_candidate[k] = v
 
-    # Если general-поле было задано в Q&A (или отсутствует в candidate), отражаем его и здесь
     for item in answers:
         if not isinstance(item, dict):
             continue
@@ -689,7 +688,6 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
             "loaded": loaded,
         })
 
-    # 1. Bionic / LM Studio (ports 1235, 1234, configured url + lms CLI)
     lm_urls = []
     cfg_url = str(cfg.get("lm_studio_url") or "").strip().rstrip("/")
     if cfg_url and "11434" not in cfg_url:
@@ -710,8 +708,6 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
 
     lm_online_url, lm_loaded_ids = _probe_lm_urls()
 
-    # После перезагрузки компьютера программа может быть установлена, но сервер не запущен:
-    # автозапускаем её (lms CLI или само приложение) и ждём появления сервера — без действий пользователя.
     auto_started_provider = None
     if not lm_online_url and (lms_installed or lm_app_path):
         if lms_installed:
@@ -738,8 +734,6 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
         except Exception:
             lms_catalog = []
 
-    # Автоподхват ранее активной нейросети из config.json: если сервер онлайн и модель установлена,
-    # загружаем её в память автоматически — на шаге 2 она сразу будет выбрана и готова к работе.
     auto_loaded_previous_model = None
     prev_model = str(cfg.get("model_name") or "").strip()
     prev_url = str(cfg.get("lm_studio_url") or "").strip().rstrip("/")
@@ -783,13 +777,11 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
         for mid in lm_loaded_ids:
             _add_model("lmstudio", "Bionic / LM Studio", target_lm_url, mid, loaded=True)
 
-    # 2. Ollama (port 11434 + CLI)
     ollama_bin = _find_ollama_binary()
     ollama_base = "http://127.0.0.1:11434/v1"
     ollama_tags = _http_get_json("http://127.0.0.1:11434/api/tags", timeout=1.2)
     ollama_online = ollama_tags is not None
     if ollama_bin and not ollama_online:
-        # Автозапуск сервера Ollama после перезагрузки — без действий пользователя
         if _ensure_ollama_running(ollama_bin):
             ollama_tags = _http_get_json("http://127.0.0.1:11434/api/tags", timeout=1.2)
             ollama_online = ollama_tags is not None
@@ -809,7 +801,6 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
                 if m_name:
                     _add_model("ollama", "Ollama", ollama_base, m_name, loaded=True)
 
-    # 3. Other OpenAI-compatible local servers (llama.cpp / vLLM / LocalAI)
     for port, label in ((8080, "llama.cpp Server"), (8001, "Local OpenAI Server"), (5000, "Local LLM Server")):
         u = f"http://127.0.0.1:{port}/v1"
         data = _http_get_json(f"{u}/models", timeout=0.9)
@@ -825,7 +816,6 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
                 if item.get("id"):
                     _add_model(f"openai_{port}", label, u, item["id"], loaded=True)
 
-    # Сортируем: сначала мультимодальные (Vision + Text), затем уже загруженные в память
     discovered_models.sort(key=lambda m: (not m["is_multimodal"], not m["loaded"], m["model_id"]))
 
     return {
@@ -1226,7 +1216,6 @@ def extract_resume_text(filename: str = "", file_bytes: Optional[bytes] = None, 
                 return text
         except Exception:
             pass
-        # Stdlib fallback для .docx
         try:
             with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
                 xml_bytes = zf.read("word/document.xml")
@@ -1338,7 +1327,7 @@ def _call_onboarding_llm_json(
     last_error = "Нейросеть вернула некорректный JSON-ответ."
 
     for attempt in range(1, max(1, max_attempts) + 1):
-        print(f"🧠 [Onboarding LLM] Запрос к {model_name} ({lm_url}) [попытка {attempt}/{max_attempts}]...")
+        print(f"[Onboarding LLM] Запрос к {model_name} ({lm_url}) [попытка {attempt}/{max_attempts}]...")
         eff_prompt = user_prompt
         if attempt > 1:
             eff_prompt = (
@@ -1346,7 +1335,6 @@ def _call_onboarding_llm_json(
                 + "\n\nВАЖНО: предыдущий ответ не прошёл парсинг/валидацию JSON. "
                 "Верни ТОЛЬКО строго валидный, полностью закрытый JSON без markdown-пояснений и без лишнего текста, будь лаконичен в формулировках."
             )
-        # safe_chat_completion сам захватывает hardware_inference_lock (повторный захват вызвал бы deadlock)
         resp = llm.safe_chat_completion(
             client,
             model=model_name,
@@ -1402,7 +1390,6 @@ def _merge_candidate_fields(cfg: Dict[str, Any], extracted: Dict[str, Any], lang
             continue
         cand[key] = cleaned
 
-    # Синхронизация базовых полей, если пришли языковые варианты
     if lang == "ru" and extracted.get("city_ru") and _is_placeholder(cfg.get("city")):
         cfg["city"] = str(extracted["city_ru"]).strip()
     if lang == "en" and extracted.get("name_en"):
@@ -1427,12 +1414,10 @@ def _merge_qa_items(existing_answers: List[Dict[str, Any]], new_items: List[Dict
         if not kws:
             continue
         kw_set = set(kws)
-        # Пропускаем очевидное пересечение по основному ключевому слову
         duplicate = False
         for idx, ex_set in enumerate(existing_kw_sets):
             if kw_set & ex_set:
                 duplicate = True
-                # Если существующий элемент пустой/needs_review, а новый принёс ответ — обогащаем
                 if merged[idx].get("needs_review") and raw_item.get("answer") and not raw_item.get("needs_review"):
                     merged[idx]["answer"] = str(raw_item["answer"]).strip()
                     merged[idx]["needs_review"] = False
@@ -1481,7 +1466,6 @@ def process_uploaded_resume_stream(
         yield {"type": "error", "message": "Сначала подключите локальную нейросеть на Шаге 2."}
         return
 
-    # Сохраняем исходный файл резюме в cv/
     saved_cv_path = ""
     if file_bytes:
         ext = Path(filename or "resume.pdf").suffix.lower() or ".pdf"
@@ -1511,7 +1495,6 @@ def process_uploaded_resume_stream(
     yield {"type": "log", "text": f"[Текст] Извлечено символов: {len(resume_text)} (модель: {cfg.get('model_name')})"}
     resume_excerpt = resume_text[:12000]
 
-    # 1. Профиль кандидата и структурированное резюме
     yield {"type": "stage", "stage": "profile", "label": "Формирование профиля кандидата и шаблона писем..."}
     yield {"type": "log", "text": "[LLM 1/5] Извлечение профиля, контактов и шаблона писем..."}
     profile_sys = (
@@ -1584,7 +1567,6 @@ def process_uploaded_resume_stream(
     _save_json(cfg_path, cfg)
     yield {"type": "log", "text": f"[LLM 1/5] Профиль сохранён: {profile_json.get('resume_title') or 'OK'}"}
 
-    # 2. База вопросов и ответов: HR-чеклист (разбиваем на компактные пакеты)
     yield {"type": "stage", "stage": "qa_hr", "label": "Генерация HR-вопросов и анкетного скрининга..."}
     yield {"type": "log", "text": "[LLM 2/5] Формируем HR- и организационные вопросы..."}
     qa_data = _load_json(qa_path, {"answers": []})
@@ -1674,7 +1656,6 @@ def process_uploaded_resume_stream(
 
     yield {"type": "log", "text": f"[LLM 2/5] HR/анкетный блок готов: +{added_hr} вопросов"}
 
-    # 3. Стаж в годах по ключевым технологиям и стеку (компактный пакет 4-5 вопросов)
     yield {"type": "stage", "stage": "qa_exp", "label": "Генерация вопросов по стажу и стеку..."}
     yield {"type": "log", "text": "[LLM 3/5] Формируем вопросы про стаж в годах и ключевой стек..."}
     exp_target = "3–4" if (lang_norm == "en" and len(merged_answers) >= 15) else "4–5"
@@ -1725,7 +1706,6 @@ def process_uploaded_resume_stream(
     except Exception as e:
         yield {"type": "log", "text": f"[Предупреждение 3/5] {e}"}
 
-    # 4. Проектные, архитектурные и практические вопросы (компактный пакет 4-6 вопросов)
     yield {"type": "stage", "stage": "qa_tech", "label": "Генерация проектных и технических вопросов..."}
     yield {"type": "log", "text": "[LLM 4/5] Подбираем проектные, архитектурные и практические вопросы..."}
     tech_target_range = "3–4" if (lang_norm == "en" and len(merged_answers) >= 15) else "4–6"
@@ -1783,7 +1763,6 @@ def process_uploaded_resume_stream(
         pass
     yield {"type": "log", "text": f"[LLM 4/5] База Q&A обновлена: добавлено {added_count} (HR +{added_hr}, стаж +{added_exp}, проекты +{added_tech}), всего {len(merged_answers)}, требуют ответа {needs_review_count}"}
 
-    # 5. Батч генерации поисковых запросов
     yield {"type": "stage", "stage": "queries", "label": "Подбор ключевых поисковых запросов по вакансиям..."}
     yield {"type": "log", "text": "[LLM 5/5] Подбор ключевых запросов для поиска вакансий..."}
     queries_sys = (

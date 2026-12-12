@@ -3,10 +3,10 @@ import React, { useState, useEffect, useRef } from 'react'
 interface ResizableSplitLayoutProps {
   left: React.ReactNode
   right: React.ReactNode
-  defaultSplit?: number // default percentage for left panel, e.g. 58.33
-  minLeftPx?: number    // minimum width in px for left panel
-  minRightPx?: number   // minimum width in px for right panel
-  storageKey?: string   // localStorage key for persistence
+  defaultSplit?: number
+  minLeftPx?: number
+  minRightPx?: number
+  storageKey?: string
   leftClassName?: string
   rightClassName?: string
   className?: string
@@ -39,7 +39,6 @@ export const ResizableSplitLayout: React.FC<ResizableSplitLayoutProps> = ({
           }
         }
       } catch {
-        // ignore
       }
     }
     return defaultSplit
@@ -48,13 +47,11 @@ export const ResizableSplitLayout: React.FC<ResizableSplitLayoutProps> = ({
   const [isDragging, setIsDragging] = useState(false)
   const [isDesktop, setIsDesktop] = useState(false)
 
-  // Keep latest refs to avoid re-attaching listeners on every pointer move
   const minLeftPxRef = useRef(minLeftPx)
   const minRightPxRef = useRef(minRightPx)
   minLeftPxRef.current = minLeftPx
   minRightPxRef.current = minRightPx
 
-  // Track desktop breakpoint (lg = 1024px)
   useEffect(() => {
     const checkDesktop = () => {
       setIsDesktop(window.innerWidth >= 1024)
@@ -64,23 +61,19 @@ export const ResizableSplitLayout: React.FC<ResizableSplitLayoutProps> = ({
     return () => window.removeEventListener('resize', checkDesktop)
   }, [])
 
-  // Persist split ratio to localStorage
   useEffect(() => {
     try {
       localStorage.setItem(storageKey, splitRatio.toFixed(2))
     } catch {
-      // ignore
     }
   }, [splitRatio, storageKey])
 
-  // Start pointer drag
   const handlePointerDown = (e: React.PointerEvent) => {
     if (e.button !== 0) return
     setIsDragging(true)
     e.preventDefault()
   }
 
-  // Pointer drag listeners with requestAnimationFrame for smooth 60/120fps updates
   useEffect(() => {
     if (!isDragging) return
 
@@ -140,12 +133,10 @@ export const ResizableSplitLayout: React.FC<ResizableSplitLayoutProps> = ({
     }
   }, [isDragging])
 
-  // Reset to default ratio on double-click
   const handleDoubleClick = () => {
     setSplitRatio(defaultSplit)
   }
 
-  // Keyboard accessibility
   const handleKeyDown = (e: React.KeyboardEvent) => {
     const step = e.shiftKey ? 5 : 2
     if (e.key === 'ArrowLeft') {
@@ -173,12 +164,10 @@ export const ResizableSplitLayout: React.FC<ResizableSplitLayoutProps> = ({
         isDesktop ? 'overflow-hidden' : 'overflow-y-auto'
       } ${className}`}
     >
-      {/* Invisible overlay while dragging to guarantee smooth capture across iframes and text */}
       {isDragging && (
         <div className="fixed inset-0 z-50 cursor-col-resize select-none" />
       )}
 
-      {/* Left Column */}
       <div
         style={isDesktop ? { width: `${splitRatio}%` } : undefined}
         className={`w-full shrink-0 min-w-0 ${leftClassName || 'pr-0 lg:pr-3 space-y-5 h-full overflow-y-auto pb-6'}`}
@@ -186,7 +175,6 @@ export const ResizableSplitLayout: React.FC<ResizableSplitLayoutProps> = ({
         {left}
       </div>
 
-      {/* Dynamic Drag Handle Divider */}
       <div
         role="separator"
         tabIndex={0}
@@ -201,7 +189,6 @@ export const ResizableSplitLayout: React.FC<ResizableSplitLayoutProps> = ({
         className="hidden lg:flex flex-col items-center justify-center self-stretch w-4 -mx-2 shrink-0 cursor-col-resize select-none group z-20 focus:outline-none relative before:absolute before:inset-y-0 before:-left-2 before:-right-2 before:cursor-col-resize"
         title={`Потяните для изменения размера (двойной клик — сброс ${Math.round(defaultSplit)}%)`}
       >
-        {/* Continuous vertical guide line */}
         <div
           className={`w-px h-full transition-colors duration-150 ${
             isDragging
@@ -210,7 +197,6 @@ export const ResizableSplitLayout: React.FC<ResizableSplitLayoutProps> = ({
           }`}
         />
 
-        {/* Grab Handle Bar */}
         <div
           className={`absolute top-1/2 -translate-y-1/2 py-3 px-1 flex flex-col items-center justify-center gap-1 border transition-colors shadow-sm ${
             isDragging
@@ -235,7 +221,6 @@ export const ResizableSplitLayout: React.FC<ResizableSplitLayoutProps> = ({
           />
         </div>
 
-        {/* Live Percentage Badge during Drag */}
         {isDragging && (
           <div className="absolute top-[calc(50%+36px)] left-1/2 -translate-x-1/2 bg-neutral-900 border border-neutral-700 text-neutral-200 font-mono text-[10px] px-1.5 py-0.5 whitespace-nowrap shadow-md pointer-events-none z-30">
             {Math.round(splitRatio)}% / {100 - Math.round(splitRatio)}%
@@ -243,7 +228,6 @@ export const ResizableSplitLayout: React.FC<ResizableSplitLayoutProps> = ({
         )}
       </div>
 
-      {/* Right Column */}
       <div
         className={`w-full lg:w-auto lg:flex-1 shrink-0 min-w-0 h-full min-h-0 flex flex-col overflow-hidden mt-6 lg:mt-0 ${rightClassName || 'pl-0 lg:pl-3'}`}
       >

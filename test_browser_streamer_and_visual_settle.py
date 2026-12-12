@@ -54,7 +54,6 @@ def test_browser_streamer_idle_refresh_and_resume_capture():
                 streamer.attach(page)
                 page.wait_for_timeout(300)
 
-                # 1. capture_page_screenshot обновляет latest_frame
                 png_bytes = browser_streamer.capture_page_screenshot(page, type="png")
                 assert png_bytes and len(png_bytes) > 100
                 assert streamer.latest_frame is not None
@@ -62,7 +61,6 @@ def test_browser_streamer_idle_refresh_and_resume_capture():
                 assert img1.format == "JPEG"
                 px_before = img1.getpixel((100, 100))
 
-                # 2. Изменение DOM во время паузы (как во время вызова LLM) захватывается при resume_screencast
                 streamer.pause_screencast()
                 with streamer.lock:
                     streamer._pause_started_at = time.time() - 1.2
@@ -76,7 +74,6 @@ def test_browser_streamer_idle_refresh_and_resume_capture():
                 px_after_resume = img2.getpixel((100, 100))
                 assert px_after_resume != px_before, (px_before, px_after_resume)
 
-                # 3. 3-секундный idle refresh при активном CDP
                 page.evaluate("""() => {
                     const el = document.getElementById('status');
                     el.style.background = '#16a34a';
@@ -91,9 +88,8 @@ def test_browser_streamer_idle_refresh_and_resume_capture():
                 img3 = _decode_b64_image(streamer.latest_frame)
                 px_after_idle = img3.getpixel((100, 100))
                 assert px_after_idle != px_after_resume, (px_after_resume, px_after_idle)
-                assert px_after_idle[1] > px_after_idle[0], px_after_idle  # green dominant
+                assert px_after_idle[1] > px_after_idle[0], px_after_idle
 
-                # 4. Взаимодействие refresh_frame из UI принудительно обновляет кадр
                 page.evaluate("""() => {
                     const el = document.getElementById('status');
                     el.style.background = '#2563eb';
@@ -105,7 +101,7 @@ def test_browser_streamer_idle_refresh_and_resume_capture():
                 streamer.process_interactions(page)
                 img4 = _decode_b64_image(streamer.latest_frame)
                 px_after_ui = img4.getpixel((100, 100))
-                assert px_after_ui[2] > px_after_ui[0], px_after_ui  # blue dominant
+                assert px_after_ui[2] > px_after_ui[0], px_after_ui
             finally:
                 browser.close()
     finally:

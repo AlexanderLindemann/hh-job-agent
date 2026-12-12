@@ -136,7 +136,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
     const targetIndex = direction === 'up' ? subIndex - 1 : subIndex + 1
     if (targetIndex < 0 || targetIndex >= stage.substages.length) return
 
-    // В Telegram подэтап ATS всегда закреплен на последней позиции перед строкой ввода
     if (stageId === 'telegram') {
       const atsIdx = stage.substages.findIndex((s) => s.channel_type === 'ats' || s.id === 'telegram_ats')
       if (atsIdx !== -1) {
@@ -230,7 +229,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
         }
       }
     } catch {
-      // ignore clipboard permission error and just focus
     }
     inputRef.current?.focus()
   }
@@ -290,7 +288,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
 
   return (
     <div className="h-full flex flex-col bg-neutral-950 px-0 pt-0.5 pb-0 rounded-none overflow-hidden">
-      {/* Header Switcher and Active Count */}
       <div className="flex items-center justify-between gap-2 pb-2.5 text-xs text-neutral-400 shrink-0 flex-wrap">
         <StagesModeSwitcher
           activeMode="stages"
@@ -326,11 +323,8 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
         </div>
       </div>
 
-      {/* Stages List with Smooth Sliding Transitions */}
       <div className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-1.5 transition-all duration-300 scroll-dark">
         {stages.map((stage, idx) => {
-          // Этап telegram всегда показывает панель подэтапов: у нового пользователя
-          // список каналов пуст, и строка добавления канала должна быть доступна сразу.
           const hasSubstages = stage.id === 'telegram' || Boolean(stage.substages && stage.substages.length > 0)
           const isExpanded = Boolean(expandedStages[stage.id])
           const status = stageStatuses[stage.id] || 'idle'
@@ -352,7 +346,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
               onDragEnd={handleDragEnd}
               className={`transition-all duration-200 select-none ${draggedIndex === idx ? 'opacity-20' : ''}`}
             >
-              {/* Main Stage Row */}
               <div
                 className={`flex items-center gap-3 pl-3 pr-2 py-2.5 rounded-none transition-all duration-200 ease-out select-none ${
                   stage.is_custom
@@ -366,7 +359,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                     : 'bg-neutral-900 hover:bg-neutral-850 border border-transparent'
                 }`}
               >
-                {/* Drag Handle */}
                 <span
                   className="cursor-grab active:cursor-grabbing text-neutral-500 hover:text-neutral-300 font-mono text-xs px-1 select-none"
                   title="Потяните для изменения порядка"
@@ -374,12 +366,10 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                   ::
                 </span>
 
-                {/* Number */}
                 <span className="w-4 text-center font-mono text-xs text-neutral-400">
                   {idx + 1}
                 </span>
 
-                {/* Move Up/Down (Sharp, Grayscale) */}
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
@@ -401,9 +391,7 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                   </button>
                 </div>
 
-                {/* Stage Info */}
                 <div className="flex-1 min-w-0 flex items-center gap-2.5">
-                  {/* Кругляшок статуса */}
                   {isThisRunning ? (
                     <span className="w-2 h-2 rounded-full bg-white shrink-0 animate-pulse" />
                   ) : status === 'success' ? (
@@ -416,7 +404,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                     <span className="w-2 h-2 rounded-full bg-neutral-600 shrink-0" />
                   )}
 
-                  {/* Если кастомный этап со ссылкой */}
                   {stage.is_custom ? (
                     <div className="min-w-0 flex items-center gap-2 flex-1">
                       <span className="text-[10px] uppercase font-mono px-1 py-0.2 bg-neutral-800 text-neutral-300 shrink-0 font-bold border border-neutral-750">
@@ -447,7 +434,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                         {stage.name}
                       </span>
 
-                      {/* Кнопка-стрелочка раскрытия подэтапов */}
                       {hasSubstages && (
                         <button
                           type="button"
@@ -470,7 +456,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                   )}
                 </div>
 
-                {/* Очередь откликов для этапа */}
                 {stage.queue_count !== undefined && stage.queue_count > 0 && (
                   <span
                     className="font-mono text-xs text-neutral-300 font-medium select-none ml-auto mr-1 shrink-0"
@@ -480,7 +465,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                   </span>
                 )}
 
-                {/* Action Buttons */}
                 <div className="flex items-center gap-1 shrink-0">
                   {stage.login_command && (
                     <button
@@ -502,7 +486,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                     </button>
                   )}
 
-                  {/* Кнопка выбора периода анализа */}
                   <div className="relative">
                     <button
                       type="button"
@@ -523,7 +506,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                       <span className="text-[10px] font-mono font-medium">{currentOption.shortLabel}</span>
                     </button>
 
-                    {/* Всплывающее меню выбора периода */}
                     {openPeriodMenuId === stage.id && (
                       <div
                         ref={menuRef}
@@ -577,7 +559,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                     )}
                   </div>
 
-                  {/* Кнопка пуск: иконка play белого цвета */}
                   <button
                     type="button"
                     disabled={isRunning}
@@ -590,7 +571,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                     </svg>
                   </button>
 
-                  {/* Кнопка удаления (для кастомных этапов) */}
                   {stage.is_custom && onDeleteStage && (
                     <button
                       type="button"
@@ -606,7 +586,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                     </button>
                   )}
 
-                  {/* Кнопка вкл/выкл: переключатель с белым/чёрным заполнением */}
                   <button
                     type="button"
                     disabled={isRunning}
@@ -629,7 +608,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                 </div>
               </div>
 
-              {/* Выпадающая панель подэтапов с плавной анимацией */}
               {hasSubstages && (
                 <div
                   className={`grid transition-[grid-template-rows,opacity] duration-300 ease-in-out ${
@@ -662,7 +640,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                                 : 'bg-neutral-900 hover:bg-neutral-850 border border-transparent'
                             }`}
                           >
-                            {/* Reorder Buttons (Up / Down) */}
                             <div className="flex items-center gap-1">
                               <button
                                 type="button"
@@ -684,7 +661,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                               </button>
                             </div>
 
-                            {/* Status Dot */}
                             {isSubRunning ? (
                               <span className="w-2 h-2 rounded-full bg-white shrink-0 animate-pulse" />
                             ) : subStatus === 'success' ? (
@@ -697,7 +673,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                               <span className="w-2 h-2 rounded-full bg-neutral-600 shrink-0" />
                             )}
 
-                            {/* Substage Title */}
                             <span
                               className={`text-xs truncate flex-1 min-w-0 ${
                                 isSubExcluded ? 'text-neutral-300 font-medium' : 'text-neutral-100 font-semibold'
@@ -707,7 +682,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                               {sub.name}
                             </span>
 
-                            {/* Contact Count Digit (Aligned on one level, no border, no background, no text) */}
                             <span
                               className={`w-8 text-right font-mono text-xs shrink-0 select-none mr-1 ${
                                 queueCount > 0
@@ -721,7 +695,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                               {queueCount}
                             </span>
 
-                            {/* Action Buttons: Play Single Substage & Toggle (identical size & alignment as parent stage) */}
                             <div className="flex items-center gap-1 shrink-0">
                               <button
                                 type="button"
@@ -735,7 +708,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                                 </svg>
                               </button>
 
-                              {/* Delete button (for Telegram channels - excluding ATS - or custom substages) */}
                               {(isTelegramStage ? !isAtsSubstage : sub.is_custom) && onDeleteSubstage && (
                                 <button
                                   type="button"
@@ -775,7 +747,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                         )
                       })}
 
-                      {/* Пустая строка с добавлением новой группы / канала Telegram в самом конце списка */}
                       {stage.id === 'telegram' && onAddTelegramSubstage && (
                         <div className="flex items-center gap-2.5 pl-3 pr-3 py-2 bg-neutral-950/70 border-t border-neutral-800 hover:bg-neutral-900/50 transition-colors">
                           <div className="w-8 shrink-0 flex items-center justify-center text-neutral-500 font-mono text-xs font-bold select-none">
@@ -818,7 +789,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
         })}
       </div>
 
-      {/* Bottom Custom Stage URL Input Row */}
       <div className="shrink-0 pt-2">
         <form
           onSubmit={handleAddSubmit}
@@ -853,7 +823,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
           aria-label="URL сайта или вакансии"
         />
 
-        {/* Быстрая вставка из буфера обмена */}
         <button
           type="button"
           onClick={handlePasteFromClipboard}
@@ -867,7 +836,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
           <span className="hidden sm:inline text-[10px]">Вставить</span>
         </button>
 
-        {/* Кнопка с плюсом: БЕЗ квадрата, БЕЗ рамки, только сам знак плюс */}
         <button
           type="submit"
           disabled={!customUrlInput.trim()}

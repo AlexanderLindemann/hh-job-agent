@@ -37,7 +37,6 @@ def test_domain_and_family_normalization():
 def test_db_playbook_crud_and_fallback():
     _cleanup_test_playbooks()
     try:
-        # 1. Navigation-only playbook on custom domain
         pb_nav = {
             "site_pattern": "vacancy_page_to_form",
             "navigation_steps": ["Click button 'Откликнуться' without scrolling"],
@@ -58,7 +57,6 @@ def test_db_playbook_crud_and_fallback():
         assert rec1["partial_count"] == 1
         assert rec1["success_count"] == 0
 
-        # 2. Full playbook on ATS family -> get_ats_playbook merges domain navigation + family full
         pb_fam = {
             "site_pattern": "direct_form",
             "navigation_steps": ["Generic click Apply"],
@@ -76,7 +74,6 @@ def test_db_playbook_crud_and_fallback():
             outcome="success",
         )
 
-        # Fake normalize to return test_family for test-ats-acme.example
         with patch.object(db, "normalize_ats_domain_and_family", return_value=("test-ats-acme.example", "test_family")):
             fetched = db.get_ats_playbook("https://test-ats-acme.example/jobs/1")
         assert fetched is not None
@@ -84,7 +81,6 @@ def test_db_playbook_crud_and_fallback():
         assert fetched["playbook"]["navigation_steps"] == ["Click button 'Откликнуться' without scrolling"]
         assert fetched["playbook"]["submit_rule"] == "Click 'Submit application'"
 
-        # 3. Full playbook on exact domain overrides family and never downgrades to navigation
         db.upsert_ats_playbook(
             playbook_key="domain:test-ats-acme.example",
             domain="test-ats-acme.example",
@@ -114,13 +110,11 @@ def test_db_playbook_crud_and_fallback():
         assert rec_full["partial_count"] == 2
         assert rec_full["avg_steps"] == 4.0
 
-        # 4. Outcome tracking + unhealthy filtering
         db.record_ats_playbook_outcome("domain:test-ats-acme.example", "success", steps_count=2)
         updated = db.get_ats_playbook_by_key("domain:test-ats-acme.example")
         assert updated["success_count"] == 2
         assert updated["avg_steps"] == 3.0
 
-        # 3 failures with 0 successes hides unhealthy playbook
         db.upsert_ats_playbook(
             playbook_key="domain:test-ats-bad.example",
             domain="test-ats-bad.example",
@@ -270,7 +264,6 @@ def test_universal_agent_progress_and_finalize():
             "step_success": True,
         }) is False
 
-        # Simulate partial run that opened the form on step 2 then failed on step 4
         fake_nav_resp = SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps({
                 "site_pattern": "vacancy_page_to_form",
@@ -324,7 +317,6 @@ def test_universal_agent_progress_and_finalize():
         assert saved["partial_count"] == 1
         assert "Откликнуться" in saved["playbook"]["navigation_steps"][0]
 
-        # Now simulate second run using saved navigation playbook and succeeding
         fake_full_resp = SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps({
                 "site_pattern": "vacancy_page_to_form",
@@ -362,7 +354,7 @@ def test_universal_agent_progress_and_finalize():
         upgraded = db.get_ats_playbook("https://test-ats-nav.example/jobs/3")
         assert upgraded is not None
         assert upgraded["scope"] == "full"
-        assert upgraded["success_count"] == 1  # No double counting!
+        assert upgraded["success_count"] == 1
         assert upgraded["partial_count"] == 1
         assert upgraded["avg_steps"] == 3.0
         print("✓ test_universal_agent_progress_and_finalize")
@@ -373,7 +365,6 @@ def test_universal_agent_progress_and_finalize():
 def test_resolve_iframe_wrapper_ignores_google_proxy_and_non_empty_pages():
     from unittest.mock import MagicMock
 
-    # 1. Основная страница Greenhouse с контентом и скрытым Google API proxy iframe (?origin=greenhouse)
     proxy_frame = MagicMock()
     proxy_frame.url = "https://content.googleapis.com/static/proxy.html?usegapi=1&jsh=m%3B%2F_%2Fscs%2F#origin=https%3A%2F%2Fjob-boards.greenhouse.io"
     proxy_el = MagicMock()
@@ -386,14 +377,12 @@ def test_resolve_iframe_wrapper_ignores_google_proxy_and_non_empty_pages():
     universal_agent.resolve_iframe_wrapper_if_needed(page_real)
     page_real.goto.assert_not_called()
 
-    # 2. Даже если основная страница пустая, Google proxy iframe всё равно должен игнорироваться
     page_empty_with_proxy = MagicMock()
     page_empty_with_proxy.frames = [MagicMock(), proxy_frame]
     page_empty_with_proxy.evaluate.return_value = {"bodyLen": 20, "interactive": 0}
     universal_agent.resolve_iframe_wrapper_if_needed(page_empty_with_proxy)
     page_empty_with_proxy.goto.assert_not_called()
 
-    # 3. Пустая страница-враппер с большим видимым Greenhouse iframe -> переходим
     ats_frame = MagicMock()
     ats_frame.url = "https://boards.greenhouse.io/embed/job_app?for=acme&token=123"
     ats_el = MagicMock()
@@ -479,4 +468,4 @@ if __name__ == "__main__":
     test_universal_agent_progress_and_finalize()
     test_resolve_iframe_wrapper_ignores_google_proxy_and_non_empty_pages()
     test_partial_form_failure_saves_form_domain_and_family_lessons()
-    print("\n🎉 ALL ATS PLAYBOOK TESTS PASSED!")
+    print("\n ALL ATS PLAYBOOK TESTS PASSED!")

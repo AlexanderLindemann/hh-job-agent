@@ -64,7 +64,6 @@ class TestDbOneYearHistoryChecks(unittest.TestCase):
             pass
 
     def test_production_db_recognizes_iteco_email(self):
-        # Проверяем реальную БД на наличие ic-hr@iteco-inno.ru (восстанавливаем orig_db_path временно)
         saved_tmp = db.DB_PATH
         db.close_thread_connection()
         db.DB_PATH = self.orig_db_path
@@ -797,7 +796,6 @@ class TestGmailComposeLifecycle(unittest.TestCase):
         self.assertEqual(state["adv_search_clicks"], 0)
 
     def test_waits_for_delayed_compose_fields_beyond_2s(self):
-        # 8 тиков * 400мс = 3.2с (дольше прежнего жёсткого ожидания 2000мс)
         page, state = self._make_compose_page(initial_overlay=False, fields_delay_ticks=8)
         with patch("email_sender.load_config", return_value={"lm_studio_url": "http://localhost:1234/v1", "model_name": "test"}), \
              patch("email_sender.get_llm_client", return_value=MagicMock()), \
@@ -911,7 +909,6 @@ class TestAtsQueueFirstFailureStaysPending(unittest.TestCase):
                 )
             return sent, mock_rep
 
-        # Первый сбой: элемент остаётся в очереди (pending), инцидент не фиксируется
         sent, mock_rep = run_queue_once()
         self.assertEqual(sent, 0)
         item = db.get_queue_item_by_id(q_id)
@@ -920,7 +917,6 @@ class TestAtsQueueFirstFailureStaysPending(unittest.TestCase):
         self.assertIn("ERR_CONNECTION_CLOSED", item["error_msg"] or "")
         mock_rep.assert_not_called()
 
-        # Повторное обращение — второй сбой убирает элемент из очереди (failed) и фиксирует инцидент
         sent, mock_rep = run_queue_once()
         self.assertEqual(sent, 0)
         item = db.get_queue_item_by_id(q_id)

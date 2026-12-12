@@ -96,7 +96,6 @@ def load_state() -> Dict[str, Any]:
             data = json.load(f)
 
         now = time.time()
-        # Проверяем структуру models
         if "models" not in data or not isinstance(data["models"], dict):
             data["models"] = {
                 "text": default_model_slot(),
@@ -107,7 +106,6 @@ def load_state() -> Dict[str, Any]:
                 if k not in data["models"]:
                     data["models"][k] = default_model_slot()
                 elif data["models"][k].get("is_active"):
-                    # Сброс зависшей активности > 90с
                     if now - data["models"][k].get("started_at", 0.0) > 90.0:
                         data["models"][k]["is_active"] = False
 
@@ -149,12 +147,10 @@ def start_inference(model: str, task: str = "", model_type: Optional[str] = None
     if "models" not in state:
         state["models"] = {"text": default_model_slot(), "vision": default_model_slot()}
 
-    # Активируем конкретную модель
     state["models"][model_type]["is_active"] = True
     state["models"][model_type]["active_task"] = state["active_task"]
     state["models"][model_type]["started_at"] = now
 
-    # Вторая модель в этот момент не активна
     other_type = "vision" if model_type == "text" else "text"
     if other_type in state["models"]:
         state["models"][other_type]["is_active"] = False

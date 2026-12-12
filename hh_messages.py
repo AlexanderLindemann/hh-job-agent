@@ -31,7 +31,7 @@ def process_hh_negotiations():
     llm_client = get_llm_client(cfg.get("lm_studio_url"))
 
     print("=" * 70)
-    print("📬 Проверка сообщений и откликов на hh.ru (Нейросеть + Stealth)")
+    print("Проверка сообщений и откликов на hh.ru (Нейросеть + Stealth)")
     hh_chat_period = "3"
     if "--period" in sys.argv:
         try:
@@ -39,7 +39,7 @@ def process_hh_negotiations():
             hh_chat_period = sys.argv[p_idx + 1]
         except Exception:
             pass
-    print(f"⏱️ Период проверки диалогов: {hh_chat_period} (дней/режим)")
+    print(f"Период проверки диалогов: {hh_chat_period} (дней/режим)")
     print("=" * 70)
 
     cleanup_stale_singleton_lock(USER_DATA_DIR)
@@ -110,7 +110,7 @@ def process_hh_negotiations():
             if isinstance(chat_res, dict) and chat_res.get("auth_required"):
                 auth_required = True
         except Exception as e:
-            print(f"⚠️ Ошибка обработки сообщений в чатах: {e}")
+            print(f"Ошибка обработки сообщений в чатах: {e}")
         finally:
             try:
                 context.close()

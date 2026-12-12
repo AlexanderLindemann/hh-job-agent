@@ -29,7 +29,6 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
   const handleDelete = async (item: BotInterview, idx: number) => {
     setDeletingIndex(idx)
 
-    // Оптимистичное обновление UI
     const updated = interviews.filter((_, i) => i !== idx)
     if (onUpdateInterviews) {
       onUpdateInterviews(updated)
@@ -99,7 +98,6 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
         })
       }
     } catch {
-      // Игнорируем ошибку парсинга
     }
     return raw
   }
@@ -109,7 +107,6 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
     const parts = text.split(urlRegex)
     return parts.map((part, index) => {
       if (part.match(urlRegex)) {
-        // Очищаем от возможных завершающих знаков препинания
         const cleanUrl = part.replace(/[.,;!?]+$/, '')
         const trailing = part.slice(cleanUrl.length)
         return (
@@ -135,7 +132,6 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
 
   return (
     <div className="flex flex-col h-full min-h-0 bg-neutral-950 border border-neutral-900 rounded-none overflow-hidden">
-      {/* Список карточек без лишних верхних шапок и поисковых строк */}
       <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3.5">
         {interviews.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-20 text-center space-y-2">
@@ -163,7 +159,6 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                   isDeleting ? 'opacity-40 pointer-events-none' : ''
                 }`}
               >
-                {/* Верхняя строка карточки: Компания, должность и кнопки действий */}
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="space-y-1 min-w-0 flex-1">
                     <div className="flex items-center gap-2 flex-wrap">
@@ -181,9 +176,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Блок лаконичных действий: Ответить и Отработано (удалить) */}
                   <div className="flex items-center gap-2 shrink-0">
-                    {/* Ссылка/кнопка чтобы самому ответить */}
                     {chatLink && (
                       <button
                         type="button"
@@ -207,7 +200,6 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                       </button>
                     )}
 
-                    {/* Лаконичная гармоничная кнопка удаления уведомления */}
                     <button
                       type="button"
                       onClick={() => handleDelete(item, idx)}
@@ -221,7 +213,6 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                   </div>
                 </div>
 
-                {/* Полный текст переписки без сокращений */}
                 {item.message ? (
                   <div className="p-3 bg-neutral-950 border border-neutral-900 text-neutral-200 text-xs font-sans leading-relaxed whitespace-pre-wrap select-text selection:bg-neutral-800">
                     {renderMessageWithLinks(item.message)}
@@ -232,7 +223,6 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                   </div>
                 )}
 
-                {/* Нижняя строчка карточки: дата и отметка времени */}
                 {formattedTime && (
                   <div className="flex items-center justify-between text-[10px] text-neutral-500 font-mono pt-0.5">
                     <span>HH.ru диалог</span>
@@ -245,7 +235,6 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
         )}
       </div>
 
-      {/* Лаконичный нижний статус */}
       {interviews.length > 0 && (
         <div className="px-4 py-2 bg-neutral-900 border-t border-neutral-850 flex items-center justify-between text-[11px] text-neutral-400 font-mono shrink-0">
           <span>Активных карточек: {interviews.length}</span>

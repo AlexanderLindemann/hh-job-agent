@@ -37,14 +37,13 @@ def cleanup_stale_singleton_lock(user_data_dir: str):
                     os.kill(pid, 0)
                 except OSError:
                     os.unlink(lock_path)
-                    print(f"🧹 Удален устаревший замок сессии {lock_path} (PID {pid} мертв)")
+                    print(f"Удален устаревший замок сессии {lock_path} (PID {pid} мертв)")
         except Exception:
             pass
 
 def extract_tg_username(contact_str: str) -> str:
     """Извлекает чистый юзернейм или короткую ссылку из строки контакта."""
     contact = contact_str.strip()
-    # Ссылки вида https://t.me/username или t.me/username (отбрасываем посты каналов t.me/ch/123 и инвайты t.me/+...)
     m_url = re.search(r'(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/([^?\s#]+)', contact, re.IGNORECASE)
     if m_url:
         raw_path = m_url.group(1).strip("/")
@@ -53,17 +52,14 @@ def extract_tg_username(contact_str: str) -> str:
         cand = raw_path.lstrip("@")
         return cand if re.match(r'^[a-zA-Z0-9_]{4,32}$', cand) else ""
     
-    # tg://resolve?domain=username
     m_tg = re.search(r'tg://resolve\?domain=([a-zA-Z0-9_]+)', contact, re.IGNORECASE)
     if m_tg:
         return m_tg.group(1)
 
-    # telegram: username или tg: username
     m_prefix = re.search(r'(?:telegram|tg)\s*:\s*@?([a-zA-Z0-9_]+)', contact, re.IGNORECASE)
     if m_prefix:
         return m_prefix.group(1)
 
-    # @username или username (отбрасываем @ch/123 и не-ASCII мусор вроде '@Показать контакты')
     clean = contact.replace("@", "").split("?")[0].strip()
     if "/" in clean:
         return ""
@@ -122,7 +118,6 @@ def parse_telegram_channel_target(raw: str) -> dict:
             "message_id": msg_id,
         }
 
-    # 1. Приватная ссылка-приглашение (t.me/+..., t.me/joinchat/..., web.telegram.org/k/#+...)
     inv_m = re.search(
         r'(?:t\.me/(?:\+|joinchat/)|telegram\.me/(?:\+|joinchat/)|web\.telegram\.org/[ka]/#\+)([a-zA-Z0-9_\-]+)',
         s,
@@ -142,7 +137,6 @@ def parse_telegram_channel_target(raw: str) -> dict:
             web_hash = f"#+{h}"
             display_name = f"Группа (+{h[:6]}...)"
     else:
-        # 2. Приватный канал/группа по ссылке t.me/c/<id>(/<msg_id>) или каноническому c_<id>
         priv_c_m = re.search(
             r'(?:^|(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/)c/(\d{5,})(?:/(\d+))?(?:[?#\s/]|$)',
             s,
@@ -159,7 +153,6 @@ def parse_telegram_channel_target(raw: str) -> dict:
             if pid:
                 return _make_private(pid)
 
-        # 3. Ссылка Telegram Web (web.telegram.org/k/#-<id>, web.telegram.org/a/#-100<id>, web.telegram.org/k/#@user)
         web_priv_m = re.search(r'web\.telegram\.org/([ka])/#-(\d{5,})', s, re.IGNORECASE)
         if web_priv_m:
             pid = _normalize_private_peer_digits(web_priv_m.group(2), allow_bot_prefix=True)
@@ -390,7 +383,7 @@ def extract_telegram_chat_messages(page, max_messages: int = 50) -> list[dict]:
             msg["date_label"] = _format_tg_bubble_date(msg)
         return raw_msgs or []
     except Exception as e:
-        print(f"ℹ️ Не удалось извлечь сообщения чата Telegram: {e}")
+        print(f"Не удалось извлечь сообщения чата Telegram: {e}")
         return []
 
 
@@ -415,7 +408,7 @@ def load_telegram_contacts_cache() -> dict:
     try:
         return db.get_telegram_contacts()
     except Exception as e:
-        print(f"ℹ️ Ошибка чтения telegram_contacts из SQLite: {e}")
+        print(f"Ошибка чтения telegram_contacts из SQLite: {e}")
         return {}
 
 def update_telegram_contacts_cache(username: str, status: str, reason: str):
@@ -426,7 +419,7 @@ def update_telegram_contacts_cache(username: str, status: str, reason: str):
             return
         db.save_telegram_contact(clean, status, reason)
     except Exception as e:
-        print(f"ℹ️ Не удалось обновить telegram_contacts в SQLite: {e}")
+        print(f"Не удалось обновить telegram_contacts в SQLite: {e}")
 
 def detect_telegram_chat_peer_type(page) -> tuple[str, str]:
     """
@@ -763,13 +756,12 @@ def _execute_telegram_flow_on_page(
     """Выполняет проверку диалога, истории и отправку сообщения рекрутеру на активной странице Telegram Web."""
     clean_u = username.lower().replace("@", "").strip()
 
-    # 0. Проверка по локальному кэшу контактов и истории SQLite за последний год
     cached = load_telegram_contacts_cache().get(clean_u)
     if cached:
         c_status = cached.get("status", "")
         c_reason = cached.get("reason", "")
         if c_status in ["bot", "channel_or_group", "restricted"]:
-            print(f"⏭️ [Telegram Web] Контакт @{clean_u} уже известен в кеше как {c_status} ({c_reason}). Пропуск.")
+            print(f"[Telegram Web] Контакт @{clean_u} уже известен в кеше как {c_status} ({c_reason}). Пропуск.")
             if outcome_meta is not None:
                 outcome_meta["skipped"] = True
                 outcome_meta["skip_reason"] = c_status
@@ -777,35 +769,34 @@ def _execute_telegram_flow_on_page(
     try:
         already_tg, tg_hist_reason = db.check_applied_by_telegram(clean_u, days=365)
         if already_tg:
-            print(f"⏭️ [Telegram Web] По базе SQLite за последний год с @{clean_u} уже было взаимодействие: {tg_hist_reason}. Пропуск.")
+            print(f"[Telegram Web] По базе SQLite за последний год с @{clean_u} уже было взаимодействие: {tg_hist_reason}. Пропуск.")
             if outcome_meta is not None:
                 outcome_meta["skipped"] = True
                 outcome_meta["skip_reason"] = "already_applied"
             return False, f"Пропущено: {tg_hist_reason}"
     except Exception as e_db_tg:
-        print(f"ℹ️ Ошибка проверки SQLite истории Telegram для @{clean_u}: {e_db_tg}")
+        print(f"Ошибка проверки SQLite истории Telegram для @{clean_u}: {e_db_tg}")
 
     target_url = f"https://web.telegram.org/k/#@{clean_u}"
     if not skip_navigation:
-        print(f"\n💬 [Telegram Web] Открываем диалог с @{clean_u} в браузере...")
-        update_stream(action=f"💬 Открытие диалога в Telegram с @{clean_u}...", url=page.url, title=f"Telegram: @{clean_u}", page=page)
+        print(f"\n [Telegram Web] Открываем диалог с @{clean_u} в браузере...")
+        update_stream(action=f"Открытие диалога в Telegram с @{clean_u}...", url=page.url, title=f"Telegram: @{clean_u}", page=page)
 
-        # 1. Проверяем требование авторизации в Telegram Web
         qr_el = page.query_selector('.login-qr, .qr-container, button:has-text("Log in by phone Number"), button:has-text("Войти по номеру телефона")')
         if qr_el and ("login" in page.url or page.query_selector('.auth-image, .qr-container')):
-            print("\n" + "⚠️ " * 25)
-            print("🚨 ДЛЯ ОТПРАВКИ ТРЕБУЕТСЯ АВТОРИЗАЦИЯ В TELEGRAM WEB!")
-            print("👉 Окно браузера открыто. Пожалуйста, отсканируйте QR-код в приложении Telegram!")
+            print("\n" + "" * 25)
+            print("ДЛЯ ОТПРАВКИ ТРЕБУЕТСЯ АВТОРИЗАЦИЯ В TELEGRAM WEB!")
+            print("Окно браузера открыто. Пожалуйста, отсканируйте QR-код в приложении Telegram!")
             print("   (Telegram -> Настройки -> Устройства -> Подключить устройство)")
-            print("⏳ Ожидание авторизации (до 90 секунд)...")
-            print("⚠️ " * 25 + "\n")
-            update_stream(action="⚠️ Требуется авторизация в Telegram (отсканируйте QR-код)", url=page.url, page=page)
+            print("Ожидание авторизации (до 90 секунд)...")
+            print("" * 25 + "\n")
+            update_stream(action="Требуется авторизация в Telegram (отсканируйте QR-код)", url=page.url, page=page)
 
             logged_in = False
             for sec in range(90):
                 if page.query_selector('.chat-list, .sidebar, .input-message-input'):
                     logged_in = True
-                    print("✅ Авторизация в Telegram Web успешно обнаружена!")
+                    print("Авторизация в Telegram Web успешно обнаружена!")
                     page.wait_for_timeout(2000)
                     break
                 time.sleep(1)
@@ -813,14 +804,13 @@ def _execute_telegram_flow_on_page(
             if not logged_in:
                 return False, "Требуется авторизация в Telegram Web. Пожалуйста, войдите в аккаунт."
 
-        # 2. Интеллектуальное открытие диалога с контактом @clean_u
         prev_meta = _get_active_chat_header_meta(page)
         navigated = False
         exact_u_pat = re.compile(rf'(?:^|[^a-z0-9_])@?{re.escape(clean_u)}(?:$|[^a-z0-9_])', re.IGNORECASE)
         search_input = page.query_selector('input.input-search-input')
         if search_input and search_input.is_visible():
             try:
-                update_stream(action=f"🔍 Поиск контакта @{clean_u} в Telegram...", page=page)
+                update_stream(action=f"Поиск контакта @{clean_u} в Telegram...", page=page)
                 search_input.click()
                 search_input.fill('')
                 page.keyboard.type(f"@{clean_u}", delay=20)
@@ -837,7 +827,7 @@ def _execute_telegram_flow_on_page(
                         or f"@{clean_u}" in r_txt
                         or exact_u_pat.search(r_txt)
                     ):
-                        print(f"👉 [Telegram Web] Найден контакт @{clean_u} в поиске -> переключаемся...")
+                        print(f"[Telegram Web] Найден контакт @{clean_u} в поиске -> переключаемся...")
                         r.click()
                         page.wait_for_timeout(2000)
                         navigated = True
@@ -850,7 +840,7 @@ def _execute_telegram_flow_on_page(
                     except Exception:
                         pass
             except Exception as e_s:
-                print(f"ℹ️ [Telegram Web] Поиск через строку поиска: {e_s}")
+                print(f"[Telegram Web] Поиск через строку поиска: {e_s}")
 
         cur_meta = _get_active_chat_header_meta(page) if navigated else {"exists": False}
         stuck_on_prev = (
@@ -861,22 +851,20 @@ def _execute_telegram_flow_on_page(
             and clean_u not in (cur_meta.get("title") or "").lower()
         )
 
-        # Метод 2: Чистая перезагрузка (about:blank -> целевой URL), если поиск не переключил чат
         if not navigated or not cur_meta.get("exists") or stuck_on_prev:
-            print(f"🌐 [Telegram Web] Чистая загрузка профиля @{clean_u} через URL...")
-            update_stream(action=f"🌐 Загрузка профиля @{clean_u}...", page=page)
+            print(f"[Telegram Web] Чистая загрузка профиля @{clean_u} через URL...")
+            update_stream(action=f"Загрузка профиля @{clean_u}...", page=page)
             try:
                 page.goto("about:blank")
                 page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
                 page.wait_for_timeout(3500)
             except Exception as e_nav:
-                print(f"⚠️ Ошибка навигации к @{clean_u}: {e_nav}")
+                print(f"Ошибка навигации к @{clean_u}: {e_nav}")
 
-    # 3. Закрываем возможные всплывающие окна и нажимаем Send Message
     for _ in range(3):
         stay_btn = page.query_selector('button:has-text("Stay in Web"), button:has-text("Open in Web"), button:has-text("Cancel"), button:has-text("Отмена")')
         if stay_btn and stay_btn.is_visible():
-            print("👉 Закрываем диалог перехода в десктоп-приложение Telegram Web...")
+            print("Закрываем диалог перехода в десктоп-приложение Telegram Web...")
             stay_btn.click()
             page.wait_for_timeout(600)
 
@@ -886,11 +874,10 @@ def _execute_telegram_flow_on_page(
             page.query_selector('.profile-action-button')
         )
         if send_msg_btn and send_msg_btn.is_visible():
-            print("👉 Нажимаем кнопку 'Send Message' в профиле рекрутера...")
+            print("Нажимаем кнопку 'Send Message' в профиле рекрутера...")
             send_msg_btn.click()
             page.wait_for_timeout(1000)
 
-    # Ожидаем либо появления активного редактируемого поля ввода, либо однозначного определения не-пользовательского чата
     input_field = None
     peer_type, peer_reason = "unknown", ""
     for attempt in range(12):
@@ -898,7 +885,6 @@ def _execute_telegram_flow_on_page(
         if peer_type in ["channel", "bot", "group"]:
             break
         if peer_type == "restricted":
-            # Даём Telegram Web K немного времени на гидратацию поля ввода, если нет явной панели/причины запрета
             is_hydration_ambiguous = peer_reason.startswith("Поле ввода недоступно")
             if not is_hydration_ambiguous or attempt >= 4:
                 break
@@ -907,12 +893,11 @@ def _execute_telegram_flow_on_page(
             break
         page.wait_for_timeout(500)
 
-    update_stream(action=f"💬 Диалог с @{clean_u} активен", url=page.url, title=f"Telegram: @{clean_u}", page=page)
+    update_stream(action=f"Диалог с @{clean_u} активен", url=page.url, title=f"Telegram: @{clean_u}", page=page)
 
-    # 4. Проверяем тип открытого контакта (пользователь, канал, бот, группа или ограниченный чат)
     peer_type, peer_reason = detect_telegram_chat_peer_type(page)
     if peer_type in ["channel", "bot", "group", "restricted"]:
-        print(f"🚫 [Telegram Web] @{clean_u} — это {peer_type} ({peer_reason}), а не личный контакт рекрутера. Пропускаем.")
+        print(f"[Telegram Web] @{clean_u} — это {peer_type} ({peer_reason}), а не личный контакт рекрутера. Пропускаем.")
         cache_status = "bot" if peer_type == "bot" else ("restricted" if peer_type == "restricted" else "channel_or_group")
         update_telegram_contacts_cache(clean_u, cache_status, peer_reason)
         if outcome_meta is not None:
@@ -924,20 +909,18 @@ def _execute_telegram_flow_on_page(
         input_field = find_writable_chat_input(page)
     if not input_field:
         err_msg = f"Доступное поле ввода сообщения Telegram Web не найдено для @{username} ({peer_reason})"
-        print(f"⚠️ {err_msg}")
+        print(f"{err_msg}")
         return False, err_msg
 
-    # Даем истории сообщений догрузиться после открытия нового диалога
     for _ in range(5):
         if _get_active_chat_header_meta(page).get("bubbles", 0) > 0:
             break
         page.wait_for_timeout(400)
 
-    # 5. Проверяем историю существующей переписки за последний год через нейросеть
     chat_history = extract_chat_history(page)
     if chat_history and chat_history.strip():
-        print(f"📜 [Telegram Web] Обнаружена существующая переписка с @{username} ({len(chat_history)} симв.). Анализируем через нейросеть...")
-        update_stream(action=f"🧠 Анализ переписки с @{clean_u} через нейросеть...", page=page)
+        print(f"[Telegram Web] Обнаружена существующая переписка с @{username} ({len(chat_history)} симв.). Анализируем через нейросеть...")
+        update_stream(action=f"Анализ переписки с @{clean_u} через нейросеть...", page=page)
         if not llm_client:
             cfg = load_config()
             llm_client = get_llm_client(cfg.get("lm_studio_url"))
@@ -952,9 +935,9 @@ def _execute_telegram_flow_on_page(
         )
         should_skip = analysis.get("should_skip", False)
         reason = analysis.get("reason", "")
-        print(f"🧠 [Анализ переписки @{username}]: Пропустить={should_skip} | Причина: {reason}")
+        print(f"[Анализ переписки @{username}]: Пропустить={should_skip} | Причина: {reason}")
         if analysis.get("has_question") and analysis.get("reply_text"):
-            print(f"💬 [Telegram Web] Рекрутер задал вопрос! Формируем ответ из базы qa_answers.json: {analysis['reply_text']}")
+            print(f"[Telegram Web] Рекрутер задал вопрос! Формируем ответ из базы qa_answers.json: {analysis['reply_text']}")
             message_text = analysis["reply_text"]
             should_skip = False
         elif should_skip:
@@ -965,33 +948,30 @@ def _execute_telegram_flow_on_page(
                     outcome_meta["skip_reason"] = "dialogue_exists"
             return False, f"Пропущено: {reason}"
 
-    # Повторно убеждаемся, что поле ввода все еще редактируемо после анализа
     input_field = find_writable_chat_input(page)
     if not input_field:
         err_msg = f"Поле ввода сообщения Telegram Web не найдено или недоступно для @{username}"
-        print(f"⚠️ {err_msg}")
+        print(f"{err_msg}")
         return False, err_msg
 
-    # 6. Заполняем сопроводительное письмо
-    print(f"✍️ [Telegram Web] Вставляем сопроводительное письмо для @{username}...")
-    update_stream(action=f"✍️ Ввод письма для @{clean_u}...", page=page)
+    print(f"[Telegram Web] Вставляем сопроводительное письмо для @{username}...")
+    update_stream(action=f"Ввод письма для @{clean_u}...", page=page)
     ok_fill, out_count_initial, fill_err = _fill_active_chat_input(
         page, input_field, message_text, target_label=f"@{username}"
     )
     if not ok_fill:
-        print(f"⚠️ {fill_err}")
+        print(f"{fill_err}")
         return False, fill_err
-    update_stream(action=f"✍️ Письмо введено для @{clean_u}", page=page)
+    update_stream(action=f"Письмо введено для @{clean_u}", page=page)
 
     file_sent = False
 
-    # 7. Прикрепляем файл резюме при наличии
     if cv_file and os.path.exists(cv_file):
         file_input = page.query_selector('.chat.active input[type="file"]') or page.query_selector('input[type="file"]')
         if file_input:
             try:
-                print(f"📎 [Telegram Web] Прикрепляем файл резюме: {os.path.basename(cv_file)}...")
-                update_stream(action=f"📎 Прикрепление резюме для @{clean_u}...", page=page)
+                print(f"[Telegram Web] Прикрепляем файл резюме: {os.path.basename(cv_file)}...")
+                update_stream(action=f"Прикрепление резюме для @{clean_u}...", page=page)
                 file_input.set_input_files(cv_file)
                 page.wait_for_timeout(2000)
                 send_file_modal_btn = (
@@ -1005,25 +985,24 @@ def _execute_telegram_flow_on_page(
                         send_file_modal_btn.click(force=True, timeout=4000)
                     file_sent = True
                     page.wait_for_timeout(2000)
-                    print("✅ Файл резюме прикреплен и отправлен!")
-                    update_stream(action=f"✅ Резюме прикреплено для @{clean_u}", page=page)
+                    print("Файл резюме прикреплен и отправлен!")
+                    update_stream(action=f"Резюме прикреплено для @{clean_u}", page=page)
                 else:
-                    print("ℹ️ Окно подтверждения отправки файла (.popup-send-document) не открылось.")
+                    print("Окно подтверждения отправки файла (.popup-send-document) не открылось.")
             except Exception as e_f:
-                print(f"ℹ️ Не удалось прикрепить PDF: {e_f}")
+                print(f"Не удалось прикрепить PDF: {e_f}")
 
-    # 8. Отправляем текстовое сообщение и верифицируем доставку
-    print(f"🚀 [Telegram Web] Отправляем сообщение для @{username}...")
-    update_stream(action=f"🚀 Отправка сообщения для @{clean_u}...", page=page)
+    print(f"[Telegram Web] Отправляем сообщение для @{username}...")
+    update_stream(action=f"Отправка сообщения для @{clean_u}...", page=page)
     confirmed_sent = _dispatch_and_verify_active_chat_send(page, input_field, out_count_initial, file_sent=file_sent)
 
     if not confirmed_sent:
         err_msg = f"Отправка сообщения для @{username} не подтверждена (исходящее сообщение не появилось в чате)"
-        print(f"⚠️ {err_msg}")
+        print(f"{err_msg}")
         return False, err_msg
 
-    print(f"🎉 Сообщение успешно отправлено через Telegram Web (@{username})!")
-    update_stream(action=f"🎉 Сообщение отправлено @{clean_u}!", page=page)
+    print(f"Сообщение успешно отправлено через Telegram Web (@{username})!")
+    update_stream(action=f"Сообщение отправлено @{clean_u}!", page=page)
     update_telegram_contacts_cache(username, "applied", "Сообщение успешно отправлено в ЛС Telegram Web")
     return True, f"Сообщение успешно отправлено через Telegram Web (@{username})"
 
@@ -1067,7 +1046,7 @@ def _execute_telegram_web_flow(
         streamer = get_active_streamer() or BrowserStreamer(stage_name="Telegram Web")
         streamer.stage_name = "Telegram Web"
         streamer.attach(page, context)
-        streamer.update(action=f"💬 Открытие диалога в Telegram с @{username}...", url="https://web.telegram.org")
+        streamer.update(action=f"Открытие диалога в Telegram с @{username}...", url="https://web.telegram.org")
         return _execute_telegram_flow_on_page(
             page=page,
             username=username,
@@ -1117,7 +1096,6 @@ def _send_via_subprocess(
         except Exception:
             pass
 
-        # Ищем JSON результат в stdout
         for line in res.stdout.strip().split("\n"):
             line = line.strip()
             if line.startswith("{") and line.endswith("}"):
@@ -1161,7 +1139,7 @@ def send_telegram_message(
     if not username:
         return False, f"Не удалось распознать Telegram контакт: {contact_str}"
 
-    print(f"🤖 [Telegram] Подготовка к отправке отклика для: @{username}")
+    print(f"[Telegram] Подготовка к отправке отклика для: @{username}")
 
     if playwright_instance is not None:
         try:
@@ -1177,10 +1155,9 @@ def send_telegram_message(
                 outcome_meta=outcome_meta
             )
         except Exception as e:
-            print(f"⚠️ Ошибка выполнения Telegram Web: {e}")
+            print(f"Ошибка выполнения Telegram Web: {e}")
             return False, f"Ошибка отправки Telegram Web: {e}"
 
-    # Если экземпляр Playwright не передан — пробуем открыть собственный
     try:
         with sync_playwright() as p:
             return _execute_telegram_web_flow(
@@ -1197,7 +1174,7 @@ def send_telegram_message(
     except Exception as e_p:
         err_msg = str(e_p).lower()
         if "asyncio loop" in err_msg or "playwright" in err_msg:
-            print("🔄 Запуск изолированного подпроцесса для Telegram Web...")
+            print("Запуск изолированного подпроцесса для Telegram Web...")
             return _send_via_subprocess(
                 username=username,
                 message_text=message_text,
@@ -1229,7 +1206,7 @@ def batch_send_telegram_applications(
         return []
 
     print("\n" + "=" * 65)
-    print(f"💬 [Telegram Web] Запуск пакетной отправки сообщений ({len(tasks)} контактов)")
+    print(f"[Telegram Web] Запуск пакетной отправки сообщений ({len(tasks)} контактов)")
     print("=" * 65)
 
     cleanup_stale_singleton_lock(TG_USER_DATA_DIR)
@@ -1264,7 +1241,7 @@ def batch_send_telegram_applications(
             if active_streamer:
                 active_streamer.stage_name = "Telegram Web"
                 active_streamer.attach(page, ctx)
-                active_streamer.update(action=f"💬 Запуск Telegram Web ({len(tasks)} диалогов)...", url="https://web.telegram.org")
+                active_streamer.update(action=f"Запуск Telegram Web ({len(tasks)} диалогов)...", url="https://web.telegram.org")
 
             sent_tgs_in_batch = set()
             for idx, task in enumerate(tasks, 1):
@@ -1286,7 +1263,7 @@ def batch_send_telegram_applications(
 
                 u_low = username.lower()
                 if u_low in sent_tgs_in_batch:
-                    print(f"⏭️ [Telegram Web] Контакт @{username} уже обработан в текущей пачке. Пропуск дубля.")
+                    print(f"[Telegram Web] Контакт @{username} уже обработан в текущей пачке. Пропуск дубля.")
                     task["success"] = False
                     task["skipped"] = True
                     task["reason"] = "Пропущено: дубликат контакта в текущей пачке"
@@ -1294,7 +1271,7 @@ def batch_send_telegram_applications(
 
                 if active_streamer:
                     active_streamer.update(
-                        action=f"💬 [{idx}/{len(tasks)}] Диалог с @{username} ({company})...",
+                        action=f"[{idx}/{len(tasks)}] Диалог с @{username} ({company})...",
                         url=vac_url or page.url,
                         title=f"{title} - {company}"
                     )

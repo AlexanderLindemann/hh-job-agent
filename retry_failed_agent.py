@@ -103,29 +103,22 @@ def is_failed_application(item, min_score=7, hours_limit=24):
     status = str(item.get("status", "")).upper()
     score = item.get("score", 0)
 
-    # Пропускаем успешные
     if "УСПЕШ" in status:
         return False
-    # Пропускаем отфильтрованные / нерелевантные
     if "ПРОПУЩЕНО" in status:
         return False
 
     url_str = str(item.get("url", "")).strip().lower()
-    # Ссылки на телеграм-посты и mailto не предназначены для прямого перехода браузером Playwright
     if url_str.startswith("tg://") or "tg://" in url_str or url_str.startswith("mailto:"):
         return False
 
-    # Запись должна иметь явный признак ошибки или неудавшегося отклика
     is_failed = ("НЕ УДАЛОСЬ" in status or "ОШИБКА" in status or "FAILED" in status)
     if not is_failed or score < min_score:
         return False
 
-    # Если вакансия уже была окончательно диагностирована
     if item.get("diagnosed") is True:
         return False
 
-    # Проверяем причину отказа: если причина уже окончательная и подтверждённая,
-    # повторно пытаться отправлять резюме не нужно
     reason_lower = str(item.get("reason", "")).lower()
     definitive_reasons = [
         "404", "not found", "в архиве", "архив", "закрыта", "закрыто",
@@ -145,7 +138,6 @@ def is_failed_application(item, min_score=7, hours_limit=24):
     if any(sig in reason_lower for sig in definitive_reasons):
         return False
 
-    # Проверка времени (по умолчанию за 24 часа)
     if hours_limit:
         app_time_str = item.get("applied_at") or item.get("timestamp") or ""
         if app_time_str:
@@ -175,7 +167,7 @@ def get_browser_dir_for_platform(platform, url):
 
 def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
     print("\n" + "=" * 70)
-    print("🔄 АНАЛИЗ ПРОШЕДШЕЙ РАБОТЫ ЗА 24 ЧАСА: ПОВТОРНАЯ ОБРАБОТКА НЕУСПЕШНЫХ ОТКЛИКОВ")
+    print("АНАЛИЗ ПРОШЕДШЕЙ РАБОТЫ ЗА 24 ЧАСА: ПОВТОРНАЯ ОБРАБОТКА НЕУСПЕШНЫХ ОТКЛИКОВ")
     print("=" * 70)
 
     cfg = load_json(CONFIG_PATH)
@@ -197,7 +189,6 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
     llm_client = get_llm_client(cfg.get("lm_studio_url"))
     model_name = cfg.get("model_name", "qwen/qwen3.5-9b")
 
-    # Отбираем неуспешные попытки за 24 часа
     candidates_to_retry = []
     for item in history:
         if is_failed_application(item, min_score=min_score, hours_limit=hours_limit):
@@ -207,20 +198,19 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
             candidates_to_retry.append(item)
 
     if not candidates_to_retry:
-        print("✅ Все отклики за последние 24 часа либо успешно отправлены, либо уже имеют подтверждённую окончательную причину отказа. Повторная обработка не требуется.")
+        print("Все отклики за последние 24 часа либо успешно отправлены, либо уже имеют подтверждённую окончательную причину отказа. Повторная обработка не требуется.")
         return 0, 0
 
-    print(f"📋 Найдено {len(candidates_to_retry)} неуспешных откликов за прошедшие {hours_limit}ч:")
+    print(f"Найдено {len(candidates_to_retry)} неуспешных откликов за прошедшие {hours_limit}ч:")
     for idx, c in enumerate(candidates_to_retry, 1):
         plat = detect_item_platform(c)
         print(f"  [{idx}] {plat} | {c.get('company')} — {c.get('title')} ({c.get('score')}/10)")
-        print(f"      🔗 {c.get('url')}")
+        print(f"      {c.get('url')}")
         print(f"      Предыдущая причина: {c.get('reason')}")
 
     successful_retries = 0
     diagnosed_count = 0
 
-    # Группируем по браузерному профилю для эффективного использования контекста
     items_by_profile = {}
     for item in candidates_to_retry:
         plat = detect_item_platform(item)
@@ -229,7 +219,7 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
 
     with sync_playwright() as p:
         for p_dir, items in items_by_profile.items():
-            print(f"\n🌐 Запуск браузера с профилем: {os.path.basename(p_dir)} (вакансий: {len(items)})...")
+            print(f"\n Запуск браузера с профилем: {os.path.basename(p_dir)} (вакансий: {len(items)})...")
             cleanup_stale_singleton_lock(p_dir)
             try:
                 is_headless = os.environ.get("AGENT_HEADLESS", "1") == "1"
@@ -249,7 +239,7 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                     };
                 """)
             except Exception as e_launch:
-                print(f"⚠️ Не удалось открыть профиль {p_dir}: {e_launch}")
+                print(f"Не удалось открыть профиль {p_dir}: {e_launch}")
                 continue
 
             base_page = context.pages[0] if context.pages else context.new_page()
@@ -272,10 +262,9 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                 lang = item.get("lang", "ru")
 
                 print("\n" + "-" * 65)
-                print(f"🎯 [Повторная попытка] {platform} | {company} — {title} ({score}/10)")
-                print(f"🔗 URL: {vac_url}")
+                print(f"[Повторная попытка] {platform} | {company} — {title} ({score}/10)")
+                print(f"URL: {vac_url}")
 
-                # Подготавливаем письмо и PDF
                 if platform == "LinkedIn" or "linkedin.com" in vac_url.lower():
                     lang = "en"
                     base_letter = default_letter_en
@@ -310,9 +299,6 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                     except Exception:
                         body_text = ""
 
-                    # =========================================================
-                    # 1. Проверяем, не был ли отклик уже отправлен соискателем
-                    # =========================================================
                     already_applied_signals = [
                         "отклик уйдёт рекрутёру", "открыть отклик", "вы откликнулись",
                         "отклик отправлен", "вы уже откликались", "резюме доставлено",
@@ -322,11 +308,8 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                        page.query_selector('button:has-text("Вы откликнулись"), button:has-text("Отклик отправлен"), a:has-text("Открыть отклик")'):
                         applied_successfully = True
                         apply_details = "Отклик уже отправлен соискателем ранее (подтверждено на странице)"
-                        print(f"🎉 ОБНАРУЖЕНО: {apply_details}")
+                        print(f"ОБНАРУЖЕНО: {apply_details}")
 
-                    # =========================================================
-                    # 2. Проверяем статус архива / 404
-                    # =========================================================
                     if not applied_successfully:
                         archive_signals = [
                             "страница не найдена", "404", "вакансия в архиве",
@@ -334,22 +317,18 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                         ]
                         if any(sig in body_text for sig in archive_signals):
                             final_diagnosed_reason = "Вакансия закрыта работодателем или удалена с сайта (404 / Архив)"
-                            print(f"🛑 ОБНАРУЖЕНО: {final_diagnosed_reason}")
+                            print(f"ОБНАРУЖЕНО: {final_diagnosed_reason}")
 
-                    # =========================================================
-                    # 3. Обработка HIRIFY.ME
-                    # =========================================================
                     if not applied_successfully and not final_diagnosed_reason and platform == "Hirify.me":
                         apply_btn = page.query_selector('button:has-text("Откликнуться"), button:has-text("Контакты"), a:has-text("Откликнуться")')
                         if apply_btn:
-                            print(f"👉 Нажимаем кнопку '{apply_btn.inner_text().strip()}'...")
+                            print(f"Нажимаем кнопку '{apply_btn.inner_text().strip()}'...")
                             try:
                                 apply_btn.click(timeout=4000)
                             except Exception:
                                 apply_btn.evaluate("el => el.click()")
                             page.wait_for_timeout(2000)
 
-                        # 0. Быстрое закрытие известного окна предупреждения о мошенниках Hirify
                         from ats_handler import dismiss_hirify_scam_warning
                         dismiss_hirify_scam_warning(page)
 
@@ -357,7 +336,6 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                         d_txt_check = d_el.inner_text().lower() if d_el and d_el.is_visible() else ""
                         is_contacts_modal = any(w in d_txt_check for w in ["ссылки для отклика", "скопировать", "загружаем контакт", "email:", "telegram:", "url:"])
 
-                        # Проверяем внутреннюю форму отклика Hirify
                         ta = page.query_selector('#vacancy-application-cover-letter, textarea.apply-textarea, textarea[placeholder*="Почему вы откликаетесь" i]')
                         sub_btn = page.query_selector('button:has-text("Отправить отклик"), button:has-text("Отправить заявку")')
 
@@ -368,7 +346,7 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                             has_internal_form = True
 
                         if has_internal_form:
-                            print("📝 Заполняем встроенную форму Hirify.me...")
+                            print("Заполняем встроенную форму Hirify.me...")
                             if ta:
                                 ta.fill(chosen_letter)
                                 ta.dispatch_event("input")
@@ -380,9 +358,8 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                 if "отклик отправлен" in page.inner_text("body").lower() or not (d_el and d_el.is_visible()):
                                     applied_successfully = True
                                     apply_details = "Внутренняя форма отклика Hirify.me (профиль + мотивация)"
-                                    print("🎉 Успешно отправлен отклик через форму Hirify.me!")
+                                    print("Успешно отправлен отклик через форму Hirify.me!")
 
-                        # Сбор всех контактов и мультиканальный отклик
                         if not applied_successfully:
                             dialog_el = page.query_selector('[role="dialog"], [data-state="open"], .apply-modal, .modal, div[class*="modal"]')
                             d_text = dialog_el.inner_text() if (dialog_el and dialog_el.is_visible()) else ""
@@ -392,7 +369,6 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                             all_email_contacts = []
                             all_external_urls = []
 
-                            # Telegram
                             for lk in d_links:
                                 href = lk.get_attribute("href") or ""
                                 txt = lk.inner_text().strip()
@@ -416,7 +392,6 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                         tg_u = f"@{u}"
                                         if tg_u not in all_tg_contacts:
                                             all_tg_contacts.append(tg_u)
-                            # Email
                             for lk in d_links:
                                 href = lk.get_attribute("href") or ""
                                 if href.startswith("mailto:"):
@@ -439,7 +414,6 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                         if u not in all_tg_contacts:
                                             all_tg_contacts.append(u)
 
-                            # External URLs
                             for lk in d_links:
                                 href = lk.get_attribute("href") or ""
                                 txt = lk.inner_text().strip()
@@ -462,16 +436,15 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                         if found_url not in all_external_urls:
                                             all_external_urls.append(found_url)
 
-                            # Если контакты все еще не найдены:
                             if not (all_tg_contacts or all_email_contacts or all_external_urls):
                                 dialog_el = page.query_selector('[role="dialog"], [data-state="open"], .apply-modal, .modal, div[class*="modal"]')
                                 d_snippet = (dialog_el.inner_text().lower() if (dialog_el and dialog_el.is_visible()) else page.inner_text("body")[:1000].lower())
                                 plus_signals = ["подробнее о plus", "подписка plus", "доступно только в plus", "требуется подписка plus", "оформить plus", "купить plus", "hirify plus"]
                                 if any(ps in d_snippet for ps in plus_signals) or page.query_selector('button:has-text("Подробнее о Plus"), a:has-text("Подробнее о Plus")'):
-                                    print("🔒 [Hirify Plus] Для отклика на данную вакансию требуется подписка Plus. Пропускаем клик.")
+                                    print("[Hirify Plus] Для отклика на данную вакансию требуется подписка Plus. Пропускаем клик.")
                                     final_diagnosed_reason = "Для отклика на вакансию требуется подписка Plus"
                                 else:
-                                    print(f"🧠 Контакты в модальном окне не обнаружены (возможно предупреждение или запрос подтверждения). Запрашиваем анализ через {model_name}...")
+                                    print(f"Контакты в модальном окне не обнаружены (возможно предупреждение или запрос подтверждения). Запрашиваем анализ через {model_name}...")
                                     try:
                                         dom_items = extract_interactive_dom_elements(page)
                                         filtered_dom_items = [
@@ -489,14 +462,13 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                             target_id = decision.get("click_target_id")
                                             matched_el = next((it for it in filtered_dom_items if it.get("id") == target_id), None)
                                             if matched_el and matched_el.get("selector"):
-                                                print(f"👉 [LLM Навигатор] Нажимаем кнопку #{target_id}: '{matched_el.get('text')}' ({decision.get('reason')})...")
+                                                print(f"[LLM Навигатор] Нажимаем кнопку #{target_id}: '{matched_el.get('text')}' ({decision.get('reason')})...")
                                                 try:
                                                     page.evaluate(f"document.querySelector('{matched_el['selector']}').click()")
                                                 except Exception:
                                                     page.click(matched_el["selector"], timeout=4000)
                                                 page.wait_for_timeout(2500)
 
-                                            # Повторно сканируем контакты
                                             dialog_el = page.query_selector('[role="dialog"], [data-state="open"], .apply-modal, .modal, div[class*="modal"]')
                                             d_text = dialog_el.inner_text() if (dialog_el and dialog_el.is_visible()) else ""
                                             d_links = dialog_el.query_selector_all('a') if (dialog_el and dialog_el.is_visible()) else page.query_selector_all('a[href*="t.me/"], a[href*="telegram.me/"], [href^="tg://"], a[href^="mailto:"]')
@@ -562,17 +534,15 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                                         if href not in all_external_urls:
                                                             all_external_urls.append(href)
                                     except Exception as e_llm:
-                                        print(f"ℹ️ Ошибка LLM анализа модального окна: {e_llm}")
+                                        print(f"Ошибка LLM анализа модального окна: {e_llm}")
 
-                            # Мультиканальная отправка по всем собранным каналам
                             successful_channels = []
                             failed_channels = []
 
-                            print(f"📋 Извлечены контакты для отклика: Telegram={all_tg_contacts}, Email={all_email_contacts}, Ссылки={all_external_urls}")
+                            print(f"Извлечены контакты для отклика: Telegram={all_tg_contacts}, Email={all_email_contacts}, Ссылки={all_external_urls}")
 
-                            # 1) Telegram каналы
                             for tg_cand in all_tg_contacts:
-                                print(f"🤖 [Telegram] Подготовка к отправке отклика для: {tg_cand}")
+                                print(f"[Telegram] Подготовка к отправке отклика для: {tg_cand}")
                                 ok_tg, r_tg = send_telegram_message(
                                     contact_str=tg_cand,
                                     message_text=chosen_letter,
@@ -588,9 +558,8 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                 else:
                                     failed_channels.append(f"Telegram {tg_cand}: {r_tg}")
 
-                            # 2) Email каналы
                             for em_cand in all_email_contacts:
-                                print(f"📧 [Email] Подготовка к отправке резюме на: {em_cand}")
+                                print(f"[Email] Подготовка к отправке резюме на: {em_cand}")
                                 ok_em, r_em = send_email_application(
                                     to_email=em_cand,
                                     vacancy_title=title,
@@ -605,16 +574,15 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                 else:
                                     failed_channels.append(f"Email {em_cand}: {r_em}")
 
-                            # 3) Внешние ссылки / ATS
                             for ext_cand in all_external_urls:
-                                print(f"🌐 [Hirify] Переходим по внешней ссылке вакансии: {ext_cand}")
+                                print(f"[Hirify] Переходим по внешней ссылке вакансии: {ext_cand}")
                                 ats_tab = context.new_page()
                                 try:
                                     ats_tab.goto(ext_cand, wait_until="domcontentloaded", timeout=25000)
                                     ats_tab.wait_for_timeout(2500)
                                     if any(w in ats_tab.url.lower() for w in ["t.me/", "telegram.me/"]):
                                         tg_redir_url = ats_tab.url
-                                        print(f"💬 Редирект в Telegram: {tg_redir_url}")
+                                        print(f"Редирект в Telegram: {tg_redir_url}")
                                         ok_tg, r_tg = send_telegram_message(
                                             contact_str=tg_redir_url,
                                             message_text=chosen_letter,
@@ -646,13 +614,13 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                         )
                                         if ok_ats:
                                             successful_channels.append(f"Внешний сайт / ATS ({ats_tab.url})")
-                                            print(f"✅ Успех по внешней ссылке: {ats_tab.url} ({r_ats})")
+                                            print(f"Успех по внешней ссылке: {ats_tab.url} ({r_ats})")
                                         else:
                                             if ext_meta.get("status") == "skipped_auth":
                                                 retry_skipped_auth = True
                                             failed_channels.append(f"Внешний сайт {ext_cand}: {r_ats}")
                                 except Exception as e_ats_nav:
-                                    print(f"⚠️ Ошибка навигации по внешней ссылке: {e_ats_nav}")
+                                    print(f"Ошибка навигации по внешней ссылке: {e_ats_nav}")
                                     failed_channels.append(f"Внешний сайт {ext_cand}: {str(e_ats_nav)[:80]}")
                                 finally:
                                     if not ats_tab.is_closed():
@@ -667,15 +635,12 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                             elif failed_channels:
                                 final_diagnosed_reason = "; ".join(failed_channels[:2])
 
-                    # =========================================================
-                    # 4. Обработка ХАБР КАРЬЕРА / ВНЕШНИЙ ATS
-                    # =========================================================
                     if not applied_successfully and not final_diagnosed_reason and platform == "Хабр Карьера":
                         ext_btn = page.query_selector('a:has-text("Откликнуться у компании"), a[href*="/external_response"], button:has-text("Откликнуться")')
                         if ext_btn:
                             href = ext_btn.get_attribute("href") or ""
                             ext_url = ("https://career.habr.com" + href) if href.startswith("/") else href
-                            print(f"🌐 Переходим на внешний портал компании: {ext_url}")
+                            print(f"Переходим на внешний портал компании: {ext_url}")
                             ext_nav_ok = False
                             try:
                                 page.goto(ext_url, wait_until="domcontentloaded", timeout=20000)
@@ -683,7 +648,7 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                 dismiss_cookie_banners(page)
                                 ext_nav_ok = True
                             except Exception as e_ext_nav:
-                                print(f"⚠️ Ошибка перехода на внешний сайт: {e_ext_nav}")
+                                print(f"Ошибка перехода на внешний сайт: {e_ext_nav}")
                                 final_diagnosed_reason = "Внешний портал компании недоступен (таймаут ответа сервера)"
 
                             if ext_nav_ok:
@@ -695,8 +660,7 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                 if "404" in ext_body or "страница не найдена" in ext_body or "неверно указали адрес" in ext_body:
                                     final_diagnosed_reason = "Вакансия удалена или перемещена в архив на сайте работодателя (404 Not Found)"
                                 else:
-                                    # Заполняем внешнюю ATS форму через универсальный ATS handler
-                                    print("📋 Запускаем интеллектуальный обработчик ATS...")
+                                    print("Запускаем интеллектуальный обработчик ATS...")
                                     ext_meta = {}
                                     ok_ats, r_ats = apply_to_external_site(
                                         page=page,
@@ -712,15 +676,12 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                     if ok_ats:
                                         applied_successfully = True
                                         apply_details = f"Внешний ATS работодателя ({r_ats})"
-                                        print(f"🎉 Успешно отправлен отклик на внешнем сайте: {apply_details}")
+                                        print(f"Успешно отправлен отклик на внешнем сайте: {apply_details}")
                                     else:
                                         if ext_meta.get("status") == "skipped_auth":
                                             retry_skipped_auth = True
                                         final_diagnosed_reason = r_ats
 
-                    # =========================================================
-                    # 5. Обработка HEADHUNTER (hh.ru)
-                    # =========================================================
                     if not applied_successfully and not final_diagnosed_reason and platform == "HeadHunter":
                         try:
                             from search_and_apply import apply_with_letter_in_modal
@@ -744,17 +705,13 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                             else:
                                 final_diagnosed_reason = r_hh
                         except Exception as e_hh_apply:
-                            print(f"⚠️ Ошибка при отклике на HeadHunter: {e_hh_apply}")
+                            print(f"Ошибка при отклике на HeadHunter: {e_hh_apply}")
 
-                    # =========================================================
-                    # 5.1 Обработка LINKEDIN (Easy Apply & External ATS)
-                    # =========================================================
                     if not applied_successfully and not final_diagnosed_reason and (platform == "LinkedIn" or "linkedin.com" in vac_url.lower()):
-                        print("💼 [LinkedIn] Проверка возможности отклика через LinkedIn...")
+                        print("[LinkedIn] Проверка возможности отклика через LinkedIn...")
                         dismiss_cookie_banners(page)
                         solve_robot_verification_or_captcha(page)
 
-                        # Разворачиваем полное описание, если свернуто
                         try:
                             show_more_btn = page.query_selector(
                                 'button.jobs-description__footer-button, '
@@ -774,7 +731,6 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                         except Exception:
                             pass
 
-                        # Проверяем статус "Уже откликнулись"
                         is_li_applied = page.evaluate("""() => {
                             const b = document.body ? document.body.innerText : '';
                             return b.includes('Application submitted') || b.includes('Applied') ||
@@ -783,10 +739,9 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                         if is_li_applied:
                             applied_successfully = True
                             apply_details = "Отклик уже был отправлен на LinkedIn ранее"
-                            print(f"🎉 ОБНАРУЖЕНО: {apply_details}")
+                            print(f"ОБНАРУЖЕНО: {apply_details}")
 
                         if not applied_successfully:
-                            # Ищем кнопки Easy Apply и External Apply
                             buttons_info = page.evaluate("""() => {
                                 const allBtns = Array.from(document.querySelectorAll('button, a'));
                                 const eaBtn = allBtns.find(b => {
@@ -808,7 +763,7 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                             }""")
 
                             if buttons_info.get("has_ea"):
-                                print("⚡ Найдена кнопка 'Easy Apply'. Запускаем LinkedIn Easy Apply...")
+                                print("Найдена кнопка 'Easy Apply'. Запускаем LinkedIn Easy Apply...")
                                 ea_el = page.query_selector('[data-retry-apply="easy"]')
                                 if ea_el:
                                     try:
@@ -833,12 +788,12 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                     if ok_ea:
                                         applied_successfully = True
                                         apply_details = f"LinkedIn Easy Apply ({r_ea})"
-                                        print(f"🎉 Успешно отправлен Easy Apply: {apply_details}")
+                                        print(f"Успешно отправлен Easy Apply: {apply_details}")
                                     else:
                                         final_diagnosed_reason = r_ea
 
                             elif buttons_info.get("has_ext"):
-                                print("🌐 Найдена кнопка внешнего отклика на сайте компании. Переходим на сайт...")
+                                print("Найдена кнопка внешнего отклика на сайте компании. Переходим на сайт...")
                                 ext_btn = page.query_selector('[data-retry-apply="external"]')
                                 ats_page = None
                                 try:
@@ -860,7 +815,7 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
 
                                     if ats_page:
                                         ats_page.wait_for_load_state("domcontentloaded", timeout=25000)
-                                        print(f"🌐 Открылась страница внешнего ATS: {ats_page.url}")
+                                        print(f"Открылась страница внешнего ATS: {ats_page.url}")
                                         dismiss_cookie_banners(ats_page)
                                         solve_robot_verification_or_captcha(ats_page)
                                         ext_meta = {}
@@ -878,7 +833,7 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                         if ok_ats:
                                             applied_successfully = True
                                             apply_details = f"Внешний ATS работодателя ({r_ats})"
-                                            print(f"🎉 Успешно отправлен отклик на внешнем сайте: {apply_details}")
+                                            print(f"Успешно отправлен отклик на внешнем сайте: {apply_details}")
                                         else:
                                             if ext_meta.get("status") == "skipped_auth":
                                                 retry_skipped_auth = True
@@ -888,7 +843,7 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                             if not ats_page.is_closed():
                                                 ats_page.close()
                                         else:
-                                            print(f"👁️ [DRY RUN] Вкладка {ats_page.url} сохранена открытой для вашего анализа.")
+                                            print(f"[DRY RUN] Вкладка {ats_page.url} сохранена открытой для вашего анализа.")
                                             try:
                                                 ats_page.bring_to_front()
                                             except Exception:
@@ -896,16 +851,13 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                     else:
                                         final_diagnosed_reason = "Не удалось открыть внешнюю вкладку отклика"
                                 except Exception as e_li_ext:
-                                    print(f"⚠️ Ошибка внешнего перехода с LinkedIn: {e_li_ext}")
+                                    print(f"Ошибка внешнего перехода с LinkedIn: {e_li_ext}")
                                     final_diagnosed_reason = f"Ошибка внешнего перехода: {str(e_li_ext)[:60]}"
                             else:
-                                print("⚠️ На странице LinkedIn не найдены активные кнопки Easy Apply или Apply.")
+                                print("На странице LinkedIn не найдены активные кнопки Easy Apply или Apply.")
 
-                    # =========================================================
-                    # 5.2 Обработка ПРЯМЫХ ВНЕШНИХ САЙТОВ ATS (Ashby, Lever, Greenhouse, Sumsub, etc.)
-                    # =========================================================
                     if not applied_successfully and not final_diagnosed_reason and platform == "External":
-                        print("📋 [External ATS] Запуск универсального обработчика внешнего карьерного сайта...")
+                        print("[External ATS] Запуск универсального обработчика внешнего карьерного сайта...")
                         dismiss_cookie_banners(page)
                         solve_robot_verification_or_captcha(page)
                         ext_meta = {}
@@ -923,17 +875,14 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                         if ok_ats:
                             applied_successfully = True
                             apply_details = f"Внешний ATS работодателя ({r_ats})"
-                            print(f"🎉 Успешно отправлен отклик на внешнем сайте: {apply_details}")
+                            print(f"Успешно отправлен отклик на внешнем сайте: {apply_details}")
                         else:
                             if ext_meta.get("status") == "skipped_auth":
                                 retry_skipped_auth = True
                             final_diagnosed_reason = r_ats
 
-                    # =========================================================
-                    # 6. НЕЙРОСЕТЬ ПЕРЕХВАТЫВАЕТ УПРАВЛЕНИЕ (LLM ДИАГНОСТИКА)
-                    # =========================================================
                     if not applied_successfully and not final_diagnosed_reason:
-                        print(f"🧠 [LLM {model_name}] Стандартные действия не завершили отклик. Нейросеть анализирует страницу...")
+                        print(f"[LLM {model_name}] Стандартные действия не завершили отклик. Нейросеть анализирует страницу...")
                         dom_elements = extract_interactive_dom_elements(page)
                         snippet = page.inner_text("body")[:1500].replace('\n', ' ')
                         decision = llm_diagnose_application_failure(
@@ -947,13 +896,13 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                         )
 
                         if decision:
-                            print(f"🧠 [Вердикт нейросети]: {decision}")
+                            print(f"[Вердикт нейросети]: {decision}")
                             if decision.get("is_already_applied"):
                                 applied_successfully = True
                                 apply_details = decision.get("exact_failure_reason") or "Отклик уже отправлен кандидатом ранее"
                             elif decision.get("can_apply") and decision.get("action") == "click" and decision.get("target_selector"):
                                 sel = decision.get("target_selector")
-                                print(f"👉 [LLM Рекомендация] Кликаем элемент: {sel}...")
+                                print(f"[LLM Рекомендация] Кликаем элемент: {sel}...")
                                 try:
                                     try:
                                         page.click(sel, timeout=4000)
@@ -965,12 +914,10 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                         applied_successfully = True
                                         apply_details = "Отклик отправлен по рекомендации LLM"
                                     elif platform == "Hirify.me":
-                                        # Если клик раскрыл контакты на Hirify — немедленно извлекаем и отправляем резюме!
                                         d_dialog = page.query_selector('[role="dialog"], [data-state="open"], .apply-modal, .modal')
                                         d_body = d_dialog.inner_text() if (d_dialog and d_dialog.is_visible()) else page.inner_text("body")
                                         d_links = d_dialog.query_selector_all('a') if (d_dialog and d_dialog.is_visible()) else page.query_selector_all('a')
 
-                                        # Telegram
                                         found_tg = None
                                         for dl in d_links:
                                             href_l = dl.get_attribute("href") or ""
@@ -992,7 +939,7 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                                     found_tg = cand_t if cand_t.startswith("@") else f"@{cand_t}"
 
                                         if found_tg:
-                                            print(f"🤖 [Telegram] Раскрыт контакт работодателя: {found_tg}. Отправляем резюме...")
+                                            print(f"[Telegram] Раскрыт контакт работодателя: {found_tg}. Отправляем резюме...")
                                             ok_t, r_t = send_telegram_message(
                                                 contact_str=found_tg,
                                                 message_text=chosen_letter,
@@ -1007,12 +954,11 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                                 applied_successfully = True
                                                 apply_details = f"Telegram ({found_tg}): {r_t}"
 
-                                        # Email
                                         if not applied_successfully:
                                             m_em = re.search(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+', d_body)
                                             if m_em and "support" not in m_em.group(0).lower():
                                                 em_cand = m_em.group(0).strip()
-                                                print(f"📧 [Email] Раскрыт email: {em_cand}. Отправляем...")
+                                                print(f"[Email] Раскрыт email: {em_cand}. Отправляем...")
                                                 ok_e, r_e = send_email_application(
                                                     to_email=em_cand,
                                                     vacancy_title=title,
@@ -1026,12 +972,11 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                                     applied_successfully = True
                                                     apply_details = f"Email ({em_cand}): {r_e}"
 
-                                        # External ATS
                                         if not applied_successfully:
                                             ext_cands = [a.get_attribute("href") for a in d_links if "/go/" in (a.get_attribute("href") or "") or ((a.get_attribute("href") or "").startswith("http") and "hirify" not in (a.get_attribute("href") or ""))]
                                             if ext_cands:
                                                 ext_target = ext_cands[0]
-                                                print(f"🌐 [ATS] Раскрыта внешняя ссылка: {ext_target}...")
+                                                print(f"[ATS] Раскрыта внешняя ссылка: {ext_target}...")
                                                 sub_t = context.new_page()
                                                 try:
                                                     sub_t.goto(ext_target, wait_until="domcontentloaded", timeout=25000)
@@ -1057,42 +1002,37 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                                                         retry_skipped_auth = True
                                                         final_diagnosed_reason = r_a
                                                 except Exception as e_sub:
-                                                    print(f"⚠️ Ошибка внешнего отклика: {e_sub}")
+                                                    print(f"Ошибка внешнего отклика: {e_sub}")
                                                 finally:
                                                     if not sub_t.is_closed():
                                                         sub_t.close()
 
                                 except Exception as e_llm_clk:
-                                    print(f"⚠️ Ошибка клика по рекомендации LLM: {e_llm_clk}")
+                                    print(f"Ошибка клика по рекомендации LLM: {e_llm_clk}")
                             
                             if not applied_successfully:
                                 final_diagnosed_reason = decision.get("exact_failure_reason", "")
 
-                # Если причина все еще пуста — формируем четкий вердикт
                 if not applied_successfully and not final_diagnosed_reason:
                     final_diagnosed_reason = "Форма отклика требует нестандартных полей или ручной авторизации"
 
-                # =========================================================
-                # 7. ОБНОВЛЕНИЕ ЛОГА И ИСТОРИИ
-                # =========================================================
                 if applied_successfully:
                     successful_retries += 1
                     new_status = "УСПЕШНО ОТПРАВЛЕНО" if platform == "HeadHunter" else "Успешно"
                     new_reason = apply_details
-                    print(f"✅ [УСПЕХ] Запись обновлена: {new_status} | {new_reason}")
-                    notify_user_macos("Повторный отклик успешен! 🎉", f"{title} в {company}")
+                    print(f"[УСПЕХ] Запись обновлена: {new_status} | {new_reason}")
+                    notify_user_macos("Повторный отклик успешен! ", f"{title} в {company}")
                 elif retry_skipped_auth:
                     diagnosed_count += 1
                     new_status = "ПРОПУЩЕНО (Регистрация)"
                     new_reason = clean_screening_answer(final_diagnosed_reason)
-                    print(f"⏭️ [ПРОПУЩЕНО] Требуется авторизация/регистрация: {new_reason}")
+                    print(f"[ПРОПУЩЕНО] Требуется авторизация/регистрация: {new_reason}")
                 else:
                     diagnosed_count += 1
                     new_status = "НЕ УДАЛОСЬ ОТКЛИКНУТЬСЯ"
                     new_reason = clean_screening_answer(final_diagnosed_reason)
-                    print(f"⚠️ [ДИАГНОСТИРОВАНО] Точная причина отказа: {new_reason}")
+                    print(f"[ДИАГНОСТИРОВАНО] Точная причина отказа: {new_reason}")
 
-                # Обновляем статус и диагностику в SQLite
                 item["status"] = new_status
                 item["reason"] = new_reason
                 item["platform"] = platform
@@ -1111,7 +1051,6 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                     lang=lang
                 )
 
-                # Закрываем отработанную вкладку вакансии только в боевом режиме
                 is_dry = cfg.get("dry_run", False)
                 if not is_dry:
                     try:
@@ -1123,13 +1062,13 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                     except Exception:
                         pass
                 else:
-                    print("👁️ [DRY RUN] Вкладки сохранены открытыми для ручной проверки.")
+                    print("[DRY RUN] Вкладки сохранены открытыми для ручной проверки.")
 
             if cfg.get("dry_run", False) and "--headless" not in sys.argv:
-                print("\n" + "🛑 " * 25)
-                print("👁️ [DRY RUN] Все вкладки и браузер сохранены открытыми для проверки полей!")
-                print("👉 Нажмите [Enter] в этом терминале, когда закончите осмотр, чтобы закрыть браузер...")
-                print("🛑 " * 25 + "\n")
+                print("\n" + "" * 25)
+                print("[DRY RUN] Все вкладки и браузер сохранены открытыми для проверки полей!")
+                print("Нажмите [Enter] в этом терминале, когда закончите осмотр, чтобы закрыть браузер...")
+                print("" * 25 + "\n")
                 try:
                     input("Нажмите [Enter] для закрытия браузера...")
                 except (EOFError, KeyboardInterrupt):
@@ -1137,9 +1076,9 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
             context.close()
 
     print("\n" + "=" * 70)
-    print(f"🏁 ПОВТОРНАЯ ОБРАБОТКА ЗА 24 ЧАСА ЗАВЕРШЕНА!")
-    print(f"📊 Успешно отправлено / подтверждено откликов: {successful_retries}")
-    print(f"🔍 Диагностировано и уточнено причин сбоя: {diagnosed_count}")
+    print(f"ПОВТОРНАЯ ОБРАБОТКА ЗА 24 ЧАСА ЗАВЕРШЕНА!")
+    print(f"Успешно отправлено / подтверждено откликов: {successful_retries}")
+    print(f"Диагностировано и уточнено причин сбоя: {diagnosed_count}")
     print("=" * 70 + "\n")
     return successful_retries, diagnosed_count
 

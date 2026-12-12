@@ -53,7 +53,7 @@ def ensure_active_page(context, page=None):
                 pass
             return new_p
     except Exception as e:
-        print(f"⚠️ [ensure_active_page] Ошибка восстановления страницы: {e}")
+        print(f"[ensure_active_page] Ошибка восстановления страницы: {e}")
     return None
 
 def cleanup_stale_singleton_lock(data_dir):
@@ -157,7 +157,6 @@ def is_offer_within_period(
         norm = str(published_at_raw).strip().replace("Z", "+00:00")
         pub_dt = datetime.fromisoformat(norm)
         if pub_dt.tzinfo is None:
-            # API getmatch.ru возвращает наивные timestamps в UTC
             pub_dt = pub_dt.replace(tzinfo=timezone.utc)
         ref_now = now_dt or datetime.now(timezone.utc)
         if ref_now.tzinfo is None:
@@ -294,7 +293,6 @@ def collect_getmatch_page_vacancies(
         if meta_total is not None and (meta_offset + meta_limit) >= meta_total:
             has_more = False
         if max_days is not None and offers and in_period_count == 0:
-            # На странице есть предложения, но все они старше порога max_days
             has_more = False
 
         return {
@@ -306,7 +304,6 @@ def collect_getmatch_page_vacancies(
             "has_more_pages": has_more,
         }
 
-    # DOM-фолбэк: отбираем только реальные карточки вакансий с числовым ID (/vacancies/<id>)
     links_elements = page.query_selector_all('a[href*="/vacancies/"]')
     for el in links_elements:
         href = el.get_attribute("href") or ""
@@ -354,7 +351,6 @@ def extract_getmatch_company(page):
             if txt and len(txt) > 1:
                 return txt
                 
-        # Из заголовка страницы: "Вакансия ..., работа в <Компания>, ..."
         title = page.title()
         match = re.search(r'работа в (.*?),', title)
         if match:
@@ -370,10 +366,10 @@ def attach_resume_file(page, lang="ru"):
             pdf_path = f"/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_{lang}.pdf"
             if os.path.exists(pdf_path):
                 file_input.set_input_files(pdf_path)
-                print(f"📎 Прикреплен PDF резюме: {os.path.basename(pdf_path)}")
+                print(f"Прикреплен PDF резюме: {os.path.basename(pdf_path)}")
                 page.wait_for_timeout(800)
     except Exception as e:
-        print(f"⚠️ Ошибка прикрепления файла: {e}")
+        print(f"Ошибка прикрепления файла: {e}")
 
 
 def submit_getmatch_application_on_page(
@@ -429,20 +425,20 @@ def submit_getmatch_application_on_page(
         target_page = new_page_info.value
         is_external = True
         target_page.wait_for_load_state("domcontentloaded")
-        print(f"🌐 Открылся сторонний сайт работодателя: {target_page.url}")
+        print(f"Открылся сторонний сайт работодателя: {target_page.url}")
     except Exception:
         new_pages = [tab for tab in context.pages if tab not in initial_pages and not tab.is_closed()]
         if new_pages:
             target_page = new_pages[-1]
             is_external = True
             target_page.wait_for_load_state("domcontentloaded")
-            print(f"🌐 Открылся сторонний сайт работодателя (через context.pages): {target_page.url}")
+            print(f"Открылся сторонний сайт работодателя (через context.pages): {target_page.url}")
         else:
             page.wait_for_timeout(2000)
             if "getmatch.ru" not in (page.url or "").lower():
                 target_page = page
                 is_external = True
-                print(f"🌐 Произошел редирект на сторонний сайт: {page.url}")
+                print(f"Произошел редирект на сторонний сайт: {page.url}")
 
     if is_external:
         ext_url = target_page.url
@@ -456,7 +452,7 @@ def submit_getmatch_application_on_page(
             ok_def, def_reason = defer_external_fn(ext_url)
             return ok_def, def_reason, "deferred_external"
 
-        print("🚀 Заполняем форму на стороннем сайте работодателя...")
+        print("Заполняем форму на стороннем сайте работодателя...")
         target_page.bring_to_front()
         ext_runner = external_apply_fn or apply_to_external_site
         import inspect
@@ -496,8 +492,8 @@ def submit_getmatch_application_on_page(
         q_el = page.query_selector('.b-apply-vacancy-info__comment-placeholder, p:has-text("Вопросы от рекрутера") + div')
         q_text = q_el.inner_text().strip() if q_el else ""
         if q_text and len(q_text) > 5:
-            print(f"❓ Обнаружен вопрос рекрутера в форме отклика:\n   «{q_text}»")
-            print(f"🧠 Формируем ответ на вопрос рекрутера через {active_model}...")
+            print(f"Обнаружен вопрос рекрутера в форме отклика:\n   «{q_text}»")
+            print(f"Формируем ответ на вопрос рекрутера через {active_model}...")
             from llm import load_qa_answers
             ans = answer_screening_question(
                 client=llm_client,
@@ -511,10 +507,10 @@ def submit_getmatch_application_on_page(
             )
             if ans:
                 final_letter = f"{ans}\n\n{chosen_letter}"
-                print("✅ Ответ на вопрос рекрутера интегрирован в сопроводительное письмо!")
+                print("Ответ на вопрос рекрутера интегрирован в сопроводительное письмо!")
 
         textarea.fill(final_letter)
-        print("📝 Сопроводительное письмо вставлено в модальное окно GetMatch!")
+        print("Сопроводительное письмо вставлено в модальное окно GetMatch!")
         page.wait_for_timeout(500)
 
     attach_resume_file(page, lang)
@@ -575,12 +571,12 @@ def main():
     max_days = parse_period_max_days(getmatch_period)
 
     print("=" * 70)
-    print("🚀 Запуск агента поиска и откликов на GETMATCH.RU")
-    print(f"👤 Соискатель: {candidate_cfg.get('name', 'Александр Линдеманн')}")
-    print(f"🎯 Поиск: Все вакансии Java / Scala на платформе getmatch.ru")
-    print(f"⏱️ Период поиска: {getmatch_period} (фильтр GetMatch: pa={pa_filter})")
-    print(f"⚡ Режим: Проход страниц с учётом фильтра периода и остановкой в конце выдачи")
-    print(f"🌐 Внешние ATS: автоматическое заполнение форм и прикрепление резюме")
+    print("Запуск агента поиска и откликов на GETMATCH.RU")
+    print(f"Соискатель: {candidate_cfg.get('name', 'Александр Линдеманн')}")
+    print(f"Поиск: Все вакансии Java / Scala на платформе getmatch.ru")
+    print(f"Период поиска: {getmatch_period} (фильтр GetMatch: pa={pa_filter})")
+    print(f"Режим: Проход страниц с учётом фильтра периода и остановкой в конце выдачи")
+    print(f"Внешние ATS: автоматическое заполнение форм и прикрепление резюме")
     print("=" * 70)
 
     from check_llm_status import ensure_llm_ready_or_exit
@@ -635,39 +631,38 @@ def main():
         streamer = BrowserStreamer(stage_name="GetMatch")
         streamer.attach(page, context)
 
-        # Предварительная проверка авторизации на GetMatch
-        print("🔐 Проверка авторизации на getmatch.ru...")
+        print("Проверка авторизации на getmatch.ru...")
         try:
             page.goto("https://getmatch.ru", wait_until="domcontentloaded", timeout=30000)
             page.wait_for_timeout(2000)
             auth_res = check_getmatch_structure(page)
             if auth_res and auth_res.status == AuthState.LOGIN_REQUIRED:
                 print("[AUTH_REQUIRED] getmatch")
-                print("\n" + "🛑 " * 25)
-                print("⚠️ [GetMatch] ТРЕБУЕТСЯ АВТОРИЗАЦИЯ!")
-                print("👉 Сессия в getmatch_browser_data не авторизована.")
-                print("👉 Нажмите кнопку «Логин» рядом с этапом GetMatch или выполните: ./.venv/bin/python getmatch_login.py")
-                print("🛑 " * 25 + "\n")
+                print("\n" + "" * 25)
+                print("[GetMatch] ТРЕБУЕТСЯ АВТОРИЗАЦИЯ!")
+                print("Сессия в getmatch_browser_data не авторизована.")
+                print("Нажмите кнопку «Логин» рядом с этапом GetMatch или выполните: ./.venv/bin/python getmatch_login.py")
+                print("" * 25 + "\n")
                 context.close()
                 sys.exit(3)
             elif auth_res and auth_res.status == AuthState.LOGGED_IN:
-                print("✅ Авторизация на GetMatch подтверждена.")
+                print("Авторизация на GetMatch подтверждена.")
         except Exception as e_auth:
-            print(f"⚠️ Предупреждение при проверке авторизации: {e_auth}")
+            print(f"Предупреждение при проверке авторизации: {e_auth}")
 
         getmatch_specs = ["java_scala", "machine_learning"]
         for spec in getmatch_specs:
             current_page = 1
             consecutive_history_pages = 0
-            print(f"\n🎯 [GetMatch] Поиск вакансий по направлению: {spec}")
+            print(f"\n [GetMatch] Поиск вакансий по направлению: {spec}")
             while current_page <= max_pages:
                 search_url = build_getmatch_search_url(spec, page_num=current_page, period=getmatch_period)
-                print(f"\n📄 [GetMatch | {spec}] Загрузка страницы {current_page}...")
-                print(f"🔗 URL: {search_url}")
+                print(f"\n [GetMatch | {spec}] Загрузка страницы {current_page}...")
+                print(f"URL: {search_url}")
 
                 page = ensure_active_page(context, page)
                 if not page:
-                    print("⚠️ Не удалось восстановить активную страницу.")
+                    print("Не удалось восстановить активную страницу.")
                     break
 
                 try:
@@ -680,7 +675,7 @@ def main():
                         max_days=max_days,
                     )
                 except Exception as e:
-                    print(f"⚠️ Ошибка загрузки страницы {current_page} ({spec}): {e}")
+                    print(f"Ошибка загрузки страницы {current_page} ({spec}): {e}")
                     break
 
                 vacancy_links = page_data["vacancy_links"]
@@ -689,19 +684,19 @@ def main():
                 has_more_pages = page_data["has_more_pages"]
 
                 old_info = f", старше {getmatch_period} дн.: {skipped_old}" if skipped_old else ""
-                print(f"📋 Всего вакансий на странице {current_page} ({spec}): {total_on_page} (новых: {len(vacancy_links)}{old_info})")
+                print(f"Всего вакансий на странице {current_page} ({spec}): {total_on_page} (новых: {len(vacancy_links)}{old_info})")
                 if total_on_page == 0:
-                    print(f"🏁 Вакансии в категории '{spec}' за период '{getmatch_period}' подошли к концу на странице {current_page}.")
+                    print(f"Вакансии в категории '{spec}' за период '{getmatch_period}' подошли к концу на странице {current_page}.")
                     break
 
                 if len(vacancy_links) == 0:
                     if not has_more_pages:
-                        print(f"🏁 Достигнут конец выдачи / граница периода '{getmatch_period}' для '{spec}' на странице {current_page}.")
+                        print(f"Достигнут конец выдачи / граница периода '{getmatch_period}' для '{spec}' на странице {current_page}.")
                         break
                     consecutive_history_pages += 1
-                    print(f"ℹ️ Все {total_on_page} вакансий на странице {current_page} уже в истории или вне периода ({consecutive_history_pages}/2).")
+                    print(f"Все {total_on_page} вакансий на странице {current_page} уже в истории или вне периода ({consecutive_history_pages}/2).")
                     if consecutive_history_pages >= 2:
-                        print(f"🏁 Свежие вакансии в категории '{spec}' проверены (2 страницы подряд без новых вакансий).")
+                        print(f"Свежие вакансии в категории '{spec}' проверены (2 страницы подряд без новых вакансий).")
                         break
                     current_page += 1
                     continue
@@ -710,28 +705,26 @@ def main():
 
                 for idx, item in enumerate(vacancy_links, start=1):
                     print("\n" + "-" * 70)
-                    print(f"[Стр. {current_page} | Вакансия {idx}/{len(vacancy_links)}] 🎯 {item['title']}")
-                    print(f"🔗 Ссылка: {item['url']}")
+                    print(f"[Стр. {current_page} | Вакансия {idx}/{len(vacancy_links)}] {item['title']}")
+                    print(f"Ссылка: {item['url']}")
                     update_stream(action=f"Открытие: {item['title'][:40]}", url=item["url"], title=item["title"])
 
                     try:
                         page = ensure_active_page(context, page)
                         if not page:
-                            print("⚠️ Не удалось восстановить активную страницу.")
+                            print("Не удалось восстановить активную страницу.")
                             continue
                         page.goto(item["url"], wait_until="domcontentloaded")
                         page.wait_for_timeout(2000)
 
-                        # Запасная проверка даты на самой странице вакансии (если сбор шёл через DOM-фолбэк)
                         if max_days is not None and not item.get("published_at"):
                             page_pub_raw = extract_vacancy_published_at(page)
                             within_period, diff_days = is_offer_within_period(page_pub_raw, max_days)
                             if not within_period:
                                 age_txt = f"{diff_days:.1f} дн. назад" if diff_days is not None else page_pub_raw
-                                print(f"⏳ Вакансия опубликована {age_txt} (порог: {getmatch_period} дн.). Пропускаем.")
+                                print(f"Вакансия опубликована {age_txt} (порог: {getmatch_period} дн.). Пропускаем.")
                                 continue
 
-                        # 1. Семантический AI-анализ доступности отклика и статуса через LLM
                         active_model = cfg.get("model_name", "qwen/qwen3.5-9b")
                         apply_btn, apply_type, sel_reason = neural_select_job_apply_button(
                             page=page,
@@ -740,7 +733,7 @@ def main():
                         )
 
                         if apply_type == "already_applied":
-                            print(f"⏭️  Нейросеть подтвердила, что вы уже откликались на эту вакансию ({sel_reason}). Сохраняем и пропускаем.")
+                            print(f" Нейросеть подтвердила, что вы уже откликались на эту вакансию ({sel_reason}). Сохраняем и пропускаем.")
                             _mark_url_seen(item["url"], applied_urls)
                             log_application(
                                 platform="GetMatch",
@@ -754,7 +747,7 @@ def main():
                             continue
 
                         if apply_type == "none" or not apply_btn:
-                            print(f"ℹ️ Вакансия закрыта / нет кнопки отклика ({sel_reason}). Сохраняем и пропускаем.")
+                            print(f"Вакансия закрыта / нет кнопки отклика ({sel_reason}). Сохраняем и пропускаем.")
                             _mark_url_seen(item["url"], applied_urls)
                             log_application(
                                 platform="GetMatch",
@@ -775,10 +768,9 @@ def main():
                         chosen_letter = cover_letters.get(lang, cover_letters.get("ru", ""))
                         pdf_path = f"/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_{lang}.pdf"
 
-                        print(f"🏢 Компания: {company} | Язык: {'🇬🇧 Английский' if lang == 'en' else '🇷🇺 Русский'}")
+                        print(f"Компания: {company} | Язык: {'Английский' if lang == 'en' else 'Русский'}")
 
-                        # 2. Оценка соответствия через LLM
-                        print(f"⚡ Оценка соответствия через {active_model}...")
+                        print(f"Оценка соответствия через {active_model}...")
                         analysis = analyze_vacancy(
                             client=llm_client,
                             model_name=active_model,
@@ -793,19 +785,19 @@ def main():
                         stats = analysis.get("llm_stats", {})
 
                         if analysis.get("is_error") or score is None:
-                            print(f"🛑 [Сбой нейросети] Вакансия '{item['title']}' не была проанализирована моделью: {verdict}")
-                            print("ℹ️ Отбраковка без участия LLM запрещена — вакансия пропущена без записи в историю отказов. Повторные попытки и инцидент в реестре ошибок уже выполнены.")
+                            print(f"[Сбой нейросети] Вакансия '{item['title']}' не была проанализирована моделью: {verdict}")
+                            print("Отбраковка без участия LLM запрещена — вакансия пропущена без записи в историю отказов. Повторные попытки и инцидент в реестре ошибок уже выполнены.")
                             continue
 
-                        print(f"⭐ Оценка: {score}/10 | Вердикт: {verdict}")
+                        print(f"Оценка: {score}/10 | Вердикт: {verdict}")
 
                         if score >= min_fit_score:
-                            print(f"✅ Оценка {score} >= {min_fit_score}. Начинаем отклик...")
+                            print(f"Оценка {score} >= {min_fit_score}. Начинаем отклик...")
 
                             ai_letter = analysis.get("cover_letter", "").strip()
                             if ai_letter and len(ai_letter) > 25:
                                 chosen_letter = ai_letter
-                                print(f"📝 [Нейро-письмо] Сгенерировано персональное письмо под вакансию")
+                                print(f"[Нейро-письмо] Сгенерировано персональное письмо под вакансию")
 
                             def _defer_getmatch_external(ext_target_url: str):
                                 import platform_router
@@ -856,33 +848,33 @@ def main():
                                 except Exception:
                                     pass
                             if gm_platform == "deferred_external" and ok:
-                                print(f"🔀 [GetMatch -> Отложенные] {gm_reason}")
+                                print(f"[GetMatch -> Отложенные] {gm_reason}")
                                 _mark_url_seen(item["url"], applied_urls)
                             elif ok:
-                                print(f"🎉 ОТКЛИК НА {gm_platform.upper()} УСПЕШНО ОТПРАВЛЕН! ({gm_reason})")
+                                print(f"ОТКЛИК НА {gm_platform.upper()} УСПЕШНО ОТПРАВЛЕН! ({gm_reason})")
                                 log_application(gm_platform, item["title"], company, item["url"], score, lang, "УСПЕШНО ОТПРАВЛЕНО", gm_reason, verdict=verdict)
                                 _mark_url_seen(item["url"], applied_urls)
                                 applications_count += 1
                             elif gm_platform == "skipped_auth":
-                                print(f"⏭️ Пропущено для ручного отклика (нужна регистрация/авторизация): {gm_reason}")
+                                print(f"Пропущено для ручного отклика (нужна регистрация/авторизация): {gm_reason}")
                                 _mark_url_seen(item["url"], applied_urls)
                                 log_application("GetMatch (ATS)", item["title"], company, item["url"], score, lang, "ПРОПУЩЕНО (Регистрация)", gm_reason, verdict=verdict, cover_letter=chosen_letter)
                             else:
-                                print(f"⚠️ Не удалось отправить отклик ({gm_platform}): {gm_reason}")
+                                print(f"Не удалось отправить отклик ({gm_platform}): {gm_reason}")
                                 _mark_url_seen(item["url"], applied_urls)
                                 log_application(gm_platform, item["title"], company, item["url"], score, lang, "НЕ УДАЛОСЬ ОТКЛИКНУТЬСЯ", gm_reason, verdict=verdict)
 
-                            print("⏳ Пауза безопасности 8 секунд...")
+                            print("Пауза безопасности 8 секунд...")
                             time.sleep(8)
 
                         else:
-                            print(f"⏭️  Оценка {score} < {min_fit_score}. Пропускаем (не подходит).")
+                            print(f" Оценка {score} < {min_fit_score}. Пропускаем (не подходит).")
                             _mark_url_seen(item["url"], applied_urls)
                             log_application("GetMatch", item["title"], company, item["url"], score, lang, "ПРОПУЩЕНО (не Java)", verdict, verdict=verdict)
 
                     except Exception as e:
                         err_msg = f"Ошибка обработки: {str(e)[:80]}"
-                        print(f"⚠️ {err_msg}")
+                        print(f"{err_msg}")
                         comp = company if ('company' in locals() and company) else "Неизвестно"
                         sc = score if ('score' in locals() and score is not None) else 5
                         lg = lang if ('lang' in locals() and lang) else "ru"
@@ -891,7 +883,6 @@ def main():
                     finally:
                         is_dry = load_config().get("dry_run", False)
                         if not is_dry:
-                            # Гарантированно закрываем все открытые дочерние вкладки только в боевом режиме
                             for tab in list(context.pages):
                                 if tab != page and not tab.is_closed():
                                     try:
@@ -899,22 +890,22 @@ def main():
                                     except Exception:
                                         pass
                         else:
-                            print("👁️ [DRY RUN] Вкладки сохранены открытыми для вашего анализа.")
+                            print("[DRY RUN] Вкладки сохранены открытыми для вашего анализа.")
 
                 if not has_more_pages:
-                    print(f"🏁 Обработана последняя доступная страница выдачи '{spec}' за период '{getmatch_period}'.")
+                    print(f"Обработана последняя доступная страница выдачи '{spec}' за период '{getmatch_period}'.")
                     break
                 current_page += 1
 
         print("\n" + "=" * 70)
-        print(f"🏁 Завершен поиск на GetMatch! Всего отправлено откликов: {applications_count}")
-        print("📁 База данных: job_agent.db")
+        print(f"Завершен поиск на GetMatch! Всего отправлено откликов: {applications_count}")
+        print("База данных: job_agent.db")
         print("=" * 70)
         if load_config().get("dry_run", False) and "--headless" not in sys.argv:
-            print("\n" + "🛑 " * 25)
-            print("👁️ [DRY RUN] Браузер и вкладки сохранены для проверки!")
-            print("👉 Нажмите [Enter] для закрытия браузера...")
-            print("🛑 " * 25 + "\n")
+            print("\n" + "" * 25)
+            print("[DRY RUN] Браузер и вкладки сохранены для проверки!")
+            print("Нажмите [Enter] для закрытия браузера...")
+            print("" * 25 + "\n")
             try:
                 input("Нажмите [Enter] для закрытия браузера...")
             except (EOFError, KeyboardInterrupt):

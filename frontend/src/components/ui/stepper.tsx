@@ -45,10 +45,8 @@ export function Stepper({
   className,
   ...props
 }: Omit<React.ComponentProps<"ol">, "defaultValue"> & {
-  /** The active step, starting at 1. Earlier steps show as completed. */
   value?: number;
   defaultValue?: number;
-  /** Called when a step trigger is clicked. */
   onValueChange?: (step: number) => void;
   orientation?: Orientation;
 }): React.ReactElement {
@@ -86,7 +84,6 @@ export function StepperItem({
   ...props
 }: React.ComponentProps<"li"> & {
   step: number;
-  /** Force the completed state, e.g. for a step finished out of order. */
   completed?: boolean;
   disabled?: boolean;
 }): React.ReactElement {

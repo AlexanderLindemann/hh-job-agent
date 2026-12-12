@@ -15,11 +15,8 @@ export interface DiagnosticsData {
 }
 
 interface ConnectionStatusWidgetProps {
-  /** WebSocket-канал к мосту: realtime-логи и видео браузера. */
   isConnected: boolean
-  /** Мост доступен по HTTP (проба /api/health + /api/status). Плашка ОНЛАЙН/ОФЛАЙН строга по нему. */
   online: boolean
-  /** Пробуждает локального агента (hhagent://start) — вызывается кнопкой «Возобновить соединение». */
   onReconnect?: () => void
 }
 
@@ -47,7 +44,6 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
         setData(json)
       }
     } catch {
-      // Игнорируем сетевые ошибки при падении сервера
     }
   }
 
@@ -55,7 +51,6 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
     fetchDiagnostics()
   }, [])
 
-  // При восстановлении соединения прерываем цикл опроса и сбрасываем ошибку
   useEffect(() => {
     if (online || isConnected) {
       probeStopRef.current = true
@@ -64,7 +59,6 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
     }
   }, [online, isConnected])
 
-  // Остановка цикла опроса при размонтировании
   useEffect(() => {
     return () => {
       probeStopRef.current = true
@@ -92,7 +86,6 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
     }
   }, [isOpen])
 
-  // Минималистичный диалог журнала подключения (тот же стиль, что и у QR-кода)
   useEffect(() => {
     const dlg = logDialogRef.current
     if (!dlg) return
@@ -103,8 +96,6 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
     }
   }, [isLogDialogOpen])
 
-  // Единственное действие панели: возобновить соединение с компьютером.
-  // Сначала опрашивает сервер и будит агента (hhagent://start) только если он действительно недоступен.
   const handleResumeConnection = async (e: React.MouseEvent) => {
     e.stopPropagation()
     if (online || isProbing) return
@@ -175,7 +166,6 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
       setCopyFeedback(true)
       setTimeout(() => setCopyFeedback(false), 1500)
     } catch {
-      // Игнорируем ошибки буфера обмена
     }
   }
 
@@ -226,7 +216,6 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
       className={`relative w-auto lg:w-[245px] shrink-0 ${isOpen ? 'shadow-2xl z-50' : ''}`}
       ref={containerRef}
     >
-      {/* Кнопка-плашка сервера: открывает панель подключения */}
       <button
         type="button"
         title="Подключение к компьютеру"
@@ -237,7 +226,6 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
             : 'bg-neutral-900 text-neutral-300 hover:bg-neutral-800'
         }`}
       >
-        {/* Левая часть: хост и порт (на мобильных скрывается, остаётся только статус) */}
         <div className="hidden lg:flex items-center gap-1.5 min-w-0">
           <Server className={`w-3.5 h-3.5 shrink-0 ${isOpen ? 'text-neutral-950' : 'text-neutral-400'}`} />
           <span className="truncate">{getDisplayServerAddress().split(':')[0]}:{data?.port || getDisplayServerAddress().split(':')[1] || 8000}</span>
@@ -245,14 +233,12 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
 
         <span className={`hidden lg:inline shrink-0 ${isOpen ? 'text-neutral-300' : 'text-neutral-700'}`}>|</span>
 
-        {/* Правая часть: статус подключения */}
         <div className="flex items-center gap-1.5 shrink-0">
           <span>{online ? 'ОНЛАЙН' : 'ОФЛАЙН'}</span>
           {renderDot(online, isOpen)}
         </div>
       </button>
 
-      {/* Выпадающее меню сервера */}
       <div
         className={`absolute top-full left-0 min-w-[260px] lg:w-full max-w-[calc(100vw-1.25rem)] mt-0 bg-white text-neutral-950 p-3 pt-2.5 z-50 text-xs font-mono rounded-none shadow-2xl transition-[opacity,transform] duration-150 ease-out ${
           isOpen
@@ -261,7 +247,6 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
         }`}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Сетевой статус и сервер */}
         <div className="space-y-1.5 pb-2">
           <div className="flex items-center justify-between">
             <span className="text-neutral-500">Сервер:</span>
@@ -285,7 +270,6 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
           </div>
         </div>
 
-        {/* Среда и сборка UI */}
         <div className="py-2 border-t border-neutral-100 space-y-1 text-[11px]">
           <div className="flex justify-between">
             <span className="text-neutral-500">Python:</span>
@@ -307,7 +291,6 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
             <span className="text-neutral-800 font-semibold text-[10px]">No-Cache (активен)</span>
           </div>
 
-          {/* Последнее событие запуска */}
           <div className="pt-1 text-[10px] text-neutral-500 h-[16px] truncate" title={lastLaunchEvent || ''}>
             {lastLaunchEvent ? (
               <span>{lastLaunchEvent}</span>
@@ -317,7 +300,6 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
           </div>
         </div>
 
-        {/* Единственное действие: возобновить соединение (+ журнал при неудаче) */}
         <div className="pt-2 flex items-center gap-1.5">
           {connectionFailed && (
             <button
@@ -345,7 +327,6 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
         </div>
       </div>
 
-      {/* Минималистичный диалог журнала: только логи и кнопка «Скопировать» */}
       <dialog
         ref={logDialogRef}
         {...({ closedby: 'any' } as Record<string, string>)}

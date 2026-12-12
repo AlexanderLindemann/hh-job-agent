@@ -14,13 +14,12 @@ LINKEDIN_AUTH_STATE_PATH = os.path.abspath("./linkedin_auth_state.json")
 
 def run_linkedin_login():
     print("=" * 75)
-    print("🚀 ЗАПУСК БРАУЗЕРА ДЛЯ АВТОРИЗАЦИИ НА LINKEDIN")
-    print(f"📁 Профиль и сессия сохраняются в: {LINKEDIN_USER_DATA_DIR}")
+    print("ЗАПУСК БРАУЗЕРА ДЛЯ АВТОРИЗАЦИИ НА LINKEDIN")
+    print(f"Профиль и сессия сохраняются в: {LINKEDIN_USER_DATA_DIR}")
     print("=" * 75)
 
     cleanup_stale_singleton_lock(LINKEDIN_USER_DATA_DIR)
     os.makedirs(LINKEDIN_USER_DATA_DIR, exist_ok=True)
-    # Окно авторизации LinkedIn по умолчанию ВСЕГДА открывается в отдельном видимом окне (headful)
     is_headless = False
     if "--headless" in sys.argv:
         is_headless = True
@@ -42,14 +41,14 @@ def run_linkedin_login():
         except Exception:
             pass
 
-        print("\n🌐 Переходим на страницу входа https://www.linkedin.com/login...")
+        print("\n Переходим на страницу входа https://www.linkedin.com/login...")
         try:
             page.goto("https://www.linkedin.com/login", wait_until="commit", timeout=3500)
         except Exception as e:
             if "Timeout" in str(e):
-                print("ℹ️ Страница входа LinkedIn загружается в открывшемся окне Chrome...")
+                print("Страница входа LinkedIn загружается в открывшемся окне Chrome...")
             else:
-                print(f"⚠️ Ошибка начальной загрузки страницы: {e}")
+                print(f"Ошибка начальной загрузки страницы: {e}")
 
         success = smart_auth_login_watcher(
             page=page,
@@ -63,9 +62,9 @@ def run_linkedin_login():
         if success:
             try:
                 context.storage_state(path=LINKEDIN_AUTH_STATE_PATH)
-                print(f"🔒 Резервный файл авторизации сохранен: {LINKEDIN_AUTH_STATE_PATH}")
+                print(f"Резервный файл авторизации сохранен: {LINKEDIN_AUTH_STATE_PATH}")
             except Exception as e_st:
-                print(f"⚠️ Ошибка сохранения auth_state: {e_st}")
+                print(f"Ошибка сохранения auth_state: {e_st}")
 
         try:
             context.close()

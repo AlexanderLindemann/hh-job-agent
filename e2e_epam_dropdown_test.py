@@ -9,7 +9,7 @@ E2E-проверка (реальная цепочка): обработка дл�
 - выбор «Serbia» выполняется через LLM (dropdown_option_match), не эвристиками;
 - скролл идёт ВНУТРИ контейнера списка опций, а не всей страницы (window.scrollY).
 
-⛔ НЕ включайте две нейронки одновременно (Gemma + Qwen) — не хватит ОЗУ!
+НЕ включайте две нейронки одновременно (Gemma + Qwen) — не хватит ОЗУ!
 """
 import json
 import subprocess
@@ -24,20 +24,19 @@ URL = ("https://careers.epam.com/en/vacancy/"
        "?country=Serbia&utm_medium=xml&utm_campaign=ta&utm_source=linkedin")
 
 print("=" * 70)
-print("🧪 Е2E-ТЕСТ: EPAM careers — длинный дропдаун стран, скролл внутри контейнера")
-print("✅ Реальная цепочка: DOM → профиль дропдауна → сбор опций → LLM-выбор → проверка")
-print("⛔ Работает только с загруженной Qwen (не Gemma)!")
+print("Е2E-ТЕСТ: EPAM careers — длинный дропдаун стран, скролл внутри контейнера")
+print("Реальная цепочка: DOM → профиль дропдауна → сбор опций → LLM-выбор → проверка")
+print("Работает только с загруженной Qwen (не Gemma)!")
 print("=" * 70)
 
-# [1] В памяти должна быть ровно одна LLM, и это qwen (не gemma)
 ps = subprocess.run(["lms", "ps", "--json"], capture_output=True, text=True, timeout=5)
 loaded = [m["modelKey"] for m in json.loads(ps.stdout or "[]") if m.get("type") == "llm"]
 print(f"\n[1] Загруженные LLM в памяти: {loaded}")
 if len(loaded) != 1:
-    print(f"⛔ ОСТАНОВЛЕНО: в памяти {len(loaded)} LLM — выгрузите лишние (lms unload <model>).")
+    print(f"ОСТАНОВЛЕНО: в памяти {len(loaded)} LLM — выгрузите лишние (lms unload <model>).")
     sys.exit(1)
 if "gemma" in loaded[0].lower():
-    print("⛔ ОСТАНОВЛЕНО: загружена Gemma — тест должен идти на Qwen.")
+    print("ОСТАНОВЛЕНО: загружена Gemma — тест должен идти на Qwen.")
     sys.exit(1)
 
 from universal_agent import (
@@ -81,13 +80,12 @@ with sync_playwright() as p:
     wait_for_page_hydration(page, timeout_sec=10)
     print(f"\n[2] Страница открыта: {page.url[:90]}")
 
-    # [3] Кликаем APPLY (реальный поиск элемента через extract_semantic_state)
     items, frame_map, _, _ = extract_semantic_state(page)
     apply_el = find_el(items, "apply")
     if not apply_el:
         failures.append("на странице не найдена кнопка APPLY")
         browser.close()
-        print("❌ Е2E-ТЕСТ ПРОВАЛЕН:")
+        print("Е2E-ТЕСТ ПРОВАЛЕН:")
         for f in failures:
             print(f"   - {f}")
         sys.exit(1)
@@ -97,27 +95,24 @@ with sync_playwright() as p:
     apply_loc.click(timeout=15000)
     print(f"[3] APPLY нажат (id={apply_el['id']}, '{apply_el.get('label', '')[:40]}')")
 
-    # [4] Ждём форму и ищем поле "Preferred work countries"
     country_el = None
     country_frame = None
     deadline = time.time() + 45
     while time.time() < deadline and not country_el:
         page.wait_for_timeout(3000)
         items, frame_map, _, _ = extract_semantic_state(page)
-        # приоритет — combobox (реальный триггер дропдауна), затем label
         country_el = find_el(items, "work countries", tags=("combobox",)) or find_el(items, "work countries")
         if country_el:
             country_frame = frame_map[country_el["id"]]
     if not country_el:
         failures.append("после APPLY не найдено поле 'Preferred work countries'")
         browser.close()
-        print("❌ Е2E-ТЕСТ ПРОВАЛЕН:")
+        print("Е2E-ТЕСТ ПРОВАЛЕН:")
         for f in failures:
             print(f"   - {f}")
         sys.exit(1)
     print(f"[4] Поле найдено: id={country_el['id']} label='{country_el.get('label', '')[:50]}' tag={country_el.get('tag')}")
 
-    # [5] Реальная цепочка выбора из длинного списка стран через LLM (Qwen)
     scroll_before = page.evaluate("window.scrollY")
     meta_out = {}
     loc = country_frame.locator(f'[data-agent-id="{country_el["id"]}"]').first
@@ -140,20 +135,18 @@ with sync_playwright() as p:
     print(f"    Опции собраны из DOM (opened_options, до 8): {meta_out.get('opened_options', [])[:8]}")
     print(f"    scrollY страницы до/после: {scroll_before} → {scroll_after} (Δ={scroll_after - scroll_before}px)")
 
-    # [6] Проверки итоговых состояний
     if not ok:
         failures.append(f"выбор 'Serbia' не завершён: {msg[:160]}")
     dd_type = meta_out.get("dropdown_type")
     if not dd_type or dd_type == "unknown":
         notes.append(f"профиль дропдауна не определён (dropdown_type={dd_type!r}) — DOM EPAM может рендерить опции виртуально")
     if meta_out.get("dropdown_scrollable"):
-        print("[6] ✅ Дропдаун помечен как скроллящийся — скролл идёт внутри контейнера опций")
+        print("[6] Дропдаун помечен как скроллящийся — скролл идёт внутри контейнера опций")
     if scroll_after - scroll_before > 300:
         notes.append(f"страница проскроллена на {scroll_after - scroll_before}px во время выбора (ожидалось ≤300px)")
     else:
-        print(f"[6] ✅ Страница не «уехала»: Δ scrollY = {scroll_after - scroll_before}px (в пределах 300px)")
+        print(f"[6] Страница не «уехала»: Δ scrollY = {scroll_after - scroll_before}px (в пределах 300px)")
 
-    # Проверка выбранного значения в DOM
     page.wait_for_timeout(2000)
     items, _, _, _ = extract_semantic_state(page)
     selected_visible = any("serbia" in f"{it.get('label','')} {it.get('text','')}".lower() for it in items)
@@ -165,11 +158,11 @@ with sync_playwright() as p:
 
 print("\n" + "=" * 70)
 for n in notes:
-    print(f"ℹ️  Заметка: {n}")
+    print(f" Заметка: {n}")
 if failures:
-    print("❌ Е2E-ТЕСТ ПРОВАЛЕН:")
+    print("Е2E-ТЕСТ ПРОВАЛЕН:")
     for f in failures:
         print(f"   - {f}")
     sys.exit(1)
-print("✅ Е2E-ТЕСТ ПРОЙДЕН: длинный список стран EPAM обработан — опции читались из DOM, "
+print("Е2E-ТЕСТ ПРОЙДЕН: длинный список стран EPAM обработан — опции читались из DOM, "
       "выбор через Qwen, скролл не уводил страницу.")
