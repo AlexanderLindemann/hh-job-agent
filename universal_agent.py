@@ -2920,9 +2920,11 @@ def run_universal_react_agent(
                 )
                 for e in elements
             )
-            has_enabled_submit = any(
-                not e.get("disabled")
-                and (
+            # Структурный сигнал: кнопка Submit ПРИСУТСТВУЕТ в форме (даже если disabled до заполнения полей).
+            # Gotcha recruitgarden.com: Submit disabled до заполнения полей, а поля без required-атрибута —
+            # старое условие (enabled submit) давало ложь и агент кликал чекбокс капчи до заполнения формы.
+            has_submit_button = any(
+                (
                     (e.get("type") or "").lower() == "submit"
                     or (
                         (e.get("tag") or "").lower() == "button"
@@ -2935,7 +2937,7 @@ def run_universal_react_agent(
                 for e in elements
             )
             if not (is_blocking_challenge or is_blocking_img) and has_form_inputs and (
-                has_unfilled_required or (has_empty_text_field and has_enabled_submit)
+                has_unfilled_required or (has_empty_text_field and has_submit_button)
             ):
                 captcha_deferred_for_form = True
                 print(f"⏸️ [Universal Agent] Капча в форме ({cap_reason}) — решим автоматически перед Submit, сначала заполняем поля")

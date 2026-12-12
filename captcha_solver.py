@@ -589,6 +589,59 @@ def is_robot_verification_checkbox_checked(page) -> tuple[bool, str]:
             pass
     return False, ""
 
+# Структурный JS-сигнал: контейнер содержит видимые, активные и пустые заполняемые поля.
+# Используется стратегией капчи: перед кликом чекбокса 'Я не робот' форма должна быть заполнена.
+_UNFILLED_FIELDS_JS = """(el) => {
+    const fields = el.querySelectorAll(
+        'input[type="text"], input[type="email"], input[type="tel"], input[type="url"], input[type="password"], input[type="search"], textarea, select'
+    );
+    for (const f of fields) {
+        if (f.disabled || f.readOnly || f.type === 'hidden') continue;
+        const style = window.getComputedStyle(f);
+        if (style.display === 'none' || style.visibility === 'hidden') continue;
+        const rect = f.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) continue;
+        if (f.tagName === 'SELECT') {
+            // Пустой select без опций (например, город до выбора страны) — не заполняемое поле
+            if (!Array.from(f.options).some(o => o.value.trim() !== '')) continue;
+            if ((f.value || '').trim() !== '') continue;
+            return true;
+        }
+        if ((f.value || '').trim() !== '') continue;
+        return true;
+    }
+    return false;
+}"""
+
+def _modal_form_has_unfilled_fields(m) -> bool:
+    """Структурная проверка: есть ли в контейнере видимые, активные и пустые заполняемые поля."""
+    try:
+        return bool(m.evaluate(_UNFILLED_FIELDS_JS))
+    except Exception:
+        return False
+
+def has_unfilled_form_fields_near_captcha(page) -> bool:
+    """
+    Структурная проверка: есть ли в формах рядом с капчей (модалки/диалоги/формы)
+    видимые, активные и пустые заполняемые поля. Стратегия модуля капчи: если такие поля есть —
+    агент сначала заполняет форму, и только потом кликает чекбокс 'Я не робот'.
+    Gotcha recruitgarden.com: метка чекбокса согласия 'I am not a robot' — внутри формы,
+    которую нужно заполнить до отправки; клик галочки до заполнения полей не срабатывает.
+    """
+    try:
+        containers = page.query_selector_all('.bloko-modal, [role="dialog"], .modal, div[class*="modal"], form')
+        for c in containers:
+            try:
+                if not c.is_visible():
+                    continue
+                if _modal_form_has_unfilled_fields(c):
+                    return True
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return False
+
 def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple[bool, str]:
     """
     Универсальный детектор и авто-решатель проверок 'Я не робот' / капчи:
@@ -1704,6 +1757,13 @@ def check_and_solve_captcha(page, context_msg: str = "", client=None, vision_mod
         page.wait_for_timeout(500)
         return True
 
+    # Стратегия «поля сначала»: в форме рядом с капчей есть незаполненные поля — клик галочки
+    # до заполнения формы не срабатывает. Агент заполнит поля и вернётся к чекбоксу.
+    # Gotcha recruitgarden.com: чекбокс согласия 'I am not a robot' — часть формы, которую нужно заполнить.
+    if has_unfilled_form_fields_near_captcha(page):
+        print("📝 [Чекбокс] В форме рядом с капчей есть незаполненные поля — агент сначала заполнит поля, затем галочку")
+        return False
+
     for cb_attempt in [1, 2]:
         print(f"👉 [Чекбокс] Попытка {cb_attempt} нажатия на галочку 'Я не робот'...")
         clicked, cb_desc = solve_robot_verification_or_captcha(page)
@@ -1743,6 +1803,13 @@ def check_and_solve_captcha(page, context_msg: str = "", client=None, vision_mod
     is_txt_final, _ = is_text_image_captcha_active(page)
     if is_txt_final:
         return run_two_vision_attempts("Раскрылась с задержкой анимации")
+
+    # Обе попытки клика по чекбоксу не увенчались успехом. Если в форме рядом с капчей есть
+    # незаполненные поля — другая стратегия: агент заполнит поля и повторит клик по галочке
+    # (пользователя не зовём prematurely — форма ещё не заполнена).
+    if has_unfilled_form_fields_near_captcha(page):
+        print("📝 [Чекбокс] Галочка не сработала, но в форме есть незаполненные поля — агент заполнит поля и повторит")
+        return False
 
     # Обе попытки клика по чекбоксу не увенчались успехом — зовем пользователя
     return wait_for_user_captcha(page, "Чекбокс 'Я не робот' не сработал за 2 попытки (требуется ручное решение)")
