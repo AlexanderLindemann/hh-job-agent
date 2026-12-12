@@ -3681,6 +3681,474 @@ def test_corner_chat_widget_not_treated_as_blocking_modal_and_modal_iframe_prese
     print("✓ test_corner_chat_widget_not_treated_as_blocking_modal_and_modal_iframe_preserved")
 
 
+def test_captcha_deferred_until_form_filled_then_solved_before_submit():
+    """
+    Сквозная цепочка бага RecruitGarden (агент сразу кликал чекбокс 'Я не робот' на старте шага и вставал):
+    1) Клик APPLY открывает модалку с формой (required name/email) и чекбоксом 'I am not a robot' в конце;
+    2) Шаг 2 (модалка открыта, поля пустые): капча НЕ решается сразу — откладывается до Submit,
+       промпт содержит 'Captcha Status: PRESENT' и запрет кликать чекбокс самому;
+    3) LLM заполняет поля по очереди (batch_fill name+email);
+    4) Шаг 3 (поля заполнены, чекбокс не отмечен): снова дефerral (чекбокс required);
+       LLM кликает Submit с is_final_submit — капча решается автоматически непосредственно перед кликом
+       (реальная цепочка: реальный is_any_captcha_on_page + реальный check_and_solve_captcha кликает чекбокс);
+    5) Submit проходит — 'Application submitted successfully' показан.
+    """
+    from vision_inspector import SubmissionAuditResult
+    import captcha_solver
+
+    html = """
+    <html><body>
+      <h1>Senior Java Engineer (Java/Spring Boot)</h1>
+      <p>We are looking for an experienced Senior Java Engineer to join our platform team.</p>
+      <button id="apply_btn" onclick="document.getElementById('apply_modal').style.display='block';">APPLY</button>
+
+      <div id="apply_modal" role="dialog" aria-modal="true" style="display:none;position:fixed;top:100px;left:100px;width:520px;height:420px;background:#fff;z-index:999;padding:20px;">
+        <h2>Application — Senior Java Engineer</h2>
+        <form id="apply_form">
+          <div class="field">
+            <label for="fname">Full name *</label>
+            <input id="fname" type="text" required />
+          </div>
+          <div class="field">
+            <label for="femail">Email *</label>
+            <input id="femail" type="email" required />
+          </div>
+          <label class="robot-row"><input id="robot_cb" type="checkbox" required /> I am not a robot</label>
+          <button id="sub_btn" type="submit">Submit application</button>
+        </form>
+      </div>
+      <div id="done_msg" style="display:none">Application submitted successfully</div>
+      <script>
+        document.getElementById('apply_form').addEventListener('submit', function(e) {
+          e.preventDefault();
+          var n = document.getElementById('fname').value.trim();
+          var em = document.getElementById('femail').value.trim();
+          var cb = document.getElementById('robot_cb').checked;
+          if (n && em && cb) {
+            document.getElementById('apply_modal').style.display = 'none';
+            document.getElementById('done_msg').style.display = 'block';
+          }
+        });
+      </script>
+    </body></html>
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1080, "height": 1920})
+                page.set_content(html)
+
+                prompts_seen = []
+                solve_contexts = []
+                real_solve = captcha_solver.check_and_solve_captcha
+                step_n = {"n": 0}
+
+                def spy_solve(pg, ctx="", **kwargs):
+                    solve_contexts.append(ctx)
+                    return real_solve(pg, ctx, **kwargs)
+
+                def fake_llm(client, model, messages, **kwargs):
+                    prompts_seen.append(messages[0]["content"])
+                    step_n["n"] += 1
+                    cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
+                    if step_n["n"] == 1:
+                        apply_btn = next(e for e in cur_els if (e.get("text") or e.get("label") or "").strip() == "APPLY")
+                        return _make_llm_response({
+                            "thought": "Open the application form",
+                            "action": "click",
+                            "element_id": apply_btn["id"],
+                            "value": "",
+                            "is_advancing": True,
+                            "is_final_submit": False,
+                        })
+                    if step_n["n"] == 2:
+                        el_n = next(e for e in cur_els if "full name" in (e.get("label") or "").lower())
+                        el_em = next(e for e in cur_els if "email" in (e.get("label") or "").lower())
+                        return _make_llm_response({
+                            "thought": "Fill required fields top-to-bottom",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": el_n["id"], "value": "Aleksandr Lindemann", "action": "fill"},
+                                {"element_id": el_em["id"], "value": "contact.lindemann@gmail.com", "action": "fill"},
+                            ],
+                        })
+                    sub_btn = next(e for e in cur_els if e.get("tag") == "button" and "submit" in (e.get("text") or "").lower())
+                    return _make_llm_response({
+                        "thought": "All fields filled — click Submit (agent solves captcha automatically)",
+                        "action": "click",
+                        "element_id": sub_btn["id"],
+                        "value": "",
+                        "is_advancing": True,
+                        "is_final_submit": True,
+                    })
+
+                def fake_microbatch_vis(pg, exec_items, *args, **kwargs):
+                    return {
+                        "page_state": "form",
+                        "items": [
+                            {"element_id": it.get("element_id"), "action": it.get("action_name"),
+                             "field": it.get("field_label"), "status": "confirmed", "note": "filled"}
+                            for it in exec_items
+                        ],
+                    }
+
+                def fake_proof(client, model_name, pg, vision_model="mock"):
+                    done = pg.evaluate("() => document.getElementById('done_msg').style.display === 'block'")
+                    return SubmissionAuditResult(
+                        is_confirmed=bool(done),
+                        proof_quote="Application submitted successfully" if done else "None",
+                        audit_reason="Submitted" if done else "Not submitted",
+                    )
+
+                with patch("universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("universal_agent.get_llm_client", return_value=object()), \
+                     patch("universal_agent.safe_chat_completion", side_effect=fake_llm), \
+                     patch("universal_agent.verify_microbatch_visually", side_effect=fake_microbatch_vis), \
+                     patch("universal_agent.wait_for_page_hydration"), \
+                     patch("universal_agent.diagnose_and_unblock_overlay", return_value=(False, "")), \
+                     patch("universal_agent.check_and_solve_captcha", side_effect=spy_solve), \
+                     patch("universal_agent.verify_submission_with_neural_proof", side_effect=fake_proof), \
+                     patch("universal_agent._finalize_playbook_learning"), \
+                     patch("db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "contact.lindemann@gmail.com", "name": "Aleksandr Lindemann"},
+                        cover_letter="Experienced Senior Java engineer ready to contribute.",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="Senior Java Engineer (Java/Spring Boot)",
+                        company="RecruitGarden",
+                        max_steps=5,
+                        dry_run=False,
+                        lang="en",
+                    )
+
+                assert ok is True, reason
+                assert "Application submitted successfully" in reason, reason
+                # Ядро фикса бага: капча НЕ решалась на шагах 2/3 (дефerral до Submit)
+                assert not any("Step 2" in c or "Step 3" in c for c in solve_contexts), f"Captcha must be deferred at steps 2/3: {solve_contexts}"
+                # Решена ровно один раз — непосредственно перед кликом Submit
+                assert len(solve_contexts) == 1, f"Expected exactly one captcha solve before Submit: {solve_contexts}"
+                assert solve_contexts[0].startswith("Перед нажатием кнопки отправки"), solve_contexts[0]
+                # Промпты шагов 2 и 3 содержат PRESENT-статус и запрет кликать чекбокс самому
+                assert "Captcha Status: PRESENT" in prompts_seen[1], prompts_seen[1][:800]
+                assert "DO NOT click the captcha" in prompts_seen[1]
+                assert "Captcha Status: PRESENT" in prompts_seen[2], prompts_seen[2][:800]
+                # Чекбокс отмечен реальным solver'ом, Submit прошёл
+                assert page.evaluate("() => document.getElementById('robot_cb').checked") is True
+                assert page.evaluate("() => document.getElementById('done_msg').style.display") == "block"
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_captcha_deferred_until_form_filled_then_solved_before_submit")
+
+
+def test_captcha_deferred_on_site_without_required_attrs():
+    """
+    Сквозная цепочка для сайтов БЕЗ required-атрибутов (структурный сигнал дефerral:
+    пустое текстовое поле + активная кнопка Submit — без подстрочных эвристик):
+    1) Клик APPLY открывает модалку с формой (без required-атрибутов) и чекбоксом 'I am not a robot';
+    2) Шаг 2 (модалка открыта, поля пустые): капча НЕ решается сразу — откладывается до заполнения формы,
+       промпт содержит 'Captcha Status: PRESENT' и запрет кликать чекбокс самому;
+    3) LLM заполняет поля (batch_fill name+email);
+    4) Шаг 3 (поля заполнены): форма готова — капча решается сразу на старте шага
+       (реальная цепочка: реальный is_any_captcha_on_page + реальный check_and_solve_captcha кликает чекбокс);
+    5) LLM кликает Submit — отправка проходит.
+    """
+    from vision_inspector import SubmissionAuditResult
+    import captcha_solver
+
+    html = """
+    <html><body>
+      <h1>Data Engineer (Remote)</h1>
+      <p>Join our data platform team.</p>
+      <button id="apply_btn" onclick="document.getElementById('apply_modal').style.display='block';">APPLY</button>
+
+      <div id="apply_modal" role="dialog" aria-modal="true" style="display:none;position:fixed;top:100px;left:100px;width:520px;height:420px;background:#fff;z-index:999;padding:20px;">
+        <h2>Application — Data Engineer</h2>
+        <form id="apply_form">
+          <div class="field">
+            <label for="fname">Full name</label>
+            <input id="fname" type="text" />
+          </div>
+          <div class="field">
+            <label for="femail">Email</label>
+            <input id="femail" type="email" />
+          </div>
+          <label class="robot-row"><input id="robot_cb" type="checkbox" /> I am not a robot</label>
+          <button id="sub_btn" type="submit">Submit application</button>
+        </form>
+      </div>
+      <div id="done_msg" style="display:none">Application submitted successfully</div>
+      <script>
+        document.getElementById('apply_form').addEventListener('submit', function(e) {
+          e.preventDefault();
+          var n = document.getElementById('fname').value.trim();
+          var em = document.getElementById('femail').value.trim();
+          var cb = document.getElementById('robot_cb').checked;
+          if (n && em && cb) {
+            document.getElementById('apply_modal').style.display = 'none';
+            document.getElementById('done_msg').style.display = 'block';
+          }
+        });
+      </script>
+    </body></html>
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1080, "height": 1920})
+                page.set_content(html)
+
+                prompts_seen = []
+                solve_contexts = []
+                real_solve = captcha_solver.check_and_solve_captcha
+                step_n = {"n": 0}
+
+                def spy_solve(pg, ctx="", **kwargs):
+                    solve_contexts.append(ctx)
+                    return real_solve(pg, ctx, **kwargs)
+
+                def fake_llm(client, model, messages, **kwargs):
+                    prompts_seen.append(messages[0]["content"])
+                    step_n["n"] += 1
+                    cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
+                    if step_n["n"] == 1:
+                        apply_btn = next(e for e in cur_els if (e.get("text") or e.get("label") or "").strip() == "APPLY")
+                        return _make_llm_response({
+                            "thought": "Open the application form",
+                            "action": "click",
+                            "element_id": apply_btn["id"],
+                            "value": "",
+                            "is_advancing": True,
+                            "is_final_submit": False,
+                        })
+                    if step_n["n"] == 2:
+                        el_n = next(e for e in cur_els if "full name" in (e.get("label") or "").lower())
+                        el_em = next(e for e in cur_els if "email" in (e.get("label") or "").lower())
+                        return _make_llm_response({
+                            "thought": "Fill the form fields",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": el_n["id"], "value": "Aleksandr Lindemann", "action": "fill"},
+                                {"element_id": el_em["id"], "value": "contact.lindemann@gmail.com", "action": "fill"},
+                            ],
+                        })
+                    sub_btn = next(e for e in cur_els if e.get("tag") == "button" and "submit" in (e.get("text") or "").lower())
+                    return _make_llm_response({
+                        "thought": "Form filled — click Submit",
+                        "action": "click",
+                        "element_id": sub_btn["id"],
+                        "value": "",
+                        "is_advancing": True,
+                        "is_final_submit": True,
+                    })
+
+                def fake_microbatch_vis(pg, exec_items, *args, **kwargs):
+                    return {
+                        "page_state": "form",
+                        "items": [
+                            {"element_id": it.get("element_id"), "action": it.get("action_name"),
+                             "field": it.get("field_label"), "status": "confirmed", "note": "filled"}
+                            for it in exec_items
+                        ],
+                    }
+
+                def fake_proof(client, model_name, pg, vision_model="mock"):
+                    done = pg.evaluate("() => document.getElementById('done_msg').style.display === 'block'")
+                    return SubmissionAuditResult(
+                        is_confirmed=bool(done),
+                        proof_quote="Application submitted successfully" if done else "None",
+                        audit_reason="Submitted" if done else "Not submitted",
+                    )
+
+                with patch("universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("universal_agent.get_llm_client", return_value=object()), \
+                     patch("universal_agent.safe_chat_completion", side_effect=fake_llm), \
+                     patch("universal_agent.verify_microbatch_visually", side_effect=fake_microbatch_vis), \
+                     patch("universal_agent.wait_for_page_hydration"), \
+                     patch("universal_agent.diagnose_and_unblock_overlay", return_value=(False, "")), \
+                     patch("universal_agent.check_and_solve_captcha", side_effect=spy_solve), \
+                     patch("universal_agent.verify_submission_with_neural_proof", side_effect=fake_proof), \
+                     patch("universal_agent._finalize_playbook_learning"), \
+                     patch("db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "contact.lindemann@gmail.com", "name": "Aleksandr Lindemann"},
+                        cover_letter="Experienced Data engineer ready to contribute.",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="Data Engineer (Remote)",
+                        company="NoRequiredJobs",
+                        max_steps=5,
+                        dry_run=False,
+                        lang="en",
+                    )
+
+                assert ok is True, reason
+                assert "Application submitted successfully" in reason, reason
+                # Ядро фикса: на шаге 2 (пустая форма без required) капча НЕ решалась сразу — дефerral
+                assert not any("Step 2" in c for c in solve_contexts), f"Captcha must be deferred at step 2: {solve_contexts}"
+                # Капча решена реальной цепочкой (на шаге 3 или перед Submit) — не менее одного вызова
+                assert len(solve_contexts) >= 1, f"Expected captcha solve via real chain: {solve_contexts}"
+                # Промпт шага 2 содержит PRESENT-статус и запрет кликать чекбокс самому
+                assert "Captcha Status: PRESENT" in prompts_seen[1], prompts_seen[1][:800]
+                assert "DO NOT click the captcha" in prompts_seen[1]
+                # Чекбокс отмечен реальным solver'ом, Submit прошёл
+                assert page.evaluate("() => document.getElementById('robot_cb').checked") is True
+                assert page.evaluate("() => document.getElementById('done_msg').style.display") == "block"
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_captcha_deferred_on_site_without_required_attrs")
+
+
+def test_vision_checkpoint_feedback_structured_in_next_step_prompt():
+    """После batch_fill + Vision Checkpoint промпт следующего шага должен содержать структурированный
+    VISION CHECKPOINT FEEDBACK: CONFIRMED-поля (не перезаполнять) и NOT CONFIRMED-поля (исправить)."""
+    from vision_inspector import SubmissionAuditResult
+
+    html_form = """
+    <html><body>
+      <form id="app-form">
+        <div class="field">
+          <label for="name">Full Name*</label>
+          <input id="name" type="text" required />
+        </div>
+        <div class="field">
+          <label for="email">Email*</label>
+          <input id="email" type="email" required />
+        </div>
+        <button id="submit-btn" type="submit">Submit application</button>
+      </form>
+      <div id="done" style="display:none;">Thank you for applying!</div>
+      <script>
+        document.getElementById('app-form').addEventListener('submit', (e) => {
+          e.preventDefault();
+          document.getElementById('app-form').style.display = 'none';
+          document.getElementById('done').style.display = 'block';
+        });
+      </script>
+    </body></html>
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 900})
+                page.set_content(html_form)
+                step_n = {"n": 0}
+                prompts_seen = []
+
+                def fake_llm(client, model, messages, **kwargs):
+                    prompts_seen.append(messages[0]["content"])
+                    step_n["n"] += 1
+                    cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
+                    el_name = next(e for e in cur_els if "name" in (e.get("label") or "").lower())
+                    el_email = next(e for e in cur_els if "email" in (e.get("label") or "").lower())
+                    el_sub = next(e for e in cur_els if e.get("tag") == "button" and e.get("type") == "submit")
+
+                    if step_n["n"] == 1:
+                        return _make_llm_response({
+                            "thought": "Fill both fields",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": el_name["id"], "value": "Aleksandr Lindemann", "action": "fill"},
+                                {"element_id": el_email["id"], "value": "contact@example.com", "action": "fill"},
+                            ],
+                        })
+                    if step_n["n"] == 2:
+                        # Vision не подтвердил email — исправляем его следующей цепочкой
+                        return _make_llm_response({
+                            "thought": "Re-fill email per Vision feedback",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": el_email["id"], "value": "contact@example.com", "action": "fill"},
+                            ],
+                        })
+                    return _make_llm_response({
+                        "thought": "Submit application",
+                        "action": "click",
+                        "element_id": el_sub["id"],
+                        "value": "",
+                        "is_advancing": True,
+                        "is_final_submit": True,
+                    })
+
+                def fake_microbatch_vis(pg, exec_items, *args, **kwargs):
+                    items = []
+                    for it in exec_items:
+                        lbl = (it.get("field_label") or "").lower()
+                        status = "unconfirmed" if "email" in lbl else "confirmed"
+                        items.append({
+                            "element_id": it.get("element_id"),
+                            "action": it.get("action_name"),
+                            "field": it.get("field_label"),
+                            "status": status,
+                            "note": "OK" if status == "confirmed" else "Value not visible on screen",
+                        })
+                    return {"page_state": "form", "items": items}
+
+                def fake_proof(client, model_name, pg, vision_model="mock"):
+                    is_done = pg.evaluate("() => document.getElementById('done').style.display === 'block'")
+                    if is_done:
+                        return SubmissionAuditResult(True, "Thank you for applying!", "Submitted")
+                    return SubmissionAuditResult(False, "Not submitted", "", has_validation_errors=False)
+
+                with patch("universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("universal_agent.get_llm_client", return_value=object()), \
+                     patch("universal_agent.safe_chat_completion", side_effect=fake_llm), \
+                     patch("universal_agent.wait_for_page_hydration"), \
+                     patch("universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("universal_agent.verify_microbatch_visually", side_effect=fake_microbatch_vis), \
+                     patch("universal_agent.verify_submission_with_neural_proof", side_effect=fake_proof), \
+                     patch("universal_agent.distill_ats_playbook", return_value=None), \
+                     patch("db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "contact@example.com", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="Backend Engineer",
+                        company="Agoda",
+                        max_steps=6,
+                        dry_run=False,
+                        lang="en",
+                    )
+
+                assert ok is True, reason
+                assert len(prompts_seen) >= 2, f"Expected at least 2 prompts, got {len(prompts_seen)}"
+                fb_prompt = prompts_seen[1]
+                assert "VISION CHECKPOINT FEEDBACK" in fb_prompt, "Feedback section missing in next-step prompt"
+                assert "CONFIRMED" in fb_prompt and "Full Name" in fb_prompt, "Confirmed field line missing"
+                assert "do NOT re-fill" in fb_prompt, "Do-not-refill instruction missing"
+                assert "NOT CONFIRMED" in fb_prompt and "Email" in fb_prompt, "Unconfirmed field line missing"
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.unlink(pdf_path)
+
+
 if __name__ == "__main__":
     test_dom_extraction_floating_placeholders_and_overlay_cards()
     test_perform_file_upload_guards_and_success()
@@ -3714,4 +4182,7 @@ if __name__ == "__main__":
     test_ashby_radio_questions_unique_signatures_and_portal_vacancy_relevance()
     test_active_modal_isolates_background_apply_buttons_and_prioritizes_form()
     test_corner_chat_widget_not_treated_as_blocking_modal_and_modal_iframe_preserved()
+    test_captcha_deferred_until_form_filled_then_solved_before_submit()
+    test_captcha_deferred_on_site_without_required_attrs()
+    test_vision_checkpoint_feedback_structured_in_next_step_prompt()
     print("\n🎉 ALL UNIVERSAL AGENT TESTS PASSED!")

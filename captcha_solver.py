@@ -393,6 +393,11 @@ def is_any_captcha_on_page(page) -> tuple[bool, str]:
                         continue
                     txt = m.inner_text().lower()
                     if any(w in txt for w in ["не робот", "smartcaptcha", "recaptcha", "turnstile", "введите код с картинки", "символы с картинки", "подтвердите, что вы человек", "not a robot"]):
+                        # Gotcha: текст 'I am not a robot' остаётся в модалке и после успешного клика.
+                        # Структурно проверяем состояние чекбокса — если галочка уже отмечена, капча не активна.
+                        cb_checked, _ = is_robot_verification_checkbox_checked(m)
+                        if cb_checked:
+                            continue
                         return True, "Модальное окно с капчей / проверкой человека"
             except Exception:
                 pass
@@ -474,6 +479,114 @@ def is_any_captcha_on_page(page) -> tuple[bool, str]:
 
     except Exception:
         pass
+    return False, ""
+
+def is_robot_verification_checkbox_checked(page) -> tuple[bool, str]:
+    """
+    Структурная проверка состояния чекбокса 'Я не робот' / 'I am human':
+    ищет видимый чекбокс (input[type=checkbox] / [role=checkbox] / кастомная обёртка с label-меткой),
+    чей label/aria матчит робот-паттерн, и возвращает (отмечен_ли, описание_виджета).
+    Принимает Page или ElementHandle (модалка/контейнер). Чинит gotcha текстового детектора модалки:
+    после успешного клика текст 'I am not a robot' остаётся, а галочка уже отмечена.
+    """
+    robot_pattern = re.compile(
+        r'(я\s+не\s+робот|не\s+робот|not\s+a\s+robot|i\'m\s+not\s+a\s+robot|подтвердите.*человек|я\s+человек|i\s+am\s+human)',
+        re.IGNORECASE
+    )
+
+    def _robot_label_text(el, ctx) -> str:
+        parts = []
+        aria = el.get_attribute("aria-label") or ""
+        if aria.strip():
+            parts.append(aria.strip())
+        for_id = el.get_attribute("id")
+        if for_id:
+            try:
+                lbl = ctx.query_selector(f'label[for="{for_id}"]')
+                if lbl:
+                    parts.append(lbl.inner_text().strip())
+            except Exception:
+                pass
+        try:
+            wrap_txt = el.evaluate("""el => {
+                const l = el.closest('label');
+                if (l) return l.innerText || '';
+                const p = el.parentElement;
+                const pl = p ? p.querySelector('label') : null;
+                return pl ? (pl.innerText || '') : '';
+            }""")
+            if wrap_txt and wrap_txt.strip():
+                parts.append(wrap_txt.strip())
+        except Exception:
+            pass
+        return " ".join(parts)
+
+    def _is_robot_label(txt: str) -> bool:
+        return bool(txt) and len(txt) <= 80 and bool(robot_pattern.search(txt))
+
+    contexts = []
+    if hasattr(page, "frames"):
+        contexts = [page] + [f for f in page.frames if f != page.main_frame]
+    else:
+        contexts = [page]
+
+    for ctx in contexts:
+        try:
+            # 1. Нативные input[type=checkbox] и [role=checkbox] с робот-меткой
+            for sel in ('input[type="checkbox"]', '[role="checkbox"]'):
+                try:
+                    cbs = ctx.query_selector_all(sel)
+                except Exception:
+                    cbs = []
+                for cb in cbs:
+                    try:
+                        if not cb.is_visible():
+                            continue
+                        lbl_txt = _robot_label_text(cb, ctx)
+                        if not _is_robot_label(lbl_txt):
+                            continue
+                        aria_checked = (cb.get_attribute("aria-checked") or "").lower()
+                        cls = (cb.get_attribute("class") or "").lower()
+                        is_checked = aria_checked == "true" or "checked" in cls
+                        if not is_checked and sel.startswith("input"):
+                            try:
+                                is_checked = cb.is_checked()
+                            except Exception:
+                                pass
+                        if is_checked:
+                            return True, f"Чекбокс 'Я не робот' отмечен ({lbl_txt[:30]})"
+                    except Exception:
+                        pass
+
+            # 2. Кастомные обёртки (label/div) с робот-меткой и внутренним чекбоксом или aria-checked
+            try:
+                wrappers = ctx.query_selector_all('label, div[class*="captcha" i], div[class*="robot" i], div[class*="checkbox" i], span[class*="checkbox" i]')
+            except Exception:
+                wrappers = []
+            for w in wrappers:
+                try:
+                    if not w.is_visible():
+                        continue
+                    txt = (w.inner_text() or "").strip()
+                    aria = w.get_attribute("aria-label") or ""
+                    combined = f"{txt} {aria}".strip()
+                    if not _is_robot_label(combined):
+                        continue
+                    inner_cb = w.query_selector('input[type="checkbox"]')
+                    if inner_cb:
+                        try:
+                            if inner_cb.is_checked():
+                                return True, f"Чекбокс 'Я не робот' отмечен ({combined[:30]})"
+                        except Exception:
+                            pass
+                    if (w.get_attribute("aria-checked") or "").lower() == "true":
+                        return True, f"Чекбокс 'Я не робот' отмечен ({combined[:30]})"
+                    if "checked" in (w.get_attribute("class") or "").lower():
+                        return True, f"Чекбокс 'Я не робот' отмечен ({combined[:30]})"
+                except Exception:
+                    pass
+        except Exception:
+            pass
     return False, ""
 
 def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple[bool, str]:
@@ -1584,6 +1697,13 @@ def check_and_solve_captcha(page, context_msg: str = "", client=None, vision_mod
     # 3. Чекбокс проверки человека (галочка «Я не робот» / SmartCaptcha / Turnstile / reCAPTCHA)
     print("🤖 [Чекбокс] На странице проверка 'Я не робот' (галочка). Выполняем автоклик...")
 
+    # Структурная проверка: вдруг галочка уже отмечена (текстовый детектор модалки её не видит)
+    cb_checked_pre, cb_desc_pre = is_robot_verification_checkbox_checked(page)
+    if cb_checked_pre:
+        print(f"✅ [Чекбокс] Проверка 'Я не робот' уже пройдена ({cb_desc_pre})!")
+        page.wait_for_timeout(500)
+        return True
+
     for cb_attempt in [1, 2]:
         print(f"👉 [Чекбокс] Попытка {cb_attempt} нажатия на галочку 'Я не робот'...")
         clicked, cb_desc = solve_robot_verification_or_captcha(page)
@@ -1604,6 +1724,13 @@ def check_and_solve_captcha(page, context_msg: str = "", client=None, vision_mod
         is_img_now, img_now_desc = is_interactive_image_captcha_active(page)
         if is_img_now:
             return wait_for_user_captcha(page, img_now_desc)
+
+        # Структурная проверка состояния галочки (надёжнее текстового детектора модалки)
+        cb_checked, cb_desc = is_robot_verification_checkbox_checked(page)
+        if cb_checked:
+            print(f"✅ [Чекбокс] Галочка принята ({cb_desc}) — проверка человека пройдена!")
+            page.wait_for_timeout(1000)
+            return True
 
         # Проверяем, исчезла ли капча полностью
         has_cap_now, _ = is_any_captcha_on_page(page)

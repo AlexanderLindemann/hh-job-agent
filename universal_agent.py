@@ -24,7 +24,12 @@ from llm import (
     distill_ats_playbook,
     format_ats_playbook_for_prompt,
 )
-from captcha_solver import is_any_captcha_on_page, check_and_solve_captcha
+from captcha_solver import (
+    is_any_captcha_on_page,
+    check_and_solve_captcha,
+    is_text_image_captcha_active,
+    is_interactive_image_captcha_active,
+)
 from vision_inspector import (
     diagnose_and_unblock_overlay,
     audit_submission_visual_proof,
@@ -2850,49 +2855,106 @@ def run_universal_react_agent(
                 elif unblock_msg and unblock_msg.startswith("[MANDATORY_LOGIN]"):
                     latest_vision_observation = unblock_msg
 
-        # 1. Проверяем РЕАЛЬНУЮ капчу (без ложных срабатываний на невидимые enterprise бейджи)
-        captcha_solved_this_step = False
-        has_captcha, cap_reason = is_any_captcha_on_page(active_page)
-        if has_captcha:
-            print(f"⚠️ [Universal Agent] Обнаружена реальная капча: {cap_reason}")
-            try:
-                cap_ok = check_and_solve_captcha(active_page, f"Universal Agent Step {step}")
-                if cap_ok:
-                    still_cap, _ = is_any_captcha_on_page(active_page)
-                    if not still_cap:
-                        captcha_solved_this_step = True
-                        try:
-                            active_page.wait_for_timeout(350)
-                        except Exception:
-                            pass
-            except Exception as e_c:
-                print(f"⚠️ [Universal Agent] Ошибка модуля капчи: {e_c}")
+        # 1. Извлекаем семантическое состояние и пространственные координаты скролла
+        elements, frame_map, alerts, scroll_info = [], {}, [], {}
+        active_modal_scoped = False
+        has_form_inputs = False
+        cur_errors_count = 0
 
-        # 2. Извлекаем семантическое состояние и пространственные координаты скролла
-        elements, frame_map, alerts, scroll_info = extract_semantic_state(active_page)
+        def _refresh_dom_state():
+            nonlocal elements, frame_map, alerts, scroll_info, active_modal_scoped, has_form_inputs, cur_errors_count
+            elements, frame_map, alerts, scroll_info = extract_semantic_state(active_page)
+            active_modal_scoped = False
+            if scroll_info.get("activeModalIsStrict") and scroll_info.get("activeModalHasForm"):
+                include_child_frames = bool(scroll_info.get("activeModalHasIframe"))
+                modal_only = [
+                    e for e in elements
+                    if e.get("inActiveModal") or e.get("inFloatingPortal") or (include_child_frames and e.get("inChildFrame"))
+                ]
+                if modal_only:
+                    elements = modal_only
+                    active_modal_scoped = True
+            has_form_inputs = any(
+                (e.get("tag") or "").lower() in ("input", "textarea", "select", "combobox")
+                or e.get("isCombobox")
+                or (e.get("type") or "").lower() in ("file", "checkbox", "radio", "email", "tel", "text", "url")
+                or (e.get("role") or "").lower() in ("checkbox", "radio", "switch", "radiogroup")
+                for e in elements
+            )
+            cur_errors_count = sum(1 for e in elements if e.get("error"))
+
+        _refresh_dom_state()
         if len(elements) <= 5:
             active_page.wait_for_timeout(3500)
-            elements, frame_map, alerts, scroll_info = extract_semantic_state(active_page)
+            _refresh_dom_state()
 
-        active_modal_scoped = False
-        if scroll_info.get("activeModalIsStrict") and scroll_info.get("activeModalHasForm"):
-            include_child_frames = bool(scroll_info.get("activeModalHasIframe"))
-            modal_only = [
-                e for e in elements
-                if e.get("inActiveModal") or e.get("inFloatingPortal") or (include_child_frames and e.get("inChildFrame"))
-            ]
-            if modal_only:
-                elements = modal_only
-                active_modal_scoped = True
-
-        has_form_inputs = any(
-            (e.get("tag") or "").lower() in ("input", "textarea", "select", "combobox")
-            or e.get("isCombobox")
-            or (e.get("type") or "").lower() in ("file", "checkbox", "radio", "email", "tel", "text", "url")
-            or (e.get("role") or "").lower() in ("checkbox", "radio", "switch", "radiogroup")
-            for e in elements
-        )
-        cur_errors_count = sum(1 for e in elements if e.get("error"))
+        # 2. Проверяем РЕАЛЬНУЮ капчу (без ложных срабатываний на невидимые enterprise бейджи).
+        # Если капча встроена в форму с незаполненными полями — НЕ решаем её сразу:
+        # агент сначала заполняет все поля по очереди, а капча решается автоматически непосредственно
+        # перед кликом Submit (is_final_submit). Иначе (блокирующая капча без незаполненной формы) — решаем сразу.
+        # Дефerral опирается только на структурные DOM-факты (required-атрибут, пустые текстовые поля,
+        # активная кнопка Submit) — без подстрочных эвристик; смысловые решения принимает LLM.
+        captcha_solved_this_step = False
+        captcha_deferred_for_form = False
+        has_captcha, cap_reason = is_any_captcha_on_page(active_page)
+        if has_captcha:
+            is_blocking_challenge, _ = is_text_image_captcha_active(active_page)
+            is_blocking_img, _ = is_interactive_image_captcha_active(active_page)
+            has_unfilled_required = any(
+                (e.get("required") and not e.get("value") and not e.get("checked")) or e.get("error")
+                for e in elements
+            )
+            # Структурный сигнал для сайтов БЕЗ required-атрибутов: пустое текстовое поле И активная кнопка Submit.
+            # Чекбоксы/радио намеренно исключены (иначе чекбокс самой капчи всегда давал бы дефerral);
+            # search-only страницы без Submit-кнопки по-прежнему решают капчу сразу.
+            has_empty_text_field = any(
+                not e.get("value")
+                and not e.get("disabled")
+                and (
+                    (e.get("tag") or "").lower() in ("textarea", "select")
+                    or (
+                        (e.get("tag") or "").lower() == "input"
+                        and (e.get("type") or "").lower() in ("text", "email", "tel", "url", "password", "search", "file")
+                    )
+                    or (e.get("role") or "").lower() in ("textbox", "searchbox", "combobox")
+                )
+                for e in elements
+            )
+            has_enabled_submit = any(
+                not e.get("disabled")
+                and (
+                    (e.get("type") or "").lower() == "submit"
+                    or (
+                        (e.get("tag") or "").lower() == "button"
+                        and (e.get("type") or "").lower() not in ("reset", "file")
+                        and not e.get("isOptionButton")
+                        and not e.get("isCombobox")
+                        and not e.get("inNavOrFooter")
+                    )
+                )
+                for e in elements
+            )
+            if not (is_blocking_challenge or is_blocking_img) and has_form_inputs and (
+                has_unfilled_required or (has_empty_text_field and has_enabled_submit)
+            ):
+                captcha_deferred_for_form = True
+                print(f"⏸️ [Universal Agent] Капча в форме ({cap_reason}) — решим автоматически перед Submit, сначала заполняем поля")
+            else:
+                print(f"⚠️ [Universal Agent] Обнаружена реальная капча: {cap_reason}")
+                try:
+                    cap_ok = check_and_solve_captcha(active_page, f"Universal Agent Step {step}")
+                    if cap_ok:
+                        still_cap, _ = is_any_captcha_on_page(active_page)
+                        if not still_cap:
+                            captcha_solved_this_step = True
+                            try:
+                                active_page.wait_for_timeout(350)
+                            except Exception:
+                                pass
+                            # Капча решена — обновляем DOM-состояние, чтобы LLM видела актуальные элементы
+                            _refresh_dom_state()
+                except Exception as e_c:
+                    print(f"⚠️ [Universal Agent] Ошибка модуля капчи: {e_c}")
         if pending_step_event is not None:
             pending_step_event["url_after"] = active_page.url
             pending_step_event["has_form_after"] = has_form_inputs
@@ -3111,6 +3173,41 @@ def run_universal_react_agent(
             if valid_id_sample
             else "none"
         )
+
+        # Структурированная подсказка Vision Checkpoint: какие поля нейросеть подтвердила, какие не подтвердила
+        # и какие группы чекбоксов ещё в процессе — для планирования следующей цепочки действий.
+        # Детерминированное форматирование фактов DOM/Vision (не семантическая эвристика).
+        vision_feedback_lines: List[str] = []
+        for e in elements:
+            e_sig = build_element_signature(e)
+            conf_val = vision_confirmed_fields.get(e_sig) or (
+                vision_confirmed_fields.get("__phone_prefix__") if e.get("isPhonePrefix") else None
+            )
+            e_lbl = (e.get("groupLabel") or e.get("label") or e.get("text") or "")[:40]
+            if conf_val:
+                vision_feedback_lines.append(
+                    f"CONFIRMED [{e['id']}] '{e_lbl}' = {str(conf_val)[:60]} — already verified by the vision model, do NOT re-fill this field"
+                )
+            elif e_sig in vision_unconfirmed_sigs:
+                vision_feedback_lines.append(
+                    f"NOT CONFIRMED [{e['id']}] '{e_lbl}' — the vision model could not verify the value; re-check it on screen and fix it with a different strategy if needed"
+                )
+        for gk, g_state in checkbox_group_states.items():
+            if str(g_state.get("status") or "").lower().strip() != "in_progress":
+                continue
+            g_q = str(g_state.get("question") or gk)[:60]
+            g_miss = ", ".join(g_state.get("missing") or [])
+            vision_feedback_lines.append(
+                f"CHECKBOX GROUP '{g_q}' — still select the matching options: {g_miss}"
+                if g_miss
+                else f"CHECKBOX GROUP '{g_q}' — verify the remaining matching options are selected"
+            )
+        vision_checkpoint_feedback = "\n".join(vision_feedback_lines[:12])
+        vision_feedback_section = (
+            "VISION CHECKPOINT FEEDBACK (verified by the vision model after your last action chain — plan the next actions accordingly; "
+            "remaining unfilled required fields are listed in PAGE CONTEXT above):\n"
+            f"{vision_checkpoint_feedback}\n"
+        ) if vision_checkpoint_feedback else ""
         print(f"\n🌐 [Universal Agent] Шаг {step} | URL: {active_page.url[:80]} | Элементов: {len(elements)} | Скролл: {cur_y}/{doc_h}px ({scroll_pct}%)")
         update_stream(action=f"🤖 Шаг {step}/{max_steps}: анализ формы ({len(elements)} эл.)...", url=active_page.url, page=active_page)
 
@@ -3175,6 +3272,7 @@ def run_universal_react_agent(
                     f"Errors: {err_summary_str} | "
                     f"Submit buttons: {submit_btn_status_str}"
                     + (" | CAPTCHA solved on this step" if captcha_solved_this_step else "")
+                    + (" | CAPTCHA present — deferred until Submit (fill fields first)" if captcha_deferred_for_form else "")
                 )
                 vis_advice = advise_stuck_agent_visually(
                     active_page,
@@ -3307,11 +3405,12 @@ PAGE CONTEXT:
 - Scroll Guidance: {scroll_guidance}
 - Topmost Unfilled Required Fields (MUST FILL TOP-TO-BOTTOM BEFORE LOWER FIELDS): {topmost_req_str}
 - Submit / Primary Action Button Status: {submit_btn_status_str}
-{f"- Captcha Status: SOLVED on this step (checkbox verified — check if Submit is now ENABLED!){chr(10)}" if captcha_solved_this_step else ""}- Current Element IDs in DOM: {valid_id_hint}
+{f"- Captcha Status: SOLVED on this step (checkbox verified — check if Submit is now ENABLED!){chr(10)}" if captcha_solved_this_step else ""}{f"- Captcha Status: PRESENT ({cap_reason}) — DO NOT click the captcha / 'I am not a robot' checkbox yourself! Fill ALL required fields top-to-bottom first; the agent solves the captcha automatically right before you click Submit.{chr(10)}" if captcha_deferred_for_form else ""}- Current Element IDs in DOM: {valid_id_hint}
 - Page Alerts / Notices: {alerts if alerts else 'None'}
 - Visible Page Text Excerpt: "{page_text_snippet or 'None'}"
 - Latest Vision Observation: {latest_vision_observation if latest_vision_observation else 'None'}
 
+{vision_feedback_section}
 LEARNED SITE PLAYBOOK (EXPERIENCE FROM PREVIOUS RUNS ON THIS SITE/ATS):
 {playbook_context}
 
