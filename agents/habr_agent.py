@@ -30,16 +30,26 @@ QA_PATH = os.path.abspath("./qa_answers.json")
 HABR_USER_DATA_DIR = os.path.abspath("./habr_browser_data")
 
 # CDN assets.habr.com для части сетей (в т.ч. SEA) отдаёт чанки 30-60с, а синхронные скрипты
-# блокируют парсер: cold ~54с / warm ~36с до DOMContentLoaded. Отсюда отдельный таймаут навигации.
+# в <head> блокируют парсер HTML: document.readyState навсегда остаётся 'loading', поэтому DCL
+# недостижим и goto(wait_until='domcontentloaded') таймаутит даже при готовом SSR-контенте.
+# Решение: навигация по commit + явный селектор готовности контента (см. navigate_and_verify).
 HABR_NAV_TIMEOUT_MS = 90000
+# Селектор готовности поисковой выдачи: карточки вакансий ИЛИ блок пустой выдачи ("Поиск не дал результатов")
+HABR_SEARCH_READY_SELECTOR = ".vacancy-card, .no-content"
+# Селектор готовности страницы вакансии
+HABR_VACANCY_READY_SELECTOR = "h1"
+# Запас на медленный CDN assets.habr.com: SSR-контент готов за ~4-9с, но синхронные чанки могут тянуть до ~45с
+HABR_HYDRATION_TIMEOUT_SEC = 60.0
 
 HABR_BLOCKED_AD_URL_RE = re.compile(
-    r"^https?://(?:[^/]+\.)?(?:"
+    r"^https?://(?:"
     # реклама Adfox/Yandex (битый async-тег на Хабре блокирует DOMContentLoaded)
-    r"yandex\.ru/ads|an\.yandex\.ru|ads\.adfox\.ru|adfox\.yandex\.ru|yastatic\.net/pcode/adfox"
+    r"(?:[^/]+\.)?(?:yandex\.ru/ads|an\.yandex\.ru|ads\.adfox\.ru|adfox\.yandex\.ru|yastatic\.net/pcode/adfox)/"
+    # синхронные Adfox-чанки assets.habr.com: чистая реклама, замедляют парсинг страницы (DCL и так недостижим)
+    r"|assets\.habr\.com/[^\"\s]*adfox"
     # сторонние трекеры-виджеты, которые висят на медленных сетях и тянут за собой загрузку
-    r"|vk\.com/js/api|browser\.sentry-cdn\.com|cdn\.mxpnl\.com|code\.jivosite\.com|googletagmanager\.com"
-    r")/",
+    r"|(?:[^/]+\.)?(?:vk\.com/js/api|browser\.sentry-cdn\.com|cdn\.mxpnl\.com|code\.jivosite\.com|googletagmanager\.com)/"
+    r")",
     re.IGNORECASE,
 )
 
@@ -533,6 +543,9 @@ def main():
                     search_url,
                     max_attempts=3,
                     timeout_ms=HABR_NAV_TIMEOUT_MS,
+                    wait_until="commit",
+                    wait_selector=HABR_SEARCH_READY_SELECTOR,
+                    hydration_timeout_sec=HABR_HYDRATION_TIMEOUT_SEC,
                     min_text_len=50,
                     label="страницы поиска Хабр",
                 )
@@ -670,6 +683,9 @@ def main():
                             item["url"],
                             max_attempts=3,
                             timeout_ms=HABR_NAV_TIMEOUT_MS,
+                            wait_until="commit",
+                            wait_selector=HABR_VACANCY_READY_SELECTOR,
+                            hydration_timeout_sec=HABR_HYDRATION_TIMEOUT_SEC,
                             min_text_len=50,
                             label="вакансии Хабр",
                         )

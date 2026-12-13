@@ -57,11 +57,14 @@ def is_transient_network_error(err: Exception) -> bool:
     err_str = str(err).lower()
     return any(k in err_str for k in TRANSIENT_NETWORK_ERRORS)
 
-def is_page_loaded(page, min_text_len: int = 50, check_spinners: bool = True) -> Tuple[bool, str]:
+def is_page_loaded(page, min_text_len: int = 50, check_spinners: bool = True, require_ready_state: bool = True) -> Tuple[bool, str]:
     """
     Универсально определяет, загрузилась ли страница и готова ли она к работе:
     - страница открыта и не на chrome-error:// / about:blank
-    - document.readyState == 'interactive' | 'complete'
+    - при require_ready_state=True: document.readyState == 'interactive' | 'complete'
+      (при require_ready_state=False проверка readyState пропускается — на сайтах с постоянными
+      синхронными скриптами в <head> (напр. career.habr.com) readyState навсегда остаётся 'loading',
+      хотя SSR-контент уже готов; готовность там определяется явным wait_selector)
     - отсутствуют системные страницы ошибок (net::ERR_*, 403/404/502/503)
     - при check_spinners=True отсутствуют активные индикаторы загрузки SPA
     - длина видимого текста body >= min_text_len
@@ -102,7 +105,7 @@ def is_page_loaded(page, min_text_len: int = 50, check_spinners: bool = True) ->
         return False, "DOM не вернул состояние готовности"
 
     rs = (state.get("readyState") or "").lower()
-    if rs not in ("interactive", "complete"):
+    if require_ready_state and rs not in ("interactive", "complete"):
         return False, f"Документ ещё не готов (readyState={rs or 'unknown'})"
 
     title_low = (state.get("title") or "").lower()
@@ -246,27 +249,33 @@ def wait_for_page_ready(
     timeout_sec: float = 8.0,
     min_text_len: int = 300,
     wait_selector: Optional[str] = None,
-    poll_interval_ms: int = 800
+    poll_interval_ms: int = 800,
+    require_ready_state: bool = True
 ) -> Tuple[bool, str]:
     """
     Единое ожидание полной готовности и гидратации страницы (SPA-спиннеры, DOM readyState, опциональный селектор).
     Заменяет разрозненные реализации wait_for_page_hydration / ожиданий готовности.
+    Если wait_selector найден — страница считается готовой сразу (селектор = явный сигнал готовности контента):
+    это единственный надёжный способ для сайтов, где readyState навсегда 'loading' (career.habr.com).
     """
     if not page:
         return False, "Страница отсутствует (None)"
 
-    wait_for_page_stability(page, timeout_ms=min(int(timeout_sec * 1000), 5000))
+    if require_ready_state:
+        wait_for_page_stability(page, timeout_ms=min(int(timeout_sec * 1000), 5000))
 
     if wait_selector:
         try:
             page.wait_for_selector(wait_selector, timeout=int(timeout_sec * 1000))
+            _maybe_refresh_streamer_if_idle(page)
+            return True, "ok"
         except Exception:
             pass
 
     start = time.time()
     last_reason = "таймаут ожидания готовности страницы"
     while time.time() - start < timeout_sec:
-        ok, reason = is_page_loaded(page, min_text_len=min_text_len, check_spinners=True)
+        ok, reason = is_page_loaded(page, min_text_len=min_text_len, check_spinners=True, require_ready_state=require_ready_state)
         if ok:
             _maybe_refresh_streamer_if_idle(page)
             return True, "ok"
@@ -279,7 +288,7 @@ def wait_for_page_ready(
             time.sleep(poll_interval_ms / 1000.0)
 
     _maybe_refresh_streamer_if_idle(page)
-    ok_final, final_reason = is_page_loaded(page, min_text_len=0, check_spinners=True)
+    ok_final, final_reason = is_page_loaded(page, min_text_len=0, check_spinners=True, require_ready_state=require_ready_state)
     return (ok_final, final_reason if not ok_final else "ok") if min_text_len == 0 else (False, last_reason)
 
 def navigate_and_verify(
@@ -332,7 +341,9 @@ def navigate_and_verify(
                     cur_page,
                     timeout_sec=max(hydration_timeout_sec, 2.0),
                     min_text_len=min_text_len,
-                    wait_selector=wait_selector
+                    wait_selector=wait_selector,
+                    # явный wait_selector заменяет проверку readyState (на Habr DCL недостижим)
+                    require_ready_state=not wait_selector
                 )
             else:
                 ok_ready, ready_reason = is_page_loaded(cur_page, min_text_len=min_text_len, check_spinners=False)
@@ -358,8 +369,17 @@ def navigate_and_verify(
                 try:
                     print(f"Таймаут {wait_until} для {url}, пробуем загрузку по commit...")
                     cur_page.goto(url, wait_until="commit", timeout=timeout_ms)
-                    wait_for_page_stability(cur_page, timeout_ms=4000)
-                    ok_c, reason_c = is_page_loaded(cur_page, min_text_len=min_text_len, check_spinners=False)
+                    if wait_selector:
+                        ok_c, reason_c = wait_for_page_ready(
+                            cur_page,
+                            timeout_sec=max(hydration_timeout_sec, 60.0),
+                            min_text_len=min_text_len,
+                            wait_selector=wait_selector,
+                            require_ready_state=False
+                        )
+                    else:
+                        wait_for_page_stability(cur_page, timeout_ms=4000)
+                        ok_c, reason_c = is_page_loaded(cur_page, min_text_len=min_text_len, check_spinners=False)
                     if ok_c:
                         return True, cur_page, "ok"
                     last_reason = reason_c
