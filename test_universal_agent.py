@@ -1298,6 +1298,28 @@ def test_format_elements_prioritizes_main_apply_links_over_giant_nav():
     print("✓ test_format_elements_prioritizes_main_apply_links_over_giant_nav")
 
 
+def test_format_elements_marks_empty_select_unfilled_disabled_and_filled():
+    city_empty = {
+        "id": 1, "tag": "select", "type": "", "role": "", "label": "city",
+        "value": "", "options": ["France", "Malta", "Slovenia"],
+    }
+    country_filled = {
+        "id": 2, "tag": "select", "type": "", "role": "", "label": "country",
+        "value": "Europe", "options": ["Europe", "Asia"],
+    }
+    city_disabled = {
+        "id": 3, "tag": "select", "type": "", "role": "", "label": "city placeholder",
+        "value": "", "disabled": True, "options": ["Select city"],
+    }
+    formatted = universal_agent.format_elements_for_llm(
+        [city_empty, country_filled, city_disabled], max_elements=140
+    )
+    assert formatted.count("[SELECT_UNFILLED") == 1, formatted[:800]
+    assert "[DISABLED]" in formatted, formatted[:800]
+    assert "[FILLED: 'Europe']" in formatted, formatted[:800]
+    print("✓ test_format_elements_marks_empty_select_unfilled_disabled_and_filled")
+
+
 def test_shadow_dom_disabled_submit_guard_and_async_autocomplete_dropdown():
     html_manatal_like = """
     <html><body>
@@ -4346,6 +4368,7 @@ if __name__ == "__main__":
     test_radix_companion_checkbox_wrapper_div_and_submit_stagnation()
     test_dropdown_handler_llm_semantic_match_react_chip_and_phone_code()
     test_format_elements_prioritizes_main_apply_links_over_giant_nav()
+    test_format_elements_marks_empty_select_unfilled_disabled_and_filled()
     test_shadow_dom_disabled_submit_guard_and_async_autocomplete_dropdown()
     test_ashby_yes_no_button_groups_cover_letter_and_na_skip()
     test_submit_bypasses_preflight_vision_and_resets_cache_on_site_validation_error()

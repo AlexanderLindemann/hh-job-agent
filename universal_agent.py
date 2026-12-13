@@ -1395,6 +1395,12 @@ def format_elements_for_llm(
             parts.append(f"[ERROR: '{e['error'][:50]}']")
         if e.get("disabled"):
             parts.append("[DISABLED]")
+        elif (
+            (e.get("tag") or "").lower() == "select"
+            and not (e.get("value") or "").strip()
+            and (e.get("options") or [])
+        ):
+            parts.append("[SELECT_UNFILLED — choose one of the listed options before Submit]")
         is_toggle = (
             (e.get("type") or "").lower() in ("checkbox", "radio")
             or (e.get("role") or "").lower() in ("checkbox", "radio", "switch")
@@ -3418,6 +3424,7 @@ DECISION RULES:
      * Alternatively, you can "click" the combobox first to open it, inspect `[OPEN DROPDOWN DETECTED]` and the revealed search input or options, and then "fill" the search input or "click"/"select" an option on the next step.
      * If a previous "select" reported `Available options: [...]` because the target option does not exist in that list, NEVER repeat the same missing value — immediately pick a matching valid option from the reported `Available options`!
      * For location / city autocomplete fields (e.g. `Select location`), typing only a country name may yield 0 options — if an autocomplete yields 0 options, search by a specific **city name** from the candidate profile (e.g. "Da Nang", "Ho Chi Minh", "Hanoi") or "Remote", and ALWAYS click/select a dropdown option rather than leaving plain typed text!
+     * DEPENDENT SELECTS (Country to City): cascading forms often keep the dependent select (e.g. "Select city") disabled until the parent ("Country") is chosen; once you pick a Country, the dependent select becomes enabled and auto-populates with real options via AJAX. After choosing Country/Region, ALWAYS re-check the element list for a dependent select (City / Location / Region / Province) that just became available — any <select> tagged [SELECT_UNFILLED] with real options MUST be filled via "select" BEFORE Submit! Never assume "required fields are done" without re-scanning the list for newly enabled selects!
      * For legal / privacy / policy confirmation `*REQUIRED_EMPTY*` comboboxes (e.g. `"BY SUBMITTING YOUR APPLICATION YOU CONFIRM YOU'VE READ OUR *"`, `"Acknowledge/Confirm"`, terms/gdpr dropdowns): NEVER skip them as disclaimer text! Immediately use `"action": "select"` with `"Acknowledge/Confirm"` or `"Confirm"` (or `"click"` if unsure — the selector auto-matches the confirmation option or opens exact options).
    - COUNTRY SELECTION RULE (CRITICAL):
      * For foreign / international / English-language vacancies: prefer **Vietnam** (`Vietnam`, `Viet Nam`, `Вьетнам`, `+84`) if present in the options.
