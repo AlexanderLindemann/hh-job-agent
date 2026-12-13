@@ -7,6 +7,7 @@ Vision Checkpoint, переключения стратегий и телемет
 import json
 import os
 import tempfile
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1509,6 +1510,169 @@ def test_toggle_check_not_reverted_by_synthetic_change_blur():
     print("✓ test_toggle_check_not_reverted_by_synthetic_change_blur")
 
 
+def _build_upload_confirmation_browser(p):
+    """Страница с двумя виджетами загрузки: resume (сверху) и cover letter (top:600px, Δy>300 от resume)."""
+    b = p.chromium.launch(headless=True)
+    page = b.new_page()
+    page.set_content("""
+    <html><body style="margin:0">
+      <div id="resume-widget" style="position:absolute; top:0px; height:80px;">
+        <div>Resume</div>
+        <input id="resume-input" type="file">
+      </div>
+      <div id="cover-widget" style="position:absolute; top:600px; height:80px;">
+        <div>Cover letter</div>
+        <input id="cover-input" type="file">
+      </div>
+    </body></html>
+    """)
+    return b, page
+
+
+def _make_pdf_tmpfile():
+    tf = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+    tf.write(b"%PDF-1.4 test resume")
+    tf.close()
+    return tf.name
+
+
+def test_upload_confirmation_rejects_far_chip_from_neighbor_widget():
+    """
+    Регрессия ложного подтверждения: файл прикреплён в виджете cover letter (LLM chose wrong widget),
+    resume-input пуст/заменён, но чип с тем же именем файла виден в соседнем виджете.
+    Позиционная проверка (anchor resume) должна вернуть False (chip far), а не True как старый обход родителей.
+    """
+    pdf_path = _make_pdf_tmpfile()
+    with sync_playwright() as p:
+        b, page = _build_upload_confirmation_browser(p)
+        try:
+            resume_loc = page.locator("#resume-input")
+            cover_loc = page.locator("#cover-input")
+            anchor = ats_action_skills._capture_file_input_rect(resume_loc)
+            assert anchor and anchor["y"] < 300, anchor
+
+            # Реальный attach в виджет cover letter + чип с именем файла внутри него (позиция Δy>300).
+            cover_loc.set_input_files(pdf_path)
+            page.evaluate(
+                """(name) => {
+                    const chip = document.createElement('div');
+                    chip.id = 'cover-chip';
+                    chip.textContent = name;
+                    document.getElementById('cover-widget').appendChild(chip);
+                }""",
+                os.path.basename(pdf_path),
+            )
+
+            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
+                page, resume_loc, pdf_path, timeout_ms=600, poll_ms=100, anchor_rect=anchor
+            )
+            assert not confirmed, f"Чип соседнего виджета ложно подтвердил resume-upload: {detail}"
+            assert "far" in detail or "другой виджет" in detail, detail
+        finally:
+            b.close()
+    if os.path.exists(pdf_path):
+        os.remove(pdf_path)
+    print("✓ test_upload_confirmation_rejects_far_chip_from_neighbor_widget")
+
+
+def test_upload_confirmation_chip_at_anchor_confirms_after_react_detach_bounded_time():
+    """
+    React заменяет file-input на чип с именем файла (input.files не переживает re-render):
+    верификация подтверждает по чипу на месте оригинального поля (anchor), а poll-цикл
+    с evaluate-timeout не висит — весь вызов завершается за ~timeout+4s по реальному времени.
+    """
+    pdf_path = _make_pdf_tmpfile()
+    with sync_playwright() as p:
+        b, page = _build_upload_confirmation_browser(p)
+        try:
+            resume_loc = page.locator("#resume-input")
+            anchor = ats_action_skills._capture_file_input_rect(resume_loc)
+            assert anchor is not None
+
+            # React detach: input заменяется узлом-чипом с именем файла ровно на месте поля.
+            page.evaluate(
+                """(name) => {
+                    const input = document.getElementById('resume-input');
+                    const chip = document.createElement('div');
+                    chip.textContent = name;
+                    input.replaceWith(chip);
+                }""",
+                os.path.basename(pdf_path),
+            )
+
+            t0 = time.monotonic()
+            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
+                page, resume_loc, pdf_path, timeout_ms=800, poll_ms=100, anchor_rect=anchor
+            )
+            elapsed = time.monotonic() - t0
+            assert confirmed, detail
+            assert "React" in detail, detail
+            assert elapsed < 4.0, f"Poll-цикл не ограничен реальным временем: {elapsed:.1f}s"
+        finally:
+            b.close()
+    if os.path.exists(pdf_path):
+        os.remove(pdf_path)
+    print("✓ test_upload_confirmation_chip_at_anchor_confirms_after_react_detach_bounded_time")
+
+
+def test_upload_confirmation_real_attach_input_files_and_chip():
+    """Реальный set_input_files: подтверждение по input.files (с чипом и без него) → True."""
+    pdf_path = _make_pdf_tmpfile()
+    with sync_playwright() as p:
+        b, page = _build_upload_confirmation_browser(p)
+        try:
+            resume_loc = page.locator("#resume-input")
+            anchor = ats_action_skills._capture_file_input_rect(resume_loc)
+            resume_loc.set_input_files(pdf_path)
+
+            # Сначала без чипа (виджет без имени файла) — всё равно подтверждено по input.files.
+            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
+                page, resume_loc, pdf_path, timeout_ms=1500, poll_ms=100, anchor_rect=anchor
+            )
+            assert confirmed and "input.files подтверждён" in detail, detail
+
+            # React дорисовал чип рядом с полем — вердикт уточняется.
+            page.evaluate(
+                """(name) => {
+                    const chip = document.createElement('div');
+                    chip.textContent = name;
+                    document.getElementById('resume-widget').appendChild(chip);
+                }""",
+                os.path.basename(pdf_path),
+            )
+            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
+                page, resume_loc, pdf_path, timeout_ms=1500, poll_ms=100, anchor_rect=anchor
+            )
+            assert confirmed and "на месте поля" in detail, detail
+        finally:
+            b.close()
+    if os.path.exists(pdf_path):
+        os.remove(pdf_path)
+    print("✓ test_upload_confirmation_real_attach_input_files_and_chip")
+
+
+def test_upload_confirmation_negative_when_no_attach_and_no_chip():
+    """Ничего не прикреплено и чипа нет → False, вызов ограничен дедлайнами реального времени."""
+    pdf_path = _make_pdf_tmpfile()
+    with sync_playwright() as p:
+        b, page = _build_upload_confirmation_browser(p)
+        try:
+            resume_loc = page.locator("#resume-input")
+            anchor = ats_action_skills._capture_file_input_rect(resume_loc)
+            t0 = time.monotonic()
+            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
+                page, resume_loc, pdf_path, timeout_ms=600, poll_ms=100, anchor_rect=anchor
+            )
+            elapsed = time.monotonic() - t0
+            assert not confirmed, detail
+            assert elapsed < 6.0, f"Вызов не ограничен по времени: {elapsed:.1f}s"
+        finally:
+            b.close()
+    if os.path.exists(pdf_path):
+        os.remove(pdf_path)
+    print("✓ test_upload_confirmation_negative_when_no_attach_and_no_chip")
+
+
 if __name__ == "__main__":
     test_action_telemetry_sqlite_ranking()
     test_greenhouse_react_select_chip_and_keyboard_strategy()
@@ -1531,4 +1695,8 @@ if __name__ == "__main__":
     test_compute_focus_clip_clamped_fixed_modal_and_stream_isolation()
     test_audit_submission_captures_top_of_page_when_scrolled_down()
     test_toggle_check_not_reverted_by_synthetic_change_blur()
+    test_upload_confirmation_rejects_far_chip_from_neighbor_widget()
+    test_upload_confirmation_chip_at_anchor_confirms_after_react_detach_bounded_time()
+    test_upload_confirmation_real_attach_input_files_and_chip()
+    test_upload_confirmation_negative_when_no_attach_and_no_chip()
     print("\n ALL ACTION SKILLS & MICROBATCH TESTS PASSED!")

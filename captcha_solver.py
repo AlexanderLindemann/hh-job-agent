@@ -1774,98 +1774,101 @@ def wait_for_user_captcha(page, reason_desc: str = "") -> bool:
             except Exception:
                 pass
 
-def check_and_solve_captcha(page, context_msg: str = "", client=None, vision_model: Optional[str] = None) -> bool:
-    """
-    Интеллектуальная проверка и авто-решение капчи:
-    1. Проверяет наличие капчи (структурный DOM + фреймы). Если нет — сразу True.
-    2. Различает типы капчи:
-       - Текстовая капча (ввод двух слов с картинки, как на HeadHunter / Yandex SmartCaptcha):
-         выполняет ровно 2 попытки авторешения через локальную нейросеть компьютерного зрения (Vision AI).
-       - Чекбокс ('Я не робот' / 'I am human' / галочка):
-         выполняет автоклик. Если после клика открывается ввод двух слов с картинки —
-         автоматически переключается на 2 попытки решения через Vision AI!
-       - Интерактивный выбор картинок (гидранты/светофоры в reCAPTCHA/hCaptcha) —
-         сразу зовет пользователя.
-    3. Если 2 попытки Vision AI не помогли (или чекбокс не сработал за 2 клика) —
-       подает звуковой сигнал macOS, системное уведомление и ждет ручного решения пользователем (до 5 минут).
-    """
-    has_cap, reason = is_any_captcha_on_page(page)
-    if not has_cap:
-        return True
+def _run_two_vision_attempts(page, trigger_reason: str = "", client=None, vision_model: Optional[str] = None) -> bool:
+    """Ровно 2 попытки ввода двух слов с картинки через Vision AI (тактика 'text_image')."""
+    c, v, _ = get_default_llm_and_vision(vision_model_override=vision_model)
+    active_client = client or c
+    active_v_model = vision_model or v
 
     print("\n" + "" * 28)
-    print("ОБНАРУЖЕНА КАПЧА / ПРОВЕРКА РОБОТА!")
-    print(f"Причина: {reason}")
-    if context_msg:
-        print(f"Контекст: {context_msg}")
+    print("[Vision AI] Обнаружена текстовая капча (ввод двух слов с картинки на HeadHunter).")
+    if trigger_reason:
+        print(f"Причина вызова: {trigger_reason}")
+    print(f"[Vision AI] Запускаем автоматическое распознавание через {active_v_model} (ровно 2 попытки)...")
     print("" * 28 + "\n")
 
-    def run_two_vision_attempts(trigger_reason: str = "") -> bool:
-        """Вспомогательная функция: ровно 2 попытки ввода двух слов через Vision AI"""
-        c, v, _ = get_default_llm_and_vision(vision_model_override=vision_model)
-        active_client = client or c
-        active_v_model = vision_model or v
+    print(f"[Vision AI] Запуск попытки 1 решения капчи нейросетью ({active_v_model})...")
+    ok_v1, res_v1 = solve_text_captcha_with_vision(page, attempt_num=1, client=active_client, vision_model=active_v_model)
+    if ok_v1:
+        print(f"[Vision AI] УСПЕХ! Текстовая капча решена нейросетью с 1-й попытки: {res_v1}")
+        page.wait_for_timeout(1500)
+        return True
 
-        print("\n" + "" * 28)
-        print("[Vision AI] Обнаружена текстовая капча (ввод двух слов с картинки на HeadHunter).")
-        if trigger_reason:
-            print(f"Причина вызова: {trigger_reason}")
-        print(f"[Vision AI] Запускаем автоматическое распознавание через {active_v_model} (ровно 2 попытки)...")
-        print("" * 28 + "\n")
+    print(f"[Vision AI] Попытка 1 не подошла ({res_v1}). Ждем обновления картинки...")
+    page.wait_for_timeout(2000)
 
-        print(f"[Vision AI] Запуск попытки 1 решения капчи нейросетью ({active_v_model})...")
-        ok_v1, res_v1 = solve_text_captcha_with_vision(page, attempt_num=1, client=active_client, vision_model=active_v_model)
-        if ok_v1:
-            print(f"[Vision AI] УСПЕХ! Текстовая капча решена нейросетью с 1-й попытки: {res_v1}")
-            page.wait_for_timeout(1500)
-            return True
+    is_txt_after1, _ = is_text_image_captcha_active(page)
+    has_cap_after1, _ = is_any_captcha_on_page(page)
+    if not is_txt_after1 and not has_cap_after1:
+        print("Капча более не активна после 1-й попытки!")
+        return True
 
-        print(f"[Vision AI] Попытка 1 не подошла ({res_v1}). Ждем обновления картинки...")
-        page.wait_for_timeout(2000)
+    print(f"[Vision AI] Запуск попытки 2 решения капчи нейросетью ({active_v_model})...")
+    ok_v2, res_v2 = solve_text_captcha_with_vision(page, attempt_num=2, client=active_client, vision_model=active_v_model)
+    if ok_v2:
+        print(f"[Vision AI] УСПЕХ! Текстовая капча решена нейросетью со 2-й попытки: {res_v2}")
+        page.wait_for_timeout(1500)
+        return True
 
-        is_txt_after1, _ = is_text_image_captcha_active(page)
-        has_cap_after1, _ = is_any_captcha_on_page(page)
-        if not is_txt_after1 and not has_cap_after1:
-            print("Капча более не активна после 1-й попытки!")
-            return True
+    print(f"[Vision AI] Обе попытки авторешения капчи нейросетью не увенчались успехом ({res_v2}).")
+    return wait_for_user_captcha(page, f"Две попытки Vision AI ({active_v_model}) не подошли (требуется ручной ввод двух слов)")
 
-        print(f"[Vision AI] Запуск попытки 2 решения капчи нейросетью ({active_v_model})...")
-        ok_v2, res_v2 = solve_text_captcha_with_vision(page, attempt_num=2, client=active_client, vision_model=active_v_model)
-        if ok_v2:
-            print(f"[Vision AI] УСПЕХ! Текстовая капча решена нейросетью со 2-й попытки: {res_v2}")
-            page.wait_for_timeout(1500)
-            return True
 
-        print(f"[Vision AI] Обе попытки авторешения капчи нейросетью не увенчались успехом ({res_v2}).")
-        return wait_for_user_captcha(page, f"Две попытки Vision AI ({active_v_model}) не подошли (требуется ручной ввод двух слов)")
-
+def detect_captcha_tactic(page) -> tuple[str, str]:
+    """
+    Определяет тактику обхода капчи на странице (порядок: от конкретной к универсальной):
+    - 'text_image'          — ввод двух слов с картинки (HeadHunter / Yandex SmartCaptcha) -> Vision AI;
+    - 'interactive_image'   — выбор картинок (гидранты/светофоры в reCAPTCHA/hCaptcha) -> только человек;
+    - 'datadome_slider'     — челлендж DataDome (geo.captcha-delivery.com) с ползунком -> человек-подобный drag;
+    - 'robot_checkbox'      — универсальный фолбэк: чекбокс 'Я не робот' / 'I am human' -> автоклик.
+    Возвращает (тактика, описание). Новая тактика добавляется одной записью здесь + своим решателем ниже.
+    """
     is_txt, txt_desc = is_text_image_captcha_active(page)
     if is_txt:
-        return run_two_vision_attempts(txt_desc)
+        return "text_image", txt_desc
 
     is_img, img_desc = is_interactive_image_captcha_active(page)
     if is_img:
-        return wait_for_user_captcha(page, img_desc)
+        return "interactive_image", img_desc
 
-    dd_frame = find_datadome_challenge_frame(page)
-    if dd_frame is not None:
-        dd_state, dd_desc = datadome_frame_state(dd_frame)
-        print(f"[DataDome] Обнаружен челлендж: {dd_desc}")
-        if dd_state == "interstitial":
-            print("[DataDome] Невидимая device-проверка — ждём авторезультат (до 6 сек)...")
-            page.wait_for_timeout(6000)
-            still_cap, _ = is_any_captcha_on_page(page)
-            if not still_cap:
-                print("[DataDome] Device-проверка пройдена автоматически")
-                return True
-            return wait_for_user_captcha(page, "DataDome: проверка не прошла автоматически — требуется ручное решение")
-        if dd_state == "restricted":
-            return wait_for_user_captcha(page, "DataDome: доступ временно ограничен — требуется ручное решение")
-        if solve_datadome_slider(page, max_attempts=3):
-            print("[DataDome] Проверка принята — поток подачи продолжается!")
+    if find_datadome_challenge_frame(page) is not None:
+        return "datadome_slider", "челлендж DataDome (geo.captcha-delivery.com)"
+
+    _, cb_desc = is_robot_verification_checkbox_checked(page)
+    return "robot_checkbox", cb_desc or "чекбокс 'Я не робот'"
+
+
+def solve_datadome_tactic(page, desc: str = "", client=None, vision_model: Optional[str] = None) -> bool:
+    """Тактика 'datadome_slider': классифицирует фрейм DataDome и решает слайдер человек-подобным drag."""
+    frame = find_datadome_challenge_frame(page)
+    if frame is None:
+        print("[DataDome] Челлендж исчез до начала решения — капча считается пройденной")
+        return True
+
+    dd_state, dd_desc = datadome_frame_state(frame)
+    print(f"[DataDome] Обнаружен челлендж: {dd_desc}")
+    if dd_state == "interstitial":
+        print("[DataDome] Невидимая device-проверка — ждём авторезультат (до 6 сек)...")
+        page.wait_for_timeout(6000)
+        still_cap, _ = is_any_captcha_on_page(page)
+        if not still_cap:
+            print("[DataDome] Device-проверка пройдена автоматически")
             return True
-        return wait_for_user_captcha(page, "DataDome-слайдер: авто-drag не сработал за 3 попытки — требуется ручное решение")
+        return wait_for_user_captcha(page, "DataDome: проверка не прошла автоматически — требуется ручное решение")
+    if dd_state == "restricted":
+        return wait_for_user_captcha(page, "DataDome: доступ временно ограничен — требуется ручное решение")
+    if solve_datadome_slider(page, max_attempts=3):
+        print("[DataDome] Проверка принята — поток подачи продолжается!")
+        return True
+    return wait_for_user_captcha(page, "DataDome-слайдер: авто-drag не сработал за 3 попытки — требуется ручное решение")
 
+
+def solve_robot_checkbox_tactic(page, desc: str = "", client=None, vision_model: Optional[str] = None) -> bool:
+    """
+    Тактика 'robot_checkbox': автоклик по галочке 'Я не робот'.
+    Возвращает False в двух случаях: капча решена НЕ полностью, но агент должен сначала заполнить
+    форму (незаполненные поля рядом с капчей — deferral), либо ручное решение пользователем не помогло.
+    """
     print("[Чекбокс] На странице проверка 'Я не робот' (галочка). Выполняем автоклик...")
 
     cb_checked_pre, cb_desc_pre = is_robot_verification_checkbox_checked(page)
@@ -1890,7 +1893,7 @@ def check_and_solve_captcha(page, context_msg: str = "", client=None, vision_mod
         is_txt_now, txt_now_desc = is_text_image_captcha_active(page)
         if is_txt_now:
             print("[SmartCaptcha] Нажатие галочки раскрыло текстовую капчу (ввод двух слов с картинки).")
-            return run_two_vision_attempts("Раскрылась после нажатия галочки")
+            return _run_two_vision_attempts(page, "Раскрылась после нажатия галочки", client, vision_model)
 
         is_img_now, img_now_desc = is_interactive_image_captcha_active(page)
         if is_img_now:
@@ -1910,13 +1913,52 @@ def check_and_solve_captcha(page, context_msg: str = "", client=None, vision_mod
 
     is_txt_final, _ = is_text_image_captcha_active(page)
     if is_txt_final:
-        return run_two_vision_attempts("Раскрылась с задержкой анимации")
+        return _run_two_vision_attempts(page, "Раскрылась с задержкой анимации", client, vision_model)
 
     if has_unfilled_form_fields_near_captcha(page):
         print("[Чекбокс] Галочка не сработала, но в форме есть незаполненные поля — агент заполнит поля и повторит")
         return False
 
     return wait_for_user_captcha(page, "Чекбокс 'Я не робот' не сработал за 2 попытки (требуется ручное решение)")
+
+
+def check_and_solve_captcha(page, context_msg: str = "", client=None, vision_model: Optional[str] = None) -> bool:
+    """
+    Универсальный диспетчер капчи: определяет тактику (detect_captcha_tactic) и зовёт её решатель.
+    Тактики (реестр в detect_captcha_tactic):
+      1. 'text_image'        — ввод двух слов с картинки (HeadHunter / SmartCaptcha):
+                              ровно 2 попытки авторешения через локальную Vision-модель.
+      2. 'interactive_image' — выбор картинок (reCAPTCHA/hCaptcha): сразу ручной режим пользователя.
+      3. 'datadome_slider'   — челлендж DataDome с ползунком (SmartRecruiters и др.):
+                              человек-подобный drag через page.mouse; 'restricted' -> сразу ручной режим.
+      4. 'robot_checkbox'    — универсальный фолбэк 'Я не робот': автоклик, а если после клика
+                              раскрылась текстовая капча — автоматически переключение на Vision AI.
+    Если тактика не решается автоматически — звуковой сигнал, системное уведомление
+    и ожидание ручного решения пользователем (wait_for_user_captcha).
+    Возвращает False также в случае deferral: капча есть, но рядом незаполненные поля формы —
+    агент сначала заполнит поля, затем повторит вызов.
+    """
+    has_cap, reason = is_any_captcha_on_page(page)
+    if not has_cap:
+        return True
+
+    print("\n" + "" * 28)
+    print("ОБНАРУЖЕНА КАПЧА / ПРОВЕРКА РОБОТА!")
+    print(f"Причина: {reason}")
+    if context_msg:
+        print(f"Контекст: {context_msg}")
+    print("" * 28 + "\n")
+
+    tactic, tactic_desc = detect_captcha_tactic(page)
+    print(f"[Капча-тактика] {tactic} — {tactic_desc}")
+
+    if tactic == "text_image":
+        return _run_two_vision_attempts(page, tactic_desc, client, vision_model)
+    if tactic == "interactive_image":
+        return wait_for_user_captcha(page, tactic_desc)
+    if tactic == "datadome_slider":
+        return solve_datadome_tactic(page, tactic_desc, client, vision_model)
+    return solve_robot_checkbox_tactic(page, tactic_desc, client, vision_model)
 
 if __name__ == "__main__":
     print("Скрипт captcha_solver готов к использованию.")

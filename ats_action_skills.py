@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -944,20 +945,77 @@ def execute_option_or_nav_click(
     )
 
 
-def _await_upload_dom_confirmation(page, input_locator, upload_path: str, timeout_ms: int = 9000, poll_ms: int = 300) -> Tuple[bool, str]:
+def _capture_file_input_rect(loc) -> Optional[Dict[str, int]]:
+    """Абсолютная позиция file-input на странице — якорь для верификации чипа после attach (до re-render)."""
+    try:
+        rect = loc.evaluate(
+            "el => { const r = el.getBoundingClientRect(); return { x: Math.round(r.x + window.scrollX), y: Math.round(r.y + window.scrollY) }; }",
+            timeout=1500,
+        )
+        if isinstance(rect, dict) and rect.get("y") is not None:
+            return {"x": int(rect["x"]), "y": int(rect["y"])}
+    except Exception:
+        pass
+    return None
+
+
+def _await_upload_dom_confirmation(
+    page,
+    input_locator,
+    upload_path: str,
+    timeout_ms: int = 9000,
+    poll_ms: int = 300,
+    anchor_rect: Optional[Dict[str, int]] = None,
+) -> Tuple[bool, str]:
     """
-    Ожидание ЗАВЕРШЕНИЯ прикрепления резюме через poll-проверки DOM (структурные сигналы, без ключевых слов):
-    1) Структуральная: input.files содержит файл с ожидаемым именем — файл реально зарегистрирован в input;
-    2) UI-виджет: ожидаемое имя файла появляется в DOM вокруг виджета загрузки (карточка/чип файла).
-    Возвращает (confirmed, detail). Если файл не попал в input за timeout_ms — прикрепление не состоялось.
+    Ожидание ЗАВЕРШЕНИЯ прикрепления резюме через структурные DOM-сигналы (без ключевых слов):
+    Фаза A: input.files содержит файл с ожидаемым именем (evaluate с таймаутом — React может detach'нуть input);
+    Фаза B: чип с именем файла ищется через page.evaluate в месте ОРИГИНАЛЬНОГО поля (anchor rect),
+      а не обходом родителей вверх — иначе чип соседнего виджета (например, cover letter) ложно
+      подтверждает resume-upload. Дедлайны по реальному времени (time.monotonic), чтобы отсоединённый
+      элемент не вешал poll-цикл на минуты. Возвращает (confirmed, detail).
     """
     basename = os.path.basename(upload_path)
-    waited = 0
+    if anchor_rect is None:
+        anchor_rect = _capture_file_input_rect(input_locator)
+
+    def _chip_rect():
+        """Абсолютный rect самого глубокого узла с точным именем файла (или None)."""
+        try:
+            return page.evaluate(
+                """(name) => {
+                    let deepest = null;
+                    for (const n of document.querySelectorAll('div, span, p, li, strong, b, em, a, label, td')) {
+                        if ((n.innerText || '').includes(name)) {
+                            if (!deepest || deepest.contains(n)) deepest = n;
+                        }
+                    }
+                    if (!deepest) return null;
+                    const r = deepest.getBoundingClientRect();
+                    return { x: Math.round(r.x + window.scrollX), y: Math.round(r.y + window.scrollY) };
+                }""",
+                basename,
+            )
+        except Exception:
+            return None
+
+    def _chip_state():
+        chip = _chip_rect()
+        if not isinstance(chip, dict):
+            return "missing", None
+        if anchor_rect is None:
+            return "ok", chip
+        near = abs(chip["x"] - anchor_rect["x"]) <= 600 and abs(chip["y"] - anchor_rect["y"]) <= 300
+        return ("ok" if near else "far"), chip
+
+    # Фаза A: файл реально зарегистрирован в input (evaluate с таймаутом против detached-элементов).
+    file_deadline = time.monotonic() + timeout_ms / 1000.0
     in_file_ok = False
-    while waited <= timeout_ms:
+    while time.monotonic() < file_deadline:
         try:
             file_state = input_locator.evaluate(
-                "el => ({ n: el.files ? el.files.length : 0, name: (el.files && el.files[0]) ? el.files[0].name : '' })"
+                "el => ({ n: el.files ? el.files.length : 0, name: (el.files && el.files[0]) ? el.files[0].name : '' })",
+                timeout=1500,
             )
             if isinstance(file_state, dict) and int(file_state.get("n") or 0) > 0 \
                     and str(file_state.get("name") or "") == basename:
@@ -969,42 +1027,47 @@ def _await_upload_dom_confirmation(page, input_locator, upload_path: str, timeou
             page.wait_for_timeout(poll_ms)
         except Exception:
             break
-        waited += poll_ms
-    if not in_file_ok:
-        return False, f"input.files пуст после {timeout_ms} мс ожидания — файл не зарегистрирован"
-    widget_waited = 0
-    while widget_waited <= 4000:
-        try:
-            widget_shows = input_locator.evaluate(
-                """(el, name) => {
-                    let node = el;
-                    for (let i = 0; i < 7 && node; i++) {
-                        node = node.parentElement;
-                        if (!node) break;
-                        if ((node.innerText || '').includes(name)) return true;
-                        const tag = node.tagName;
-                        if (tag === 'FORM' || tag === 'SECTION' || tag === 'MAIN') break;
-                    }
-                    return false;
-                }""",
-                basename,
-            )
-            if widget_shows:
-                return True, f"input.files подтверждён + имя файла видно в виджете загрузки"
-        except Exception:
-            pass
+
+    # Фаза B: чип с именем файла в месте оригинального поля (позиционная проверка, не обход родителей).
+    chip_deadline = time.monotonic() + 4.0
+    chip_state, chip_rect = "missing", None
+    while time.monotonic() < chip_deadline:
+        chip_state, chip_rect = _chip_state()
+        if chip_state in ("ok", "far"):
+            break
         try:
             page.wait_for_timeout(poll_ms)
         except Exception:
             break
-        widget_waited += poll_ms
-    return True, "input.files подтверждён (виджет без имени файла)"
+
+    if in_file_ok:
+        if chip_state == "ok":
+            return True, "input.files подтверждён + чип с именем файла на месте поля"
+        return True, "input.files подтверждён (виджет без имени файла)"
+    if chip_state == "ok":
+        return True, "input был заменён React; чип с именем файла на месте оригинального поля"
+    if chip_state == "far":
+        return False, (
+            f"input.files пуст; чип с именем файла далеко от поля (chip={chip_rect}) — "
+            "attach ушёл в другой виджет"
+        )
+    return False, f"input.files пуст после {timeout_ms} мс и чип с именем файла не найден — прикрепление не состоялось"
 
 
-def _upload_result_after_set(active_page, input_locator, eid: int, label: str, upload_path: str, strategy_id: str) -> ActionResult:
+def _upload_result_after_set(
+    active_page,
+    input_locator,
+    eid: int,
+    label: str,
+    upload_path: str,
+    strategy_id: str,
+    anchor_rect: Optional[Dict[str, int]] = None,
+) -> ActionResult:
     """Вердикт UPLOAD_CV только после DOM-подтверждения прикрепления (или FAILED_RETRYABLE при отсутствии)."""
     basename = os.path.basename(upload_path)
-    confirmed, confirm_detail = _await_upload_dom_confirmation(active_page, input_locator, upload_path)
+    confirmed, confirm_detail = _await_upload_dom_confirmation(
+        active_page, input_locator, upload_path, anchor_rect=anchor_rect
+    )
     if confirmed:
         try:
             from browser_streamer import update_stream
@@ -1064,8 +1127,11 @@ def execute_upload_cv(
                 target_frame.locator(f'label:has-text("{target_el["label"][:30]}")').first.scroll_into_view_if_needed(timeout=1000)
         except Exception:
             pass
+        anchor = _capture_file_input_rect(loc)
         loc.set_input_files(upload_path, timeout=5000)
-        return _upload_result_after_set(active_page, loc, eid, label, upload_path, "S1_set_input_files")
+        return _upload_result_after_set(
+            active_page, loc, eid, label, upload_path, "S1_set_input_files", anchor_rect=anchor
+        )
 
     if f_tag in ("input", "textarea", "select", "combobox"):
         return ActionResult(
@@ -1100,16 +1166,22 @@ def execute_upload_cv(
 
     file_input = target_frame.locator('input[type="file"]')
     if file_input.count() == 1:
+        anchor = _capture_file_input_rect(file_input.first)
         file_input.first.set_input_files(upload_path, timeout=5000)
-        return _upload_result_after_set(active_page, file_input.first, eid, label, upload_path, "S1_set_input_files")
+        return _upload_result_after_set(
+            active_page, file_input.first, eid, label, upload_path, "S1_set_input_files", anchor_rect=anchor
+        )
 
     if file_input.count() > 1:
         for ancestor_depth in (1, 2, 3):
             try:
                 scoped = loc.locator(f'xpath={"../" * ancestor_depth}input[@type="file"]').first
                 if scoped.count() > 0:
+                    anchor = _capture_file_input_rect(scoped)
                     scoped.set_input_files(upload_path, timeout=5000)
-                    return _upload_result_after_set(active_page, scoped, eid, label, upload_path, "S2_ancestor_input")
+                    return _upload_result_after_set(
+                        active_page, scoped, eid, label, upload_path, "S2_ancestor_input", anchor_rect=anchor
+                    )
             except Exception:
                 pass
 
