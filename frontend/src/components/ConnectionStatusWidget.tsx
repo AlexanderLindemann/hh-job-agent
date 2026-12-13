@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react'
-import { Server, AlertTriangle, Copy } from 'lucide-react'
+import { Server, AlertTriangle, Copy, RotateCcw, Loader2 } from 'lucide-react'
 import { apiFetch, getDisplayServerAddress, probeBridgeHealth } from '@/lib/api'
 
 export interface DiagnosticsData {
@@ -32,6 +32,8 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
   const [reconnectLog, setReconnectLog] = useState<string[]>([])
   const [isLogDialogOpen, setIsLogDialogOpen] = useState(false)
   const [copyFeedback, setCopyFeedback] = useState(false)
+  const [isRestarting, setIsRestarting] = useState(false)
+  const [restartStatus, setRestartStatus] = useState<'success' | 'error' | null>(null)
   const containerRef = useRef<HTMLDivElement>(null)
   const logDialogRef = useRef<HTMLDialogElement>(null)
   const probeStopRef = useRef(false)
@@ -157,6 +159,42 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
       push('Итог: подключение не установлено.')
       push('Возможные причины: агент не запущен на компьютере; обработчик hhagent:// не зарегистрирован (переустановите агент); брандмауэр блокирует порт 8000.')
       setConnectionFailed(true)
+    }
+  }
+
+  const handleRestartAgent = async (e: React.MouseEvent) => {
+    e.stopPropagation()
+    if (isRestarting || !online) return
+    setIsRestarting(true)
+    setRestartStatus(null)
+
+    try {
+      const res = await apiFetch('/api/restart_agent', { method: 'POST' })
+      if (!res.ok) {
+        setIsRestarting(false)
+        setRestartStatus('error')
+        return
+      }
+    } catch {
+      // Сервер завершается — обрыв запроса ожидаем при перезапуске
+    }
+
+    // Ждём возврата сервера с новым PID (рестарт занимает ~2–5 с)
+    let recovered = false
+    for (let attempt = 1; attempt <= 12; attempt++) {
+      await new Promise((r) => setTimeout(r, 1500))
+      const probe = await probeBridgeHealth()
+      if (probe.state === 'online') {
+        recovered = true
+        break
+      }
+    }
+
+    setIsRestarting(false)
+    setRestartStatus(recovered ? 'success' : 'error')
+    fetchDiagnostics()
+    if (recovered) {
+      setTimeout(() => setRestartStatus(null), 5000)
     }
   }
 
@@ -300,7 +338,27 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
           </div>
         </div>
 
+        {isRestarting && (
+          <div className="pt-1 text-[10px] text-neutral-600 font-semibold">Перезапуск агента — ожидание сервера...</div>
+        )}
+        {!isRestarting && restartStatus === 'success' && (
+          <div className="pt-1 text-[10px] text-emerald-700 font-semibold">Агент перезапущен — изменения кода применены</div>
+        )}
+        {!isRestarting && restartStatus === 'error' && (
+          <div className="pt-1 text-[10px] text-red-600 font-semibold">Сервер не ответил после перезапуска</div>
+        )}
+
         <div className="pt-2 flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleRestartAgent}
+            disabled={isRestarting || !online}
+            title="Перезапустить агента на компьютере (пересобрать UI и применить последние изменения кода)"
+            aria-label="Перезапустить агента"
+            className="w-7 h-7 shrink-0 flex items-center justify-center bg-neutral-100 hover:bg-neutral-200 text-neutral-900 transition-colors rounded-none cursor-pointer select-none disabled:opacity-50 disabled:cursor-default"
+          >
+            {isRestarting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
+          </button>
           {connectionFailed && (
             <button
               type="button"

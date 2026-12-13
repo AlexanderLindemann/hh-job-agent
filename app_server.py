@@ -20,6 +20,7 @@ import plistlib
 import shutil
 import tempfile
 import secrets
+import shlex
 import argparse
 import inspect
 import socket
@@ -3063,13 +3064,26 @@ async def get_diagnostics():
         "recent_server_errors": server_errors
     }
 
-@app.post("/api/rebuild_frontend")
-async def rebuild_frontend():
-    """Запускает компиляцию фронтенда через npm run build."""
-    frontend_dir = PROJECT_DIR / "frontend"
-    if not frontend_dir.exists():
-        raise HTTPException(status_code=404, detail="Папка frontend не найдена")
+def _frontend_build_needed(frontend_dir: Optional[Path] = None) -> bool:
+    """True, если в frontend/src есть файлы новее последней сборки dist (аналогия launcher.check_and_build_frontend)."""
+    base = frontend_dir or (PROJECT_DIR / "frontend")
+    src_dir = base / "src"
+    dist_index = base / "dist" / "index.html"
+    if not dist_index.exists():
+        return True
+    if not src_dir.exists():
+        return False
+    dist_mtime = dist_index.stat().st_mtime
+    for root, _, files in os.walk(src_dir):
+        for name in files:
+            f_path = Path(root) / name
+            if f_path.suffix in [".ts", ".tsx", ".js", ".jsx", ".css", ".html"] and f_path.stat().st_mtime > dist_mtime:
+                return True
+    return False
 
+async def _run_frontend_build() -> tuple:
+    """npm run build в frontend/; возвращает (успех, вывод)."""
+    frontend_dir = PROJECT_DIR / "frontend"
     try:
         proc = await asyncio.create_subprocess_exec(
             "npm", "run", "build",
@@ -3078,15 +3092,69 @@ async def rebuild_frontend():
             stderr=asyncio.subprocess.STDOUT
         )
         stdout, _ = await proc.communicate()
-        output = stdout.decode("utf-8", errors="replace")
-        if proc.returncode == 0:
-            await pipeline_mgr.broadcast_log("Фронтенд успешно пересобран (npm run build)", "STUDIO", "success")
-            return {"status": "success", "output": output}
-        else:
-            await pipeline_mgr.broadcast_log(f"Ошибка сборки фронтенда:\n{output}", "STUDIO", "error")
-            return {"status": "error", "output": output}
+        return proc.returncode == 0, stdout.decode("utf-8", errors="replace")
     except Exception as e:
-        return {"status": "error", "detail": str(e)}
+        return False, str(e)
+
+@app.post("/api/rebuild_frontend")
+async def rebuild_frontend():
+    """Запускает компиляцию фронтенда через npm run build."""
+    frontend_dir = PROJECT_DIR / "frontend"
+    if not frontend_dir.exists():
+        raise HTTPException(status_code=404, detail="Папка frontend не найдена")
+
+    ok, output = await _run_frontend_build()
+    if ok:
+        await pipeline_mgr.broadcast_log("Фронтенд успешно пересобран (npm run build)", "STUDIO", "success")
+        return {"status": "success", "output": output}
+    await pipeline_mgr.broadcast_log(f"Ошибка сборки фронтенда:\n{output}", "STUDIO", "error")
+    return {"status": "error", "output": output}
+
+def _spawn_restarted_server(delay_seconds: float = 2.0) -> None:
+    """Поднимает отсроченный detached-процесс нового сервера с тем же портом/режимом (после остановки текущего)."""
+    port = int(os.environ.get("PORT", 8000))
+    host = os.environ.get("HOST", "0.0.0.0")
+    cmd = (
+        f"sleep {delay_seconds} && exec {shlex.quote(sys.executable)} "
+        f"{shlex.quote(str(PROJECT_DIR / 'app_server.py'))} --port {port} --host {shlex.quote(host)}"
+    )
+    if os.environ.get("JOB_AGENT_KEEP_ALIVE"):
+        cmd += " --bridge"
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    with open(PROJECT_DIR / "studio_server.log", "a", encoding="utf-8") as log_file:
+        subprocess.Popen(
+            ["/bin/sh", "-c", cmd],
+            cwd=str(PROJECT_DIR),
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+    with open(LAUNCH_LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(f"=== Перезапуск агента из интерфейса ({time.strftime('%Y-%m-%d %H:%M:%S')}) ===\n")
+
+@app.post("/api/restart_agent")
+async def restart_agent():
+    """Перезапуск сервера с актуальным кодом: стоп пайплайна, пересборка UI при изменении src, detached-рестарт процесса."""
+    if pipeline_mgr.is_running:
+        await pipeline_mgr.stop()
+
+    if _frontend_build_needed():
+        ok, output = await _run_frontend_build()
+        if ok:
+            await pipeline_mgr.broadcast_log("UI пересобран перед перезапуском агента", "STUDIO", "success")
+        else:
+            await pipeline_mgr.broadcast_log(f"Сборка UI перед перезапуском не удалась:\n{output}", "STUDIO", "error")
+
+    _spawn_restarted_server()
+    _schedule_self_shutdown()
+    return {"status": "restarting", "message": "Агент перезапускается с актуальным кодом"}
+
+def _schedule_self_shutdown(delay: float = 0.5) -> None:
+    """Завершает текущий процесс сервера после ответа клиенту (новый процесс уже поднят с задержкой)."""
+    loop = asyncio.get_running_loop()
+    loop.call_later(delay, lambda: os.kill(os.getpid(), signal.SIGTERM))
 
 dist_path = PROJECT_DIR / "frontend" / "dist"
 if dist_path.exists():
