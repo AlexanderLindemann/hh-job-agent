@@ -130,6 +130,12 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [copiedCmd, setCopiedCmd] = useState(false)
 
   const [connectStage, setConnectStage] = useState<'wake' | 'probe' | 'online'>('probe')
+  // Полная анимация Шага 1 при автоматическом подключении агента:
+  // галочки этапов зажигаются последовательно, затем автопереход на следующий шаг.
+  const [step1Revealed, setStep1Revealed] = useState(() => (bridgeState === 'online' ? 3 : 0))
+  const [step1Animating, setStep1Animating] = useState(false)
+  const prevBridgeStateRef = useRef<BridgeProbeState>(bridgeState)
+  const step1AnimRef = useRef(false)
   const connectStartedAtRef = useRef<number | null>(null)
   const [connectElapsedSec, setConnectElapsedSec] = useState(0)
   const [showInstallFallback, setShowInstallFallback] = useState(false)
@@ -175,11 +181,40 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   }, [resumeLogs, resumeError])
 
   useEffect(() => {
+    const prev = prevBridgeStateRef.current
+    prevBridgeStateRef.current = bridgeState
+    if (bridgeState === 'online' && prev !== 'online') {
+      // Агент был разбужен автоматически при открытии мастера: проигрываем
+      // до конца анимацию подключения (галочки зажигаются по очереди),
+      // и только после её завершения разрешаем автопереход на следующий шаг.
+      step1AnimRef.current = true
+      setStep1Animating(true)
+      setStep1Revealed(0)
+      const timers = [
+        window.setTimeout(() => setStep1Revealed(1), 700),
+        window.setTimeout(() => setStep1Revealed(2), 1500),
+        window.setTimeout(() => setStep1Revealed(3), 2300),
+        window.setTimeout(() => {
+          step1AnimRef.current = false
+          setStep1Animating(false)
+        }, 3300)
+      ]
+      return () => timers.forEach((t) => window.clearTimeout(t))
+    }
+    if (bridgeState !== 'online') {
+      step1AnimRef.current = false
+      setStep1Animating(false)
+      setStep1Revealed(0)
+    }
+  }, [bridgeState])
+
+  useEffect(() => {
     if (bridgeState !== 'online') {
       setActiveStep(1)
       return
     }
     setConnectStage('online')
+    if (step1AnimRef.current) return
     if (!isManualOpen && onboardingStatus) {
       if (!onboardingStatus.step2_llm_ready) {
         setActiveStep(2)
@@ -187,7 +222,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
         setActiveStep(3)
       }
     }
-  }, [bridgeState, onboardingStatus, isManualOpen])
+  }, [bridgeState, onboardingStatus, isManualOpen, step1Animating])
 
   useEffect(() => {
     if (bridgeState === 'online') {
@@ -410,30 +445,37 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     }
   }
 
+  const connectRevealed = bridgeState === 'online' ? step1Revealed : 0
   const connectProgress =
-    bridgeState === 'online' ? 1 : bridgeState === 'checking' ? 0.62 : 0.3
+    bridgeState === 'online'
+      ? connectRevealed >= 3
+        ? 1
+        : 0.3 + connectRevealed * 0.23
+      : bridgeState === 'checking'
+        ? 0.62
+        : 0.3
   const connectSteps = [
     {
       label: 'Поиск агента на этом компьютере',
-      done: bridgeState === 'online',
-      active: bridgeState !== 'online'
+      done: connectRevealed >= 1,
+      active: connectRevealed < 1 && (bridgeState !== 'online' || step1Animating)
     },
     {
       label:
         bridgeState === 'offline'
           ? 'Пробуждаем установленного агента'
           : 'Опрашиваем локальный мост',
-      done: bridgeState === 'online',
-      active: bridgeState !== 'online'
+      done: connectRevealed >= 2,
+      active: connectRevealed < 2 && (bridgeState !== 'online' || step1Animating)
     },
     {
       label: 'Агент готов к настройке',
-      done: bridgeState === 'online',
+      done: connectRevealed >= 3,
       active: false
     }
   ] as const
 
-  const step1Done = bridgeState === 'online'
+  const step1Done = bridgeState === 'online' && connectRevealed >= 3
   const step2Done = Boolean(onboardingStatus?.step2_llm_ready)
   const hasRu = ruUploaded || Boolean(onboardingStatus?.step3_resumes?.has_ru)
   const hasEn = enUploaded || Boolean(onboardingStatus?.step3_resumes?.has_en)
@@ -469,8 +511,11 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     : ''
   const isSelectedAlreadyConfigured =
     step2Done && Boolean(configuredModelKey) && normalizedSelectedKey === configuredModelKey
+  const selectedModelLoaded = Boolean(
+    scanData?.models.find((m) => `${m.base_url}||${m.model_id}` === selectedModelKey)?.loaded
+  )
 
-  const isBusyAny = isConnectingBridge || isSettingUpLlm || isProcessingRu || isProcessingEn
+  const isBusyAny = isConnectingBridge || isSettingUpLlm || step1Animating || isProcessingRu || isProcessingEn
 
   const handleStepSelect = (step: number) => {
     if (isBusyAny) return
@@ -481,6 +526,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
   const handlePrimaryContinue = () => {
     if (activeStep === 1) {
+      if (step1Animating) return
       if (step1Done) {
         setActiveStep(2)
       } else {
@@ -489,11 +535,12 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       return
     }
     if (activeStep === 2) {
-      if (isSelectedAlreadyConfigured) {
-        setActiveStep(3)
-      } else if (scanData && scanData.models.length === 0) {
+      if (scanData && scanData.models.length === 0) {
         handleSetupLlm('install_ollama')
       } else {
+        // Для любой выбранной модели бэкенд выполняет реальную цепочку:
+        // проверка сервера → выгрузка других моделей / загрузка выбранной
+        // (уже загруженная не перегружается) → тестовый опрос нейросети.
         handleSetupLlm('connect')
       }
       return
@@ -519,12 +566,14 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
           ? 'Подключение...'
           : scanData && scanData.models.length === 0 && !isSelectedAlreadyConfigured
             ? 'Установить и продолжить'
-            : 'Продолжить'
+            : selectedModelLoaded
+              ? 'Проверить нейросеть'
+              : 'Продолжить'
         : 'Завершить'
 
   const primaryDisabled =
     activeStep === 1
-      ? isConnectingBridge || bridgeState === 'checking'
+      ? isConnectingBridge || bridgeState === 'checking' || step1Animating
       : activeStep === 2
         ? isSettingUpLlm ||
           isScanningLlm ||
@@ -606,9 +655,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                       ? 'Соединение установлено'
                       : connectStage === 'wake'
                         ? 'Будим агента'
-                        : connectStage === 'online'
-                          ? 'Соединение установлено'
-                          : 'Устанавливаем соединение'}
+                        : 'Устанавливаем соединение'}
                   </span>
                   {!step1Done && (
                     <span className="text-neutral-500 font-mono tabular-nums">
@@ -635,7 +682,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                   {connectSteps.map((s) => (
                     <li key={s.label} className="flex items-center gap-2.5 text-xs">
                       {s.done ? (
-                        <span className="shrink-0 w-3.5 h-3.5 rounded-full bg-white/90 flex items-center justify-center">
+                        <span className="shrink-0 w-3.5 h-3.5 rounded-full bg-white/90 flex items-center justify-center animate-check-in">
                           <svg
                             viewBox="0 0 12 12"
                             className="w-2 h-2 text-neutral-950"
@@ -888,6 +935,12 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                       <div className="text-xs text-neutral-400">
                         Ранее активная нейросеть автоматически загружена:{' '}
                         <span className="text-neutral-200">{scanData.auto_loaded_previous_model}</span>
+                      </div>
+                    )}
+                    {selectedModelLoaded && (
+                      <div className="text-xs text-neutral-400">
+                        Выбранная нейросеть уже загружена в память — выполним проверочный запрос,
+                        чтобы убедиться, что она работает.
                       </div>
                     )}
                     {!scanData.auto_loaded_previous_model && scanData.auto_started_provider && (
