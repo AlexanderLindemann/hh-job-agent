@@ -580,6 +580,36 @@ EXTRACT_DOM_JS = """(startId) => {
         return '';
     }
 
+    function findFileSectionContext(el) {
+        // Заголовок секции загрузки файла выше виджета (структурно-позиционный, не по ключевым словам):
+        // позволяет LLM различить несколько одинаковых виджетов 'Attach' (resume vs cover letter).
+        try {
+            const elRect = el.getBoundingClientRect();
+            let cur = el;
+            for (let depth = 0; depth < 5 && cur && cur !== document.body; depth++) {
+                const tag = cur.tagName.toLowerCase();
+                if (tag === 'form' || tag === 'fieldset') break;
+                const headers = cur.querySelectorAll(
+                    'legend, [role="heading"], h1, h2, h3, h4, h5, h6, ' +
+                    '[class*="question" i], [class*="title" i], [class*="heading" i], ' +
+                    '[class*="prompt" i], [class*="caption" i]'
+                );
+                for (const h of headers) {
+                    if (h !== el && h.tagName.toLowerCase() !== 'form' && !isControlNode(h) && !isErrorLikeNode(h)) {
+                        const ht = (h.innerText || h.textContent || '').trim().replace(/\\s+/g, ' ');
+                        if (ht && ht.length < 120 && isNodeVisible(h)
+                            && h.getBoundingClientRect().bottom <= elRect.top + 4) {
+                            return ht;
+                        }
+                    }
+                }
+                if (countFormControls(cur) > 2) break;
+                cur = cur.parentElement;
+            }
+        } catch (e) {}
+        return '';
+    }
+
     for (const el of all) {
         const tagLower = el.tagName.toLowerCase();
         const typeLower = (el.getAttribute('type') || '').toLowerCase();
@@ -683,6 +713,8 @@ EXTRACT_DOM_JS = """(startId) => {
         if (text.length > 80) text = text.slice(0, 80) + '...';
 
         let label = findFieldLabel(el);
+        let fileContext = '';
+        if (isFile) fileContext = findFileSectionContext(el);
         let error = findFieldError(el);
         let type = el.getAttribute('type') || '';
         let placeholder = el.getAttribute('placeholder') || '';
@@ -1118,6 +1150,7 @@ EXTRACT_DOM_JS = """(startId) => {
             groupHasSelection: groupHasSelection,
             error: error,
             expects: expects,
+            fileContext: fileContext,
             isCombobox: isCombobox,
             isPhonePrefix: isPhonePrefix,
             options: options,
@@ -1389,6 +1422,8 @@ def format_elements_for_llm(
             parts.append(f"[VISION_CONFIRMED: '{str(e['visionConfirmed'])[:35]}' — DO NOT RE-EDIT]")
         if e.get("expects"):
             parts.append(f"[EXPECTS: {e['expects']}]")
+        if e.get("fileContext"):
+            parts.append(f"[FILE_UPLOAD_SECTION: \"{e['fileContext'][:120]}\"]")
         if e.get("maxLength"):
             parts.append(f"[MAX_LEN: {e['maxLength']}]")
         if e.get("error"):
@@ -2375,6 +2410,7 @@ def run_universal_react_agent(
     vision_confirmed_meta: Dict[str, Dict[str, Any]] = {}
     vision_unconfirmed_sigs: Set[str] = set()
     checkbox_group_states: Dict[str, Dict[str, Any]] = {}
+    vision_form_scan: Dict[str, List[str]] = {}
     cached_dropdown_options: Dict[str, List[str]] = {}
     unchecked_checkbox_ref_bytes: Optional[bytes] = None
 
@@ -2602,6 +2638,13 @@ def run_universal_react_agent(
                 "note": str(cg.get("note") or "").strip(),
                 "question": str(cg.get("question") or gk).strip(),
             }
+        scan = vis_rep.get("form_scan")
+        if isinstance(scan, dict):
+            vision_form_scan.clear()
+            for scan_key in ("unfilled_fields", "visible_buttons", "observations"):
+                scan_vals = [str(x).strip() for x in (scan.get(scan_key) or []) if str(x).strip()]
+                if scan_vals:
+                    vision_form_scan[scan_key] = scan_vals[:8]
         return vis_txt, None
 
     def _adopt_new_tab_if_opened(pages_before: set, *, wait_appear_ms: int = 0) -> Optional[str]:
@@ -3153,6 +3196,20 @@ def run_universal_react_agent(
                 if g_miss
                 else f"CHECKBOX GROUP '{g_q}' — verify the remaining matching options are selected"
             )
+        if vision_form_scan:
+            scan_unfilled = vision_form_scan.get("unfilled_fields") or []
+            scan_buttons = vision_form_scan.get("visible_buttons") or []
+            scan_observations = vision_form_scan.get("observations") or []
+            if scan_unfilled:
+                vision_feedback_lines.append(
+                    f"VISION FORM SCAN — fields that are EMPTY on screen right now (match them by label in INTERACTIVE ELEMENTS and fill BEFORE Submit): {', '.join(scan_unfilled[:6])}"
+                )
+            if scan_buttons:
+                vision_feedback_lines.append(
+                    f"VISION FORM SCAN — action buttons visible on screen: {', '.join(scan_buttons[:5])}"
+                )
+            for obs_line in scan_observations[:3]:
+                vision_feedback_lines.append(f"VISION FORM SCAN — observation: {obs_line}")
         vision_checkpoint_feedback = "\n".join(vision_feedback_lines[:12])
         vision_feedback_section = (
             "VISION CHECKPOINT FEEDBACK (verified by the vision model after your last action chain — plan the next actions accordingly; "
@@ -3433,7 +3490,7 @@ DECISION RULES:
 7. FORMAT TYPES & FIELD MAPPING:
    - NAME FIELDS: Use the form language ({effective_lang.upper()}: First Name="{first_name}", Last Name="{last_name}"). When separate First Name ("Имя") and Last Name ("Фамилия") inputs exist, put ONLY "{first_name}" in First Name and ONLY "{last_name}" in Last Name — NEVER put the full name into First Name!
    - [EXPECTS: URL] & LINK FIELDS: Match the field's meaning! For a Resume/CV link ("Ссылка на резюме", "Resume link", "CV URL"), ALWAYS fill {cv_url} (NEVER GitHub). For LinkedIn, fill {linkedin}. For GitHub / Social links ("Ссылки на соцсети"), fill {github} (or {linkedin}). For generic Website/Portfolio, fill {portfolio}. NEVER write "yes"/"no".
-   - [EXPECTS: RESUME_FILE]: Use action 'upload' to attach {pdf_path}.
+   - [EXPECTS: RESUME_FILE]: Use action 'upload' to attach {pdf_path}. If the page has SEVERAL file-upload widgets ([EXPECTS: RESUME_FILE]), tell them apart by [FILE_UPLOAD_SECTION: ...]: the resume PDF goes into the section meant for resume/CV and NEVER into a "Cover letter"/"Motivation letter" widget!
    - [EXPECTS: EMAIL]: Fill {email}.
    - [EXPECTS: PHONE]: Note that a `Country` / `Phone country code` combobox marked `[PHONE_COUNTRY_PREFIX]` right next to/above `Phone*` is the **phone number prefix** (e.g., `Vietnam +84`), NOT a separate mailing address country! Select the matching country (`Vietnam` / `+84` for international, `Russia` / `+7` for RU) in that dropdown FIRST, and then fill {phone_digits} (local digits without repeating the `+84` prefix if the prefix selector is separate, or {phone} if there is no separate prefix selector). Once `[PHONE_COUNTRY_PREFIX]` is `[FILLED: ...]` or `[VISION_CONFIRMED: ...]`, DO NOT re-select or touch it again!
 8. CONSENT CHECKBOXES: Check affirmative consent/privacy checkboxes; leave optional newsletter/marketing checkboxes unchecked.

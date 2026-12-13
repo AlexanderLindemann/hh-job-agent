@@ -172,6 +172,49 @@ def test_perform_file_upload_guards_and_success():
     print("✓ test_perform_file_upload_guards_and_success")
 
 
+def test_file_input_section_context_distinguishes_resume_vs_cover_letter():
+    """
+    Два одинаковых file-виджета 'Attach' (resume и cover letter) должны получать
+    разные [FILE_UPLOAD_SECTION] по заголовку секции выше виджета — LLM сможет
+    определить, куда класть резюме (правило AGENTS.md: семантика через LLM, контекст структурный).
+    """
+    html = """
+    <html><body><form>
+      <div id="resume-section">
+        <div class="question">Resume/CV is required</div>
+        <label for="cv">Attach</label>
+        <input id="cv" type="file">
+      </div>
+      <div id="cover-section" style="margin-top:120px;">
+        <div class="question">Cover letter</div>
+        <label for="cl">Attach</label>
+        <input id="cl" type="file">
+      </div>
+    </form></body></html>
+    """
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.set_content(html)
+            elements, frame_map, _, _ = universal_agent.extract_semantic_state(page)
+            file_els = [e for e in elements if e["tag"] == "input" and e.get("type") == "file"]
+            assert len(file_els) == 2, file_els
+            by_agent_id = {e["id"]: e for e in file_els}
+            contexts = {e.get("fileContext", "") for e in file_els}
+            assert len(contexts) == 2, f"Одинаковый контекст у виджетов: {contexts}"
+            joined = " | ".join(contexts)
+            assert "Resume/CV is required" in joined and "Cover letter" in joined, joined
+
+            rendered = universal_agent.format_elements_for_llm(elements)
+            assert "[FILE_UPLOAD_SECTION" in rendered, rendered[:500]
+            for ctx in contexts:
+                assert ctx in rendered, (ctx, rendered[:500])
+        finally:
+            browser.close()
+    print("✓ test_file_input_section_context_distinguishes_resume_vs_cover_letter")
+
+
 def test_navigation_link_not_blocked_and_direct_mailto_handoff():
     html_portal = """
     <html><body>
@@ -4236,6 +4279,10 @@ def test_vision_checkpoint_feedback_structured_in_next_step_prompt():
           <label for="email">Email*</label>
           <input id="email" type="email" required />
         </div>
+        <div class="field">
+          <label for="msg">Message</label>
+          <textarea id="msg"></textarea>
+        </div>
         <button id="submit-btn" type="submit">Submit application</button>
       </form>
       <div id="done" style="display:none;">Thank you for applying!</div>
@@ -4307,7 +4354,15 @@ def test_vision_checkpoint_feedback_structured_in_next_step_prompt():
                             "status": status,
                             "note": "OK" if status == "confirmed" else "Value not visible on screen",
                         })
-                    return {"page_state": "form", "items": items}
+                    return {
+                        "page_state": "form",
+                        "items": items,
+                        "form_scan": {
+                            "unfilled_fields": ["Message — empty textarea"],
+                            "visible_buttons": ["Submit application"],
+                            "observations": ["поле Message пустовало на скриншоте"],
+                        },
+                    }
 
                 def fake_proof(client, model_name, pg, vision_model="mock"):
                     is_done = pg.evaluate("() => document.getElementById('done').style.display === 'block'")
@@ -4344,6 +4399,9 @@ def test_vision_checkpoint_feedback_structured_in_next_step_prompt():
                 assert "CONFIRMED" in fb_prompt and "Full Name" in fb_prompt, "Confirmed field line missing"
                 assert "do NOT re-fill" in fb_prompt, "Do-not-refill instruction missing"
                 assert "NOT CONFIRMED" in fb_prompt and "Email" in fb_prompt, "Unconfirmed field line missing"
+                assert "VISION FORM SCAN" in fb_prompt, "Vision form-scan hints section missing"
+                assert "Message" in fb_prompt and "fill BEFORE Submit" in fb_prompt, "Unfilled-on-screen hint missing"
+                assert "Submit application" in fb_prompt, "Visible buttons hint missing"
             finally:
                 browser.close()
     finally:
@@ -4354,6 +4412,7 @@ def test_vision_checkpoint_feedback_structured_in_next_step_prompt():
 if __name__ == "__main__":
     test_dom_extraction_floating_placeholders_and_overlay_cards()
     test_perform_file_upload_guards_and_success()
+    test_file_input_section_context_distinguishes_resume_vs_cover_letter()
     test_navigation_link_not_blocked_and_direct_mailto_handoff()
     test_post_submit_audit_runs_with_redirect_callback_and_ajax_form()
     test_sr_only_checkbox_portal_listbox_and_stagnation_vision()

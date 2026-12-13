@@ -1763,6 +1763,11 @@ Check visually:
    - "unconfirmed": CLEARLY VISIBLE in screenshot and visually identical to an empty/unchecked baseline, wrong value, or showing an active validation error.
    - "not_visible_in_frame": the field is off-screen / scrolled outside this viewport screenshot OR visually covered by an open dropdown menu from another field (do NOT guess "unconfirmed" for off-screen or covered fields!).
 3. Keep "note" very short in Russian (3-8 words max).
+4. INDEPENDENT FORM SCAN (go BEYOND the audited batch — everything you SEE on screen guides the agent):
+   - "unfilled_fields": visible inputs/selects/textareas that still look EMPTY (empty box or placeholder shown, e.g. "Select city", "Your message") plus any visible validation error texts;
+   - "visible_buttons": action buttons visible on screen (Submit / Send / Next / Continue / Apply / Review...);
+   - "observations": what became visible/enabled after the batch (e.g. a dependent dropdown got enabled right after a parent dropdown was chosen, a new required field/section appeared, an error banner showed).
+   List ONLY what is CLEARLY VISIBLE in the screenshot — never invent fields or buttons!
 
 Respond strictly in valid JSON:
 {{
@@ -1777,6 +1782,11 @@ Respond strictly in valid JSON:
       "visible_options": ["..."]
     }}
   ]{group_schema},
+  "form_scan": {{
+    "unfilled_fields": ["<field label> — <visible empty state: empty select / placeholder / error text>"],
+    "visible_buttons": ["<button label>"],
+    "observations": ["<short Russian note>"]
+  }},
   "field_hints": ["<optional short visual mapping note if a label/field mismatch is seen>"]
 }}"""
 
@@ -1798,7 +1808,7 @@ Respond strictly in valid JSON:
                 {"role": "user", "content": user_content},
             ],
             temperature=0.1,
-            max_tokens=950,
+            max_tokens=1200,
             task_name="microbatch_vision_check",
         )
         content = resp.choices[0].message.content if hasattr(resp, "choices") else str(resp)
@@ -1853,6 +1863,17 @@ def format_microbatch_vision_report(report: Optional[Dict[str, Any]]) -> str:
         elif g_st == "in_progress":
             miss_txt = f" — добрать: {', '.join(missing[:5])}" if missing else ""
             lines.append(f"  [WAIT] CHECKBOX_GROUP '{q_lbl}': В ПРОЦЕССЕ{miss_txt}")
+    scan = report.get("form_scan")
+    if isinstance(scan, dict):
+        unf = [str(x).strip() for x in (scan.get("unfilled_fields") or []) if str(x).strip()]
+        btns = [str(x).strip() for x in (scan.get("visible_buttons") or []) if str(x).strip()]
+        obs = [str(x).strip() for x in (scan.get("observations") or []) if str(x).strip()]
+        if unf:
+            lines.append(f"  [WAIT] Vision scan — на экране НЕ заполнено: {', '.join(unf[:6])[:160]}")
+        if btns:
+            lines.append(f"  [WAIT] Vision scan — активные кнопки: {', '.join(btns[:5])[:100]}")
+        for o in obs[:3]:
+            lines.append(f"  [WAIT] Vision scan: {o[:85]}")
     hints = [str(h).strip() for h in (report.get("field_hints") or []) if str(h).strip()]
     for h in hints[:2]:
         lines.append(f"  [WAIT] Подсказка: {h[:85]}")
