@@ -1,0 +1,1710 @@
+#!/usr/bin/env python3
+"""
+Интеграционные тесты для модульных Action Skills, микро-пакетов (<= 5 действий),
+Vision Checkpoint, переключения стратегий и телеметрии в SQLite.
+"""
+
+import os
+import sys
+
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.chdir(PROJECT_DIR)
+if PROJECT_DIR not in sys.path:
+    sys.path.insert(0, PROJECT_DIR)
+
+import json
+import os
+import tempfile
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from playwright.sync_api import sync_playwright
+
+from ats import ats_action_skills
+from core import db
+from ats import form_auditor
+from agents import universal_agent
+
+
+def _make_llm_response(payload: dict):
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload, ensure_ascii=False)))]
+    )
+
+
+def test_action_telemetry_sqlite_ranking():
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+        tmp_db = tf.name
+    try:
+        with patch.object(db, "DB_PATH", tmp_db):
+            db.init_db()
+            gh_url = "https://job-boards.greenhouse.io/wrike/jobs/4758568005"
+            db.record_action_strategy_outcome(gh_url, "AUTOCOMPLETE_PICK", "S1_click_option", False, "did not stick")
+            db.record_action_strategy_outcome(gh_url, "AUTOCOMPLETE_PICK", "S1_click_option", False, "did not stick")
+            db.record_action_strategy_outcome(gh_url, "AUTOCOMPLETE_PICK", "S3_keyboard_enter", True)
+
+            ranked_same = db.get_preferred_strategies_for_domain(
+                gh_url,
+                "AUTOCOMPLETE_PICK",
+                ["S1_click_option", "S2_pointer_dispatch", "S3_keyboard_enter"],
+            )
+            assert ranked_same[0] == "S3_keyboard_enter", ranked_same
+            assert ranked_same[-1] == "S1_click_option", ranked_same
+
+            ranked_sibling = db.get_preferred_strategies_for_domain(
+                "https://boards.greenhouse.io/acme/jobs/111",
+                "AUTOCOMPLETE_PICK",
+                ["S1_click_option", "S2_pointer_dispatch", "S3_keyboard_enter"],
+            )
+            assert ranked_sibling[0] == "S3_keyboard_enter", ranked_sibling
+            assert ranked_sibling[-1] == "S1_click_option", ranked_sibling
+
+            summary = db.format_action_telemetry_for_prompt(gh_url)
+            assert "AUTOCOMPLETE_PICK" in summary and "S3_keyboard_enter" in summary, summary
+    finally:
+        if os.path.exists(tmp_db):
+            os.remove(tmp_db)
+    print("✓ test_action_telemetry_sqlite_ranking")
+
+
+def test_greenhouse_react_select_chip_and_keyboard_strategy():
+    """
+    Проверяет реальный DOM-паттерн Greenhouse React-Select:
+    - <input> в .select__input-container (матчит [class*="select"]),
+      а выбранный chip .select__single-value лежит уровнем выше в .select__value-container;
+    - обычный click по опции игнорируется, но ArrowDown + Enter (S3_keyboard_enter) фиксирует выбор.
+    """
+    html = """
+    <html><body>
+      <label for="country">Country*</label>
+      <div class="select__control" id="ctrl">
+        <div class="select__value-container">
+          <div class="select__single-value" id="sv" style="display:none;"></div>
+          <div class="select__input-container">
+            <input id="country" role="combobox" aria-autocomplete="list" aria-expanded="false" placeholder="Select..." />
+          </div>
+        </div>
+      </div>
+      <div id="menu" role="listbox" style="display:none; position:absolute;">
+        <div class="select__option" role="option" data-val="Vietnam +84">Vietnam +84</div>
+        <div class="select__option" role="option" data-val="Germany +49">Germany +49</div>
+      </div>
+      <script>
+        const inp = document.getElementById('country');
+        const menu = document.getElementById('menu');
+        const sv = document.getElementById('sv');
+        const opts = Array.from(menu.querySelectorAll('.select__option'));
+        let activeIdx = -1;
+        function renderActive() {
+          opts.forEach((o, i) => {
+            o.setAttribute('aria-selected', i === activeIdx ? 'true' : 'false');
+            o.classList.toggle('select__option--is-focused', i === activeIdx);
+          });
+        }
+        inp.addEventListener('click', () => {
+          menu.style.display = 'block';
+          inp.setAttribute('aria-expanded', 'true');
+        });
+        inp.addEventListener('keydown', (e) => {
+          if (e.key === 'ArrowDown') {
+            activeIdx = Math.min(opts.length - 1, activeIdx + 1);
+            renderActive();
+          } else if (e.key === 'Enter' && activeIdx >= 0) {
+            e.preventDefault();
+            sv.textContent = opts[activeIdx].dataset.val;
+            sv.style.display = 'block';
+            inp.value = '';
+            menu.style.display = 'none';
+            inp.setAttribute('aria-expanded', 'false');
+          }
+        });
+        // Click на опции намеренно НЕ коммитит значение (как в некоторых React-Select конфигах)
+        opts.forEach(o => o.addEventListener('click', (e) => { e.stopPropagation(); }));
+      </script>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1000, "height": 700})
+            page.set_content(html)
+            elements, frame_map, _, _ = universal_agent.extract_semantic_state(page)
+            cb = next(e for e in elements if e.get("label", "").startswith("Country"))
+            frame = frame_map[cb["id"]]
+            loc = frame.locator(f'[data-agent-id="{cb["id"]}"]').first
+
+            with patch.object(db, "record_action_strategy_outcome"), \
+                 patch.object(db, "get_preferred_strategies_for_domain", return_value=["S1_click_option", "S3_keyboard_enter"]):
+                res = ats_action_skills.execute_dropdown_or_autocomplete(
+                    page, frame, loc, cb["id"], cb, "Vietnam +84",
+                    find_el_js=universal_agent._FIND_AGENT_EL_JS,
+                    url="https://job-boards.greenhouse.io/wrike/jobs/4758568005",
+                    action_name="AUTOCOMPLETE_PICK",
+                )
+            assert res.status == "DONE", res
+            assert res.strategy_id == "S3_keyboard_enter", res
+            assert page.locator("#sv").inner_text().strip() == "Vietnam +84"
+        finally:
+            browser.close()
+    print("✓ test_greenhouse_react_select_chip_and_keyboard_strategy")
+
+
+def test_microbatch_limit_vision_checkpoint_and_form_disappearance_confirmation():
+    """
+    Проверяет сквозную цепочку:
+    1) batch_fill с 6 полями ограничивается микро-пакетом (<= 5 действий);
+    2) после чанка вызывается verify_microbatch_visually, а unconfirmed-поле помечает стратегию неудачной,
+       чтобы на следующем шаге модуль попробовал другую стратегию (S2_click_type);
+    3) когда после заполнения последнего поля форма скрывается и появляется экран 'Thank You' (как при /confirmation),
+       агент автоматически подтверждает отклик вместо ABORT.
+    """
+    html = """
+    <html><body>
+      <form id="app-form">
+        <label for="f1">First Name*</label><input id="f1" type="text" required />
+        <label for="f2">Last Name*</label><input id="f2" type="text" required />
+        <label for="f3">Email*</label><input id="f3" type="email" required />
+        <label for="f4">Phone*</label><input id="f4" type="tel" required />
+        <label for="f5">LinkedIn</label><input id="f5" type="url" />
+        <label for="f6">City*</label><input id="f6" type="text" required />
+      </form>
+      <div id="thanks" style="display:none;">
+        <h1>Thank You</h1>
+        <p>We've received your application for Staff Software Engineer.</p>
+      </div>
+      <script>
+        const f6 = document.getElementById('f6');
+        f6.addEventListener('input', () => {
+          if (f6.value.trim().length > 0 && document.getElementById('f5').value.includes('linkedin')) {
+            document.getElementById('app-form').style.display = 'none';
+            document.getElementById('thanks').style.display = 'block';
+          }
+        });
+      </script>
+    </body></html>
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1200, "height": 800})
+                page.set_content(html)
+                elements, _, _, _ = universal_agent.extract_semantic_state(page)
+                by_id = {e.get("label"): e["id"] for e in elements}
+
+                step_calls = []
+
+                def fake_react_llm(client, model, messages, **kwargs):
+                    step_calls.append(messages[0]["content"])
+                    if len(step_calls) == 1:
+                        return _make_llm_response({
+                            "thought": "Fill 6 fields (micro-batch should cap at 5)",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": by_id["First Name*"], "value": "Aleksandr", "action": "fill"},
+                                {"element_id": by_id["Last Name*"], "value": "Lindemann", "action": "fill"},
+                                {"element_id": by_id["Email*"], "value": "a@b.c", "action": "fill"},
+                                {"element_id": by_id["Phone*"], "value": "+84123456", "action": "fill"},
+                                {"element_id": by_id["LinkedIn"], "value": "https://linkedin.com/in/test", "action": "fill"},
+                                {"element_id": by_id["City*"], "value": "Da Nang", "action": "fill"},
+                            ],
+                        })
+                    elems_now, _, _, _ = universal_agent.extract_semantic_state(page)
+                    f5_now = next(e for e in elems_now if (e.get("label") or "") == "LinkedIn")
+                    f6_now = next(e for e in elems_now if (e.get("label") or "").startswith("City"))
+                    return _make_llm_response({
+                        "thought": "Retry LinkedIn with another strategy and fill remaining City* field",
+                        "action": "batch_fill",
+                        "fields": [
+                            {"element_id": f5_now["id"], "value": "https://linkedin.com/in/updated", "action": "fill"},
+                            {"element_id": f6_now["id"], "value": "Da Nang", "action": "fill"},
+                        ],
+                    })
+
+                vision_calls = []
+
+                def fake_vision_llm(client, **kwargs):
+                    vision_calls.append(kwargs.get("task_name"))
+                    if len(vision_calls) == 1:
+                        return _make_llm_response({
+                            "page_state": "form",
+                            "items": [
+                                {"element_id": by_id["First Name*"], "action": "TEXT_FILL", "field": "First Name*", "status": "confirmed", "note": "заполнено"},
+                                {"element_id": by_id["LinkedIn"], "action": "TEXT_FILL", "field": "LinkedIn", "status": "unconfirmed", "note": "визуально пусто"},
+                            ],
+                        })
+                    return _make_llm_response({
+                        "page_state": "submitted_confirmation",
+                        "items": [
+                            {"element_id": by_id["City*"], "action": "TEXT_FILL", "field": "City*", "status": "confirmed", "note": "отправлено"},
+                        ],
+                    })
+
+                dummy_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **k: None)))
+                with patch("agents.universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("agents.universal_agent.get_llm_client", return_value=dummy_client), \
+                     patch("agents.universal_agent.safe_chat_completion", side_effect=fake_react_llm), \
+                     patch("ats.form_auditor.safe_chat_completion", side_effect=fake_vision_llm), \
+                     patch("agents.universal_agent.wait_for_page_hydration"), \
+                     patch("agents.universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("agents.universal_agent.verify_submission_with_neural_proof", return_value=(True, "We've received your application", "Thank You visible")) as mock_proof, \
+                     patch("agents.universal_agent._finalize_playbook_learning"), \
+                     patch("core.db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "a@b.c", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="Staff Software Engineer",
+                        company="Wrike",
+                        max_steps=4,
+                        dry_run=False,
+                        lang="en",
+                    )
+                assert ok is True, reason
+                assert "We've received your application" in reason, reason
+                assert len(vision_calls) >= 1 and vision_calls[0] == "microbatch_vision_check", vision_calls
+                assert "Planned 6, executed micro-batch 5." in step_calls[1], step_calls[1]
+                assert "[VISION CHECK]" in step_calls[1], step_calls[1]
+                assert mock_proof.call_count == 1, mock_proof.call_count
+                assert page.locator("#f5").input_value() == "https://linkedin.com/in/updated"
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_microbatch_limit_vision_checkpoint_and_form_disappearance_confirmation")
+
+
+def test_safe_blur_phone_formatting_and_greenhouse_phone_prefix_extraction():
+    """
+    Проверяет:
+    1) execute_text_fill безопасно снимает фокус (blur), сбрасывая onBlur-подсветку ошибки,
+       и распознаёт автоформатированный номер телефона ('833 018 523' == '833018523');
+    2) EXTRACT_DOM_JS читает .select__single-value через .select__input-container, игнорирует 'Toggle flyout'
+       внутри того же select__control и помечает Country* рядом с Phone* как isPhonePrefix=True;
+    3) dropdown_handler._is_verified НЕ подтверждает '+212', если выбирали 'Vietnam +84'.
+    """
+    html = """
+    <html><body>
+      <div class="phone-input__wrapper">
+        <label for="country">Country*</label>
+        <div class="select__control">
+          <div class="select__value-container">
+            <div class="select__single-value">Vietnam +84</div>
+            <div class="select__input-container">
+              <input id="country" role="combobox" aria-autocomplete="list" value="" />
+            </div>
+          </div>
+          <button type="button" aria-label="Toggle flyout">v</button>
+        </div>
+        <label for="phone">Phone*</label>
+        <input id="phone" type="tel" required aria-invalid="true" />
+      </div>
+      <div id="menu-mismatch" style="margin-top: 20px;">
+        <label for="bad-dd">Region*</label>
+        <div class="select__control">
+          <div class="select__value-container">
+            <div class="select__single-value" id="bad-sv" style="display:none;"></div>
+            <div class="select__input-container">
+              <input id="bad-dd" role="combobox" value="" placeholder="Select..." />
+            </div>
+          </div>
+        </div>
+        <div id="bad-menu" role="listbox" style="display:none; position:absolute;">
+          <div role="option" id="opt-wrong">+212</div>
+          <div role="option" id="opt-right">Vietnam +84</div>
+        </div>
+      </div>
+      <script>
+        const phone = document.getElementById('phone');
+        phone.addEventListener('input', () => {
+          const d = phone.value.replace(/\\D/g, '');
+          if (d === '833018523') phone.value = '833 018 523';
+        });
+        phone.addEventListener('blur', () => {
+          if (phone.value.replace(/\\D/g, '').length >= 7) {
+            phone.setAttribute('aria-invalid', 'false');
+            phone.dataset.blurred = '1';
+          }
+        });
+        const badDd = document.getElementById('bad-dd');
+        const badMenu = document.getElementById('bad-menu');
+        const badSv = document.getElementById('bad-sv');
+        badDd.addEventListener('click', () => { badMenu.style.display = 'block'; });
+        document.getElementById('opt-right').addEventListener('click', () => {
+          // Подмена выбора на +212 вместо Vietnam +84 (как было в логе при баге)
+          badSv.textContent = '+212';
+          badSv.style.display = 'block';
+          badMenu.style.display = 'none';
+        });
+      </script>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1000, "height": 800})
+            page.set_content(html)
+            elements, frame_map, _, _ = universal_agent.extract_semantic_state(page)
+
+            assert not any("toggle flyout" in (e.get("label") or "").lower() for e in elements), elements
+
+            c_el = next(e for e in elements if (e.get("label") or "").startswith("Country"))
+            assert c_el.get("value") == "Vietnam +84", c_el
+            assert c_el.get("isPhonePrefix") is True, c_el
+
+            formatted_dom = universal_agent.format_elements_for_llm(elements)
+            assert "[PHONE_COUNTRY_PREFIX" in formatted_dom, formatted_dom
+            assert "[FILLED: 'Vietnam +84']" in formatted_dom, formatted_dom
+
+            p_el = next(e for e in elements if (e.get("label") or "").startswith("Phone"))
+            p_frame = frame_map[p_el["id"]]
+            p_loc = p_frame.locator(f'[data-agent-id="{p_el["id"]}"]').first
+            with patch.object(db, "record_action_strategy_outcome"), \
+                 patch.object(db, "get_preferred_strategies_for_domain", return_value=["S1_playwright_fill"]):
+                res_p = ats_action_skills.execute_text_fill(
+                    page, p_frame, p_loc, p_el["id"], p_el, "833018523",
+                    find_el_js=universal_agent._FIND_AGENT_EL_JS,
+                    url="https://job-boards.greenhouse.io/wrike/jobs/4758568005",
+                )
+            assert res_p.status == "DONE", res_p
+            assert page.locator("#phone").get_attribute("aria-invalid") == "false"
+            assert page.locator("#phone").get_attribute("data-blurred") == "1"
+
+            b_el = next(e for e in elements if (e.get("label") or "").startswith("Region"))
+            b_frame = frame_map[b_el["id"]]
+            b_loc = b_frame.locator(f'[data-agent-id="{b_el["id"]}"]').first
+            with patch.object(db, "record_action_strategy_outcome"), \
+                 patch.object(db, "get_preferred_strategies_for_domain", return_value=["S1_click_option"]):
+                res_b = ats_action_skills.execute_dropdown_or_autocomplete(
+                    page, b_frame, b_loc, b_el["id"], b_el, "Vietnam +84",
+                    find_el_js=universal_agent._FIND_AGENT_EL_JS,
+                    url="https://job-boards.greenhouse.io/wrike/jobs/4758568005",
+                    keep_open_on_in_progress=False,
+                )
+            assert res_b.status != "DONE", f"Should reject '+212' when 'Vietnam +84' requested: {res_b}"
+        finally:
+            browser.close()
+    print("✓ test_safe_blur_phone_formatting_and_greenhouse_phone_prefix_extraction")
+
+
+def test_vision_confirmed_lock_prevents_phone_country_loop():
+    """
+    Проверяет:
+    1) После подтверждения поля Country (isPhonePrefix=True) в Vision Checkpoint на шаге 1,
+       на шаге 2 элемент помечается [VISION_CONFIRMED] и повторный batch_fill его пропускает (не дёргая лишний раз);
+    2) Поле со статусом Vision 'not_visible_in_frame' НЕ считается проваленным.
+    """
+    html = """
+    <html><body>
+      <form id="f">
+        <div class="phone-wrap">
+          <label for="c-inp">Country*</label>
+          <div class="select__control">
+            <div class="select__value-container">
+              <div class="select__single-value" id="c-sv" style="display:none;"></div>
+              <div class="select__input-container">
+                <input id="c-inp" role="combobox" value="" placeholder="Select..." required />
+              </div>
+            </div>
+          </div>
+          <label for="tel-inp">Phone*</label>
+          <input id="tel-inp" type="tel" required />
+        </div>
+        <div style="margin-top: 1200px;">
+          <input type="checkbox" id="consent" required />
+          <label for="consent">Consent</label>
+          <button type="submit" id="sub">Submit</button>
+        </div>
+      </form>
+      <div id="done" style="display:none;">Thank you!</div>
+      <script>
+        const cInp = document.getElementById('c-inp');
+        const cSv = document.getElementById('c-sv');
+        const menu = document.createElement('div');
+        menu.setAttribute('role', 'listbox');
+        menu.style.display = 'none';
+        menu.style.position = 'absolute';
+        menu.innerHTML = '<div role="option" id="opt-vn">Vietnam +84</div>';
+        document.body.appendChild(menu);
+        cInp.addEventListener('click', () => { menu.style.display = 'block'; });
+        document.getElementById('opt-vn').addEventListener('click', () => {
+          cSv.textContent = 'Vietnam +84';
+          cSv.style.display = 'block';
+          menu.style.display = 'none';
+        });
+        document.getElementById('f').addEventListener('submit', (e) => {
+          e.preventDefault();
+          document.getElementById('f').style.display = 'none';
+          document.getElementById('done').style.display = 'block';
+        });
+      </script>
+    </body></html>
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1000, "height": 700})
+                page.set_content(html)
+                elements, _, _, _ = universal_agent.extract_semantic_state(page)
+                c_el = next(e for e in elements if (e.get("label") or "").startswith("Country"))
+                p_el = next(e for e in elements if (e.get("label") or "").startswith("Phone"))
+                cb_el = next(e for e in elements if (e.get("label") or "") == "Consent")
+                sub_el = next(e for e in elements if (e.get("text") or "") == "Submit")
+
+                prompts = []
+                def fake_react(client, model, messages, **kwargs):
+                    prompts.append(messages[0]["content"])
+                    n = len(prompts)
+                    if n == 1:
+                        return _make_llm_response({
+                            "thought": "Fill country, phone, consent",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": c_el["id"], "value": "Vietnam +84", "action": "select"},
+                                {"element_id": p_el["id"], "value": "833018523", "action": "fill"},
+                                {"element_id": cb_el["id"], "value": "true", "action": "check"},
+                            ],
+                        })
+                    if n == 2:
+                        elems2, _, _, _ = universal_agent.extract_semantic_state(page)
+                        c2 = next(e for e in elems2 if (e.get("label") or "").startswith("Country"))
+                        return _make_llm_response({
+                            "thought": "Redundant touch of Country",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": c2["id"], "value": "Vietnam +84", "action": "select"},
+                            ],
+                        })
+                    elems3, _, _, _ = universal_agent.extract_semantic_state(page)
+                    s3 = next(e for e in elems3 if (e.get("text") or "") == "Submit")
+                    return _make_llm_response({
+                        "thought": "Submit",
+                        "action": "click",
+                        "element_id": s3["id"],
+                        "is_advancing": True,
+                        "is_final_submit": True,
+                    })
+
+                def fake_vision(client, **kwargs):
+                    return _make_llm_response({
+                        "page_state": "form",
+                        "items": [
+                            {"element_id": c_el["id"], "action": "AUTOCOMPLETE_PICK", "field": "Country*", "status": "confirmed", "note": "Выбран Вьетнам +84"},
+                            {"element_id": p_el["id"], "action": "TEXT_FILL", "field": "Phone*", "status": "confirmed", "note": "Заполнено"},
+                            {"element_id": cb_el["id"], "action": "TOGGLE_CHECK", "field": "Consent", "status": "not_visible_in_frame", "note": "Вне экрана"},
+                        ],
+                    })
+
+                dummy_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **k: None)))
+                with patch("agents.universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("agents.universal_agent.get_llm_client", return_value=dummy_client), \
+                     patch("agents.universal_agent.safe_chat_completion", side_effect=fake_react), \
+                     patch("ats.form_auditor.safe_chat_completion", side_effect=fake_vision), \
+                     patch("ats.form_auditor.audit_step_visually", return_value=(True, [], "OK")), \
+                     patch("agents.universal_agent.wait_for_page_hydration"), \
+                     patch("agents.universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("agents.universal_agent.verify_submission_with_neural_proof", return_value=(True, "Thank you!", "Submitted")), \
+                     patch("agents.universal_agent._finalize_playbook_learning"), \
+                     patch("core.db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "a@b.c", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="Staff",
+                        company="Wrike",
+                        max_steps=5,
+                        dry_run=False,
+                        lang="en",
+                    )
+                assert ok is True, reason
+                assert "[VISION_CONFIRMED:" in prompts[1], prompts[1]
+                assert "already confirmed by Vision" in prompts[2], prompts[2]
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_vision_confirmed_lock_prevents_phone_country_loop")
+
+
+def test_checkbox_group_clears_html5_valuemissing_when_one_checked():
+    html = """
+    <html><body>
+      <form>
+        <input type="checkbox" id="s1" name="skills[]" required checked />
+        <label for="s1">Java</label>
+        <input type="checkbox" id="s2" name="skills[]" required />
+        <label for="s2">Airflow</label>
+      </form>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        try:
+            page = b.new_page()
+            page.set_content(html)
+            elems, _, _, _ = universal_agent.extract_semantic_state(page)
+            airflow = next(e for e in elems if (e.get("label") or "") == "Airflow")
+            assert airflow["groupKey"] == "skills[]", airflow
+            assert airflow["groupHasSelection"] is True, airflow
+            assert airflow["error"] == "", f"Unexpected error on unchecked sibling: {airflow}"
+        finally:
+            b.close()
+    print("✓ test_checkbox_group_clears_html5_valuemissing_when_one_checked")
+
+
+def test_page_scroll_targets_largest_inner_container_scroller():
+    """S0_target_container_scroll (scope=auto без eid) скроллит крупнейший overflow-y контейнер, а не страницу."""
+    from ats.ats_action_skills import execute_page_scroll
+
+    html = """
+    <html><body style="margin:0; overflow:hidden; height:100vh;">
+      <div id="scroll-pane" style="height:300px; overflow-y:auto; border:1px solid #333;">
+        <div style="height:1800px; padding-top:1200px;">
+          <input id="bottom-field" type="text" />
+        </div>
+      </div>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        try:
+            page = b.new_page(viewport={"width": 800, "height": 600})
+            page.set_content(html)
+            before_top = page.evaluate("document.getElementById('scroll-pane').scrollTop")
+            assert before_top == 0, before_top
+
+            res = execute_page_scroll(page, direction="down", cur_y=0)
+            after_top = page.evaluate("document.getElementById('scroll-pane').scrollTop")
+            assert res.status == "DONE", f"Expected DONE scroll, got {res}"
+            assert res.strategy_id == "S0_target_container_scroll", res
+            assert "container" in res.detail, res
+            assert after_top > 100, f"Expected inner container to scroll, got {after_top}"
+            assert page.evaluate("window.scrollY") == 0
+        finally:
+            b.close()
+    print("✓ test_page_scroll_targets_largest_inner_container_scroller")
+
+
+def _build_open_dropdown_page(html_body: str, viewport=(800, 600)):
+    """Обёртка: короткая тестовая страница + playwright browser/page."""
+    html = f"<html><body style='margin:0;padding:0;'>{html_body}</body></html>"
+    p = sync_playwright().start()
+    b = p.chromium.launch(headless=True)
+    page = b.new_page(viewport={"width": viewport[0], "height": viewport[1]})
+    page.set_content(html)
+    return p, b, page
+
+
+def test_scroll_targets_open_dropdown_container_and_keeps_page_fixed():
+    """Открытый скроллящийся [role=listbox] + длинная страница:
+    scroll down (scope=auto) двигает именно список опций, window.scrollY остаётся 0."""
+    from ats.ats_action_skills import execute_page_scroll
+
+    options_html = "".join(
+        f'<div role="option" style="height:40px;line-height:40px;">Country {i}</div>' for i in range(40)
+    )
+    body = f"""
+      <label for="cb">Preferred work countries*</label>
+      <input id="cb" role="combobox" aria-expanded="true" />
+      <div id="dd" role="listbox" style="height:200px;overflow-y:auto;border:1px solid #333;width:300px;">
+        {options_html}
+      </div>
+      <div style="height:3000px;">Длинная страница, которую нельзя скроллить при открытом дропдауне</div>
+    """
+    p, b, page = _build_open_dropdown_page(body)
+    try:
+        dd_top_before = page.evaluate("document.getElementById('dd').scrollTop")
+        assert dd_top_before == 0, dd_top_before
+
+        res = execute_page_scroll(page, direction="down", cur_y=0)
+        dd_top_after = page.evaluate("document.getElementById('dd').scrollTop")
+        assert res.status == "DONE", f"Expected DONE scroll, got {res}"
+        assert res.strategy_id == "S0_target_container_scroll", res
+        assert "dropdown" in res.detail, f"Expected dropdown scope in detail, got: {res.detail}"
+        assert dd_top_after > 100, f"Expected dropdown list to scroll, got {dd_top_after}"
+        assert page.evaluate("window.scrollY") == 0, "Page must NOT scroll while dropdown is open"
+    finally:
+        b.close()
+        p.stop()
+    print("✓ test_scroll_targets_open_dropdown_container_and_keeps_page_fixed")
+
+
+def test_scroll_scope_page_ignores_open_dropdown():
+    """scope='page' явно скроллит страницу даже при открытом скроллящемся дропдауне."""
+    from ats.ats_action_skills import execute_page_scroll
+
+    options_html = "".join(
+        f'<div role="option" style="height:40px;line-height:40px;">Country {i}</div>' for i in range(40)
+    )
+    body = f"""
+      <input id="cb" role="combobox" aria-expanded="true" />
+      <div id="dd" role="listbox" style="height:200px;overflow-y:auto;border:1px solid #333;width:300px;">
+        {options_html}
+      </div>
+      <div style="height:3000px;">Page content to scroll</div>
+    """
+    p, b, page = _build_open_dropdown_page(body)
+    try:
+        res = execute_page_scroll(page, direction="down", cur_y=0, scroll_scope="page")
+        assert res.status == "DONE", f"Expected DONE page scroll, got {res}"
+        assert res.strategy_id == "S2_window_scroll", res
+        assert page.evaluate("window.scrollY") > 100, f"Page should scroll, got {page.evaluate('window.scrollY')}"
+        assert page.evaluate("document.getElementById('dd').scrollTop") == 0, "Dropdown must not scroll in page scope"
+    finally:
+        b.close()
+        p.stop()
+    print("✓ test_scroll_scope_page_ignores_open_dropdown")
+
+
+def test_dropdown_profile_detects_scrollable_long_list_and_searchable_combobox():
+    """select_dropdown_option фиксирует тип дропдауна по реальному DOM в meta_out:
+    scrollable_long_list (опции не влазят в контейнер) и searchable_combobox (короткий список + поиск)."""
+    from ats.dropdown_handler import select_dropdown_option
+
+    long_opts = "".join(
+        f'<div role="option" data-agent-id="{200 + i}" style="height:40px;line-height:40px;">{c}</div>'
+        for i, c in enumerate(["Albania", "Argentina", "Serbia"] + [f"C{i}" for i in range(27)] + ["Zambia"])
+    )
+    html_long = f"""
+      <label for="cb">Preferred work countries*</label>
+      <input id="cb" role="combobox" aria-expanded="true" data-agent-id="101" />
+      <div id="dd" role="listbox" style="height:200px;overflow-y:auto;border:1px solid #333;width:300px;">
+        {long_opts}
+      </div>
+    """
+    html_search = """
+      <label for="cb2">Primary skill*</label>
+      <input id="cb2" role="combobox" aria-expanded="true" data-agent-id="102" />
+      <div id="dd2" role="listbox" style="border:1px solid #333;width:300px;">
+        <input id="dd-search" type="text" placeholder="Search..." style="width:100%;" />
+        <div role="option" data-agent-id="300" style="height:40px;line-height:40px;">Java</div>
+        <div role="option" data-agent-id="301" style="height:40px;line-height:40px;">Kotlin</div>
+        <div role="option" data-agent-id="302" style="height:40px;line-height:40px;">Python</div>
+      </div>
+    """
+
+    p, b, page = _build_open_dropdown_page(html_long)
+    try:
+        target_el = {"id": 101, "label": "Preferred work countries*", "type": "combobox"}
+        loc = page.locator('[data-agent-id="101"]').first
+        meta_out = {}
+        ok, msg = select_dropdown_option(
+            page, page, loc, 101, target_el, "Serbia",
+            find_el_js=universal_agent._FIND_AGENT_EL_JS,
+            meta_out=meta_out,
+        )
+        assert meta_out.get("dropdown_type") == "scrollable_long_list", meta_out
+        assert meta_out.get("dropdown_scrollable") is True, meta_out
+        assert meta_out.get("dropdown_options_total", 0) > 20, meta_out
+    finally:
+        b.close()
+        p.stop()
+
+    p, b, page = _build_open_dropdown_page(html_search)
+    try:
+        target_el = {"id": 102, "label": "Primary skill*", "type": "combobox"}
+        loc = page.locator('[data-agent-id="102"]').first
+        meta_out = {}
+        ok, msg = select_dropdown_option(
+            page, page, loc, 102, target_el, "Kotlin",
+            find_el_js=universal_agent._FIND_AGENT_EL_JS,
+            meta_out=meta_out,
+        )
+        assert meta_out.get("dropdown_type") == "searchable_combobox", meta_out
+        assert meta_out.get("dropdown_scrollable") is False, meta_out
+    finally:
+        b.close()
+        p.stop()
+    print("✓ test_dropdown_profile_detects_scrollable_long_list_and_searchable_combobox")
+
+
+def test_react_select_clear_selections_button_is_filtered():
+    html = """
+    <html><body>
+      <div class="select__control">
+        <div class="select__value-container">
+          <div class="select__single-value">Vietnam +84</div>
+          <input id="country" role="combobox" class="select__input" type="text" value="" />
+        </div>
+        <div class="select__indicators">
+          <button type="button" aria-label="Clear selections">x</button>
+          <button type="button" aria-label="Toggle flyout">v</button>
+        </div>
+      </div>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        try:
+            page = b.new_page()
+            page.set_content(html)
+            elems, _, _, _ = universal_agent.extract_semantic_state(page)
+            labels = [((e.get("label") or "") + " " + (e.get("text") or "")).strip() for e in elems]
+            assert len(elems) == 1 and elems[0].get("isCombobox") is True and elems[0].get("value") == "Vietnam +84", elems
+            assert not any("Clear selections" in lbl or "Toggle flyout" in lbl for lbl in labels), labels
+        finally:
+            b.close()
+    print("✓ test_react_select_clear_selections_button_is_filtered")
+
+
+def test_vision_unconfirmed_forces_alternative_strategy_and_rechecks_vision():
+    from ats.ats_action_skills import execute_toggle_check
+
+    html = """
+    <html><body>
+      <form id="app">
+        <input id="py" type="checkbox" checked />
+        <label for="py">Python</label>
+        <button type="submit">Submit</button>
+      </form>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        try:
+            page = b.new_page()
+            page.set_content(html)
+            elems, _, _, _ = universal_agent.extract_semantic_state(page)
+            py_el = next(e for e in elems if (e.get("label") or "") == "Python")
+            eid = py_el["id"]
+            loc = page.locator(f'[data-agent-id="{eid}"]').first
+            find_el_js = universal_agent._FIND_AGENT_EL_JS
+
+            res_skip = execute_toggle_check(
+                page,
+                page,
+                loc,
+                eid,
+                py_el,
+                want_checked=True,
+                find_el_js=find_el_js,
+                force_retry=False,
+            )
+            assert res_skip.status == "SKIPPED" and res_skip.strategy_id == "S0_already_checked", res_skip
+
+            res_retry = execute_toggle_check(
+                page,
+                page,
+                loc,
+                eid,
+                py_el,
+                want_checked=True,
+                find_el_js=find_el_js,
+                force_retry=True,
+            )
+            assert res_retry.status == "DONE", f"Expected active retry when force_retry=True, got {res_retry}"
+            assert res_retry.strategy_id != "S0_already_checked", res_retry
+            assert page.locator("#py").is_checked() is True
+        finally:
+            b.close()
+    print("✓ test_vision_unconfirmed_forces_alternative_strategy_and_rechecks_vision")
+
+
+def test_single_unconfirmed_toggle_retriggers_vision_in_react_loop():
+    html = """
+    <html><body>
+      <form id="app">
+        <input id="py" type="checkbox" />
+        <label for="py">Python</label>
+        <button type="button" onclick="document.body.innerHTML='<h1>Thank you!</h1>'">Submit</button>
+      </form>
+    </body></html>
+    """
+    fd, pdf_path = tempfile.mkstemp(suffix=".pdf")
+    os.close(fd)
+    with open(pdf_path, "wb") as f:
+        f.write(b"%PDF-1.4\n%%EOF")
+
+    react_calls = []
+    vision_calls = []
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1200, "height": 800})
+                page.set_content(html)
+
+                def fake_react(client, **kwargs):
+                    react_calls.append(kwargs)
+                    step = len(react_calls)
+                    elems, _, _, _ = universal_agent.extract_semantic_state(page)
+                    if step in (1, 2):
+                        py_el = next(e for e in elems if e.get("label") == "Python")
+                        return _make_llm_response({
+                            "thought": f"Check Python step {step}",
+                            "action": "check",
+                            "element_id": py_el["id"],
+                        })
+                    sub_el = next(e for e in elems if (e.get("text") or "") == "Submit")
+                    return _make_llm_response({
+                        "thought": "Submit",
+                        "action": "click",
+                        "element_id": sub_el["id"],
+                        "is_advancing": True,
+                        "is_final_submit": True,
+                    })
+
+                def fake_vision(client, **kwargs):
+                    vision_calls.append(kwargs)
+                    step = len(vision_calls)
+                    elems, _, _, _ = universal_agent.extract_semantic_state(page)
+                    py_el = next((e for e in elems if e.get("label") == "Python"), {"id": 0})
+                    status = "unconfirmed" if step == 1 else "confirmed"
+                    return _make_llm_response({
+                        "page_state": "form",
+                        "items": [
+                            {"element_id": py_el["id"], "action": "TOGGLE_CHECK", "field": "Python", "status": status, "note": "check visual state"},
+                        ],
+                    })
+
+                dummy_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **k: None)))
+                with patch("agents.universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("agents.universal_agent.get_llm_client", return_value=dummy_client), \
+                     patch("agents.universal_agent.safe_chat_completion", side_effect=fake_react), \
+                     patch("ats.form_auditor.safe_chat_completion", side_effect=fake_vision), \
+                     patch("ats.form_auditor.audit_step_visually", return_value=(True, [], "OK")), \
+                     patch("agents.universal_agent.wait_for_page_hydration"), \
+                     patch("agents.universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("agents.universal_agent.verify_submission_with_neural_proof", return_value=(True, "Thank you!", "Submitted")), \
+                     patch("agents.universal_agent._finalize_playbook_learning"), \
+                     patch("core.db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "a@b.c", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="Staff",
+                        company="Wrike",
+                        max_steps=5,
+                        dry_run=False,
+                        lang="en",
+                    )
+                assert ok is True, reason
+                assert len(vision_calls) == 2, f"Expected 2 Vision checks (step 1 unconfirmed + step 2 forced retry), got {len(vision_calls)}"
+                assert "НЕ ПОДТВЕРЖДЕНО" in str(react_calls[1]), "Expected 'НЕ ПОДТВЕРЖДЕНО' in step 2 prompt"
+                assert "[VISION_CONFIRMED:" in str(react_calls[2]), "Expected [VISION_CONFIRMED] lock in step 3 prompt"
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_single_unconfirmed_toggle_retriggers_vision_in_react_loop")
+
+
+def test_zoomed_vision_comparison_before_after_and_unchecked_baseline():
+    import base64
+    import io
+    from PIL import Image
+    from ats import form_auditor
+
+    html = """
+    <html><body style="font-family:sans-serif; padding:40px;">
+      <form id="f">
+        <div><input type="checkbox" id="c1" name="tech[]" required /><label for="c1">Java</label></div>
+        <div><input type="checkbox" id="c2" name="tech[]" required /><label for="c2">Kafka</label></div>
+        <div><input type="checkbox" id="c3" name="tech[]" required /><label for="c3">Airflow</label></div>
+      </form>
+    </body></html>
+    """
+    captured_payloads = []
+
+    def fake_vision_capture(client, **kwargs):
+        captured_payloads.append(kwargs["messages"])
+        return _make_llm_response({
+            "page_state": "form",
+            "items": [
+                {"element_id": 1, "action": "TOGGLE_CHECK", "field": "Java", "status": "confirmed", "note": "отмечено"},
+            ],
+        })
+
+    dummy_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **k: None)))
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        try:
+            page = b.new_page(viewport={"width": 1280, "height": 800})
+            page.set_content(html)
+            elems, _, _, _ = universal_agent.extract_semantic_state(page)
+            java_el = next(e for e in elems if e.get("label") == "Java")
+            assert java_el["required"] is True and java_el["groupRequired"] is True, java_el
+            assert java_el["error"] == "", f"Unexpected valueMissing error on untouched required checkbox: {java_el}"
+
+            sy, clip = form_auditor.compute_focus_clip_for_eids(page, [java_el["id"]])
+            assert clip is not None and clip["width"] >= 240 and clip["height"] >= 140, clip
+            before_bytes = page.screenshot(type="png", clip=clip)
+            unchecked_ref = form_auditor.capture_unchecked_checkbox_sample(page, exclude_eids=(java_el["id"],))
+            assert unchecked_ref is not None and len(unchecked_ref) > 100
+
+            page.locator("#c1").check(force=True)
+            exec_items = [{
+                "element_id": java_el["id"], "action_name": "TOGGLE_CHECK",
+                "field_label": "Java", "intended_value": "True", "dom_status": "DONE", "y": java_el["y"],
+            }]
+
+            with patch("ats.form_auditor.safe_chat_completion", side_effect=fake_vision_capture):
+                rep1 = form_auditor.verify_microbatch_visually(
+                    page, exec_items, dummy_client, vision_model="test-vlm",
+                    before_crop_bytes=before_bytes, focus_clip=clip, focus_scroll_top=sy,
+                    unchecked_ref_bytes=unchecked_ref,
+                )
+                assert rep1 and len(captured_payloads) == 1
+                parts1 = captured_payloads[0][1]["content"]
+                assert len(parts1) == 3, f"Expected text + full VP + zoomed strip, got {len(parts1)}"
+                assert parts1[2]["image_url"]["url"].startswith("data:image/png;base64,")
+                png1_bytes = base64.b64decode(parts1[2]["image_url"]["url"].split(",", 1)[1])
+                img1 = Image.open(io.BytesIO(png1_bytes))
+                assert img1.width > clip["width"] * 2, f"Expected side-by-side zoomed strip, got {img1.size}"
+
+                same_before = page.screenshot(type="png", clip=clip)
+                rep2 = form_auditor.verify_microbatch_visually(
+                    page, exec_items, dummy_client, vision_model="test-vlm",
+                    before_crop_bytes=same_before, focus_clip=clip, focus_scroll_top=sy,
+                    unchecked_ref_bytes=unchecked_ref,
+                )
+                assert rep2 and len(captured_payloads) == 2
+                parts2 = captured_payloads[1][1]["content"]
+                assert len(parts2) == 3
+                png2_bytes = base64.b64decode(parts2[2]["image_url"]["url"].split(",", 1)[1])
+                img2 = Image.open(io.BytesIO(png2_bytes))
+                assert img2.width > clip["width"] * 1.5, f"Expected UNCHECKED REF + AFTER strip, got {img2.size}"
+        finally:
+            b.close()
+    print("✓ test_zoomed_vision_comparison_before_after_and_unchecked_baseline")
+
+
+def test_noop_wrapper_strategy_skipped_on_force_retry_checkbox():
+    from ats.ats_action_skills import execute_toggle_check
+
+    html = """
+    <html><body>
+      <div class="checkbox__wrapper">
+        <span class="check-icon" style="display:inline-block;width:16px;height:16px;"></span>
+        <input id="py" type="checkbox" checked />
+        <label for="py">Python</label>
+      </div>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        try:
+            page = b.new_page()
+            page.set_content(html)
+            elems, _, _, _ = universal_agent.extract_semantic_state(page)
+            py_el = next(e for e in elems if (e.get("label") or "") == "Python")
+            eid = py_el["id"]
+            loc = page.locator(f'[data-agent-id="{eid}"]').first
+            sig = universal_agent.build_element_signature(py_el)
+            failed = {(sig, "TOGGLE_CHECK"): {"S1_peer_radix", "S2_playwright_check", "S3_js_click", "S4_label_corner", "S5_focus_space", "S6_bbox_click"}}
+            res = execute_toggle_check(
+                page, page, loc, eid, py_el, want_checked=True,
+                find_el_js=universal_agent._FIND_AGENT_EL_JS,
+                force_retry=True,
+                session_failed_strategies=failed,
+            )
+            assert res.strategy_id != "S7_wrapper_visual_click", f"No-op S7 must not report DONE: {res}"
+            assert res.status == "DONE" and page.locator("#py").is_checked() is True
+        finally:
+            b.close()
+    print("✓ test_noop_wrapper_strategy_skipped_on_force_retry_checkbox")
+
+
+def test_react_select_keeps_visibility_and_stable_ids_after_selection():
+    html = """
+    <html><body>
+      <form>
+        <div class="select__container">
+          <label for="loc-cb">What is your current location ?</label>
+          <div class="select__control">
+            <div class="select__value-container">
+              <div class="select__single-value" id="chip" style="display:none;">Rest of the World</div>
+              <input id="loc-cb" role="combobox" class="select__input" type="text" value="" />
+            </div>
+            <div class="select__indicators" id="inds">
+              <button type="button" aria-label="Toggle flyout">v</button>
+            </div>
+          </div>
+        </div>
+        <button id="sub-btn" type="submit">Submit</button>
+      </form>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        try:
+            page = b.new_page()
+            page.set_content(html)
+            elems1, _, _, _ = universal_agent.extract_semantic_state(page)
+            loc1 = next(e for e in elems1 if "location" in (e.get("label") or "").lower())
+            sub1 = next(e for e in elems1 if (e.get("text") or "") == "Submit")
+
+            page.evaluate("""() => {
+                document.getElementById('chip').style.display = 'block';
+                document.getElementById('loc-cb').style.opacity = '0';
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.setAttribute('aria-label', 'Clear selections');
+                btn.textContent = 'x';
+                document.getElementById('inds').prepend(btn);
+            }""")
+            elems2, _, _, _ = universal_agent.extract_semantic_state(page)
+            loc2 = next((e for e in elems2 if "location" in (e.get("label") or "").lower()), None)
+            sub2 = next(e for e in elems2 if (e.get("text") or "") == "Submit")
+            assert loc2 is not None, f"Selected combobox with opacity:0 dropped from DOM: {elems2}"
+            assert loc2["value"] == "Rest of the World", loc2
+            assert loc2["id"] == loc1["id"], f"Expected stable combobox ID {loc1['id']}, got {loc2['id']}"
+            assert sub2["id"] == sub1["id"], f"Expected stable submit ID {sub1['id']}, got {sub2['id']}"
+        finally:
+            b.close()
+    print("✓ test_react_select_keeps_visibility_and_stable_ids_after_selection")
+
+
+def test_checkbox_group_microbatch_10_and_vision_completion_tracking():
+    skills = ["Java", "Kafka", "PostgreSQL", "Redis", "Kubernetes", "Docker", "Spring", "Python", "SQL", "PHP", "Ruby"]
+    cbs_html = "\n".join(
+        f'<div><input type="checkbox" id="s{i}" name="skills[]" required /><label for="s{i}">{s}</label></div>'
+        for i, s in enumerate(skills)
+    )
+    html = f"""
+    <html><body>
+      <form id="app">
+        <fieldset>
+          <legend>Which technologies are you proficient in? *</legend>
+          {cbs_html}
+        </fieldset>
+        <button type="button" onclick="document.body.innerHTML='<h1>Thank you!</h1>'">Submit</button>
+      </form>
+    </body></html>
+    """
+    fd, pdf_path = tempfile.mkstemp(suffix=".pdf")
+    os.close(fd)
+    with open(pdf_path, "wb") as f:
+        f.write(b"%PDF-1.4\n%%EOF")
+
+    react_prompts = []
+    vision_prompts = []
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1200, "height": 900})
+                page.set_content(html)
+
+                def fake_react(*args, **kwargs):
+                    msgs = kwargs.get("messages") or (args[2] if len(args) > 2 else [])
+                    react_prompts.append("\n".join(str(m.get("content") or "") for m in msgs) if isinstance(msgs, list) else str(args) + str(kwargs))
+                    step = len(react_prompts)
+                    elems, _, _, _ = universal_agent.extract_semantic_state(page)
+                    if step == 1:
+                        batch7 = [
+                            {"element_id": next(e["id"] for e in elems if e.get("label") == sk), "action": "check", "value": "true"}
+                            for sk in skills[:7]
+                        ]
+                        return _make_llm_response({"thought": "Check first 7 skills", "action": "batch_fill", "fields": batch7})
+                    if step == 2:
+                        batch2 = [
+                            {"element_id": next(e["id"] for e in elems if e.get("label") == sk), "action": "check", "value": "true"}
+                            for sk in ("Python", "SQL")
+                        ]
+                        return _make_llm_response({"thought": "Check remaining Python & SQL", "action": "batch_fill", "fields": batch2})
+                    sub = next(e for e in elems if (e.get("text") or "") == "Submit")
+                    for sk in skills[:9]:
+                        idx_s = skills.index(sk)
+                        assert page.locator(f"#s{idx_s}").is_checked() is True, f"{sk} should be checked before Submit"
+                    return _make_llm_response({
+                        "thought": "Checkbox group is COMPLETE, submit",
+                        "action": "click",
+                        "element_id": sub["id"],
+                        "is_advancing": True,
+                        "is_final_submit": True,
+                    })
+
+                def fake_vision(*args, **kwargs):
+                    msgs = kwargs.get("messages") or (args[2] if len(args) > 2 else [])
+                    vision_prompts.append("\n".join(str(m.get("content") or "") for m in msgs) if isinstance(msgs, list) else str(args) + str(kwargs))
+                    step = len(vision_prompts)
+                    elems, _, _, _ = universal_agent.extract_semantic_state(page)
+                    if step == 1:
+                        return _make_llm_response({
+                            "page_state": "form",
+                            "items": [
+                                {"element_id": next(e["id"] for e in elems if e.get("label") == sk), "action": "TOGGLE_CHECK", "field": sk, "status": "confirmed", "note": "отмечено"}
+                                for sk in skills[:7]
+                            ],
+                            "checkbox_groups": [{
+                                "group_key": "skills[]",
+                                "question": "Which technologies are you proficient in? *",
+                                "status": "in_progress",
+                                "missing_matching_options": ["Python", "SQL"],
+                                "note": "Остались Python и SQL",
+                            }],
+                        })
+                    return _make_llm_response({
+                        "page_state": "form",
+                        "items": [
+                            {"element_id": next(e["id"] for e in elems if e.get("label") == sk), "action": "TOGGLE_CHECK", "field": sk, "status": "confirmed", "note": "отмечено"}
+                            for sk in ("Python", "SQL")
+                        ],
+                        "checkbox_groups": [{
+                            "group_key": "skills[]",
+                            "question": "Which technologies are you proficient in? *",
+                            "status": "complete",
+                            "missing_matching_options": [],
+                            "note": "Все подходящие отмечены",
+                        }],
+                    })
+
+                dummy_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **k: None)))
+                with patch("agents.universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("agents.universal_agent.get_llm_client", return_value=dummy_client), \
+                     patch("agents.universal_agent.safe_chat_completion", side_effect=fake_react), \
+                     patch("ats.form_auditor.safe_chat_completion", side_effect=fake_vision), \
+                     patch("ats.form_auditor.audit_step_visually", return_value=(True, [], "OK")), \
+                     patch("agents.universal_agent.wait_for_page_hydration"), \
+                     patch("agents.universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("agents.universal_agent.verify_submission_with_neural_proof", return_value=(True, "Thank you!", "Submitted")), \
+                     patch("agents.universal_agent._finalize_playbook_learning"), \
+                     patch("core.db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "a@b.c", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="Staff",
+                        company="Wrike",
+                        max_steps=5,
+                        dry_run=False,
+                        lang="en",
+                    )
+                assert ok is True, reason
+                assert "CHECKBOX GROUP 'Which technologies are you proficient in? *'" in react_prompts[0]
+                assert "STATUS: IN_PROGRESS" in react_prompts[1] and "Python, SQL" in react_prompts[1]
+                assert "STATUS: COMPLETE" in react_prompts[2]
+                assert "MULTI-CHECKBOX GROUP COMPLETION CHECK" in vision_prompts[0]
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_checkbox_group_microbatch_10_and_vision_completion_tracking")
+
+
+def test_dropdown_selected_value_and_options_cache_prevents_loop():
+    long_lbl = (
+        "If you require visa sponsorship or employer-supported authorization, "
+        "please specify your current visa or permit type (e.g., H-1B, L-1, TN, Blue Card, etc.)"
+    )
+    html = f"""
+    <html><body>
+      <form id="app">
+        <div class="select__container">
+          <label for="visa-cb">{long_lbl}</label>
+          <div class="select__control">
+            <div class="select__value-container">
+              <div class="select__single-value" id="chip" style="display:none;"></div>
+              <input id="visa-cb" role="combobox" class="select__input" type="text" value="" />
+            </div>
+          </div>
+          <div class="select__menu" id="visa-menu" style="display:none;">
+            <div role="option" class="select__option" data-v="Employee Card">Employee Card</div>
+            <div role="option" class="select__option" data-v="BlueCard">BlueCard</div>
+            <div role="option" class="select__option" data-v="H-1B">H-1B</div>
+            <div role="option" class="select__option" data-v="Other">Other</div>
+          </div>
+        </div>
+        <button type="button" onclick="document.body.innerHTML='<h1>Thank you!</h1>'">Submit</button>
+      </form>
+      <script>
+        document.getElementById('visa-cb').addEventListener('click', () => {{
+          document.getElementById('visa-menu').style.display = 'block';
+        }});
+        document.querySelectorAll('#visa-menu [role="option"]').forEach(opt => {{
+          opt.addEventListener('click', () => {{
+            const chip = document.getElementById('chip');
+            chip.textContent = opt.getAttribute('data-v');
+            chip.style.display = 'block';
+            document.getElementById('visa-cb').style.opacity = '0';
+            document.getElementById('visa-menu').style.display = 'none';
+          }});
+        }});
+      </script>
+    </body></html>
+    """
+    fd, pdf_path = tempfile.mkstemp(suffix=".pdf")
+    os.close(fd)
+    with open(pdf_path, "wb") as f:
+        f.write(b"%PDF-1.4\n%%EOF")
+
+    react_prompts = []
+    vision_prompts = []
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1200, "height": 800})
+                page.set_content(html)
+
+                def fake_react(*args, **kwargs):
+                    msgs = kwargs.get("messages") or (args[2] if len(args) > 2 else [])
+                    react_prompts.append("\n".join(str(m.get("content") or "") for m in msgs) if isinstance(msgs, list) else str(args))
+                    step = len(react_prompts)
+                    elems, _, _, _ = universal_agent.extract_semantic_state(page)
+                    visa_el = next(e for e in elems if "visa sponsorship" in (e.get("label") or "").lower())
+                    if step == 1:
+                        return _make_llm_response({
+                            "thought": "Select visa sponsorship",
+                            "action": "select",
+                            "element_id": visa_el["id"],
+                            "value": "Yes, I require visa sponsorship",
+                        })
+                    sub = next(e for e in elems if (e.get("text") or "") == "Submit")
+                    return _make_llm_response({
+                        "thought": "Visa field confirmed as Other, submit",
+                        "action": "click",
+                        "element_id": sub["id"],
+                        "is_advancing": True,
+                        "is_final_submit": True,
+                    })
+
+                def fake_vision(*args, **kwargs):
+                    msgs = kwargs.get("messages") or (args[2] if len(args) > 2 else [])
+                    vision_prompts.append("\n".join(str(m.get("content") or "") for m in msgs) if isinstance(msgs, list) else str(args))
+                    elems, _, _, _ = universal_agent.extract_semantic_state(page)
+                    visa_el = next(e for e in elems if "visa sponsorship" in (e.get("label") or "").lower())
+                    return _make_llm_response({
+                        "page_state": "form",
+                        "items": [{
+                            "element_id": visa_el["id"],
+                            "action": "DROPDOWN_PICK",
+                            "field": "If you require visa sponsorship...",
+                            "status": "confirmed",
+                            "note": "Выбрано Other из списка",
+                        }],
+                    })
+
+                dummy_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **k: None)))
+                with patch("agents.universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("agents.universal_agent.get_llm_client", return_value=dummy_client), \
+                     patch("agents.universal_agent.safe_chat_completion", side_effect=fake_react), \
+                     patch("ats.dropdown_handler.safe_chat_completion", return_value=_make_llm_response({"matched_index": 3, "matched_option": "Other"})), \
+                     patch("ats.form_auditor.safe_chat_completion", side_effect=fake_vision), \
+                     patch("ats.form_auditor.audit_step_visually", return_value=(True, [], "OK")), \
+                     patch("agents.universal_agent.wait_for_page_hydration"), \
+                     patch("agents.universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("agents.universal_agent.verify_submission_with_neural_proof", return_value=(True, "Thank you!", "Submitted")), \
+                     patch("agents.universal_agent._finalize_playbook_learning"), \
+                     patch("core.db.get_ats_playbook", return_value=None):
+                    ok, reason = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "a@b.c", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="Staff",
+                        company="Wrike",
+                        max_steps=4,
+                        dry_run=False,
+                        lang="en",
+                    )
+                assert ok is True, reason
+                assert "please specify your current visa or permit type" in react_prompts[0]
+                assert '"selected_value": "Other"' in vision_prompts[0], vision_prompts[0]
+                assert '"available_options": ["Employee Card", "BlueCard", "H-1B", "Other"]' in vision_prompts[0], vision_prompts[0]
+                assert "[VISION_CONFIRMED: 'Other'" in react_prompts[1], react_prompts[1]
+                assert "Employee Card" in react_prompts[1] and "BlueCard" in react_prompts[1]
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_dropdown_selected_value_and_options_cache_prevents_loop")
+
+
+def test_compute_focus_clip_clamped_fixed_modal_and_stream_isolation():
+    from core import browser_streamer
+
+    html = """
+    <html><body style="height:2600px;margin:0;padding:0;">
+      <div style="height:2400px;">Spacer</div>
+      <div id="bottom_wrap" style="padding-left:1120px;">
+        <input id="edge_cb" type="checkbox" data-agent-id="11" />
+        <label for="edge_cb">Edge check</label>
+      </div>
+      <div id="fixed_modal" style="position:fixed;left:40px;top:520px;width:500px;height:200px;background:#fff;">
+        <input id="modal_cb" type="checkbox" data-agent-id="22" />
+        <label for="modal_cb">Modal consent</label>
+      </div>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        try:
+            page = b.new_page(viewport={"width": 1280, "height": 800})
+            page.set_content(html)
+            page.evaluate("() => window.scrollTo(0, 1200)")
+
+            _, edge_clip = form_auditor.compute_focus_clip_for_eids(page, [11])
+            assert edge_clip is not None
+            assert edge_clip["x"] >= 0 and edge_clip["y"] >= 0
+            assert edge_clip["x"] + edge_clip["width"] <= 1280, edge_clip
+            assert edge_clip["y"] + edge_clip["height"] <= 800, edge_clip
+            edge_png = page.screenshot(type="png", clip=edge_clip)
+            assert edge_png and len(edge_png) > 100
+
+            sy_fixed, fixed_clip = form_auditor.compute_focus_clip_for_eids(page, [22])
+            assert fixed_clip is not None
+            assert fixed_clip["y"] <= 520 <= fixed_clip["y"] + fixed_clip["height"], fixed_clip
+            fixed_png = page.screenshot(type="png", clip=fixed_clip)
+            assert fixed_png and len(fixed_png) > 100
+
+            fake_streamer = SimpleNamespace(
+                cdp_session=None,
+                active_page=page,
+                is_screencast_paused=False,
+                _internal_stream_capture=False,
+                latest_frame="INITIAL_FULL_FRAME",
+                update_frame_from_bytes=lambda _b: setattr(fake_streamer, "latest_frame", "OVERWRITTEN"),
+                needs_idle_refresh=lambda: False,
+            )
+            with patch("core.browser_streamer.get_active_streamer", return_value=fake_streamer):
+                cropped = browser_streamer.capture_page_screenshot(page, type="png", clip=fixed_clip)
+                assert cropped and len(cropped) > 100
+                assert fake_streamer.latest_frame == "INITIAL_FULL_FRAME"
+        finally:
+            b.close()
+    print("✓ test_compute_focus_clip_clamped_fixed_modal_and_stream_isolation")
+
+
+def test_audit_submission_captures_top_of_page_when_scrolled_down():
+    from ats import vision_inspector
+
+    html = """
+    <html><body style="margin:0;padding:0;">
+      <div style="height:120px;background:#efe;padding:20px;">
+        <div data-qa="vacancy-response-already-applied">Вы откликнулись</div>
+      </div>
+      <div style="height:2000px;padding-top:900px;">Нижняя часть описания вакансии</div>
+    </body></html>
+    """
+    captured_calls = []
+
+    def fake_vlm(**kwargs):
+        captured_calls.append(kwargs["messages"][-1]["content"])
+        return _make_llm_response({
+            "is_genuinely_submitted": True,
+            "is_submission_pending": False,
+            "is_captcha_active": False,
+            "captcha_type": "none",
+            "confidence": 9,
+            "proof_evidence": "Вы откликнулись",
+            "has_validation_errors": False,
+            "error_details": "None",
+            "reason": "На верхнем скриншоте виден бейдж Вы откликнулись",
+        })
+
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        try:
+            page = b.new_page(viewport={"width": 1280, "height": 800})
+            page.set_content(html)
+            page.evaluate("() => window.scrollTo(0, 900)")
+            with patch("ats.vision_inspector.safe_chat_completion", side_effect=fake_vlm):
+                res = vision_inspector.audit_submission_visual_proof(
+                    page=page,
+                    client=object(),
+                    vision_model="test-vlm",
+                    text_model="test-llm",
+                    logger=lambda *_a, **_k: None,
+                )
+            assert res.is_confirmed is True, res
+            assert len(captured_calls) == 1
+            img_parts = [c for c in captured_calls[0] if c.get("type") == "image_url"]
+            assert len(img_parts) == 2, f"Expected viewport + top-of-page screenshot, got {len(img_parts)}"
+        finally:
+            b.close()
+    print("✓ test_audit_submission_captures_top_of_page_when_scrolled_down")
+
+
+def test_toggle_check_not_reverted_by_synthetic_change_blur():
+    """Регрессия Holyweb/Huntflow: синтетический 'change' после TOGGLE_CHECK не должен
+    диспатчиться на toggle-контролах — Vue-форма откатывала реально отмеченный чекбокс
+    обратно в unchecked (сабмит отклонялся с 'заполните все обязательные поля').
+    Проверяется через execute_toggle_check (реальная цепочка) + прямой вызов _safe_blur_element.
+    """
+    html = """
+    <html><body>
+      <form id="app">
+        <input id="consent" type="checkbox" value="false" data-agent-id="1" />
+        <label for="consent">Я даю согласие на обработку перс. данных</label>
+        <input id="txt" type="text" data-agent-id="2" />
+      </form>
+      <script>
+        window.__changeLog = [];
+        window.__blurCount = {consent: 0, txt: 0};
+        const cb = document.getElementById('consent');
+        // Эмуляция Huntflow (Vue): не-доверенный change расценивается как пользовательское
+        // действие и откатывает реально достигнутое состояние чекбокса
+        cb.addEventListener('change', (e) => {
+          window.__changeLog.push({field: 'consent', trusted: e.isTrusted, checked: cb.checked});
+          if (!e.isTrusted) cb.checked = false;
+        });
+        cb.addEventListener('blur', () => { window.__blurCount.consent++; });
+        document.getElementById('txt').addEventListener('change', (e) => {
+          window.__changeLog.push({field: 'txt', trusted: e.isTrusted});
+        });
+        document.getElementById('txt').addEventListener('blur', () => { window.__blurCount.txt++; });
+      </script>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        try:
+            page = b.new_page()
+            page.set_content(html)
+            elems, _, _, _ = universal_agent.extract_semantic_state(page)
+            cb_el = next(e for e in elems if e.get("type") == "checkbox")
+            txt_el = next(e for e in elems if e.get("type") == "text")
+            cb_eid, txt_eid = cb_el["id"], txt_el["id"]
+            from ats.ats_action_skills import execute_toggle_check, _safe_blur_element
+            find_el_js = universal_agent._FIND_AGENT_EL_JS
+
+            res = execute_toggle_check(
+                page,
+                page,
+                page.locator("#consent"),
+                cb_eid,
+                cb_el,
+                want_checked=True,
+                find_el_js=find_el_js,
+                force_retry=False,
+            )
+            assert res.status == "DONE", f"toggle failed: {res.status} {res.detail}"
+
+            page.wait_for_timeout(1500)
+            assert page.locator("#consent").is_checked() is True, "checkbox state reverted (regression!)"
+            change_log = page.evaluate("() => window.__changeLog")
+            assert all(c["trusted"] for c in change_log), f"untrusted change dispatched: {change_log}"
+
+            page.evaluate("() => { window.__changeLog = []; window.__blurCount = {consent: 0, txt: 0}; }")
+            _safe_blur_element(page.main_frame, cb_eid, find_el_js)
+            assert page.evaluate("() => window.__changeLog") == [], "change dispatched on checkbox!"
+            assert page.evaluate("() => window.__blurCount.consent") >= 1, "blur not fired on checkbox"
+            assert page.locator("#consent").is_checked() is True, "checkbox reverted after blur"
+
+            _safe_blur_element(page.main_frame, txt_eid, find_el_js)
+            txt_changes = page.evaluate("() => window.__changeLog")
+            assert len(txt_changes) == 1 and txt_changes[0]["field"] == "txt" and not txt_changes[0]["trusted"], txt_changes
+        finally:
+            b.close()
+    print("✓ test_toggle_check_not_reverted_by_synthetic_change_blur")
+
+
+def _build_upload_confirmation_browser(p):
+    """Страница с двумя виджетами загрузки: resume (сверху) и cover letter (top:600px, Δy>300 от resume)."""
+    b = p.chromium.launch(headless=True)
+    page = b.new_page()
+    page.set_content("""
+    <html><body style="margin:0">
+      <div id="resume-widget" style="position:absolute; top:0px; height:80px;">
+        <div>Resume</div>
+        <input id="resume-input" type="file">
+      </div>
+      <div id="cover-widget" style="position:absolute; top:600px; height:80px;">
+        <div>Cover letter</div>
+        <input id="cover-input" type="file">
+      </div>
+    </body></html>
+    """)
+    return b, page
+
+
+def _make_pdf_tmpfile():
+    tf = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+    tf.write(b"%PDF-1.4 test resume")
+    tf.close()
+    return tf.name
+
+
+def test_upload_confirmation_rejects_far_chip_from_neighbor_widget():
+    """
+    Регрессия ложного подтверждения: файл прикреплён в виджете cover letter (LLM chose wrong widget),
+    resume-input пуст/заменён, но чип с тем же именем файла виден в соседнем виджете.
+    Позиционная проверка (anchor resume) должна вернуть False (chip far), а не True как старый обход родителей.
+    """
+    pdf_path = _make_pdf_tmpfile()
+    with sync_playwright() as p:
+        b, page = _build_upload_confirmation_browser(p)
+        try:
+            resume_loc = page.locator("#resume-input")
+            cover_loc = page.locator("#cover-input")
+            anchor = ats_action_skills._capture_file_input_rect(resume_loc)
+            assert anchor and anchor["y"] < 300, anchor
+
+            # Реальный attach в виджет cover letter + чип с именем файла внутри него (позиция Δy>300).
+            cover_loc.set_input_files(pdf_path)
+            page.evaluate(
+                """(name) => {
+                    const chip = document.createElement('div');
+                    chip.id = 'cover-chip';
+                    chip.textContent = name;
+                    document.getElementById('cover-widget').appendChild(chip);
+                }""",
+                os.path.basename(pdf_path),
+            )
+
+            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
+                page, resume_loc, pdf_path, timeout_ms=600, poll_ms=100, anchor_rect=anchor
+            )
+            assert not confirmed, f"Чип соседнего виджета ложно подтвердил resume-upload: {detail}"
+            assert "far" in detail or "другой виджет" in detail, detail
+        finally:
+            b.close()
+    if os.path.exists(pdf_path):
+        os.remove(pdf_path)
+    print("✓ test_upload_confirmation_rejects_far_chip_from_neighbor_widget")
+
+
+def test_upload_confirmation_chip_at_anchor_confirms_after_react_detach_bounded_time():
+    """
+    React заменяет file-input на чип с именем файла (input.files не переживает re-render):
+    верификация подтверждает по чипу на месте оригинального поля (anchor), а poll-цикл
+    с evaluate-timeout не висит — весь вызов завершается за ~timeout+4s по реальному времени.
+    """
+    pdf_path = _make_pdf_tmpfile()
+    with sync_playwright() as p:
+        b, page = _build_upload_confirmation_browser(p)
+        try:
+            resume_loc = page.locator("#resume-input")
+            anchor = ats_action_skills._capture_file_input_rect(resume_loc)
+            assert anchor is not None
+
+            # React detach: input заменяется узлом-чипом с именем файла ровно на месте поля.
+            page.evaluate(
+                """(name) => {
+                    const input = document.getElementById('resume-input');
+                    const chip = document.createElement('div');
+                    chip.textContent = name;
+                    input.replaceWith(chip);
+                }""",
+                os.path.basename(pdf_path),
+            )
+
+            t0 = time.monotonic()
+            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
+                page, resume_loc, pdf_path, timeout_ms=800, poll_ms=100, anchor_rect=anchor
+            )
+            elapsed = time.monotonic() - t0
+            assert confirmed, detail
+            assert "React" in detail, detail
+            assert elapsed < 4.0, f"Poll-цикл не ограничен реальным временем: {elapsed:.1f}s"
+        finally:
+            b.close()
+    if os.path.exists(pdf_path):
+        os.remove(pdf_path)
+    print("✓ test_upload_confirmation_chip_at_anchor_confirms_after_react_detach_bounded_time")
+
+
+def test_upload_confirmation_real_attach_input_files_and_chip():
+    """Реальный set_input_files: подтверждение по input.files (с чипом и без него) → True."""
+    pdf_path = _make_pdf_tmpfile()
+    with sync_playwright() as p:
+        b, page = _build_upload_confirmation_browser(p)
+        try:
+            resume_loc = page.locator("#resume-input")
+            anchor = ats_action_skills._capture_file_input_rect(resume_loc)
+            resume_loc.set_input_files(pdf_path)
+
+            # Сначала без чипа (виджет без имени файла) — всё равно подтверждено по input.files.
+            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
+                page, resume_loc, pdf_path, timeout_ms=1500, poll_ms=100, anchor_rect=anchor
+            )
+            assert confirmed and "input.files подтверждён" in detail, detail
+
+            # React дорисовал чип рядом с полем — вердикт уточняется.
+            page.evaluate(
+                """(name) => {
+                    const chip = document.createElement('div');
+                    chip.textContent = name;
+                    document.getElementById('resume-widget').appendChild(chip);
+                }""",
+                os.path.basename(pdf_path),
+            )
+            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
+                page, resume_loc, pdf_path, timeout_ms=1500, poll_ms=100, anchor_rect=anchor
+            )
+            assert confirmed and "на месте поля" in detail, detail
+        finally:
+            b.close()
+    if os.path.exists(pdf_path):
+        os.remove(pdf_path)
+    print("✓ test_upload_confirmation_real_attach_input_files_and_chip")
+
+
+def test_upload_confirmation_negative_when_no_attach_and_no_chip():
+    """Ничего не прикреплено и чипа нет → False, вызов ограничен дедлайнами реального времени."""
+    pdf_path = _make_pdf_tmpfile()
+    with sync_playwright() as p:
+        b, page = _build_upload_confirmation_browser(p)
+        try:
+            resume_loc = page.locator("#resume-input")
+            anchor = ats_action_skills._capture_file_input_rect(resume_loc)
+            t0 = time.monotonic()
+            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
+                page, resume_loc, pdf_path, timeout_ms=600, poll_ms=100, anchor_rect=anchor
+            )
+            elapsed = time.monotonic() - t0
+            assert not confirmed, detail
+            assert elapsed < 6.0, f"Вызов не ограничен по времени: {elapsed:.1f}s"
+        finally:
+            b.close()
+    if os.path.exists(pdf_path):
+        os.remove(pdf_path)
+    print("✓ test_upload_confirmation_negative_when_no_attach_and_no_chip")
+
+
+if __name__ == "__main__":
+    test_action_telemetry_sqlite_ranking()
+    test_greenhouse_react_select_chip_and_keyboard_strategy()
+    test_microbatch_limit_vision_checkpoint_and_form_disappearance_confirmation()
+    test_safe_blur_phone_formatting_and_greenhouse_phone_prefix_extraction()
+    test_vision_confirmed_lock_prevents_phone_country_loop()
+    test_checkbox_group_clears_html5_valuemissing_when_one_checked()
+    test_page_scroll_targets_largest_inner_container_scroller()
+    test_scroll_targets_open_dropdown_container_and_keeps_page_fixed()
+    test_scroll_scope_page_ignores_open_dropdown()
+    test_dropdown_profile_detects_scrollable_long_list_and_searchable_combobox()
+    test_react_select_clear_selections_button_is_filtered()
+    test_vision_unconfirmed_forces_alternative_strategy_and_rechecks_vision()
+    test_single_unconfirmed_toggle_retriggers_vision_in_react_loop()
+    test_zoomed_vision_comparison_before_after_and_unchecked_baseline()
+    test_noop_wrapper_strategy_skipped_on_force_retry_checkbox()
+    test_react_select_keeps_visibility_and_stable_ids_after_selection()
+    test_checkbox_group_microbatch_10_and_vision_completion_tracking()
+    test_dropdown_selected_value_and_options_cache_prevents_loop()
+    test_compute_focus_clip_clamped_fixed_modal_and_stream_isolation()
+    test_audit_submission_captures_top_of_page_when_scrolled_down()
+    test_toggle_check_not_reverted_by_synthetic_change_blur()
+    test_upload_confirmation_rejects_far_chip_from_neighbor_widget()
+    test_upload_confirmation_chip_at_anchor_confirms_after_react_detach_bounded_time()
+    test_upload_confirmation_real_attach_input_files_and_chip()
+    test_upload_confirmation_negative_when_no_attach_and_no_chip()
+    print("\n ALL ACTION SKILLS & MICROBATCH TESTS PASSED!")

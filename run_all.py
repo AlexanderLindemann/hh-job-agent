@@ -12,7 +12,7 @@ import time
 import argparse
 import subprocess
 from pathlib import Path
-import db
+from core import db
 
 def _run_stage_script(*script_args: str) -> int:
     return subprocess.run([sys.executable, "-u", *script_args], cwd=PROJECT_DIR, check=False).returncode
@@ -68,7 +68,7 @@ def main():
     cleanup_browser_processes()
     time.sleep(1)
 
-    from check_llm_status import ensure_llm_ready_or_exit
+    from core.check_llm_status import ensure_llm_ready_or_exit
     ensure_llm_ready_or_exit("Автопилот")
     os.environ["LLM_PREFLIGHT_VERIFIED"] = "1"
 
@@ -77,7 +77,7 @@ def main():
     print("\n" + "=" * 70)
     print("ЭТАП 0: Анализ прошедшей работы за 24 часа и повторная отправка неуспешных откликов...")
     print("=" * 70)
-    _run_stage_script("retry_failed_agent.py")
+    _run_stage_script("agents/retry_failed_agent.py")
 
     cleanup_browser_processes()
     time.sleep(2)
@@ -86,7 +86,7 @@ def main():
         print("\n" + "=" * 70)
         print("ЭТАП 1: Обработка чатов и авто-отклики на HeadHunter (hh.ru)...")
         print("=" * 70)
-        _run_stage_script("search_and_apply.py", "--no-retry")
+        _run_stage_script("agents/search_and_apply.py", "--no-retry")
 
         cleanup_browser_processes()
         time.sleep(3)
@@ -95,7 +95,7 @@ def main():
         print("\n" + "=" * 70)
         print("ЭТАП 2: Поиск и авто-отклики на Хабр Карьере (career.habr.com)...")
         print("=" * 70)
-        _run_stage_script("habr_agent.py")
+        _run_stage_script("agents/habr_agent.py")
 
         cleanup_browser_processes()
         time.sleep(3)
@@ -104,7 +104,7 @@ def main():
         print("\n" + "=" * 70)
         print("ЭТАП 3: Поиск и авто-отклики на GetMatch (getmatch.ru)...")
         print("=" * 70)
-        _run_stage_script("getmatch_agent.py")
+        _run_stage_script("agents/getmatch_agent.py")
 
         cleanup_browser_processes()
         time.sleep(3)
@@ -113,7 +113,7 @@ def main():
         print("\n" + "=" * 70)
         print("ЭТАП 4: Поиск и сбор контактов в очередь на Hirify.me...")
         print("=" * 70)
-        _run_stage_script("hirify_agent.py")
+        _run_stage_script("agents/hirify_agent.py")
 
         cleanup_browser_processes()
         time.sleep(3)
@@ -122,7 +122,7 @@ def main():
         print("\n" + "=" * 70)
         print("ЭТАП 5: Поиск и сбор вакансий в каналах Telegram (Java)...")
         print("=" * 70)
-        _run_stage_script("telegram_job_agent.py")
+        _run_stage_script("agents/telegram_job_agent.py")
 
         cleanup_browser_processes()
         time.sleep(3)
@@ -133,7 +133,7 @@ def main():
         print("\n" + "=" * 70)
         print("Пакетный отклик на сторонних сайтах (ATS) из очереди...")
         print("=" * 70)
-        _run_stage_script("ats_handler.py")
+        _run_stage_script("ats/ats_handler.py")
 
         cleanup_browser_processes()
         time.sleep(3)
@@ -142,7 +142,7 @@ def main():
         print("\n" + "=" * 70)
         print("ЭТАП 6: Проверка входящих писем Gmail (отказы, ответы с резюме, внимание)...")
         print("=" * 70)
-        _run_stage_script("gmail_inbox_agent.py")
+        _run_stage_script("agents/gmail_inbox_agent.py")
 
         cleanup_browser_processes()
         time.sleep(3)
@@ -151,7 +151,7 @@ def main():
         print("\n" + "=" * 70)
         print("ЭТАП 7: Поиск и авто-отклики на LinkedIn (Easy Apply + ATS Handler)...")
         print("=" * 70)
-        _run_stage_script("linkedin_agent.py")
+        _run_stage_script("agents/linkedin_agent.py")
 
         cleanup_browser_processes()
         time.sleep(2)

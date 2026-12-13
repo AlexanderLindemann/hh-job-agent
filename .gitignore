@@ -57,6 +57,9 @@ data_backups/
 # Generated macOS App
 *.app/
 
+# IDE files
+.idea/
+
 # OS files
 .DS_Store
 *.swp

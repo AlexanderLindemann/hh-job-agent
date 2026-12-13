@@ -33,9 +33,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from pydantic import BaseModel
-from logger import _matches_url, update_application_log
-import browser_resilience
-import db
+from core.logger import _matches_url, update_application_log
+from core import browser_resilience
+from core import db
 
 PROJECT_DIR = Path(__file__).resolve().parent
 os.chdir(PROJECT_DIR)
@@ -162,7 +162,7 @@ STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
         "name": "Повтор неуспешных откликов",
         "platform": "Smart Retry",
         "description": "Анализ откликов за последние 24ч через LLM и повторная отправка",
-        "command": [PYTHON_EXEC, "-u", "retry_failed_agent.py"],
+        "command": [PYTHON_EXEC, "-u", "agents/retry_failed_agent.py"],
         "login_command": None,
         "enabled": True,
         "period": "1",
@@ -174,8 +174,8 @@ STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
         "name": "Чаты HeadHunter (hh.ru)",
         "platform": "HeadHunter",
         "description": "Проверка входящих диалогов, отказов и ответов рекрутерам через LLM",
-        "command": [PYTHON_EXEC, "-u", "hh_messages.py"],
-        "login_command": [PYTHON_EXEC, "-u", "login.py", "--headful"],
+        "command": [PYTHON_EXEC, "-u", "agents/hh_messages.py"],
+        "login_command": [PYTHON_EXEC, "-u", "auth/login.py", "--headful"],
         "enabled": True,
         "period": "3",
         "icon": "MessageSquare",
@@ -186,8 +186,8 @@ STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
         "name": "HeadHunter (hh.ru)",
         "platform": "HeadHunter",
         "description": "Поиск вакансий и отправка резюме с сопроводительными письмами",
-        "command": [PYTHON_EXEC, "-u", "search_and_apply.py", "--no-retry", "--no-chats"],
-        "login_command": [PYTHON_EXEC, "-u", "login.py", "--headful"],
+        "command": [PYTHON_EXEC, "-u", "agents/search_and_apply.py", "--no-retry", "--no-chats"],
+        "login_command": [PYTHON_EXEC, "-u", "auth/login.py", "--headful"],
         "enabled": True,
         "period": "3",
         "icon": "Briefcase",
@@ -198,8 +198,8 @@ STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
         "name": "Хабр Карьера",
         "platform": "Habr Career",
         "description": "Поиск и авто-отклики на career.habr.com",
-        "command": [PYTHON_EXEC, "-u", "habr_agent.py"],
-        "login_command": [PYTHON_EXEC, "-u", "habr_login.py", "--headful"],
+        "command": [PYTHON_EXEC, "-u", "agents/habr_agent.py"],
+        "login_command": [PYTHON_EXEC, "-u", "auth/habr_login.py", "--headful"],
         "enabled": True,
         "period": "7",
         "icon": "Code2",
@@ -210,8 +210,8 @@ STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
         "name": "GetMatch",
         "platform": "GetMatch",
         "description": "Поиск и авто-отклики на платформе GetMatch",
-        "command": [PYTHON_EXEC, "-u", "getmatch_agent.py"],
-        "login_command": [PYTHON_EXEC, "-u", "getmatch_login.py", "--headful"],
+        "command": [PYTHON_EXEC, "-u", "agents/getmatch_agent.py"],
+        "login_command": [PYTHON_EXEC, "-u", "auth/getmatch_login.py", "--headful"],
         "enabled": True,
         "period": "7",
         "icon": "Layers",
@@ -222,8 +222,8 @@ STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
         "name": "Hirify.me",
         "platform": "Hirify",
         "description": "Сбор свежих IT-вакансий и контактов с Hirify.me в очередь отложенных сообщений",
-        "command": [PYTHON_EXEC, "-u", "hirify_agent.py"],
-        "login_command": [PYTHON_EXEC, "-u", "hirify_login.py", "--headful"],
+        "command": [PYTHON_EXEC, "-u", "agents/hirify_agent.py"],
+        "login_command": [PYTHON_EXEC, "-u", "auth/hirify_login.py", "--headful"],
         "enabled": True,
         "period": "1",
         "icon": "Zap",
@@ -234,8 +234,8 @@ STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
         "name": "Telegram каналы",
         "platform": "Telegram",
         "description": "Парсинг каналов вакансий и отправка откликов",
-        "command": [PYTHON_EXEC, "-u", "telegram_job_agent.py"],
-        "login_command": [PYTHON_EXEC, "-u", "telegram_login.py", "--headful"],
+        "command": [PYTHON_EXEC, "-u", "agents/telegram_job_agent.py"],
+        "login_command": [PYTHON_EXEC, "-u", "auth/telegram_login.py", "--headful"],
         "enabled": True,
         "period": "3",
         "icon": "Send",
@@ -246,8 +246,8 @@ STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
         "name": "Gmail Inbox",
         "platform": "Gmail",
         "description": "Проверка отказов, приглашений и новых сообщений от рекрутеров",
-        "command": [PYTHON_EXEC, "-u", "gmail_inbox_agent.py"],
-        "login_command": [PYTHON_EXEC, "-u", "gmail_login.py", "--headful"],
+        "command": [PYTHON_EXEC, "-u", "agents/gmail_inbox_agent.py"],
+        "login_command": [PYTHON_EXEC, "-u", "auth/gmail_login.py", "--headful"],
         "enabled": True,
         "period": "all",
         "icon": "Mail",
@@ -258,8 +258,8 @@ STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
         "name": "LinkedIn (Easy Apply)",
         "platform": "LinkedIn",
         "description": "Поиск вакансий и автозаполнение нативных форм Easy Apply",
-        "command": [PYTHON_EXEC, "-u", "linkedin_agent.py"],
-        "login_command": [PYTHON_EXEC, "-u", "linkedin_login.py", "--headful"],
+        "command": [PYTHON_EXEC, "-u", "agents/linkedin_agent.py"],
+        "login_command": [PYTHON_EXEC, "-u", "auth/linkedin_login.py", "--headful"],
         "enabled": True,
         "period": "1",
         "icon": "Globe",
@@ -270,7 +270,7 @@ STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
         "name": "Отложенные сообщения",
         "platform": "Multichannel",
         "description": "Пакетная отправка накопленных сообщений (Telegram, Gmail, сторонние сайты ATS)",
-        "command": [PYTHON_EXEC, "-u", "deferred_agent.py", "--channel", "all"],
+        "command": [PYTHON_EXEC, "-u", "agents/deferred_agent.py", "--channel", "all"],
         "login_command": None,
         "enabled": False,
         "is_manual_only": True,
@@ -312,8 +312,8 @@ STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
         "name": "Отложенные: Отправка в Telegram",
         "platform": "Telegram",
         "description": "Рассылка накопленных персональных сообщений и резюме в Telegram",
-        "command": [PYTHON_EXEC, "-u", "deferred_agent.py", "--channel", "telegram"],
-        "login_command": [PYTHON_EXEC, "-u", "telegram_login.py", "--headful"],
+        "command": [PYTHON_EXEC, "-u", "agents/deferred_agent.py", "--channel", "telegram"],
+        "login_command": [PYTHON_EXEC, "-u", "auth/telegram_login.py", "--headful"],
         "enabled": True,
         "is_substage": True,
         "parent_stage_id": "deferred",
@@ -325,8 +325,8 @@ STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
         "name": "Отложенные: Отправка в Gmail",
         "platform": "Gmail",
         "description": "Рассылка накопленных писем с PDF-резюме по найденным адресам электронной почты",
-        "command": [PYTHON_EXEC, "-u", "deferred_agent.py", "--channel", "email"],
-        "login_command": [PYTHON_EXEC, "-u", "gmail_login.py", "--headful"],
+        "command": [PYTHON_EXEC, "-u", "agents/deferred_agent.py", "--channel", "email"],
+        "login_command": [PYTHON_EXEC, "-u", "auth/gmail_login.py", "--headful"],
         "enabled": True,
         "is_substage": True,
         "parent_stage_id": "deferred",
@@ -338,7 +338,7 @@ STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
         "name": "Отложенные: Сторонние сайты (ATS)",
         "platform": "ATS",
         "description": "Подача резюме на накопленных сторонних карьерных сайтах компаний",
-        "command": [PYTHON_EXEC, "-u", "deferred_agent.py", "--channel", "ats"],
+        "command": [PYTHON_EXEC, "-u", "agents/deferred_agent.py", "--channel", "ats"],
         "login_command": None,
         "enabled": True,
         "is_substage": True,
@@ -589,8 +589,8 @@ def apply_saved_stages_settings():
                                     "name": f"Telegram: {sub.get('name', sub_id)}",
                                     "platform": "Telegram",
                                     "description": sub.get("description") or f"Поиск вакансий в канале {sub.get('name', sub_id)}",
-                                    "command": [PYTHON_EXEC, "-u", "telegram_job_agent.py", "--channel", target],
-                                    "login_command": [PYTHON_EXEC, "-u", "telegram_login.py", "--headful"],
+                                    "command": [PYTHON_EXEC, "-u", "agents/telegram_job_agent.py", "--channel", target],
+                                    "login_command": [PYTHON_EXEC, "-u", "auth/telegram_login.py", "--headful"],
                                     "enabled": sub.get("enabled", True),
                                     "is_substage": True,
                                     "parent_stage_id": "telegram",
@@ -603,20 +603,20 @@ def apply_saved_stages_settings():
                             target = (sub.get("substage_id") or sub.get("channel_type") or "").lower().replace("deferred_", "")
                             if sub_id:
                                 if target == "ats" or sub.get("channel_type") == "ats":
-                                    cmd = [PYTHON_EXEC, "-u", "deferred_agent.py", "--channel", "ats"]
+                                    cmd = [PYTHON_EXEC, "-u", "agents/deferred_agent.py", "--channel", "ats"]
                                     l_cmd = None
                                     plat = "ATS"
                                     ic = "Globe"
                                     col = "#3b82f6"
                                 elif target == "email" or sub.get("channel_type") == "email":
-                                    cmd = [PYTHON_EXEC, "-u", "deferred_agent.py", "--channel", "email"]
-                                    l_cmd = [PYTHON_EXEC, "-u", "gmail_login.py", "--headful"]
+                                    cmd = [PYTHON_EXEC, "-u", "agents/deferred_agent.py", "--channel", "email"]
+                                    l_cmd = [PYTHON_EXEC, "-u", "auth/gmail_login.py", "--headful"]
                                     plat = "Gmail"
                                     ic = "Mail"
                                     col = "#f43f5e"
                                 else:
-                                    cmd = [PYTHON_EXEC, "-u", "deferred_agent.py", "--channel", "telegram"]
-                                    l_cmd = [PYTHON_EXEC, "-u", "telegram_login.py", "--headful"]
+                                    cmd = [PYTHON_EXEC, "-u", "agents/deferred_agent.py", "--channel", "telegram"]
+                                    l_cmd = [PYTHON_EXEC, "-u", "auth/telegram_login.py", "--headful"]
                                     plat = "Telegram"
                                     ic = "Send"
                                     col = "#06b6d4"
@@ -651,7 +651,7 @@ def register_custom_stage(stage_dict: Dict[str, Any]):
         "name": name,
         "platform": stage_dict.get("platform", "Прямой URL"),
         "description": stage_dict.get("description", f"Прямой отклик по ссылке {raw_url}"),
-        "command": [PYTHON_EXEC, "-u", "custom_url_agent.py", "--url", raw_url],
+        "command": [PYTHON_EXEC, "-u", "agents/custom_url_agent.py", "--url", raw_url],
         "login_command": None,
         "enabled": stage_dict.get("enabled", True),
         "period": stage_dict.get("period", "all"),
@@ -917,7 +917,7 @@ class PipelineManager:
 
     async def broadcast_llm_activity(self):
         try:
-            import llm_tracker
+            from core import llm_tracker
             activity = llm_tracker.get_runtime_state()
             msg = {
                 "type": "llm_activity",
@@ -1121,7 +1121,7 @@ class PipelineManager:
         finally:
             self.current_process = None
             try:
-                import llm_tracker
+                from core import llm_tracker
                 s = llm_tracker.load_state()
                 if s.get("is_active"):
                     s["is_active"] = False
@@ -1149,7 +1149,7 @@ class PipelineManager:
             await self.broadcast_log("Проверка локальных нейросетей (LM Studio / Bionic)...", None, "info")
             try:
                 import importlib
-                import check_llm_status
+                from core import check_llm_status
                 importlib.reload(check_llm_status)
                 llm_stat = await asyncio.to_thread(
                     check_llm_status.get_llm_detailed_status,
@@ -1379,7 +1379,7 @@ async def idle_shutdown_monitor():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
-        import onboarding
+        from core import onboarding
         onboarding.ensure_local_workspace_initialized(_data_dir(), template_dir=PROJECT_DIR)
     except Exception as e:
         print(f"Ошибка инициализации рабочего пространства: {e}")
@@ -1641,13 +1641,13 @@ def update_qa_answer(req: QaUpdateRequest):
 
     if updated_item.get("candidate_field"):
         try:
-            import onboarding
+            from core import onboarding
             onboarding.sync_qa_item_to_candidate(_data_dir(), updated_item)
         except Exception:
             pass
 
     try:
-        import llm
+        from core import llm
         llm.invalidate_runtime_caches()
     except Exception:
         pass
@@ -1665,7 +1665,7 @@ def delete_qa_answer(req: QaDeleteRequest):
         with open(qa_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         try:
-            import llm
+            from core import llm
             llm.invalidate_runtime_caches()
         except Exception:
             pass
@@ -1768,7 +1768,7 @@ def get_stages():
 
     def enrich_stage(st: Dict[str, Any]) -> Dict[str, Any]:
         d = dict(st)
-        import db
+        from core import db
         sid = d.get("id", "")
         if d.get("login_command"):
             if sid in pipeline_mgr.stage_auth_needed:
@@ -1844,7 +1844,7 @@ def add_custom_stage(req: CustomStageRequest):
         "url": raw_url,
         "platform": "Прямой URL",
         "description": f"Прямой отклик по ссылке {raw_url}",
-        "command": [PYTHON_EXEC, "-u", "custom_url_agent.py", "--url", raw_url],
+        "command": [PYTHON_EXEC, "-u", "agents/custom_url_agent.py", "--url", raw_url],
         "login_command": None,
         "enabled": True if req.enabled is None else req.enabled,
         "is_custom": True,
@@ -1889,7 +1889,7 @@ def delete_custom_stage(stage_id: str):
 
 def parse_telegram_target_info(raw: str) -> Dict[str, str]:
     """Универсальный парсер ссылок, адресов и ID Telegram каналов и групп."""
-    from telegram_sender import parse_telegram_channel_target
+    from agents.telegram_sender import parse_telegram_channel_target
 
     info = parse_telegram_channel_target(raw)
     if not info:
@@ -2405,7 +2405,7 @@ async def run_single_deferred_message(item_id: int):
         raise HTTPException(status_code=400, detail=f"Неподдерживаемый канал: {ch}")
 
     stage_id = f"deferred_{ch}"
-    cmd = [PYTHON_EXEC, "-u", "deferred_agent.py", "--channel", ch, "--item-id", str(item_id)]
+    cmd = [PYTHON_EXEC, "-u", "agents/deferred_agent.py", "--channel", ch, "--item-id", str(item_id)]
     pipeline_mgr.start_single_stage_with_command(stage_id, cmd)
     return {"status": "started", "item_id": item_id, "stage": stage_id, "channel_type": ch}
 
@@ -2440,14 +2440,14 @@ async def delete_deferred_message(item_id: int):
 
 @app.get("/api/recurring_errors")
 def get_recurring_errors(min_count: int = 2):
-    import error_reporter
+    from core import error_reporter
     return error_reporter.get_recurring_errors_payload(min_occurrences=max(1, int(min_count)))
 
 
 @app.post("/api/recurring_errors/resolve")
 def resolve_recurring_error(req: ResolveRecurringErrorRequest):
     import re
-    import error_reporter
+    from core import error_reporter
     sig = (req.error_signature or "").strip()
     if not sig:
         raise HTTPException(status_code=400, detail="error_signature обязателен")
@@ -2466,7 +2466,7 @@ def resolve_recurring_error(req: ResolveRecurringErrorRequest):
 
 @app.post("/api/recurring_errors/dismiss")
 def dismiss_recurring_error(req: DismissRecurringErrorRequest):
-    import error_reporter
+    from core import error_reporter
     sig = (req.error_signature or "").strip()
     if not sig:
         raise HTTPException(status_code=400, detail="error_signature обязателен")
@@ -2551,9 +2551,9 @@ async def mark_manual_application(req: MarkManualApplicationRequest):
 def check_llm(deep: bool = False, target: Optional[str] = None):
     try:
         import importlib
-        import check_llm_status
+        from core import check_llm_status
         importlib.reload(check_llm_status)
-        import llm_tracker
+        from core import llm_tracker
         res = check_llm_status.get_llm_detailed_status(auto_fix=deep, run_inference=deep, target_model=target)
         res["activity"] = llm_tracker.get_runtime_state()
         res["message"] = (
@@ -2580,9 +2580,9 @@ async def check_llm_stream(target: Optional[str] = None):
     def _run_check():
         try:
             import importlib
-            import check_llm_status
+            from core import check_llm_status
             importlib.reload(check_llm_status)
-            import llm_tracker
+            from core import llm_tracker
             res = check_llm_status.get_llm_detailed_status(
                 auto_fix=True,
                 run_inference=True,
@@ -2631,9 +2631,9 @@ async def check_llm_stream(target: Optional[str] = None):
 def get_llm_status():
     try:
         import importlib
-        import check_llm_status
+        from core import check_llm_status
         importlib.reload(check_llm_status)
-        import llm_tracker
+        from core import llm_tracker
         res = check_llm_status.get_llm_detailed_status(auto_fix=False, run_inference=False)
         res["activity"] = llm_tracker.get_runtime_state()
         return res
@@ -2645,7 +2645,7 @@ def get_available_models():
     """Список LLM-моделей, установленных в Bionic/LM Studio, и текущая активная модель."""
     try:
         import importlib
-        import check_llm_status
+        from core import check_llm_status
         importlib.reload(check_llm_status)
         models = check_llm_status.list_available_models()
         cfg = check_llm_status.load_config()
@@ -2672,9 +2672,9 @@ async def switch_model(req: SwitchModelRequest):
     def _run_switch():
         try:
             import importlib
-            import check_llm_status
+            from core import check_llm_status
             importlib.reload(check_llm_status)
-            import llm_tracker
+            from core import llm_tracker
             ok, message = check_llm_status.switch_active_model(req.model_key, progress_cb=progress_cb)
             res = {"switched": ok, "message": message}
             if ok:
@@ -2766,19 +2766,19 @@ def _ndjson_stream_from_generator(gen_fn):
 
 @app.get("/api/onboarding/status")
 def onboarding_status():
-    import onboarding
+    from core import onboarding
     return onboarding.get_onboarding_status(_data_dir())
 
 
 @app.get("/api/onboarding/scan_llm")
 def onboarding_scan_llm():
-    import onboarding
+    from core import onboarding
     return onboarding.scan_local_llm_providers(_data_dir())
 
 
 @app.post("/api/onboarding/setup_llm")
 async def onboarding_setup_llm(req: OnboardingSetupLlmRequest):
-    import onboarding
+    from core import onboarding
     return _ndjson_stream_from_generator(
         lambda: onboarding.setup_llm_provider_stream(
             _data_dir(),
@@ -2792,7 +2792,7 @@ async def onboarding_setup_llm(req: OnboardingSetupLlmRequest):
 @app.post("/api/onboarding/upload_resume")
 async def onboarding_upload_resume(req: OnboardingResumeUploadRequest):
     import base64
-    import onboarding
+    from core import onboarding
 
     file_bytes: Optional[bytes] = None
     if req.content_base64:
@@ -2814,7 +2814,7 @@ async def onboarding_upload_resume(req: OnboardingResumeUploadRequest):
 
 @app.post("/api/onboarding/search_settings")
 def onboarding_save_search_settings(req: OnboardingSearchSettingsRequest):
-    import onboarding
+    from core import onboarding
     return onboarding.save_onboarding_search_settings(
         _data_dir(),
         search_queries=req.search_queries,
@@ -2827,20 +2827,20 @@ def onboarding_save_search_settings(req: OnboardingSearchSettingsRequest):
 
 @app.get("/api/resume_summary")
 def get_resume_summary_endpoint():
-    import onboarding
+    from core import onboarding
     return onboarding.get_resume_summary(_data_dir())
 
 
 @app.post("/api/resume_summary/update")
 def update_resume_summary_endpoint(req: ResumeSummaryUpdateRequest):
-    import onboarding
+    from core import onboarding
     payload = req.model_dump(exclude_none=True)
     return onboarding.save_resume_summary_edits(_data_dir(), payload)
 
 
 @app.get("/api/profiles")
 def get_profiles_endpoint():
-    import onboarding
+    from core import onboarding
     return onboarding.get_profiles_state(PROJECT_DIR)
 
 
@@ -2848,7 +2848,7 @@ def get_profiles_endpoint():
 async def switch_profile_endpoint(req: ProfileSwitchRequest):
     if pipeline_mgr.is_running:
         raise HTTPException(status_code=409, detail="Остановите запущенный пайплайн перед переключением профиля")
-    import onboarding
+    from core import onboarding
     try:
         res = onboarding.switch_active_profile(PROJECT_DIR, req.profile_id)
     except ValueError as e:
@@ -2867,7 +2867,7 @@ async def switch_profile_endpoint(req: ProfileSwitchRequest):
 async def reset_sandbox_profile_endpoint():
     if pipeline_mgr.is_running:
         raise HTTPException(status_code=409, detail="Остановите запущенный пайплайн перед сбросом Профиля 2")
-    import onboarding
+    from core import onboarding
     res = onboarding.reset_sandbox_profile(PROJECT_DIR)
     _sync_profile_paths()
     apply_saved_stages_settings()
@@ -2985,9 +2985,9 @@ async def websocket_endpoint(websocket: WebSocket):
         llm_stat = {}
         try:
             import importlib
-            import check_llm_status
+            from core import check_llm_status
             importlib.reload(check_llm_status)
-            import llm_tracker
+            from core import llm_tracker
             llm_stat = check_llm_status.get_llm_detailed_status(auto_fix=False, run_inference=False)
             llm_stat["activity"] = llm_tracker.get_runtime_state()
         except Exception:
