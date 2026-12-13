@@ -29,15 +29,24 @@ CONFIG_PATH = os.path.abspath("./config.json")
 QA_PATH = os.path.abspath("./qa_answers.json")
 HABR_USER_DATA_DIR = os.path.abspath("./habr_browser_data")
 
+# CDN assets.habr.com для части сетей (в т.ч. SEA) отдаёт чанки 30-60с, а синхронные скрипты
+# блокируют парсер: cold ~54с / warm ~36с до DOMContentLoaded. Отсюда отдельный таймаут навигации.
+HABR_NAV_TIMEOUT_MS = 90000
+
 HABR_BLOCKED_AD_URL_RE = re.compile(
-    r"^https?://(?:[^/]+\.)?(?:yandex\.ru/ads|an\.yandex\.ru|ads\.adfox\.ru|adfox\.yandex\.ru|yastatic\.net/pcode/adfox)/",
+    r"^https?://(?:[^/]+\.)?(?:"
+    # реклама Adfox/Yandex (битый async-тег на Хабре блокирует DOMContentLoaded)
+    r"yandex\.ru/ads|an\.yandex\.ru|ads\.adfox\.ru|adfox\.yandex\.ru|yastatic\.net/pcode/adfox"
+    # сторонние трекеры-виджеты, которые висят на медленных сетях и тянут за собой загрузку
+    r"|vk\.com/js/api|browser\.sentry-cdn\.com|cdn\.mxpnl\.com|code\.jivosite\.com|googletagmanager\.com"
+    r")/",
     re.IGNORECASE,
 )
 
 
 def install_habr_ad_blocker(context) -> bool:
-    """Блокирует сторонние рекламные скрипты (в т.ч. yandex.ru/ads с битым async-тегом на Хабре),
-    которые блокируют DOMContentLoaded при таймауте рекламной сети."""
+    """Блокирует сторонние рекламные скрипты и висящие трекеры (yandex.ru/ads, VK openapi, Sentry,
+    Mixpanel, Jivosite, GTM), которые блокируют DOMContentLoaded при таймауте внешних сетей."""
     if not context or getattr(context, "_habr_ad_blocker_installed", False):
         return False
     try:
@@ -523,7 +532,7 @@ def main():
                     get_valid_page,
                     search_url,
                     max_attempts=3,
-                    timeout_ms=35000,
+                    timeout_ms=HABR_NAV_TIMEOUT_MS,
                     min_text_len=50,
                     label="страницы поиска Хабр",
                 )
@@ -660,7 +669,7 @@ def main():
                             get_valid_page,
                             item["url"],
                             max_attempts=3,
-                            timeout_ms=35000,
+                            timeout_ms=HABR_NAV_TIMEOUT_MS,
                             min_text_len=50,
                             label="вакансии Хабр",
                         )
