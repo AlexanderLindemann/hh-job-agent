@@ -1,4 +1,4 @@
-#!/Users/aleksandrlindemann/Desktop/hh-job-agent/.venv/bin/python
+#!/Users/aleksandrlindemann/Projects/hh-job-agent/.venv/bin/python
 # -*- coding: utf-8 -*-
 """
 telegram_job_agent.py - Сканер каналов и групп Telegram (Telegram Web K).

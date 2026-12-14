@@ -4,6 +4,9 @@
 - 'Page.query_selector: Execution context was destroyed, most likely because of a navigation'
 - 'ElementHandle.is_visible: Execution context was destroyed...'
 - 'Target closed', 'Frame was detached', 'Element is not attached to the DOM'
+Ошибки падения рендерера Chromium ('Target crashed' / 'Page crashed') намеренно пробрасываются
+наружу: мёртвая вкладка не оживает от повторных вызовов — восстановление возможно только
+созданием новой вкладки на уровне агента (см. agents/telegram_sender.recover_page_after_renderer_crash).
 """
 
 import re
@@ -37,6 +40,13 @@ def _is_target_closed_error(err: Exception) -> bool:
         "target page, context or browser",
         "session closed",
     ])
+
+def is_renderer_crash_error(err: Exception) -> bool:
+    """Проверяет, является ли ошибка падением рендерера Chromium-вкладки ('Target crashed' / 'Page crashed').
+    В отличие от 'target closed', краш рендерера (обычно OOM) не лечится ни goto/reload, ни повтором:
+    спасает только новая вкладка в том же браузер-контексте."""
+    err_str = str(err).lower()
+    return "target crashed" in err_str or "page crashed" in err_str
 
 def is_navigation_or_stale_error(err: Exception) -> bool:
     """Проверяет, вызвана ли ошибка сбросом контекста выполнения, навигацией или устареванием DOM-элемента."""
@@ -448,6 +458,10 @@ def patch_playwright_resilience():
             except Exception as e:
                 if _is_target_closed_error(e) or page.is_closed():
                     return default_value
+                if is_renderer_crash_error(e):
+                    # Краш рендерера не восстанавливается повтором на той же вкладке —
+                    # пробрасываем, чтобы агент восстановил страницу новой вкладкой.
+                    raise
                 if is_navigation_or_stale_error(e):
                     wait_for_page_stability(page)
                     if attempt == 2:

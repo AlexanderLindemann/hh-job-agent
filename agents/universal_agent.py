@@ -2067,7 +2067,7 @@ def _finalize_playbook_learning(
 def _perform_file_upload(active_page, target_frame, loc, target_el: dict, upload_path: str) -> Tuple[bool, str]:
     """Тонкая обёртка над ats_action_skills.execute_upload_cv для обратной совместимости."""
     eid = int((target_el or {}).get("id") or 0)
-    res = execute_upload_cv(active_page, target_frame, loc, eid, target_el or {}, upload_path)
+    res = execute_upload_cv(active_page, target_frame, loc, eid, target_el or {}, upload_path, url=active_page.url)
     return res.ok, res.detail
 
 
@@ -3908,7 +3908,11 @@ Respond strictly in valid JSON:
                 try:
                     if mod_name == "UPLOAD_CV":
                         upload_path = pdf_path if os.path.exists(pdf_path) else str(f_val)
-                        res = execute_upload_cv(active_page, f_frame, f_loc, f_eid, f_el, upload_path)
+                        res = execute_upload_cv(
+                            active_page, f_frame, f_loc, f_eid, f_el, upload_path,
+                            url=active_page.url,
+                            session_failed_strategies=session_failed_strategies,
+                        )
                     elif mod_name == "TOGGLE_CHECK":
                         want_checked = _resolve_want_checked(f_el, f_val)
                         res = execute_toggle_check(
@@ -4335,7 +4339,11 @@ Respond strictly in valid JSON:
             elif action == "upload":
                 try:
                     upload_path = pdf_path if os.path.exists(pdf_path) else str(val)
-                    up_res = execute_upload_cv(active_page, target_frame, loc, eid, target_el, upload_path)
+                    up_res = execute_upload_cv(
+                        active_page, target_frame, loc, eid, target_el, upload_path,
+                        url=active_page.url,
+                        session_failed_strategies=session_failed_strategies,
+                    )
                     print(up_res.format_log_line())
                     single_executed_for_vision = [{
                         "element_id": eid, "action_name": up_res.action_name,

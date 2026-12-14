@@ -20,6 +20,7 @@ from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
 from core.llm import get_llm_client, analyze_recruiter_chat_history
 from core.browser_streamer import update_stream, get_active_streamer, BrowserStreamer
+from core.browser_resilience import is_renderer_crash_error
 from core import db
 
 CONFIG_PATH = os.path.abspath("./config.json")
@@ -50,6 +51,50 @@ def cleanup_stale_singleton_lock(user_data_dir: str):
                     print(f"Удален устаревший замок сессии {lock_path} (PID {pid} мертв)")
         except Exception:
             pass
+
+TG_ROOT_URL = "https://web.telegram.org/k/"
+
+def page_renderer_is_crashed(page) -> bool:
+    """Проверяет, жив ли рендерер Chromium-вкладки (краш рендерера обычно = OOM вкладки).
+    На мёртвой странице любой evaluate падает с 'Target crashed' (ошибка пробрасывается
+    патчем core.browser_resilience намеренно — иначе краш не чем и распознать)."""
+    if page is None:
+        return True
+    try:
+        page.evaluate("() => 1")
+        return False
+    except Exception as e:
+        return is_renderer_crash_error(e)
+
+def recover_page_after_renderer_crash(context, page, target_url: str = TG_ROOT_URL, streamer=None):
+    """Восстанавливает страницу Telegram Web после падения рендерера.
+    Экспериментально проверено: на крашнувшей вкладке goto/reload тоже падают ('Page crashed'),
+    единственный способ — новая вкладка в том же браузер-контексте (сессия сохраняется).
+    Возвращает живую страницу или None, если восстановление не удалось."""
+    new_page = None
+    try:
+        new_page = context.new_page()
+        new_page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
+        print(f"[Telegram Web] Рендерер упал — страница восстановлена новой вкладкой ({target_url}).")
+    except Exception as e:
+        print(f"[Telegram Web] Не удалось восстановить страницу после краша рендерера: {e}")
+        if new_page is not None:
+            try:
+                new_page.close()
+            except Exception:
+                pass
+        return None
+    try:
+        page.close()
+    except Exception:
+        pass
+    if streamer is not None:
+        try:
+            streamer.attach(new_page, context)
+            streamer.update(action="Telegram Web: страница восстановлена после краша рендерера", url=target_url)
+        except Exception:
+            pass
+    return new_page
 
 def extract_tg_username(contact_str: str) -> str:
     """Извлекает чистый юзернейм или короткую ссылку из строки контакта."""
@@ -1057,17 +1102,41 @@ def _execute_telegram_web_flow(
         streamer.stage_name = "Telegram Web"
         streamer.attach(page, context)
         streamer.update(action=f"Открытие диалога в Telegram с @{username}...", url="https://web.telegram.org")
-        return _execute_telegram_flow_on_page(
-            page=page,
-            username=username,
-            message_text=message_text,
-            cv_file=cv_file,
-            vacancy_title=vacancy_title,
-            company=company,
-            llm_client=llm_client,
-            model_name=model_name,
-            outcome_meta=outcome_meta
-        )
+        if page_renderer_is_crashed(page):
+            print(f"[Telegram Web] Краш рендерера обнаружен перед диалогом @{username} — восстанавливаю страницу.")
+            page = recover_page_after_renderer_crash(context, page, streamer=streamer)
+            if page is None:
+                return False, "Не удалось восстановить страницу после краша рендерера Telegram Web"
+        try:
+            return _execute_telegram_flow_on_page(
+                page=page,
+                username=username,
+                message_text=message_text,
+                cv_file=cv_file,
+                vacancy_title=vacancy_title,
+                company=company,
+                llm_client=llm_client,
+                model_name=model_name,
+                outcome_meta=outcome_meta
+            )
+        except Exception as e:
+            if is_renderer_crash_error(e):
+                print(f"[Telegram Web] Краш рендерера во время диалога @{username} — восстанавливаю страницу и повторяю отправку.")
+                page = recover_page_after_renderer_crash(context, page, streamer=streamer)
+                if page is None:
+                    return False, "Не удалось восстановить страницу после краша рендерера Telegram Web"
+                return _execute_telegram_flow_on_page(
+                    page=page,
+                    username=username,
+                    message_text=message_text,
+                    cv_file=cv_file,
+                    vacancy_title=vacancy_title,
+                    company=company,
+                    llm_client=llm_client,
+                    model_name=model_name,
+                    outcome_meta=outcome_meta
+                )
+            return False, f"Ошибка отправки в Telegram Web: {e}"
     finally:
         try:
             context.close()
@@ -1253,6 +1322,19 @@ def batch_send_telegram_applications(
                 active_streamer.attach(page, ctx)
                 active_streamer.update(action=f"Запуск Telegram Web ({len(tasks)} диалогов)...", url="https://web.telegram.org")
 
+            def run_flow_once(page, username, message, cv_file, title, company, outcome_meta):
+                return _execute_telegram_flow_on_page(
+                    page=page,
+                    username=username,
+                    message_text=message,
+                    cv_file=cv_file,
+                    vacancy_title=title,
+                    company=company,
+                    llm_client=llm_client,
+                    model_name=model_name,
+                    outcome_meta=outcome_meta
+                )
+
             sent_tgs_in_batch = set()
             for idx, task in enumerate(tasks, 1):
                 raw_target = task.get("target") or task.get("username", "")
@@ -1279,6 +1361,15 @@ def batch_send_telegram_applications(
                     task["reason"] = "Пропущено: дубликат контакта в текущей пачке"
                     continue
 
+                if page_renderer_is_crashed(page):
+                    print(f"[Telegram Web] Краш рендерера обнаружен перед диалогом @{username} — восстанавливаю страницу.")
+                    page = recover_page_after_renderer_crash(ctx, page, streamer=active_streamer)
+                    if page is None:
+                        task["success"] = False
+                        task["skipped"] = False
+                        task["reason"] = "Не удалось восстановить страницу после краша рендерера"
+                        continue
+
                 if active_streamer:
                     active_streamer.update(
                         action=f"[{idx}/{len(tasks)}] Диалог с @{username} ({company})...",
@@ -1287,17 +1378,22 @@ def batch_send_telegram_applications(
                     )
 
                 outcome_meta = {}
-                success, reason = _execute_telegram_flow_on_page(
-                    page=page,
-                    username=username,
-                    message_text=message,
-                    cv_file=cv_file,
-                    vacancy_title=title,
-                    company=company,
-                    llm_client=llm_client,
-                    model_name=model_name,
-                    outcome_meta=outcome_meta
-                )
+                try:
+                    success, reason = run_flow_once(page, username, message, cv_file, title, company, outcome_meta)
+                except Exception as e:
+                    if is_renderer_crash_error(e):
+                        print(f"[Telegram Web] Краш рендерера во время диалога @{username} — восстанавливаю страницу и повторяю отправку.")
+                        page = recover_page_after_renderer_crash(ctx, page, streamer=active_streamer)
+                        if page is None:
+                            success, reason = False, "Не удалось восстановить страницу после краша рендерера"
+                        else:
+                            outcome_meta = {}
+                            try:
+                                success, reason = run_flow_once(page, username, message, cv_file, title, company, outcome_meta)
+                            except Exception as e2:
+                                success, reason = False, f"Ошибка отправки после восстановления страницы: {e2}"
+                    else:
+                        success, reason = False, f"Ошибка отправки: {e}"
                 is_skipped = bool(outcome_meta.get("skipped"))
                 task["success"] = success
                 task["skipped"] = is_skipped

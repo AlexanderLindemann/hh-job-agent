@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 
-PROJECT = "/Users/aleksandrlindemann/Desktop/hh-job-agent"
+PROJECT = "/Users/aleksandrlindemann/Projects/hh-job-agent"
 sys.path.insert(0, PROJECT)
 
 URL = ("https://careers.epam.com/en/vacancy/"

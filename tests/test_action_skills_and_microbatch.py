@@ -1681,6 +1681,190 @@ def test_upload_confirmation_negative_when_no_attach_and_no_chip():
     print("✓ test_upload_confirmation_negative_when_no_attach_and_no_chip")
 
 
+def _patched_temp_db():
+    """Временная SQLite для телеметрии стратегий новых upload-тестов (не засорять боевую БД)."""
+    tf = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tf.close()
+    return tf.name
+
+
+def test_execute_upload_cv_greenhouse_like_chip_after_input_clear():
+    """
+    Регрессия Greenhouse: сайт очищает input.files сразу после выгрузки и через ~1с дорисовывает чип
+    с именем файла. execute_upload_cv подтверждает прикрепление сигналом чипа при пустом input.files —
+    старая files-only верификация здесь всегда давала ложный FAIL (спиннер + «не подтверждено»)."""
+    pdf_path = _make_pdf_tmpfile()
+    tmp_db = _patched_temp_db()
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        page = b.new_page()
+        page.set_content("""
+        <html><body>
+          <div id="widget"><div>Resume</div><input id="resume-input" type="file"></div>
+          <div id="bar" role="progressbar">Uploading…</div>
+          <script>
+            document.getElementById('resume-input').addEventListener('change', (e) => {
+              const name = e.target.files[0] ? e.target.files[0].name : '';
+              e.target.value = '';
+              setTimeout(() => {
+                const chip = document.createElement('div');
+                chip.textContent = name;
+                document.getElementById('widget').appendChild(chip);
+              }, 1000);
+            });
+          </script>
+        </body></html>
+        """)
+        try:
+            with patch.object(db, "DB_PATH", tmp_db):
+                db.init_db()
+                res = ats_action_skills.execute_upload_cv(
+                    page, page.main_frame, page.locator("#resume-input"), 1,
+                    {"tag": "input", "type": "file", "label": "Resume"},
+                    pdf_path, url="about:blank",
+                )
+            assert res.ok, res.format_log_line()
+            assert res.strategy_id == "S1_set_input_files", res.strategy_id
+        finally:
+            b.close()
+    for f in (pdf_path, tmp_db):
+        if os.path.exists(f):
+            os.remove(f)
+    print("✓ test_execute_upload_cv_greenhouse_like_chip_after_input_clear")
+
+
+def test_execute_upload_cv_s3_file_chooser_widget():
+    """
+    Виджет «кнопка Attach» со скрытым file input (классический ATS-паттерн): файл подаётся через
+    нативный file chooser (S3), чип по change подтверждает прикрепление (input_locator=None —
+    input может быть очищен сайтом после выгрузки).
+    """
+    pdf_path = _make_pdf_tmpfile()
+    tmp_db = _patched_temp_db()
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        page = b.new_page()
+        page.set_content("""
+        <html><body style="margin:4px">
+          <button id="attach-btn" type="button">Attach</button>
+          <input id="hidden-file" type="file" style="display:none">
+          <div id="chip-area"></div>
+          <script>
+            document.getElementById('attach-btn').addEventListener('click', () => {
+              document.getElementById('hidden-file').click();
+            });
+            document.getElementById('hidden-file').addEventListener('change', (e) => {
+              const chip = document.createElement('div');
+              chip.textContent = e.target.files[0].name;
+              document.getElementById('chip-area').appendChild(chip);
+            });
+          </script>
+        </body></html>
+        """)
+        try:
+            target_el = {"tag": "button", "label": "Attach"}
+            sig = ats_action_skills.build_element_signature(target_el)
+            failed = {(sig, "UPLOAD_CV"): {"S1_set_input_files", "S2_ancestor_input"}}
+            with patch.object(db, "DB_PATH", tmp_db):
+                db.init_db()
+                res = ats_action_skills.execute_upload_cv(
+                    page, page.main_frame, page.locator("#attach-btn"), 1, target_el,
+                    pdf_path, url="about:blank", session_failed_strategies=failed,
+                )
+            assert res.ok, res.format_log_line()
+            assert res.strategy_id == "S3_file_chooser", res.strategy_id
+        finally:
+            b.close()
+    for f in (pdf_path, tmp_db):
+        if os.path.exists(f):
+            os.remove(f)
+    print("✓ test_execute_upload_cv_s3_file_chooser_widget")
+
+
+def test_execute_upload_cv_s4_nearest_input_for_label_target():
+    """
+    Целевой элемент — подпись/контейнер рядом с нужным из двух file inputs (resume сверху, cover снизу):
+    S1/S2 не применимы, S3 (chooser) не срабатывает — S4 выбирает ближайший input по позиции якоря
+    и прикрепляет файл в правильном виджете.
+    """
+    pdf_path = _make_pdf_tmpfile()
+    tmp_db = _patched_temp_db()
+    with sync_playwright() as p:
+        b, page = _build_upload_confirmation_browser(p)
+        try:
+            page.evaluate("""() => {
+                const hint = document.createElement('div');
+                hint.id = 'resume-hint';
+                hint.textContent = 'Resume will be attached here';
+                hint.style.cssText = 'position:absolute; top:100px';
+                document.body.appendChild(hint);
+            }""")
+            target_el = {"tag": "div", "label": "Resume will be attached here"}
+            with patch.object(db, "DB_PATH", tmp_db):
+                db.init_db()
+                res = ats_action_skills.execute_upload_cv(
+                    page, page.main_frame, page.locator("#resume-hint"), 7, target_el,
+                    pdf_path, url="about:blank",
+                )
+            assert res.ok, res.format_log_line()
+            assert res.strategy_id == "S4_input_by_anchor", res.strategy_id
+            # Файл должен быть прикреплён именно в resume-виджете, а не в cover.
+            n_resume = page.evaluate("() => document.getElementById('resume-input').files.length")
+            assert n_resume == 1, n_resume
+        finally:
+            b.close()
+    for f in (pdf_path, tmp_db):
+        if os.path.exists(f):
+            os.remove(f)
+    print("✓ test_execute_upload_cv_s4_nearest_input_for_label_target")
+
+
+def test_upload_confirmation_progress_indicator_extends_deadline_until_chip():
+    """
+    Адаптивный дедлайн верификации: медленная выгрузка с видимым индикатором прогресса — чип
+    появляется позже базового таймаута, но продление дедлайна её дожидается.
+    """
+    pdf_path = _make_pdf_tmpfile()
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        page = b.new_page()
+        page.set_content("""
+        <html><body>
+          <div id="widget" style="position:absolute; top:0"><div>Resume</div>
+          <input id="resume-input" type="file"></div>
+          <div id="bar" role="progressbar" style="position:absolute; top:40px">Uploading…</div>
+          <script>
+            document.getElementById('resume-input').addEventListener('change', (e) => {
+              const name = e.target.files[0] ? e.target.files[0].name : '';
+              e.target.value = '';
+              setTimeout(() => {
+                const chip = document.createElement('div');
+                chip.textContent = name;
+                document.getElementById('widget').appendChild(chip);
+              }, 1500);
+            });
+          </script>
+        </body></html>
+        """)
+        try:
+            resume_loc = page.locator("#resume-input")
+            anchor = ats_action_skills._capture_file_input_rect(resume_loc)
+            resume_loc.set_input_files(pdf_path)
+            t0 = time.monotonic()
+            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
+                page, resume_loc, pdf_path, timeout_ms=400, poll_ms=100,
+                anchor_rect=anchor, extend_while_progress_ms=3000,
+            )
+            elapsed = time.monotonic() - t0
+            assert confirmed, detail
+            assert elapsed >= 1.0, f"Продление не дождало чип: {elapsed:.1f}s"
+        finally:
+            b.close()
+    if os.path.exists(pdf_path):
+        os.remove(pdf_path)
+    print("✓ test_upload_confirmation_progress_indicator_extends_deadline_until_chip")
+
+
 if __name__ == "__main__":
     test_action_telemetry_sqlite_ranking()
     test_greenhouse_react_select_chip_and_keyboard_strategy()
@@ -1707,4 +1891,8 @@ if __name__ == "__main__":
     test_upload_confirmation_chip_at_anchor_confirms_after_react_detach_bounded_time()
     test_upload_confirmation_real_attach_input_files_and_chip()
     test_upload_confirmation_negative_when_no_attach_and_no_chip()
+    test_execute_upload_cv_greenhouse_like_chip_after_input_clear()
+    test_execute_upload_cv_s3_file_chooser_widget()
+    test_execute_upload_cv_s4_nearest_input_for_label_target()
+    test_upload_confirmation_progress_indicator_extends_deadline_until_chip()
     print("\n ALL ACTION SKILLS & MICROBATCH TESTS PASSED!")

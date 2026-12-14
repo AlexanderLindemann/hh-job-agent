@@ -26,7 +26,7 @@ LLM-инференс в этом тесте НЕ используется (то�
 import sys
 import time
 
-PROJECT = "/Users/aleksandrlindemann/Desktop/hh-job-agent"
+PROJECT = "/Users/aleksandrlindemann/Projects/hh-job-agent"
 sys.path.insert(0, PROJECT)
 
 from playwright.sync_api import sync_playwright

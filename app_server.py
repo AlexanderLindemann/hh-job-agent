@@ -2777,6 +2777,14 @@ def onboarding_scan_llm():
     return onboarding.scan_local_llm_providers(_data_dir())
 
 
+@app.get("/api/onboarding/scan_llm_stream")
+async def onboarding_scan_llm_stream():
+    from core import onboarding
+    return _ndjson_stream_from_generator(
+        lambda: onboarding.scan_local_llm_providers_stream(_data_dir())
+    )
+
+
 @app.post("/api/onboarding/setup_llm")
 async def onboarding_setup_llm(req: OnboardingSetupLlmRequest):
     from core import onboarding

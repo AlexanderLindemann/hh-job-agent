@@ -1,4 +1,4 @@
-#!/Users/aleksandrlindemann/Desktop/hh-job-agent/.venv/bin/python
+#!/Users/aleksandrlindemann/Projects/hh-job-agent/.venv/bin/python
 import os
 import re
 import shutil

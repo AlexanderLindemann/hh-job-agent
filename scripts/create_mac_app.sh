@@ -34,8 +34,8 @@ PARENT_DIR="$(cd "$APP_DIR/.." && pwd)"
 
 if [ -f "$PARENT_DIR/launcher.py" ] && [ -f "$PARENT_DIR/.venv/bin/python" ]; then
     PROJECT_DIR="$PARENT_DIR"
-elif [ -f "/Users/aleksandrlindemann/Desktop/hh-job-agent/launcher.py" ]; then
-    PROJECT_DIR="/Users/aleksandrlindemann/Desktop/hh-job-agent"
+elif [ -f "/Users/aleksandrlindemann/Projects/hh-job-agent/launcher.py" ]; then
+    PROJECT_DIR="/Users/aleksandrlindemann/Projects/hh-job-agent"
 else
     PROJECT_DIR="$PARENT_DIR"
 fi

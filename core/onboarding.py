@@ -656,15 +656,19 @@ def _http_get_json(url: str, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
     return None
 
 
-def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
+def scan_local_llm_providers_stream(project_dir: Path) -> Generator[Dict[str, Any], None, None]:
     """
     Сканирует установленные программы и локальные порты нейросетей (Bionic / LM Studio, Ollama, llama.cpp),
     определяет доступную RAM и приоритизирует мультимодальные модели (Vision + Text).
+    Стримит реальные стадии поиска NDJSON-событиями (для прогресс-бара Шага 2 мастера):
+    stage-события привязаны к фактическим фазам сканирования, финал — result с данными скана.
     """
     ensure_local_workspace_initialized(project_dir)
     cfg = _load_json(project_dir / "config.json", {})
     ram_gb = get_system_ram_gb()
     recommended_ollama = _recommend_ollama_multimodal_model(ram_gb)
+
+    yield {"type": "stage", "stage": "lmstudio", "label": "Поиск нейросетей: Bionic / LM Studio..."}
 
     providers: List[Dict[str, Any]] = []
     discovered_models: List[Dict[str, Any]] = []
@@ -727,6 +731,8 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
                 auto_started_provider = "lmstudio"
                 break
 
+    yield {"type": "stage", "stage": "catalog", "label": "Каталог моделей и проверка загруженной нейросети..."}
+
     lms_catalog = []
     if lms_installed:
         try:
@@ -777,6 +783,8 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
         for mid in lm_loaded_ids:
             _add_model("lmstudio", "Bionic / LM Studio", target_lm_url, mid, loaded=True)
 
+    yield {"type": "stage", "stage": "ollama", "label": "Поиск нейросетей: Ollama..."}
+
     ollama_bin = _find_ollama_binary()
     ollama_base = "http://127.0.0.1:11434/v1"
     ollama_tags = _http_get_json("http://127.0.0.1:11434/api/tags", timeout=1.2)
@@ -801,6 +809,8 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
                 if m_name:
                     _add_model("ollama", "Ollama", ollama_base, m_name, loaded=True)
 
+    yield {"type": "stage", "stage": "others", "label": "Поиск локальных OpenAI-совместимых серверов..."}
+
     for port, label in ((8080, "llama.cpp Server"), (8001, "Local OpenAI Server"), (5000, "Local LLM Server")):
         u = f"http://127.0.0.1:{port}/v1"
         data = _http_get_json(f"{u}/models", timeout=0.9)
@@ -818,17 +828,29 @@ def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
 
     discovered_models.sort(key=lambda m: (not m["is_multimodal"], not m["loaded"], m["model_id"]))
 
-    return {
-        "os": sys.platform,
-        "system_ram_gb": ram_gb,
-        "providers": providers,
-        "models": discovered_models,
-        "recommended_model": discovered_models[0] if discovered_models else None,
-        "recommended_ollama_model": recommended_ollama,
-        "ollama_installed": bool(ollama_bin or ollama_online),
-        "auto_started_provider": auto_started_provider,
-        "auto_loaded_previous_model": auto_loaded_previous_model,
+    yield {
+        "type": "result",
+        "data": {
+            "os": sys.platform,
+            "system_ram_gb": ram_gb,
+            "providers": providers,
+            "models": discovered_models,
+            "recommended_model": discovered_models[0] if discovered_models else None,
+            "recommended_ollama_model": recommended_ollama,
+            "ollama_installed": bool(ollama_bin or ollama_online),
+            "auto_started_provider": auto_started_provider,
+            "auto_loaded_previous_model": auto_loaded_previous_model,
+        },
     }
+
+
+def scan_local_llm_providers(project_dir: Path) -> Dict[str, Any]:
+    """Результат скана локальных нейросетей (проигрывает стрим стадий до конца и возвращает result)."""
+    result: Dict[str, Any] = {}
+    for evt in scan_local_llm_providers_stream(project_dir):
+        if evt.get("type") == "result":
+            result = evt["data"]
+    return result
 
 
 def get_onboarding_status(project_dir: Path) -> Dict[str, Any]:

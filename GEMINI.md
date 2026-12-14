@@ -1,6 +1,6 @@
 # HH Job Agent Guidelines
 
-See [AGENTS.md](file:///Users/aleksandrlindemann/Desktop/hh-job-agent/AGENTS.md) and [docs/ARCHITECTURE.md](file:///Users/aleksandrlindemann/Desktop/hh-job-agent/docs/ARCHITECTURE.md) for full architecture and standards.
+See [AGENTS.md](file:///Users/aleksandrlindemann/Projects/hh-job-agent/AGENTS.md) and [docs/ARCHITECTURE.md](file:///Users/aleksandrlindemann/Projects/hh-job-agent/docs/ARCHITECTURE.md) for full architecture and standards.
 
 ## Ключевые правила проекта:
 1. **Используй скилл `architecture-map`** в начале и в конце каждой задачи (карта: `docs/ARCHITECTURE.md`). Не плоди дубликаты существующих сервисов.

@@ -10,7 +10,7 @@ import json
 import subprocess
 import sys
 
-PROJECT = "/Users/aleksandrlindemann/Desktop/hh-job-agent"
+PROJECT = "/Users/aleksandrlindemann/Projects/hh-job-agent"
 sys.path.insert(0, PROJECT)
 
 print("=" * 70)

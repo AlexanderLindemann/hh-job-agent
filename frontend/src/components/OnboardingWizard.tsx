@@ -80,7 +80,9 @@ interface OnboardingWizardProps {
   onClose?: () => void
 }
 
-const SCAN_FILL_TOTAL_SEC = 8
+// Прогресс Шага 2 привязан к реальным стадиям поиска нейросетей (stage-события стрима):
+// 4 стадии сканирования + финальный результат = 5 шагов заполнения прогресс-бара.
+const SCAN_STAGE_TOTAL = 4
 
 function detectBrowserOs(): 'macOS' | 'Windows' | 'Linux' {
   if (typeof navigator === 'undefined') return 'macOS'
@@ -130,12 +132,14 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [copiedCmd, setCopiedCmd] = useState(false)
 
   const [connectStage, setConnectStage] = useState<'wake' | 'probe' | 'online'>('probe')
-  // Полная анимация Шага 1 при автоматическом подключении агента:
-  // галочки этапов зажигаются последовательно, затем автопереход на следующий шаг.
-  const [step1Revealed, setStep1Revealed] = useState(() => (bridgeState === 'online' ? 3 : 0))
+  // Полная анимация Шага 1: галочки этапов зажигаются последовательно,
+  // затем автопереход на следующий шаг. Анимация всегда проигрывается от начала,
+  // даже если мост уже онлайн на момент открытия страницы сервиса.
+  const [step1Revealed, setStep1Revealed] = useState(0)
   const [step1Animating, setStep1Animating] = useState(false)
   const prevBridgeStateRef = useRef<BridgeProbeState>(bridgeState)
   const step1AnimRef = useRef(false)
+  const step1IntroPlayedRef = useRef(false)
   const connectStartedAtRef = useRef<number | null>(null)
   const [connectElapsedSec, setConnectElapsedSec] = useState(0)
   const [showInstallFallback, setShowInstallFallback] = useState(false)
@@ -147,8 +151,8 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [llmLogs, setLlmLogs] = useState<string[]>([])
   const [llmSetupError, setLlmSetupError] = useState<string | null>(null)
   const llmLogsEndRef = useRef<HTMLDivElement>(null)
-  const [scanElapsedSec, setScanElapsedSec] = useState(0)
-  const scanStartedAtRef = useRef<number | null>(null)
+  const [scanStageCount, setScanStageCount] = useState(0)
+  const [scanStageLabel, setScanStageLabel] = useState<string | null>(null)
 
   const [isProcessingRu, setIsProcessingRu] = useState(false)
   const [isProcessingEn, setIsProcessingEn] = useState(false)
@@ -180,33 +184,48 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     resumeLogsEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [resumeLogs, resumeError])
 
+  // Проигрывание анимации подключения к агенту на Шаге 1 (галочки зажигаются по очереди).
+  const playStep1ConnectAnimation = useCallback(() => {
+    step1AnimRef.current = true
+    setStep1Animating(true)
+    setStep1Revealed(0)
+    const timers = [
+      window.setTimeout(() => setStep1Revealed(1), 700),
+      window.setTimeout(() => setStep1Revealed(2), 1500),
+      window.setTimeout(() => setStep1Revealed(3), 2300),
+      window.setTimeout(() => {
+        step1AnimRef.current = false
+        setStep1Animating(false)
+      }, 3300)
+    ]
+    return () => timers.forEach((t) => window.clearTimeout(t))
+  }, [])
+
   useEffect(() => {
     const prev = prevBridgeStateRef.current
     prevBridgeStateRef.current = bridgeState
     if (bridgeState === 'online' && prev !== 'online') {
-      // Агент был разбужен автоматически при открытии мастера: проигрываем
-      // до конца анимацию подключения (галочки зажигаются по очереди),
-      // и только после её завершения разрешаем автопереход на следующий шаг.
-      step1AnimRef.current = true
-      setStep1Animating(true)
-      setStep1Revealed(0)
-      const timers = [
-        window.setTimeout(() => setStep1Revealed(1), 700),
-        window.setTimeout(() => setStep1Revealed(2), 1500),
-        window.setTimeout(() => setStep1Revealed(3), 2300),
-        window.setTimeout(() => {
-          step1AnimRef.current = false
-          setStep1Animating(false)
-        }, 3300)
-      ]
-      return () => timers.forEach((t) => window.clearTimeout(t))
+      // Агент был разбужен/подключён автоматически: проигрываем до конца анимацию
+      // подключения и только после неё разрешаем автопереход на следующий шаг.
+      playStep1ConnectAnimation()
     }
     if (bridgeState !== 'online') {
       step1AnimRef.current = false
       setStep1Animating(false)
       setStep1Revealed(0)
     }
-  }, [bridgeState])
+  }, [bridgeState, playStep1ConnectAnimation])
+
+  // Если мост уже онлайн на момент открытия страницы сервиса — задерживаемся на Шаге 1
+  // и проигрываем анимацию подключения до конца (после неё автопереход сработает сам).
+  useEffect(() => {
+    if (bridgeState === 'online' && !step1IntroPlayedRef.current) {
+      step1IntroPlayedRef.current = true
+      playStep1ConnectAnimation()
+    }
+    // run once on mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   useEffect(() => {
     if (bridgeState !== 'online') {
@@ -246,18 +265,32 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     if (bridgeState !== 'online') return
     setIsScanningLlm(true)
     setLlmSetupError(null)
-    scanStartedAtRef.current = Date.now()
-    setScanElapsedSec(0)
+    setScanStageCount(0)
+    setScanStageLabel(null)
     try {
-      const res = await apiFetch('/api/onboarding/scan_llm')
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const data: ScanLlmResponse = await res.json()
-      setScanData(data)
+      const res = await apiFetch('/api/onboarding/scan_llm_stream')
+      let data: ScanLlmResponse | undefined
+      await readNdjsonStream<{ type: string; label?: string; message?: string; data?: ScanLlmResponse }>(
+        res,
+        (evt) => {
+          if (evt.type === 'stage') {
+            setScanStageCount((c) => c + 1)
+            if (evt.label) setScanStageLabel(evt.label)
+          } else if (evt.type === 'error') {
+            throw new Error(evt.message || 'Поиск нейросетей завершился с ошибкой')
+          } else if (evt.type === 'result' && evt.data) {
+            data = evt.data
+          }
+        }
+      )
+      if (!data) throw new Error('Поиск завершился без результата')
+      const result = data
+      setScanData(result)
 
       const configuredUrl = onboardingStatus?.step2_config?.lm_studio_url?.replace(/\/+$/, '') || ''
       const configuredModel = onboardingStatus?.step2_config?.model_name || ''
       const matchedConfigured = configuredModel
-        ? data.models.find(
+        ? result.models.find(
             (m) =>
               m.model_id === configuredModel &&
               (!configuredUrl || m.base_url.replace(/\/+$/, '') === configuredUrl)
@@ -266,8 +299,8 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
       if (matchedConfigured) {
         setSelectedModelKey(`${matchedConfigured.base_url}||${matchedConfigured.model_id}`)
-      } else if (data.recommended_model) {
-        setSelectedModelKey(`${data.recommended_model.base_url}||${data.recommended_model.model_id}`)
+      } else if (result.recommended_model) {
+        setSelectedModelKey(`${result.recommended_model.base_url}||${result.recommended_model.model_id}`)
       }
     } catch (err) {
       setLlmSetupError(
@@ -284,20 +317,11 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     }
   }, [bridgeState, activeStep, scanData, isScanningLlm, runLlmScan])
 
-  useEffect(() => {
-    if (!isScanningLlm || scanData) {
-      setScanElapsedSec(0)
-      return
-    }
-    const timer = window.setInterval(() => {
-      if (scanStartedAtRef.current !== null) {
-        setScanElapsedSec((Date.now() - scanStartedAtRef.current) / 1000)
-      }
-    }, 100)
-    return () => window.clearInterval(timer)
-  }, [isScanningLlm, scanData])
-
-  const scanFillPct = Math.min((scanElapsedSec / SCAN_FILL_TOTAL_SEC) * 100, 100)
+  // Прогресс заполнения привязан к реальным стадиям сканирования (stage-события стрима),
+  // финальный тик — получен результат (scanData).
+  const scanFillPct = scanData
+    ? 100
+    : Math.min((scanStageCount / (SCAN_STAGE_TOTAL + 1)) * 100, 100)
 
   const handleLaunchAgent = () => {
     setConnectStage('wake')
@@ -635,7 +659,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
           </StepperItem>
         </Stepper>
 
-        <div className="h-[380px] shrink-0 flex flex-col">
+        <div key={activeStep} className="h-[380px] shrink-0 flex flex-col animate-step-in">
           {activeStep === 1 && (
             <div className="h-full flex flex-col">
               <div className="mb-4 shrink-0">
@@ -825,12 +849,12 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                     <div className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden">
                       <div
                         className="h-full rounded-full bg-white/60"
-                        style={{ width: `${scanFillPct}%`, transition: 'width 100ms linear' }}
+                        style={{ width: `${scanFillPct}%`, transition: 'width 400ms ease-out' }}
                       />
                     </div>
 
                     <p className="text-xs text-neutral-500">
-                      Подключение выполнится сразу после завершения поиска
+                      {scanStageLabel || 'Подключение выполнится сразу после завершения поиска'}
                     </p>
                   </div>
                 ) : scanData && scanData.models.length > 0 ? (
