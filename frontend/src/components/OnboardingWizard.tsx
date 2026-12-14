@@ -11,14 +11,8 @@ import {
 import {
   type BridgeHealthResult,
   type BridgeProbeState,
-  DEFAULT_LOCAL_API_BASE,
   apiFetch,
-  getApiBase,
-  getBridgeToken,
-  isLocalOrigin,
-  readNdjsonStream,
-  setBridgeToken,
-  setCustomApiBase
+  readNdjsonStream
 } from '@/lib/api'
 
 export interface OnboardingStatusPayload {
@@ -74,7 +68,7 @@ interface OnboardingWizardProps {
   onboardingStatus: OnboardingStatusPayload | null
   isManualOpen?: boolean
   initialStep?: 1 | 2 | 3
-  onRetryBridge: (customBase?: string, token?: string) => Promise<BridgeHealthResult>
+  onRetryBridge: () => Promise<BridgeHealthResult>
   onRefreshOnboarding: () => Promise<OnboardingStatusPayload | null>
   onComplete: () => void
   onClose?: () => void
@@ -114,32 +108,21 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   onClose
 }) => {
   const [activeStep, setActiveStep] = useState<1 | 2 | 3>(() => {
-    if (bridgeState !== 'online') return 1
-    if (initialStep) return initialStep
-    if (!onboardingStatus?.step2_llm_ready) return 2
-    return 3
+    if (isManualOpen && initialStep && bridgeState === 'online') return initialStep
+    return 1
   })
 
-  const apiBaseInput =
-    getApiBase() ||
-    (isLocalOrigin() && typeof window !== 'undefined'
-      ? window.location.origin
-      : DEFAULT_LOCAL_API_BASE)
-  const [tokenInput, setTokenInput] = useState(() => getBridgeToken())
-  const [showToken, setShowToken] = useState(false)
   const [isConnectingBridge, setIsConnectingBridge] = useState(false)
   const [bridgeFeedback, setBridgeFeedback] = useState<string | null>(null)
   const [copiedCmd, setCopiedCmd] = useState(false)
 
   const [connectStage, setConnectStage] = useState<'wake' | 'probe' | 'online'>('probe')
-  // Полная анимация Шага 1: галочки этапов зажигаются последовательно,
-  // затем автопереход на следующий шаг. Анимация всегда проигрывается от начала,
-  // даже если мост уже онлайн на момент открытия страницы сервиса.
-  const [step1Revealed, setStep1Revealed] = useState(0)
-  const [step1Animating, setStep1Animating] = useState(false)
-  const prevBridgeStateRef = useRef<BridgeProbeState>(bridgeState)
-  const step1AnimRef = useRef(false)
-  const step1IntroPlayedRef = useRef(false)
+  const [agentUpdateState, setAgentUpdateState] = useState<'idle' | 'checking' | 'updating' | 'restarting' | 'done'>('idle')
+  const [agentUpdateLabel, setAgentUpdateLabel] = useState<string>('Проверка версии агента')
+  const [agentUpdateProgress, setAgentUpdateProgress] = useState<number>(0)
+  const agentUpdateStartedRef = useRef(false)
+  const autoPairAttemptedRef = useRef(false)
+  const autoAdvanceDoneRef = useRef(false)
   const connectStartedAtRef = useRef<number | null>(null)
   const [connectElapsedSec, setConnectElapsedSec] = useState(0)
   const [showInstallFallback, setShowInstallFallback] = useState(false)
@@ -152,6 +135,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [llmSetupError, setLlmSetupError] = useState<string | null>(null)
   const llmLogsEndRef = useRef<HTMLDivElement>(null)
   const [scanStageCount, setScanStageCount] = useState(0)
+  const [scanProgressPct, setScanProgressPct] = useState(0)
   const [scanStageLabel, setScanStageLabel] = useState<string | null>(null)
 
   const [isProcessingRu, setIsProcessingRu] = useState(false)
@@ -184,64 +168,125 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     resumeLogsEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [resumeLogs, resumeError])
 
-  // Проигрывание анимации подключения к агенту на Шаге 1 (галочки зажигаются по очереди).
-  const playStep1ConnectAnimation = useCallback(() => {
-    step1AnimRef.current = true
-    setStep1Animating(true)
-    setStep1Revealed(0)
-    const timers = [
-      window.setTimeout(() => setStep1Revealed(1), 700),
-      window.setTimeout(() => setStep1Revealed(2), 1500),
-      window.setTimeout(() => setStep1Revealed(3), 2300),
-      window.setTimeout(() => {
-        step1AnimRef.current = false
-        setStep1Animating(false)
-      }, 3300)
-    ]
-    return () => timers.forEach((t) => window.clearTimeout(t))
-  }, [])
-
+  // При необходимости авторизации внешнего веб-клиента автоматически запускаем сопряжение без ручного ввода кодов/адресов.
   useEffect(() => {
-    const prev = prevBridgeStateRef.current
-    prevBridgeStateRef.current = bridgeState
-    if (bridgeState === 'online' && prev !== 'online') {
-      // Агент был разбужен/подключён автоматически: проигрываем до конца анимацию
-      // подключения и только после неё разрешаем автопереход на следующий шаг.
-      playStep1ConnectAnimation()
+    if (bridgeState === 'auth_required' && !autoPairAttemptedRef.current) {
+      autoPairAttemptedRef.current = true
+      setConnectStage('wake')
+      window.location.href = 'hhagent://pair'
     }
-    if (bridgeState !== 'online') {
-      step1AnimRef.current = false
-      setStep1Animating(false)
-      setStep1Revealed(0)
+    if (bridgeState === 'online') {
+      autoPairAttemptedRef.current = false
     }
-  }, [bridgeState, playStep1ConnectAnimation])
+  }, [bridgeState])
 
-  // Если мост уже онлайн на момент открытия страницы сервиса — задерживаемся на Шаге 1
-  // и проигрываем анимацию подключения до конца (после неё автопереход сработает сам).
-  useEffect(() => {
-    if (bridgeState === 'online' && !step1IntroPlayedRef.current) {
-      step1IntroPlayedRef.current = true
-      playStep1ConnectAnimation()
+  // Шаг 1: реальная проверка подключённого агента и автоматическое обновление при наличии изменений.
+  const runAgentUpdateCheck = useCallback(async () => {
+    if (agentUpdateStartedRef.current) return
+    agentUpdateStartedRef.current = true
+    setAgentUpdateState('checking')
+    setAgentUpdateLabel('Проверка версии агента...')
+    setAgentUpdateProgress(42)
+
+    let needsRestartWait = false
+    let finalLabel = 'Агент актуален'
+
+    try {
+      const res = await apiFetch('/api/agent/check_update_stream', { method: 'POST' })
+      if (res.ok && res.body) {
+        await readNdjsonStream<{
+          type: string
+          stage?: string
+          progress?: number
+          label?: string
+          updated?: boolean
+          restarting?: boolean
+        }>(res, (evt) => {
+          if (typeof evt.progress === 'number') {
+            setAgentUpdateProgress(Math.max(42, Math.min(evt.progress, 98)))
+          }
+          if (evt.label) {
+            setAgentUpdateLabel(evt.label)
+          }
+          if (evt.type === 'stage') {
+            if (evt.stage === 'pull' || evt.stage === 'deps' || evt.stage === 'build') {
+              setAgentUpdateState('updating')
+            } else if (evt.stage === 'restart') {
+              setAgentUpdateState('restarting')
+            }
+          } else if (evt.type === 'result') {
+            if (evt.restarting) {
+              needsRestartWait = true
+              setAgentUpdateState('restarting')
+            } else if (evt.label) {
+              finalLabel = evt.label
+            }
+          }
+        })
+      }
+    } catch {
+      // Старая версия агента без эндпоинта или обрыв при перезапуске — обрабатывается ниже.
     }
-    // run once on mount
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+
+    if (needsRestartWait) {
+      setAgentUpdateState('restarting')
+      setAgentUpdateLabel('Перезапуск обновлённого агента...')
+      setAgentUpdateProgress(92)
+      await new Promise((r) => window.setTimeout(r, 1800))
+      for (let attempt = 0; attempt < 15; attempt++) {
+        const probe = await onRetryBridge()
+        if (probe.state === 'online') {
+          break
+        }
+        await new Promise((r) => window.setTimeout(r, 1500))
+      }
+      finalLabel = 'Агент обновлён'
+    }
+
+    await onRefreshOnboarding()
+    setAgentUpdateLabel(finalLabel)
+    setAgentUpdateProgress(100)
+    setAgentUpdateState('done')
+  }, [onRefreshOnboarding, onRetryBridge])
 
   useEffect(() => {
     if (bridgeState !== 'online') {
       setActiveStep(1)
+      agentUpdateStartedRef.current = false
+      autoAdvanceDoneRef.current = false
+      setAgentUpdateState('idle')
+      setAgentUpdateProgress(0)
       return
     }
     setConnectStage('online')
-    if (step1AnimRef.current) return
-    if (!isManualOpen && onboardingStatus) {
+    if (activeStep === 1 && !agentUpdateStartedRef.current) {
+      void runAgentUpdateCheck()
+    }
+  }, [bridgeState, activeStep, runAgentUpdateCheck])
+
+  useEffect(() => {
+    if (
+      bridgeState !== 'online' ||
+      activeStep !== 1 ||
+      agentUpdateState !== 'done' ||
+      isManualOpen ||
+      autoAdvanceDoneRef.current
+    ) {
+      return
+    }
+    if (!onboardingStatus) return
+    autoAdvanceDoneRef.current = true
+    const timer = window.setTimeout(() => {
       if (!onboardingStatus.step2_llm_ready) {
         setActiveStep(2)
       } else if (!onboardingStatus.step3_resumes?.has_ru && !onboardingStatus.step3_resumes?.has_en) {
         setActiveStep(3)
+      } else {
+        onComplete()
       }
-    }
-  }, [bridgeState, onboardingStatus, isManualOpen, step1Animating])
+    }, 650)
+    return () => window.clearTimeout(timer)
+  }, [bridgeState, activeStep, agentUpdateState, isManualOpen, onboardingStatus, onComplete])
 
   useEffect(() => {
     if (bridgeState === 'online') {
@@ -266,19 +311,35 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     setIsScanningLlm(true)
     setLlmSetupError(null)
     setScanStageCount(0)
-    setScanStageLabel(null)
+    setScanProgressPct(5)
+    setScanStageLabel('Запуск поиска локальных нейросетей...')
     try {
       const res = await apiFetch('/api/onboarding/scan_llm_stream')
       let data: ScanLlmResponse | undefined
-      await readNdjsonStream<{ type: string; label?: string; message?: string; data?: ScanLlmResponse }>(
+      let seenStages = 0
+      await readNdjsonStream<{
+        type: string
+        progress?: number
+        label?: string
+        message?: string
+        data?: ScanLlmResponse
+      }>(
         res,
         (evt) => {
           if (evt.type === 'stage') {
-            setScanStageCount((c) => c + 1)
+            seenStages += 1
+            setScanStageCount(seenStages)
+            if (typeof evt.progress === 'number') {
+              setScanProgressPct(Math.max(5, Math.min(evt.progress, 99)))
+            } else {
+              setScanProgressPct(Math.min((seenStages / (SCAN_STAGE_TOTAL + 1)) * 100, 95))
+            }
             if (evt.label) setScanStageLabel(evt.label)
           } else if (evt.type === 'error') {
             throw new Error(evt.message || 'Поиск нейросетей завершился с ошибкой')
           } else if (evt.type === 'result' && evt.data) {
+            setScanProgressPct(100)
+            if (evt.label) setScanStageLabel(evt.label)
             data = evt.data
           }
         }
@@ -317,15 +378,16 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     }
   }, [bridgeState, activeStep, scanData, isScanningLlm, runLlmScan])
 
-  // Прогресс заполнения привязан к реальным стадиям сканирования (stage-события стрима),
-  // финальный тик — получен результат (scanData).
-  const scanFillPct = scanData
-    ? 100
-    : Math.min((scanStageCount / (SCAN_STAGE_TOTAL + 1)) * 100, 100)
+  // Прогресс заполнения привязан напрямую к реальному стриму стадий поиска нейросетей (evt.progress 0..100).
+  const scanFillPct = isScanningLlm
+    ? Math.max(scanProgressPct, Math.min((scanStageCount / (SCAN_STAGE_TOTAL + 1)) * 100, 95))
+    : scanData
+      ? 100
+      : 0
 
   const handleLaunchAgent = () => {
     setConnectStage('wake')
-    window.location.href = 'hhagent://start'
+    window.location.href = bridgeState === 'auth_required' ? 'hhagent://pair' : 'hhagent://start'
   }
 
   const handleBridgeConnect = async (e?: React.FormEvent) => {
@@ -334,20 +396,17 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     setIsConnectingBridge(true)
     setBridgeFeedback(null)
     try {
-      const cleanedBase = apiBaseInput.trim()
-      const cleanedToken = tokenInput.trim()
-      setCustomApiBase(cleanedBase)
-      setBridgeToken(cleanedToken)
-      const res = await onRetryBridge(cleanedBase, cleanedToken)
+      const res = await onRetryBridge()
       if (res.state === 'auth_required') {
-        setBridgeFeedback(
-          cleanedToken ? 'Неверный ключ подключения.' : 'Введите ключ из терминала.'
-        )
+        setConnectStage('wake')
+        window.location.href = 'hhagent://pair'
+        setBridgeFeedback('Открываем локального агента для автоматического подключения...')
       } else if (res.state === 'offline') {
+        setConnectStage('wake')
+        window.location.href = 'hhagent://start'
         setBridgeFeedback('Агент ещё не запущен на этом компьютере.')
       } else {
-        const status = await onRefreshOnboarding()
-        setActiveStep(status?.step2_llm_ready ? 3 : 2)
+        await onRefreshOnboarding()
       }
     } finally {
       setIsConnectingBridge(false)
@@ -469,37 +528,45 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     }
   }
 
-  const connectRevealed = bridgeState === 'online' ? step1Revealed : 0
-  const connectProgress =
-    bridgeState === 'online'
-      ? connectRevealed >= 3
-        ? 1
-        : 0.3 + connectRevealed * 0.23
-      : bridgeState === 'checking'
-        ? 0.62
-        : 0.3
+  const step1Done = bridgeState === 'online' && agentUpdateState === 'done'
+  const step1Working =
+    bridgeState === 'online' &&
+    (agentUpdateState === 'idle' ||
+      agentUpdateState === 'checking' ||
+      agentUpdateState === 'updating' ||
+      agentUpdateState === 'restarting')
+  const connectProgressPct =
+    bridgeState !== 'online'
+      ? bridgeState === 'checking'
+        ? 28
+        : 14
+      : step1Done
+        ? 100
+        : Math.max(36, agentUpdateProgress)
   const connectSteps = [
-    {
-      label: 'Поиск агента на этом компьютере',
-      done: connectRevealed >= 1,
-      active: connectRevealed < 1 && (bridgeState !== 'online' || step1Animating)
-    },
     {
       label:
         bridgeState === 'offline'
-          ? 'Пробуждаем установленного агента'
-          : 'Опрашиваем локальный мост',
-      done: connectRevealed >= 2,
-      active: connectRevealed < 2 && (bridgeState !== 'online' || step1Animating)
+          ? 'Пробуждение установленного агента'
+          : 'Подключение к локальному агенту',
+      done: bridgeState === 'online',
+      active: bridgeState !== 'online'
     },
     {
-      label: 'Агент готов к настройке',
-      done: connectRevealed >= 3,
+      label:
+        bridgeState === 'online' && agentUpdateState !== 'idle'
+          ? agentUpdateLabel
+          : 'Проверка и автообновление агента',
+      done: step1Done,
+      active: step1Working
+    },
+    {
+      label: 'Агент готов к работе',
+      done: step1Done,
       active: false
     }
   ] as const
 
-  const step1Done = bridgeState === 'online' && connectRevealed >= 3
   const step2Done = Boolean(onboardingStatus?.step2_llm_ready)
   const hasRu = ruUploaded || Boolean(onboardingStatus?.step3_resumes?.has_ru)
   const hasEn = enUploaded || Boolean(onboardingStatus?.step3_resumes?.has_en)
@@ -539,7 +606,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     scanData?.models.find((m) => `${m.base_url}||${m.model_id}` === selectedModelKey)?.loaded
   )
 
-  const isBusyAny = isConnectingBridge || isSettingUpLlm || step1Animating || isProcessingRu || isProcessingEn
+  const isBusyAny = isConnectingBridge || isSettingUpLlm || step1Working || isProcessingRu || isProcessingEn
 
   const handleStepSelect = (step: number) => {
     if (isBusyAny) return
@@ -550,7 +617,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
   const handlePrimaryContinue = () => {
     if (activeStep === 1) {
-      if (step1Animating) return
+      if (step1Working) return
       if (step1Done) {
         setActiveStep(2)
       } else {
@@ -580,7 +647,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
   const primaryLabel =
     activeStep === 1
-      ? isConnectingBridge
+      ? isConnectingBridge || step1Working
         ? 'Проверка...'
         : step1Done
           ? 'Продолжить'
@@ -597,7 +664,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
   const primaryDisabled =
     activeStep === 1
-      ? isConnectingBridge || bridgeState === 'checking' || step1Animating
+      ? isConnectingBridge || bridgeState === 'checking' || step1Working
       : activeStep === 2
         ? isSettingUpLlm ||
           isScanningLlm ||
@@ -665,46 +732,45 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
               <div className="mb-4 shrink-0">
                 <h1 className="text-xl font-medium tracking-tight text-white">
                   {step1Done
-                    ? 'Агент подключён'
-                    : bridgeState === 'auth_required'
-                      ? 'Требуется ключ доступа'
+                    ? 'Агент готов'
+                    : step1Working
+                      ? agentUpdateState === 'updating' || agentUpdateState === 'restarting'
+                        ? 'Обновление агента'
+                        : 'Проверка агента'
                       : 'Подключение к агенту'}
                 </h1>
               </div>
 
               <div className="shrink-0 space-y-3">
-                <div className="flex items-center justify-between text-xs">
+                <div className="flex items-center justify-between text-xs" role="status" aria-live="polite">
                   <span className={step1Done ? 'text-neutral-300' : 'text-neutral-400'}>
                     {step1Done
-                      ? 'Соединение установлено'
-                      : connectStage === 'wake'
-                        ? 'Будим агента'
-                        : 'Устанавливаем соединение'}
+                      ? agentUpdateLabel
+                      : step1Working
+                        ? agentUpdateLabel
+                        : connectStage === 'wake'
+                          ? 'Будим установленного агента'
+                          : 'Устанавливаем соединение'}
                   </span>
-                  {!step1Done && (
-                    <span className="text-neutral-500 font-mono tabular-nums">
-                      {connectElapsedSec > 0 ? `${connectElapsedSec}s` : '\u00A0'}
-                    </span>
-                  )}
+                  <span className="text-neutral-500 font-mono tabular-nums">
+                    {bridgeState === 'online'
+                      ? `${Math.round(connectProgressPct)}%`
+                      : connectElapsedSec > 0
+                        ? `${connectElapsedSec}s`
+                        : '\u00A0'}
+                  </span>
                 </div>
-                <div
-                  role="progressbar"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={Math.round(connectProgress * 100)}
-                  className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden"
-                >
-                  <div
-                    className={`h-full rounded-full transition-all duration-700 ease-out ${
-                      step1Done ? 'bg-white' : 'bg-white/60 animate-pulse'
-                    }`}
-                    style={{ width: `${Math.max(connectProgress * 100, 8)}%` }}
-                  />
-                </div>
+                <progress
+                  className="wizard-progress w-full h-1.5"
+                  max={100}
+                  value={Math.round(connectProgressPct)}
+                  data-complete={step1Done ? 'true' : 'false'}
+                  aria-label="Подключение и проверка агента"
+                />
 
                 <ul className="space-y-1.5 pt-1">
-                  {connectSteps.map((s) => (
-                    <li key={s.label} className="flex items-center gap-2.5 text-xs">
+                  {connectSteps.map((s, idx) => (
+                    <li key={idx} className="flex items-center gap-2.5 text-xs">
                       {s.done ? (
                         <span className="shrink-0 w-3.5 h-3.5 rounded-full bg-white/90 flex items-center justify-center animate-check-in">
                           <svg
@@ -740,51 +806,21 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 )}
 
                 {bridgeState === 'auth_required' && (
-                  <div className="bg-white/[0.03] rounded-xl p-4 space-y-3">
-                    <div>
-                      <label
-                        htmlFor="bridge-token-input"
-                        className="block text-xs text-neutral-400 mb-1.5"
-                      >
-                        Ключ доступа
-                      </label>
-                      <div className="relative">
-                        <input
-                          id="bridge-token-input"
-                          type={showToken ? 'text' : 'password'}
-                          autoComplete="off"
-                          autoCorrect="off"
-                          autoCapitalize="none"
-                          spellCheck={false}
-                          value={tokenInput}
-                          onChange={(e) => {
-                            setTokenInput(e.target.value)
-                            if (bridgeFeedback) setBridgeFeedback(null)
-                          }}
-                          placeholder="Вставьте ключ"
-                          className="w-full h-9 pl-3 pr-16 rounded-lg bg-white/[0.05] focus:bg-white/[0.08] outline-none text-xs font-mono text-white transition-colors focus-visible:ring-2 focus-visible:ring-white/30"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowToken((v) => !v)}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] text-neutral-400 hover:text-white px-1.5 py-0.5 cursor-pointer"
-                        >
-                          {showToken ? 'Скрыть' : 'Показать'}
-                        </button>
-                      </div>
-                    </div>
+                  <div className="bg-white/[0.03] rounded-xl p-4 flex items-center justify-between gap-3">
+                    <span className="text-xs text-neutral-300">
+                      Подтвердите автоматическое подключение локального агента в браузере.
+                    </span>
                     <button
                       type="button"
-                      onClick={handleBridgeConnect}
-                      disabled={isConnectingBridge}
-                      className="text-xs font-medium text-neutral-300 hover:text-white px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] transition-colors cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+                      onClick={handleLaunchAgent}
+                      className="text-xs font-medium text-neutral-950 bg-white hover:bg-neutral-200 px-3 py-1.5 rounded-lg transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
                     >
-                      {isConnectingBridge ? 'Проверка...' : 'Подключить'}
+                      Подключить агента
                     </button>
                   </div>
                 )}
 
-                {!step1Done && connectElapsedSec >= 15 && (
+                {!step1Done && bridgeState !== 'online' && connectElapsedSec >= 15 && (
                   <div className="space-y-3 pt-1 border-t border-white/[0.06]">
                     <div className="flex flex-wrap items-center gap-4 text-xs text-neutral-500">
                       <button
@@ -841,27 +877,42 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
               <div className="h-[224px] shrink-0">
                 {isScanningLlm && !scanData ? (
-                  <div className="h-full bg-white/[0.03] rounded-xl p-5 flex flex-col justify-center gap-4">
-                    <span className="text-xs text-neutral-400">
-                      Поиск нейросетей на этом компьютере
-                    </span>
-
-                    <div className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden">
-                      <div
-                        className="h-full rounded-full bg-white/60"
-                        style={{ width: `${scanFillPct}%`, transition: 'width 400ms ease-out' }}
-                      />
+                  <div className="h-full bg-white/[0.03] rounded-xl p-5 flex flex-col justify-center gap-3.5">
+                    <div className="flex items-center justify-between text-xs" role="status" aria-live="polite">
+                      <span className="text-neutral-300">
+                        Поиск локальных нейросетей
+                      </span>
+                      <span className="text-neutral-500 font-mono tabular-nums">
+                        {Math.round(scanFillPct)}%
+                      </span>
                     </div>
 
-                    <p className="text-xs text-neutral-500">
+                    <progress
+                      className="wizard-progress w-full h-1.5"
+                      max={100}
+                      value={Math.round(scanFillPct)}
+                      data-complete={scanFillPct >= 100 ? 'true' : 'false'}
+                      aria-label="Поиск локальных нейросетей"
+                    />
+
+                    <p className="text-xs text-neutral-500 truncate">
                       {scanStageLabel || 'Подключение выполнится сразу после завершения поиска'}
                     </p>
                   </div>
                 ) : scanData && scanData.models.length > 0 ? (
                   <div className="h-full flex flex-col">
                     {isScanningLlm && (
-                      <div className="h-1 rounded-full bg-white/[0.06] overflow-hidden mb-2 shrink-0">
-                        <div className="h-full w-1/4 rounded-full bg-white/60 scan-sweep-bar" />
+                      <div className="mb-2.5 shrink-0 space-y-1.5" role="status" aria-live="polite">
+                        <div className="flex items-center justify-between text-[11px] text-neutral-400">
+                          <span className="truncate">{scanStageLabel || 'Поиск локальных нейросетей...'}</span>
+                          <span className="font-mono tabular-nums shrink-0 ml-2">{Math.round(scanFillPct)}%</span>
+                        </div>
+                        <progress
+                          className="wizard-progress w-full h-1"
+                          max={100}
+                          value={Math.round(scanFillPct)}
+                          aria-label="Обновление списка локальных нейросетей"
+                        />
                       </div>
                     )}
                     <div

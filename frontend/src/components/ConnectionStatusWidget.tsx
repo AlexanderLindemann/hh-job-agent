@@ -126,7 +126,8 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
           break
         }
         if (res.state === 'auth_required') {
-          push('Сервер доступен, но требуется ключ доступа (token). Откройте мастер настройки и введите токен.')
+          push('Сервер доступен — выполняется автоматическая авторизация через агента (hhagent://pair)...')
+          window.location.href = 'hhagent://pair'
           outcome = 'auth'
           break
         }

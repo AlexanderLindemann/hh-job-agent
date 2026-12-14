@@ -58,15 +58,51 @@ def find_lmstudio_app() -> Optional[str]:
     return None
 
 
+def _hide_macos_llm_app() -> None:
+    """Скрывает GUI-окно Bionic / LM Studio на macOS, оставляя фоновый сервис API активным."""
+    if sys.platform != "darwin":
+        return
+    script = (
+        'tell application "System Events"\n'
+        '  repeat with procName in {"Bionic", "LM Studio"}\n'
+        '    if exists process procName then\n'
+        '      set visible of process procName to false\n'
+        '    end if\n'
+        '  end repeat\n'
+        'end tell'
+    )
+    try:
+        subprocess.run(
+            ["osascript", "-e", script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
 def launch_lmstudio_app() -> bool:
-    """Запускает приложение LM Studio / Bionic (best effort после перезагрузки компьютера)."""
+    """Запускает сервис LM Studio / Bionic в фоне (без всплывающего окна на macOS)."""
     app = find_lmstudio_app()
     if not app:
         return False
     try:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         if sys.platform == "darwin":
-            subprocess.Popen(["open", "-g", app], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            service_bin = os.path.join(app, "Contents", "MacOS", "Bionic")
+            if os.path.exists(service_bin):
+                subprocess.Popen(
+                    [service_bin, "--run-as-service"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            else:
+                subprocess.Popen(["open", "-g", "-j", app], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(1.0)
+            _hide_macos_llm_app()
         else:
             subprocess.Popen([app], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
         return True
@@ -179,6 +215,7 @@ def try_autostart_server(port=1235):
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         subprocess.run([LMS_BIN, "server", "start", "--port", str(port), "--cors"], check=True, capture_output=True, text=True, timeout=15, creationflags=creationflags)
         time.sleep(2)
+        _hide_macos_llm_app()
         return True
     except Exception as e:
         print(f"Не удалось автоматически запустить сервер: {e}")

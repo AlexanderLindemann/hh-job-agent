@@ -60,7 +60,7 @@ export default function App() {
   const [bridgeGeneration, setBridgeGeneration] = useState(0)
   const [onboardingStatus, setOnboardingStatus] = useState<OnboardingStatusPayload | null>(null)
   const [onboardingChecked, setOnboardingChecked] = useState(false)
-  const [onboardingActive, setOnboardingActive] = useState(false)
+  const [onboardingActive, setOnboardingActive] = useState(true)
   const [isWizardManuallyOpen, setIsWizardManuallyOpen] = useState(false)
   const [wizardInitialStep, setWizardInitialStep] = useState<1 | 2 | 3 | undefined>(undefined)
   const [resumeRefreshTick, setResumeRefreshTick] = useState(0)
@@ -89,11 +89,8 @@ export default function App() {
     }
   }
 
-  const verifyBridgeConnection = async (
-    customBase?: string,
-    token?: string
-  ): Promise<BridgeHealthResult> => {
-    const res = await probeBridgeHealth(customBase, token)
+  const verifyBridgeConnection = async (): Promise<BridgeHealthResult> => {
+    const res = await probeBridgeHealth()
     setBridgeState(res.state)
     setBridgeError(res.error || null)
     if (res.state === 'online') {

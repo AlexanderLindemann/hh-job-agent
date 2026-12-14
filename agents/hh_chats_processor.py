@@ -8,7 +8,14 @@ import hashlib
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, List, Set
 
-from core.llm import answer_screening_question, analyze_and_reply_hh_chat, generate_followup_reminder, load_qa_answers, get_qa_answers_hash
+from core import llm as core_llm
+from core.llm import (
+    answer_screening_question,
+    analyze_and_reply_hh_chat,
+    generate_followup_reminder,
+    load_qa_answers,
+    get_qa_answers_hash,
+)
 from ats.captcha_solver import check_and_solve_captcha
 from core.browser_streamer import update_stream, get_active_streamer
 from core import browser_resilience
@@ -1711,7 +1718,8 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                     resume_text=resume_text,
                     qa_cfg=qa_cfg,
                     candidate_cfg=candidate_cfg,
-                    available_options=avail_options_texts
+                    available_options=avail_options_texts,
+                    auto_learn=False,
                 )
 
                 if analysis.get("llm_error") or "Сбой анализа LLM" in str(analysis.get("question_summary") or ""):
@@ -1807,6 +1815,10 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                     chosen_val = selected_opt if is_option_choice else reply_text
 
                     print(f"   Вопрос работодателя: {q_summary}")
+                    matched_rules = analysis.get("matched_qa_rules") or []
+                    if isinstance(matched_rules, list) and matched_rules:
+                        rules_preview = "; ".join(str(r)[:90] for r in matched_rules[:3])
+                        print(f"   Применены правила БЗ: {rules_preview}")
                     if is_option_choice:
                         print(f"   Нейросеть выбрала вариант: \"{chosen_val}\" (из доступных: {avail_options_texts})")
                     else:
@@ -1845,6 +1857,20 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                         answered_count += 1
                         msg_label = f"Выбран вариант: {final_reply_text}" if is_option_choice else f"Ответ отправлен: {final_reply_text[:60]}"
                         print(f"   ✉{msg_label}")
+                        try:
+                            core_llm.log_question_to_queue(incoming_text[:200], final_reply_text, source="hh_chat_reply")
+                            q_for_learn = (q_summary or incoming_text[:300]).strip()
+                            core_llm.auto_learn_and_save_qa_answer(
+                                llm_client,
+                                model_name,
+                                q_for_learn,
+                                final_reply_text,
+                                candidate_cfg=candidate_cfg,
+                                qa_cfg=qa_cfg,
+                                chosen_option=final_reply_text if is_option_choice else None,
+                            )
+                        except Exception:
+                            pass
                         notify_user_macos("HH.ru ✉Ответ отправлен!", f"{co}: {final_reply_text[:60]}")
                         update_stream(action=f"Ответ отправлен: {co}", url=page.url, page=page)
                         save_or_update_chat_state(
@@ -2220,7 +2246,8 @@ def _process_single_reminder_chat(
                 resume_text=resume_text,
                 qa_cfg=qa_cfg,
                 candidate_cfg=candidate_cfg,
-                available_options=avail_options_texts
+                available_options=avail_options_texts,
+                auto_learn=False,
             )
 
             if analysis.get("llm_error") or "Сбой анализа LLM" in str(analysis.get("question_summary") or ""):
@@ -2322,6 +2349,10 @@ def _process_single_reminder_chat(
                 chosen_val = selected_opt if is_option_choice else reply_text
 
                 print(f"   Вопрос работодателя: {q_summary}")
+                matched_rules = analysis.get("matched_qa_rules") or []
+                if isinstance(matched_rules, list) and matched_rules:
+                    rules_preview = "; ".join(str(r)[:90] for r in matched_rules[:3])
+                    print(f"   Применены правила БЗ: {rules_preview}")
                 if is_option_choice:
                     print(f"   Нейросеть выбрала вариант: \"{chosen_val}\" (из доступных: {avail_options_texts})")
                 else:
@@ -2360,6 +2391,20 @@ def _process_single_reminder_chat(
                     answered_delta += 1
                     msg_label = f"Выбран вариант: {final_reply_text}" if is_option_choice else f"Ответ отправлен: {final_reply_text[:60]}"
                     print(f"   ✉{msg_label}")
+                    try:
+                        core_llm.log_question_to_queue(incoming_text[:200], final_reply_text, source="hh_chat_reply")
+                        q_for_learn = (q_summary or incoming_text[:300]).strip()
+                        core_llm.auto_learn_and_save_qa_answer(
+                            llm_client,
+                            model_name,
+                            q_for_learn,
+                            final_reply_text,
+                            candidate_cfg=candidate_cfg,
+                            qa_cfg=qa_cfg,
+                            chosen_option=final_reply_text if is_option_choice else None,
+                        )
+                    except Exception:
+                        pass
                     notify_user_macos("HH.ru ✉Ответ отправлен!", f"{co}: {final_reply_text[:60]}")
                     save_or_update_chat_state(
                         chat_states, final_key,

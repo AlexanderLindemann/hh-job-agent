@@ -32,6 +32,7 @@ from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
 
 from core import db
+from core import llm as core_llm
 from core import browser_resilience
 from core.browser_streamer import BrowserStreamer, get_active_streamer
 from core.llm import (
@@ -1096,6 +1097,7 @@ def _process_telegram_chat_dialogue(
         resume_text=resume_text,
         qa_cfg=qa_cfg,
         candidate_cfg=candidate_cfg,
+        auto_learn=False,
     )
 
     if analysis.get("llm_error"):
@@ -1198,6 +1200,17 @@ def _process_telegram_chat_dialogue(
 
         print(f"[@{clean_target}] Ответ отправлен и подтверждён в чате!")
         db.log_employer_question(q_summary, reply_text, source="telegram_chat")
+        try:
+            core_llm.auto_learn_and_save_qa_answer(
+                llm_client,
+                model_name,
+                q_summary,
+                reply_text,
+                candidate_cfg=candidate_cfg,
+                qa_cfg=qa_cfg,
+            )
+        except Exception:
+            pass
         _notify_telegram_event("Telegram Ответ отправлен", f"{open_info}: {q_summary[:70]}")
         base_state.update({
             "status": "replied",

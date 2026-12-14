@@ -668,7 +668,12 @@ def scan_local_llm_providers_stream(project_dir: Path) -> Generator[Dict[str, An
     ram_gb = get_system_ram_gb()
     recommended_ollama = _recommend_ollama_multimodal_model(ram_gb)
 
-    yield {"type": "stage", "stage": "lmstudio", "label": "Поиск нейросетей: Bionic / LM Studio..."}
+    yield {
+        "type": "stage",
+        "stage": "lmstudio",
+        "progress": 10,
+        "label": "Проверка локального сервера Bionic / LM Studio...",
+    }
 
     providers: List[Dict[str, Any]] = []
     discovered_models: List[Dict[str, Any]] = []
@@ -714,6 +719,12 @@ def scan_local_llm_providers_stream(project_dir: Path) -> Generator[Dict[str, An
 
     auto_started_provider = None
     if not lm_online_url and (lms_installed or lm_app_path):
+        yield {
+            "type": "stage",
+            "stage": "lmstudio_start",
+            "progress": 18,
+            "label": "Запуск фонового сервиса Bionic / LM Studio...",
+        }
         if lms_installed:
             try:
                 check_llm_status.try_autostart_server(port=1235)
@@ -724,14 +735,28 @@ def scan_local_llm_providers_stream(project_dir: Path) -> Generator[Dict[str, An
                 check_llm_status.launch_lmstudio_app()
             except Exception:
                 pass
-        for _ in range(20):
+        for poll_idx in range(20):
             time.sleep(1.0)
             lm_online_url, lm_loaded_ids = _probe_lm_urls()
             if lm_online_url:
                 auto_started_provider = "lmstudio"
+                check_llm_status._hide_macos_llm_app()
                 break
+            if poll_idx % 2 == 1:
+                pct = min(20 + (poll_idx + 1), 44)
+                yield {
+                    "type": "stage",
+                    "stage": "lmstudio_wait",
+                    "progress": pct,
+                    "label": "Ожидание готовности локального сервера нейросетей...",
+                }
 
-    yield {"type": "stage", "stage": "catalog", "label": "Каталог моделей и проверка загруженной нейросети..."}
+    yield {
+        "type": "stage",
+        "stage": "catalog",
+        "progress": 50,
+        "label": "Чтение каталога установленных моделей...",
+    }
 
     lms_catalog = []
     if lms_installed:
@@ -752,6 +777,13 @@ def scan_local_llm_providers_stream(project_dir: Path) -> Generator[Dict[str, An
     ):
         catalog_keys = {str(e.get("key") or "") for e in lms_catalog}
         if not catalog_keys or prev_model in catalog_keys:
+            short_prev = check_llm_status.get_model_short_name(prev_model)
+            yield {
+                "type": "stage",
+                "stage": "autoload",
+                "progress": 64,
+                "label": f"Проверка и загрузка активной модели ({short_prev})...",
+            }
             try:
                 ok_load, _load_err = check_llm_status.try_autoload_model_with_reason(prev_model, unload_others=True)
             except Exception:
@@ -762,6 +794,12 @@ def scan_local_llm_providers_stream(project_dir: Path) -> Generator[Dict[str, An
                     lms_catalog = check_llm_status.list_available_models()
                 except Exception:
                     pass
+                yield {
+                    "type": "stage",
+                    "stage": "autoload_done",
+                    "progress": 76,
+                    "label": f"Модель {short_prev} готова",
+                }
 
     if lm_online_url or lms_installed or lm_app_path:
         target_lm_url = lm_online_url or lm_urls[0]
@@ -783,13 +821,24 @@ def scan_local_llm_providers_stream(project_dir: Path) -> Generator[Dict[str, An
         for mid in lm_loaded_ids:
             _add_model("lmstudio", "Bionic / LM Studio", target_lm_url, mid, loaded=True)
 
-    yield {"type": "stage", "stage": "ollama", "label": "Поиск нейросетей: Ollama..."}
+    yield {
+        "type": "stage",
+        "stage": "ollama",
+        "progress": 82,
+        "label": "Поиск нейросетей: Ollama...",
+    }
 
     ollama_bin = _find_ollama_binary()
     ollama_base = "http://127.0.0.1:11434/v1"
     ollama_tags = _http_get_json("http://127.0.0.1:11434/api/tags", timeout=1.2)
     ollama_online = ollama_tags is not None
     if ollama_bin and not ollama_online:
+        yield {
+            "type": "stage",
+            "stage": "ollama_start",
+            "progress": 87,
+            "label": "Запуск локального сервиса Ollama...",
+        }
         if _ensure_ollama_running(ollama_bin):
             ollama_tags = _http_get_json("http://127.0.0.1:11434/api/tags", timeout=1.2)
             ollama_online = ollama_tags is not None
@@ -809,7 +858,12 @@ def scan_local_llm_providers_stream(project_dir: Path) -> Generator[Dict[str, An
                 if m_name:
                     _add_model("ollama", "Ollama", ollama_base, m_name, loaded=True)
 
-    yield {"type": "stage", "stage": "others", "label": "Поиск локальных OpenAI-совместимых серверов..."}
+    yield {
+        "type": "stage",
+        "stage": "others",
+        "progress": 93,
+        "label": "Проверка локальных OpenAI-совместимых серверов...",
+    }
 
     for port, label in ((8080, "llama.cpp Server"), (8001, "Local OpenAI Server"), (5000, "Local LLM Server")):
         u = f"http://127.0.0.1:{port}/v1"
@@ -830,6 +884,8 @@ def scan_local_llm_providers_stream(project_dir: Path) -> Generator[Dict[str, An
 
     yield {
         "type": "result",
+        "progress": 100,
+        "label": "Поиск нейросетей завершён",
         "data": {
             "os": sys.platform,
             "system_ram_gb": ram_gb,
@@ -1837,6 +1893,8 @@ def process_uploaded_resume_stream(
 
     yield {
         "type": "result",
+        "progress": 100,
+        "label": "Поиск нейросетей завершён",
         "data": {
             "lang": lang_norm,
             "saved_cv_path": saved_cv_path,

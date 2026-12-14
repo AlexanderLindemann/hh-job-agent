@@ -231,8 +231,13 @@ def main():
         print(f"Registered hhagent:// handler: {res}")
 
     if args.uri.startswith("hhagent://"):
-        ok = ensure_bridge_running(port=args.port)
-        print("Bridge running" if ok else f"Failed to start bridge: {_bridge_failure_reason(args.port)}")
+        uri_action = args.uri[len("hhagent://"):].strip("/").lower()
+        if uri_action in ("pair", "auth", "open"):
+            url = open_web_ui(web_url=args.web_url, port=args.port)
+            print(f"Bridge paired. Opened: {url.split('#')[0]}")
+        else:
+            ok = ensure_bridge_running(port=args.port)
+            print("Bridge running" if ok else f"Failed to start bridge: {_bridge_failure_reason(args.port)}")
     elif args.open:
         url = open_web_ui(web_url=args.web_url, port=args.port)
         print(f"Bridge ready. Opened: {url.split('#')[0]}")

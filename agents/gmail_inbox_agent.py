@@ -877,8 +877,9 @@ def analyze_email_with_llm(client, model_name: str, cfg: dict, email_data: dict,
         except Exception:
             pass
 
-    from core.llm import build_qa_knowledge_context, load_qa_answers
+    from core.llm import build_candidate_knowledge_context, build_qa_knowledge_context, load_qa_answers
     qa_cfg = load_qa_answers()
+    dossier = build_candidate_knowledge_context(candidate, lang="ru")
     target_q = f"{sender} {subj} {clean_body[:400]}"
     qa_context = build_qa_knowledge_context(qa_cfg, lang="ru", target_query=target_q, max_items=None)
 
@@ -886,8 +887,8 @@ def analyze_email_with_llm(client, model_name: str, cfg: dict, email_data: dict,
         return f"""Ты персональный ИИ-ассистент Александра Линдеманна (Senior Java / Kotlin Backend Developer).
 Проанализируй входящее письмо и классифицируй его СТРОГО по смыслу:
 
-СОИСКАТЕЛЬ:
-{cand_info}
+СОИСКАТЕЛЬ И РЕЗЮМЕ:
+{dossier}
 
 БАЗА ПРОВЕРЕННЫХ ОТВЕТОВ СОИСКАТЕЛЯ (ПЕРВОИСТОЧНИК ИСТИНЫ):
 {qa_context}
@@ -911,10 +912,13 @@ def analyze_email_with_llm(client, model_name: str, cfg: dict, email_data: dict,
    - Прямой или вежливый отказ работодателя по кандидатуре ("не готовы пригласить", "not moving forward", "decided to pursue other candidates", "вынуждены отказать", "выбрали другого кандидата", "regret to inform").
 
 4. "requires_action" (is_job_related: true):
-   - СТРОГО И ТОЛЬКО: Живой рекрутер или работодатель ПРИГЛАШАЕТ на интервью / собеседование / скрининг (Zoom, Google Meet, Teams, ссылка на Calendly для выбора слота), либо прислали тестовое задание или оффер, либо живой рекрутер задал конкретные вопросы по опыту/зарплате/стеку.
-   - Если рекрутер задал вопросы (зарплатные ожидания, опыт, стек технологий, Camunda, Kafka, удаленный формат, локация, срок выхода, английский):
-     В поле "suggested_reply" сформируй естественный, вежливый и точный ответ от первого лица соискателя СТРОГО на основе БАЗЫ ПРОВЕРЕННЫХ ОТВЕТОВ СОИСКАТЕЛЯ выше!
-     Установи "confidence": "high" и "action_type": "answer_simple_questions" (или "send_cv" если требуется резюме).
+   - СТРОГО И ТОЛЬКО: Живой рекрутер или работодатель ПРИГЛАШАЕТ на интервью / собеседование / скрининг (Zoom, Google Meet, Teams, ссылка на Calendly для выбора слота), либо прислали тестовое задание или оффер, либо живой рекрутер задал конкретные вопросы по опыту/зарплате/стеку/каналу связи.
+   - Если рекрутер задал вопросы или предложил способ связи/этап:
+     1) Сначала заполни `question_dimension` (что именно спрашивается), `matched_qa_rules` (все подходящие пункты `[QA#N]`, включая запреты и директивы) и `resume_facts_used` (точные даты/стаж с учётом СЕГОДНЯШНЕЙ ДАТЫ).
+     2) В поле `suggested_reply` сформируй естественный, вежливый и точный ответ от первого лица соискателя СТРОГО выполняя директивы и факты из БАЗЫ ПРОВЕРЕННЫХ ОТВЕТОВ и резюме:
+        - Если правило Q&A запрещает канал/условие или содержит директиву (например «предложи известные контакты из базы знаний»), строго выполни её, подставив реальные контакты (не копируй саму инструкцию дословно!).
+        - Если спрашивают срок / сколько лет опыта — обязательно укажи конкретный срок (по датам резюме или Q&A) либо честно сообщи об отсутствии коммерческого опыта, не отвечая только количеством проектов.
+     3) Установи "confidence": "high" и "action_type": "answer_simple_questions" (или "send_cv" если требуется резюме).
    - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО относить сюда автоматические отписки о получении резюме ("мы получили вашу заявку...") или рассылки проектов!
 
 Ответь СТРОГО валидным JSON:
@@ -928,6 +932,9 @@ def analyze_email_with_llm(client, model_name: str, cfg: dict, email_data: dict,
     "requires_cv": false,
     "cv_lang": "ru" | "en",
     "confidence": "high" | "low",
+    "question_dimension": "какой именно аспект/действие запрашивается",
+    "matched_qa_rules": ["QA#N: суть правила/факта"],
+    "resume_facts_used": "даты и факты из резюме или пустая строка",
     "suggested_reply": "готовый текст ответа соискателя на основе проверенной базы или пустая строка"
   }}
 }}"""

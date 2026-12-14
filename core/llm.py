@@ -6,6 +6,7 @@ import time
 import tempfile
 import threading
 import contextlib
+from datetime import datetime
 from openai import OpenAI
 from core import llm_tracker
 
@@ -1256,6 +1257,7 @@ def save_qa_answer(
     auto_learned: bool = False,
     source_question: Optional[str] = None,
     merge_index: Optional[int] = None,
+    allow_keyword_merge: bool = True,
 ):
     """Сохраняет новую или объединяет существующую запись в qa_answers.json."""
     try:
@@ -1271,8 +1273,9 @@ def save_qa_answer(
         if merge_index is not None and 0 <= merge_index < len(answers_list):
             target = answers_list[merge_index]
             existing_kws = [str(k).lower() for k in target.get("keywords", [])]
+            max_kw = 6 if not target.get("auto_learned") else 10
             for k in clean_kw:
-                if k not in existing_kws and len(target.get("keywords", [])) < 12:
+                if k not in existing_kws and len(target.get("keywords", [])) < max_kw:
                     target.setdefault("keywords", []).append(k)
                     existing_kws.append(k)
             if clean_src:
@@ -1282,18 +1285,22 @@ def save_qa_answer(
             print(f"База Q&A: вопрос объединён с существующей записью #{merge_index + 1} ({target.get('keywords', [])[:2]})")
         else:
             existing = None
-            for item in answers_list:
-                item_kw = [str(k).lower() for k in item.get("keywords", [])]
-                if any(k in item_kw for k in clean_kw):
-                    existing = item
-                    break
+            if allow_keyword_merge:
+                for item in answers_list:
+                    item_kw = [str(k).lower() for k in item.get("keywords", [])]
+                    if any(k in item_kw for k in clean_kw):
+                        existing = item
+                        break
 
             if existing:
                 if not existing.get("answer"):
                     existing["answer"] = answer
+                existing_kws = [str(x).lower() for x in existing.get("keywords", [])]
+                max_kw = 6 if not existing.get("auto_learned") else 10
                 for k in clean_kw:
-                    if k not in [str(x).lower() for x in existing.get("keywords", [])]:
+                    if k not in existing_kws and len(existing.get("keywords", [])) < max_kw:
                         existing.setdefault("keywords", []).append(k)
+                        existing_kws.append(k)
                 if clean_src:
                     srcs = existing.setdefault("source_questions", [])
                     if clean_src not in srcs:
@@ -1341,7 +1348,7 @@ def auto_learn_and_save_qa_answer(
     if not client or not model_name:
         return False
 
-    target_path = file_path or QA_DATABASE_PATH
+    target_path = file_path or _get_data_file("qa_answers.json")
     data = load_qa_answers(target_path)
     existing_items = data.get("answers", [])
 
@@ -1367,12 +1374,15 @@ def auto_learn_and_save_qa_answer(
 
 ЗАДАЧА:
 1. Определи, является ли это переиспользуемым вопросом о кандидате (опыт, стек, навыки, зарплата, формат работы, контакты, локация, сроки, отношение к тестовым/ИИ-интервью/оформлению/релокации и т.п.):
-   - `should_save`: `false`, если это технический чекбокс согласия на обработку персональных данных / GDPR / политику конфиденциальности, капча, ввод пароля логина, или одноразовая задача с кодом/SQL-запросом без отношения к профилю кандидата.
+   - `should_save`: `false`, если это технический чекбокс согласия на обработку персональных данных / GDPR / политику конфиденциальности, капча, ввод пароля логина, одноразовая задача с кодом/SQL, ИЛИ ситуативная переписка («Здравствуйте, сейчас напишу...»), которая не несёт нового переиспользуемого факта о кандидате.
    - `should_save`: `true` для любых вопросов о кандидате как специалисте или человеке (включая ответы «Да»/«Нет» на закрытые вопросы — тогда сформулируй из пары «вопрос + Да/Нет» полноценный понятный факт!).
-2. Если `should_save` == `true`, проверь СУЩЕСТВУЮЩИЕ ЗАПИСИ БАЗЫ Q&A выше:
-   - Если в базе УЖЕ есть запись про эту же тему/смысл (даже другими словами или на другом языке) -> установи `"action": "merge"`, укажи `"merge_index": <int>` (индекс существующей записи).
-   - Если такой темы в базе ещё нет -> установи `"action": "create"`, `"merge_index": null`.
-3. Поле `"keywords"`: 2-4 краткие ключевые темы/формулировки (в нижнем регистре, RU и/или EN), отражающие суть вопроса.
+2. Если `should_save` == `true`, СТРОГО проверь СУЩЕСТВУЮЩИЕ ЗАПИСИ БАЗЫ Q&A выше:
+   - Устанавливай `"action": "merge"` и `"merge_index": <int>` ТОЛЬКО если существующая запись отвечает на **ТОТ ЖЕ конкретный вопрос и тот же аспект** (её `answer` уже прямо отвечает на ВОПРОС выше)!
+   - ЗАПРЕЩЕНО объединять (`merge`) разные аспекты одной широкой темы! Например:
+     * Вопрос про СРОК / КОЛИЧЕСТВО ЛЕТ опыта с технологией НЕ объединяй с записью, где указано только количество проектов без срока!
+     * Вопрос про конкретный мессенджер/канал связи (например MAX) НЕ объединяй с ФИО или с другим каналом!
+   - Если точной совпадающей по аспекту записи в базе нет -> установи `"action": "create"`, `"merge_index": null`.
+3. Поле `"keywords"`: 2-4 конкретные (НЕ общие вроде «связь» или «опыт работы») ключевые формулировки (в нижнем регистре, RU и/или EN), точно отражающие суть и аспект вопроса.
 4. Поле `"concise_answer"`: один лаконичный, самодостаточный ответ-факт от 1-го лица без воды, без длинных тире («—») и без точки в конце (если `action == "create"`, именно он сохранится в базу для последующего просмотра/правки пользователем).
 
 Ответь СТРОГО валидным JSON:
@@ -1427,6 +1437,7 @@ def auto_learn_and_save_qa_answer(
                 auto_learned=True,
                 source_question=q_clean[:300],
                 merge_index=None,
+                allow_keyword_merge=False,
             )
 
         global _QA_ANSWERS_CACHE, _QA_ANSWERS_MTIME
@@ -1548,8 +1559,11 @@ def build_qa_knowledge_context(
     Формирует ПОЛНЫЙ структурированный контекст базы проверенных ответов соискателя (qa_answers.json)
     для передачи в промпт нейросети.
     По умолчанию max_items=None — передаются ВСЕ записи базы без обрезки.
-    При наличии target_query наиболее релевантные записи поднимаются вверх списка (для лучшего внимания модели),
-    но ни одна запись не отбрасывается.
+    Записи разделяются на 2 приоритетных блока:
+      1) Проверенные пользователем правила, директивы и факты (auto_learned=False) — высший приоритет.
+      2) Автосохранённые ИИ факты (auto_learned=True) — вторичный приоритет.
+    При наличии target_query более релевантные записи поднимаются вверх внутри своего приоритетного блока,
+    но ни одна запись не отбрасывается. Каждая запись получает стабильный тег [QA#N] для явного цитирования.
     """
     if not qa_cfg or not isinstance(qa_cfg, dict) or not qa_cfg.get("answers"):
         qa_cfg = load_qa_answers()
@@ -1558,46 +1572,97 @@ def build_qa_knowledge_context(
     if not isinstance(answers, list) or not answers:
         return ""
 
-    sorted_answers = list(answers)
+    manual_items = [it for it in answers if isinstance(it, dict) and not it.get("auto_learned")]
+    auto_items = [it for it in answers if isinstance(it, dict) and it.get("auto_learned")]
+
     if target_query:
-        q_words = set(re.findall(r'[a-zA-Zа-яА-Я0-9]{3,}', target_query.lower()))
+        q_low = str(target_query).lower()
+        q_words = set(re.findall(r'[a-zA-Zа-яА-ЯёЁ0-9]{2,}', q_low))
 
         def relevance_score(item):
-            kws = [str(k).lower() for k in item.get("keywords", [])]
+            kws = [str(k).lower() for k in (item.get("keywords") or [])]
+            ans_low = str(item.get("answer", "")).lower()
+            src_low = " ".join(str(sq).lower() for sq in (item.get("source_questions") or [])[:3])
             score = 0
             for kw in kws:
-                if any(w in kw for w in q_words):
-                    score += 2
-                if kw in target_query.lower():
-                    score += 5
+                if kw and kw in q_low:
+                    score += 6
+                kw_tokens = set(re.findall(r'[a-zA-Zа-яА-ЯёЁ0-9]{2,}', kw))
+                for w in q_words:
+                    if w in kw_tokens:
+                        score += 4
+                    elif len(w) >= 3 and w in kw:
+                        score += 2
+            for w in q_words:
+                if len(w) >= 3:
+                    if w in ans_low:
+                        score += 1
+                    if w in src_low:
+                        score += 1
             return score
 
-        sorted_answers.sort(key=relevance_score, reverse=True)
+        manual_items.sort(key=relevance_score, reverse=True)
+        auto_items.sort(key=relevance_score, reverse=True)
 
-    if max_items and len(sorted_answers) > max_items:
-        sorted_answers = sorted_answers[:max_items]
+    if max_items:
+        if len(manual_items) >= max_items:
+            manual_items = manual_items[:max_items]
+            auto_items = []
+        else:
+            auto_items = auto_items[: max_items - len(manual_items)]
 
     lines = []
     is_en = (lang == "en")
+    idx = 1
     if is_en:
-        lines.append("=== VERIFIED CANDIDATE Q&A KNOWLEDGE BASE (ALL ENTRIES, PRIMARY SOURCE OF TRUTH) ===")
-        lines.append("Compare all incoming questions, Yes/No choices, and form fields against EVERY entry below:")
-        for i, item in enumerate(sorted_answers, 1):
+        lines.append("=== MANDATORY CANDIDATE RULES & VERIFIED Q&A KNOWLEDGE BASE (HIGHEST PRIORITY — CHECK EVERY ENTRY!) ===")
+        lines.append(
+            "IMPORTANT: Entries below contain both verified facts AND binding candidate policies/prohibitions/directives:\n"
+            "- Any rule, refusal, or restriction from the candidate (e.g. refusing a messenger/channel, test task, AI recruiter, or office work) is MANDATORY and overrides default polite agreement.\n"
+            "- If an entry contains a meta-instruction for you (e.g. 'offer the candidate's known contacts from the knowledge base'), NEVER echo the instruction text to the employer — EXECUTE it using the candidate's real contacts/data from the knowledge base.\n"
+            "- NEVER blindly copy a Q&A answer that addresses a different aspect than asked (e.g. copying project count when asked 'how many years/how long'). Answer the exact requested aspect using resume dates and Q&A facts."
+        )
+        for item in manual_items:
             kw_list = [str(k).strip() for k in (item.get("keywords") or []) if str(k).strip()]
             kw = ", ".join(kw_list[:5]) if kw_list else "general"
             ans = str(item.get("answer", "")).strip()
-            lines.append(f"{i}. [{kw}] -> \"{ans}\"")
+            lines.append(f"[QA#{idx}] [{kw}] -> \"{ans}\"")
+            idx += 1
+        if auto_items:
+            lines.append("")
+            lines.append("=== ADDITIONAL AUTO-SAVED FACTS (SECONDARY PRIORITY) ===")
+            for item in auto_items:
+                kw_list = [str(k).strip() for k in (item.get("keywords") or []) if str(k).strip()]
+                kw = ", ".join(kw_list[:4]) if kw_list else "general"
+                ans = str(item.get("answer", "")).strip()
+                lines.append(f"[QA#{idx}] [{kw}] -> \"{ans}\"")
+                idx += 1
         fallback = qa_cfg.get("default_fallback")
         if fallback:
             lines.append(f"General Profile Summary: \"{fallback}\"")
     else:
-        lines.append("=== БАЗА ПРОВЕРЕННЫХ ОТВЕТОВ СОИСКАТЕЛЯ (ПОЛНАЯ БАЗА, ПЕРВОИСТОЧНИК ИСТИНЫ) ===")
-        lines.append("Сверяй ВСЕ вопросы работодателя, кнопки Да/Нет и поля ввода со всеми проверенными фактами ниже:")
-        for i, item in enumerate(sorted_answers, 1):
+        lines.append("=== ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА И ПРОВЕРЕННЫЕ ОТВЕТЫ СОИСКАТЕЛЯ (ВЫСШИЙ ПРИОРИТЕТ — ПРОЧИТАЙ КАЖДЫЙ ПУНКТ!) ===")
+        lines.append(
+            "ВАЖНО: Записи ниже содержат как проверенные факты, так и ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА / ЗАПРЕТЫ / ДИРЕКТИВЫ соискателя:\n"
+            "- Любое правило, отказ или ограничение соискателя (например, запрет/отказ от мессенджера, тестового задания, ИИ-рекрутера, офиса) ОБЯЗАТЕЛЬНО К ИСПОЛНЕНИЮ и ВСЕГДА важнее стандартной вежливости («Хорошо, сейчас напишу»).\n"
+            "- Если в записи написана директива для тебя (например, «предложи известные контакты соискателя из базы знаний»), НИКОГДА не копируй саму инструкцию работодателю — ВЫПОЛНИ её, подставив реальные контакты/данные кандидата из базы знаний!\n"
+            "- НИКОГДА не копируй ответ из Q&A вслепую, если он отвечает на другой аспект вопроса (например, спрашивают СРОК/СКОЛЬКО ЛЕТ, а в записи указано только количество проектов) — отвечай строго на заданный аспект с опорой на даты резюме и факты Q&A."
+        )
+        for item in manual_items:
             kw_list = [str(k).strip() for k in (item.get("keywords") or []) if str(k).strip()]
             kw = ", ".join(kw_list[:5]) if kw_list else "общие вопросы"
             ans = str(item.get("answer", "")).strip()
-            lines.append(f"{i}. [{kw}] -> \"{ans}\"")
+            lines.append(f"[QA#{idx}] [{kw}] -> \"{ans}\"")
+            idx += 1
+        if auto_items:
+            lines.append("")
+            lines.append("=== ДОПОЛНИТЕЛЬНЫЕ АВТОСОХРАНЁННЫЕ ФАКТЫ (ВТОРИЧНЫЙ ПРИОРИТЕТ) ===")
+            for item in auto_items:
+                kw_list = [str(k).strip() for k in (item.get("keywords") or []) if str(k).strip()]
+                kw = ", ".join(kw_list[:4]) if kw_list else "общие вопросы"
+                ans = str(item.get("answer", "")).strip()
+                lines.append(f"[QA#{idx}] [{kw}] -> \"{ans}\"")
+                idx += 1
         fallback = qa_cfg.get("default_fallback")
         if fallback:
             lines.append(f"Базовый профиль: \"{fallback}\"")
@@ -1888,8 +1953,12 @@ def build_candidate_knowledge_context(cand=None, lang="ru", resume_text: str = "
                 general_lines.append(f"- Требуется визовое спонсорство: {sp_txt}")
 
     general_block = "\n".join(general_lines)
+    today_str = datetime.now().strftime("%Y-%m-%d")
     if is_en:
-        parts = [f"STRUCTURED CANDIDATE RESUME:\n{resume_digest}"]
+        parts = [
+            f"CURRENT DATE: {today_str} (use this date to calculate exact years/months of experience from resume ranges like '03/2023 – Present').",
+            f"STRUCTURED CANDIDATE RESUME:\n{resume_digest}",
+        ]
         if general_block:
             parts.append(f"GENERAL CANDIDATE INFO:\n{general_block}")
         parts.append(
@@ -1899,7 +1968,10 @@ def build_candidate_knowledge_context(cand=None, lang="ru", resume_text: str = "
         )
         return "\n\n".join(parts)
     else:
-        parts = [f"СТРУКТУРИРОВАННОЕ РЕЗЮМЕ СОИСКАТЕЛЯ:\n{resume_digest}"]
+        parts = [
+            f"СЕГОДНЯШНЯЯ ДАТА: {today_str} (используй её для точного расчёта стажа в годах/месяцах по датам из резюме, например «03/2023 – наст. время»).",
+            f"СТРУКТУРИРОВАННОЕ РЕЗЮМЕ СОИСКАТЕЛЯ:\n{resume_digest}",
+        ]
         if general_block:
             parts.append(f"ОБЩИЕ ДАННЫЕ СОИСКАТЕЛЯ:\n{general_block}")
         parts.append(
@@ -2208,9 +2280,9 @@ def answer_screening_question(
 {qa_context}
 
 INSTRUCTIONS:
-1. Analyze the field/question against ALL entries in the VERIFIED CANDIDATE Q&A KNOWLEDGE BASE and Structured Resume above.
-2. Determine the exact numeric value (e.g., years of experience, salary digits, phone subscriber digits, age, rating).
-3. Output ONLY plain numeric digits (e.g., 6, 2400, 200000, 36, 833018523). No words, currency, punctuation, or thoughts."""
+1. Analyze the field/question against ALL entries in the Q&A KNOWLEDGE BASE and Structured Resume above (note the CURRENT DATE for calculating experience duration from resume date ranges).
+2. Determine the exact numeric value (e.g., years of experience — compute from resume dates if not explicit in Q&A, or 0 if the candidate has no experience with that technology; salary digits, phone subscriber digits, age, rating).
+3. Output ONLY plain numeric digits (e.g., 6, 3, 0, 2400, 200000, 36, 833018523). No words, currency, punctuation, or thoughts."""
                 sys_prompt = "You are a precise data extractor. Output strictly digits only based on the Q&A base and resume."
             else:
                 num_prompt = f"""Вопрос или поле анкеты, требующее строго ЧИСЛОВОЕ значение (HTML input type="number"):
@@ -2221,9 +2293,9 @@ INSTRUCTIONS:
 {qa_context}
 
 ИНСТРУКЦИЯ:
-1. Проанализируй вопрос и сопоставь его со ВСЕЙ БАЗОЙ ПРОВЕРЕННЫХ ОТВЕТОВ (Q&A) и Структурированным резюме выше.
-2. Определи точное число (например: годы опыта по технологии, сумма зарплаты, возраст, оценка 1-10, цифры телефона).
-3. Выведи ТОЛЬКО цифры (например: 6 или 200000 или 36). Без слов, валют, точек и рассуждений."""
+1. Проанализируй вопрос и сопоставь его со ВСЕЙ БАЗОЙ ПРОВЕРЕННЫХ ОТВЕТОВ (Q&A) и Структурированным резюме выше (учитывай СЕГОДНЯШНЮЮ ДАТУ для расчёта стажа по датам резюме).
+2. Определи точное число (например: годы опыта по технологии — вычисли по датам резюме, если в Q&A нет цифры, либо 0, если опыта с этой технологией нет; сумма зарплаты, возраст, оценка 1-10, цифры телефона).
+3. Выведи ТОЛЬКО цифры (например: 6, 3, 0, 200000 или 36). Без слов, валют, точек и рассуждений."""
                 sys_prompt = "Ты точный экстрактор числовых данных. Выводи строго только цифры на основе Q&A и резюме."
 
             resp = safe_chat_completion(
@@ -2261,11 +2333,14 @@ INSTRUCTIONS:
 {qa_context}
 
 INSTRUCTIONS:
-1. Carefully compare the question against ALL entries in the VERIFIED CANDIDATE Q&A KNOWLEDGE BASE and Structured Resume.
-2. Even for simple binary options like 'Yes'/'No' or 'Да'/'Нет', deduce the truthful answer strictly from the Q&A base and resume (e.g. choose 'No' if Q&A states the candidate declines test tasks or AI interviews, or lacks a skill/permit; choose 'Yes' if Q&A/resume confirms it).
-3. CRITICAL: Do NOT copy free-form answer sentences from Q&A if they are not in the numbered options list. Map the candidate's Q&A/resume position to the SINGLE best matching option [0..{len(options) - 1}] by semantic meaning.
-4. Output strictly valid JSON:
+1. Carefully scan ALL `[QA#...]` entries in the Q&A KNOWLEDGE BASE (especially MANDATORY CANDIDATE RULES) and the Structured Resume (using CURRENT DATE to calculate exact years from resume date ranges).
+2. First list matched `[QA#N]` rules/facts in `matched_qa_rules` and relevant resume dates/facts in `resume_facts_used`. Obey any candidate rule/refusal/restriction in Q&A strictly.
+3. Even for simple binary options like 'Yes'/'No' or 'Да'/'Нет', deduce the truthful answer strictly from the Q&A base and resume (e.g. choose 'No' if Q&A states the candidate declines test tasks, AI interviews, or a channel, or lacks a skill/permit; choose 'Yes' if Q&A/resume confirms it).
+4. CRITICAL: Do NOT copy free-form answer sentences from Q&A if they are not in the numbered options list. Map the candidate's Q&A/resume position to the SINGLE best matching option [0..{len(options) - 1}] by semantic meaning.
+5. Output strictly valid JSON:
 {{
+  "matched_qa_rules": ["QA#N: brief rule/fact"],
+  "resume_facts_used": "relevant resume dates/facts or empty string",
   "selected_index": <int 0..{len(options) - 1} or null>,
   "selected_option": "<exact text of the chosen option or null>"
 }}"""
@@ -2280,11 +2355,14 @@ INSTRUCTIONS:
 {qa_context}
 
 ИНСТРУКЦИЯ:
-1. Внимательно сверь суть вопроса со ВСЕМИ записями БАЗЫ ПРОВЕРЕННЫХ ОТВЕТОВ (Q&A) и Структурированным резюме.
-2. Даже если вариантов всего два («Да» / «Нет»), выведи решение строго из фактов базы Q&A и резюме (например: если в Q&A указано, что кандидат НЕ делает тестовые задания, НЕ проходит ИИ-интервью или не имеет прямого техлид-опыта в ERP — выбирай «Нет» / отрицательный вариант; если технология/формат подтверждены — выбирай «Да» / подходящий вариант).
-3. КРИТИЧЕСКИ ВАЖНО: НЕ копируй длинный свободный текст из базы Q&A! Сопоставь смысл позиции соискателя из Q&A с нумерованным списком и выбери ОДИН наиболее подходящий индекс [0..{len(options) - 1}] (например, если в Q&A указан только удаленный формат, а вариант [2] — «Нет, рассматриваю только полностью удаленную работу», выбирай индекс 2). Верни null только если ни один вариант не подходит по фактам.
-4. Ответь строго валидным JSON:
+1. Внимательно просмотри ВСЕ пункты `[QA#...]` (особенно ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА СОИСКАТЕЛЯ) и Структурированное резюме (учитывай СЕГОДНЯШНЮЮ ДАТУ для расчёта стажа по датам резюме).
+2. Сначала выпиши подходящие правила/факты в `matched_qa_rules` и факты/даты резюме в `resume_facts_used`. Строго соблюдай любые запреты и отказы соискателя из Q&A.
+3. Даже если вариантов всего два («Да» / «Нет»), выведи решение строго из фактов базы Q&A и резюме (например: если в Q&A указано, что кандидат НЕ делает тестовые задания, НЕ проходит ИИ-интервью, НЕ использует канал/формат или не имеет опыта с технологией — выбирай «Нет» / отрицательный вариант; если технология/формат подтверждены — выбирай «Да» / подходящий вариант).
+4. КРИТИЧЕСКИ ВАЖНО: НЕ копируй длинный свободный текст из базы Q&A! Сопоставь смысл позиции соискателя из Q&A с нумерованным списком и выбери ОДИН наиболее подходящий индекс [0..{len(options) - 1}] (например, если в Q&A указан только удаленный формат, а вариант [2] — «Нет, рассматриваю только полностью удаленную работу», выбирай индекс 2). Верни null только если ни один вариант не подходит по фактам.
+5. Ответь строго валидным JSON:
 {{
+  "matched_qa_rules": ["QA#N: суть правила/факта"],
+  "resume_facts_used": "даты и факты из резюме или пустая строка",
   "selected_index": <целое число 0..{len(options) - 1} или null>,
   "selected_option": "<точный текст выбранного варианта или null>"
 }}"""
@@ -2298,7 +2376,7 @@ INSTRUCTIONS:
                     {"role": "user", "content": opt_prompt},
                 ],
                 temperature=0.0,
-                max_tokens=300,
+                max_tokens=450,
                 task_name="answer_screening_option",
             )
             choice = resp.choices[0]
@@ -2344,13 +2422,25 @@ INSTRUCTIONS:
 
 {qa_context}
 
-REQUIREMENTS:
-1. Check ALL entries in the VERIFIED CANDIDATE Q&A KNOWLEDGE BASE and Structured Resume above.
-2. If the field asks for direct personal info (full name, Telegram, email, phone, GitHub, portfolio, LinkedIn, citizenship, city, age, salary, notice period, etc.), output the EXACT verified value/rule from Q&A (without extra chatter).
-3. If it is a technical, experience, or open question (including 'what do you know / not know' or 'tell about your stack'), answer accurately and naturally in 1-2 concise sentences in English from the 1st person perspective strictly grounded in the Structured Resume and Q&A (do NOT invent unverified technologies or experience).
-4. Do NOT include markdown formatting, bullet points, robotic cliches, long dashes ('—'), or a trailing period.
-Output ONLY the final value/answer:"""
-        sys_prompt = "You represent candidate Aleksandr Lindemann. Output strictly the exact value or natural 1st-person answer based on Q&A and Structured Resume."
+STEP-BY-STEP GROUNDING REQUIREMENTS (OUTPUT AS STRICT JSON):
+1. `question_dimension`: Identify the EXACT aspect/value being asked (e.g., exact years/duration of experience with a specific tech, direct personal contact field, refusal of a channel/condition, salary expectation).
+2. `matched_qa_rules`: Scan ALL `[QA#...]` entries above (especially MANDATORY CANDIDATE RULES) and list every applicable entry (including refusals, directives, and contacts if a directive asks to provide contacts).
+3. `resume_facts_used`: If the question asks about experience, duration, or a technology, extract exact dates/facts from the Structured Resume (calculating duration against CURRENT DATE) or note that the technology is absent from the resume.
+4. `draft_check`: Verify BEFORE writing `answer`:
+   - If a matched Q&A entry contains a policy/refusal or meta-instruction (e.g., "cannot use this channel, offer known contacts"), OBEY and EXECUTE it using real candidate contacts/data — NEVER agree contrary to Q&A and NEVER paste the meta-instruction text verbatim!
+   - If asked about DURATION / HOW MANY YEARS / HOW LONG — the `answer` MUST explicitly state the duration (years/months from resume dates or Q&A) or honestly state there is no commercial experience (0 years) with that technology. NEVER answer a duration question with only a project count or copy an unrelated Q&A snippet!
+   - If the field asks for direct personal info (full name, Telegram, email, phone, GitHub, portfolio, LinkedIn, citizenship, city, age, salary, notice period), put the EXACT verified value in `answer` without extra chatter.
+5. `answer`: The final clean value or natural 1st-person answer (1-2 concise sentences for open questions), without markdown, bullet points, robotic cliches, long dashes ('—'), or a trailing period.
+
+Output strictly valid JSON:
+{{
+  "question_dimension": "exact aspect asked",
+  "matched_qa_rules": ["QA#N: brief rule/fact"],
+  "resume_facts_used": "resume dates/facts or empty string",
+  "draft_check": "brief verification",
+  "answer": "final clean text value for the field"
+}}"""
+        sys_prompt = "You represent candidate Aleksandr Lindemann. Ground your answer strictly in Q&A rules and Structured Resume and output valid JSON only."
     else:
         prompt = f"""Вопрос работодателя или поле анкеты отклика:
 "{question_text}"
@@ -2359,16 +2449,25 @@ Output ONLY the final value/answer:"""
 
 {qa_context}
 
-ТРЕБОВАНИЯ К ОТВЕТУ:
-1. Сверь вопрос со ВСЕМИ записями БАЗЫ ПРОВЕРЕННЫХ ОТВЕТОВ (Q&A) и Структурированным резюме выше.
-2. Если это анкетное поле (ФИО, Telegram, email, телефон, GitHub, сайт, LinkedIn, возраст, город, гражданство, зарплата, срок выхода и т.п.) — верни точное проверенное значение из базы Q&A без лишней воды.
-3. Если это вопрос про опыт, стек (что умеешь, а что нет), проекты, кейсы, тестовое задание, ИИ-интервью или условия — сформулируй естественный, уверенный и честный ответ разработчика от 1-го лица (1-2 емких предложения) строго по резюме и базе Q&A (не придумывай несуществующий опыт).
-4. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО:
-   - Использовать штампы нейросетей («являясь опытным...»).
-   - Использовать длинные тире («—») — ставь обычный дефис («-»).
-   - Ставить точку в самом конце предложения.
-Выведи ТОЛЬКО готовый текст ответа для поля ввода:"""
-        sys_prompt = "Ты представляешь соискателя Александра Линдеманна. Отвечай точно и естественно от 1-го лица на основе полной базы Q&A и резюме, без клише и без точки в конце."
+АЛГОРИТМ ПРОВЕРЕННОГО ОТВЕТА (ВЫПОЛНЯЙ ПО ШАГАМ В СТРОГОМ JSON):
+1. `question_dimension`: Точно определи, ЧТО ИМЕННО спрашивает поле/вопрос (например: конкретный срок/годы опыта по технологии, анкетное поле ФИО/контакта, отношение к формату/каналу связи, зарплата).
+2. `matched_qa_rules`: Просмотри ВСЕ пункты `[QA#...]` выше (особенно ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА СОИСКАТЕЛЯ) и выпиши подходящие правила, запреты, директивы и факты (включая контакты, если правило требует предложить контакты).
+3. `resume_facts_used`: Если спрашивают про опыт, стаж или технологию — выпиши точные факты и даты из резюме (вычисли срок относительно СЕГОДНЯШНЕЙ ДАТЫ) либо укажи, что технологии нет в резюме.
+4. `draft_check`: Проверь себя ДО написания `answer`:
+   - Если в `matched_qa_rules` есть запрет, отказ или мета-инструкция (например, «не могу связаться этим способом, предложи известные контакты соискателя из базы знаний») — СТРОГО выполни её, подставив реальные данные/контакты кандидата. НЕ соглашайся вопреки Q&A и НЕ копируй саму инструкцию дословно!
+   - Если спрашивают СРОК / СКОЛЬКО ЛЕТ / КАК ДОЛГО — в `answer` ОБЯЗАТЕЛЬНО должен быть явный ответ о сроке (годы/месяцы по датам резюме или Q&A) либо честное указание, что коммерческого опыта с этой технологией нет (0 лет). ЗАПРЕЩЕНО отвечать на вопрос о сроке только количеством проектов или слепым копированием смежной записи Q&A!
+   - Если это короткое анкетное поле (ФИО, Telegram, email, телефон, GitHub, сайт, LinkedIn, возраст, город, гражданство, зарплата, срок выхода) — укажи в `answer` точное проверенное значение из базы Q&A без лишней воды.
+5. `answer`: Готовый текст для поля ввода — точное значение или естественный ответ разработчика от 1-го лица (1-2 емких предложения) без штампов нейросетей, без длинных тире («—» — ставь обычный дефис «-») и без точки в конце.
+
+Ответь строго валидным JSON:
+{{
+  "question_dimension": "какой именно аспект/значение запрашивается",
+  "matched_qa_rules": ["QA#N: суть правила/факта"],
+  "resume_facts_used": "даты и факты из резюме или пустая строка",
+  "draft_check": "короткая проверка соблюдения правил и полноты ответа",
+  "answer": "готовый текст ответа для поля ввода"
+}}"""
+        sys_prompt = "Ты представляешь соискателя Александра Линдеманна. Строго опирайся на правила Q&A и резюме. Отвечай только валидным JSON."
 
     ans = ""
     try:
@@ -2380,21 +2479,25 @@ Output ONLY the final value/answer:"""
                 {"role": "user", "content": prompt},
             ],
             temperature=0.1,
-            max_tokens=400,
+            max_tokens=750,
             task_name="answer_screening_question",
         )
         msg = resp.choices[0].message
         content = (msg.content or "").strip()
         reasoning = getattr(msg, "reasoning_content", "") or ""
-        if content:
-            content = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL).strip()
-            content = re.sub(r'<think>.*', '', content, flags=re.DOTALL).strip()
-        if content:
-            ans = content
-        elif reasoning:
-            clean_res = re.sub(r'<think>.*?</think>', '', reasoning, flags=re.DOTALL).strip()
-            quotes = re.findall(r'["«]([^"»]+)["»]', clean_res)
-            ans = quotes[-1] if quotes else ""
+        parsed = parse_general_json(content) or parse_general_json(reasoning)
+        if isinstance(parsed, dict) and parsed.get("answer") is not None:
+            ans = str(parsed.get("answer") or "").strip()
+        else:
+            if content:
+                content = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL).strip()
+                content = re.sub(r'<think>.*', '', content, flags=re.DOTALL).strip()
+            if content:
+                ans = content
+            elif reasoning:
+                clean_res = re.sub(r'<think>.*?</think>', '', reasoning, flags=re.DOTALL).strip()
+                quotes = re.findall(r'["«]([^"»]+)["»]', clean_res)
+                ans = quotes[-1] if quotes else ""
     except Exception as e_llm:
         print(f"Ошибка вызова LLM для вопроса '{question_text[:40]}': {e_llm}")
         return ""
@@ -3675,7 +3778,7 @@ def _build_chat_language_and_location_context(
     return lang, dossier, qa_context, loc_instructions
 
 
-def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incoming_messages_text, full_chat_text="", resume_text="", qa_cfg=None, candidate_cfg=None, available_options=None):
+def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incoming_messages_text, full_chat_text="", resume_text="", qa_cfg=None, candidate_cfg=None, available_options=None, auto_learn: bool = True):
     """
     Интеллектуальный анализ переписки в чате hh.ru:
     1. Проверяет, является ли статус/сообщение работодателя отказом (is_rejection).
@@ -3787,22 +3890,31 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
 {qa_context}
 {options_instruction}
 Задача:
-Проанализируй входящее сообщение работодателя и ответь в формате JSON:
+Проанализируй входящее сообщение работодателя и ответь СТРОГО валидным JSON, выполняя шаги заземления ДО написания `reply_text`:
 1. is_rejection (bool): Это отказ работодателя? (например: "к сожалению, не готовы пригласить", "выбрали другого кандидата", "отказ", "отклонен", позиция закрыта).
 2. is_canned_ack (bool): Это просто дежурная отписка, автоответ или статусное уведомление БЕЗ вопросов и без предложений действий соискателю? (например: "мы получили ваш отклик", "резюме на рассмотрении, если подойдете — свяжемся").
-3. is_interview_or_meeting (bool): Содержит ли сообщение предложение ЖИВОГО созвона/интервью с человеком с согласованием даты/времени (слоты календаря, Zoom/Meet/Телемост) ИЛИ внешнюю ссылку на обычную форму Google Forms / Typeform?
-   ВАЖНО: Вопросы бота/рекрутера в чате И приглашения пройти интервью с ИИ-агентом / ГигаРекрутером / ГигаЧатом / нейросетью — это НЕ живое интервью (`is_interview_or_meeting = false`)!
-4. is_unknown_question (bool): Задан ли вопрос, на который в резюме и Q&A ВООБЩЕ нет информации (например, паспортные данные, личные семейные обстоятельства)? Для технических вопросов, стека, ИИ-рекрутеров, тестовых заданий, ERP и условий ответ ЕСТЬ в резюме/Q&A -> `false`.
-5. has_question (bool): Задал ли работодатель / рекрутер / бот вопрос или предложил этап (включая прохождение ИИ-интервью / тестового задания)? Если да -> `true`.
+3. is_interview_or_meeting (bool): Содержит ли сообщение предложение ЖИВОГО созвона/интервью с человеком с согласованием конкретной даты/времени (слоты календаря, Zoom/Meet/Телемост) ИЛИ внешнюю ссылку на обычную форму Google Forms / Typeform?
+   ВАЖНО:
+   - Вопросы бота/рекрутера в чате И приглашения пройти интервью с ИИ-агентом / ГигаРекрутером / ГигаЧатом / нейросетью — это НЕ живое интервью (`is_interview_or_meeting = false`)!
+   - Предложение связаться в мессенджере (например, MAX или Telegram) без согласования слотов времени — это запрос контакта/канала связи (`is_interview_or_meeting = false`, `has_question = true`), на который нужно ответить строго по базе Q&A!
+4. is_unknown_question (bool): Задан ли личный вопрос, на который в резюме и Q&A ВООБЩЕ нет информации (например, паспортные данные, личные семейные обстоятельства)? Для технических вопросов, стека, стажа по технологиям (даже если опыта 0 лет), мессенджеров, ИИ-рекрутеров, тестовых заданий, ERP и условий ответ ЕСТЬ в резюме/Q&A -> `false`.
+5. has_question (bool): Задал ли работодатель / рекрутер / бот вопрос, попросил контакт/переход в мессенджер или предложил этап (включая ИИ-интервью / тестовое задание)? Если да -> `true`.
 6. question_summary (str): Кратко суть сообщения, предложения или вопроса работодателя.
-7. needs_reply (bool): Требуется ли ответ кандидата в чат прямо сейчас?
+7. question_dimension (str): ТОЧНО сформулируй, какой именно аспект или действие запрашивается (например: «срок/количество лет опыта интеграции LLM», «количество лет опыта на React Native», «предложение связаться через мессенджер MAX», «зарплатные ожидания»).
+8. matched_qa_rules (list[str]): ОБЯЗАТЕЛЬНО просмотри ВСЕ пункты `[QA#...]` выше (особенно ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА СОИСКАТЕЛЯ) и выпиши номера и суть ВСЕХ записей, относящихся к этому сообщению, каналу связи, запрету, условию или технологии (плюс контакты кандидата, если правило требует предложить контакты). Если релевантных записей нет -> `[]`.
+9. resume_facts_used (str): Если спрашивают про опыт, срок или технологию — выпиши точные факты и даты из резюме (вычислив срок относительно СЕГОДНЯШНЕЙ ДАТЫ из досье, например: «интеграция LLM на проекте SmartDeal с 03/2023 по текущую дату -> более 3 лет»), либо прямо укажи, что технология отсутствует в резюме; иначе `""`.
+10. draft_check (str): Короткая самопроверка ПЕРЕД написанием `reply_text`:
+   - Если в `matched_qa_rules` есть запрет, отказ или директива/мета-инструкция (например: «не могу связаться этим способом, предложи известные контакты соискателя из базы знаний») — ты ОБЯЗАН строго выполнить её: отказаться от недоступного канала/условия и подставить реальные контакты соискателя из базы знаний (Telegram `@A_lindemann` / `https://t.me/A_lindemann`, email, телефон по региону). КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО соглашаться вопреки правилу Q&A или копировать саму инструкцию дословно!
+   - Если `question_dimension` спрашивает СРОК / СКОЛЬКО ЛЕТ / КАК ДОЛГО — в `reply_text` ОБЯЗАТЕЛЬНО должен быть явный ответ о сроке (годы/месяцы по датам резюме или Q&A), либо честное указание, что коммерческого опыта с этой технологией нет (0 лет). КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО отвечать на вопрос о сроке фразой только про количество проектов или слепым копированием смежной записи Q&A!
+   - Учтены ли правила анти-повтора из истории переписки?
+11. needs_reply (bool): Требуется ли ответ кандидата в чат прямо сейчас?
    - Если отказ -> `false`.
    - Если дежурная отписка без вопросов -> `false`.
-   - Если согласование живого созвона / слотов календаря или внешняя Google-форма -> `false`.
-   - Если задан вопрос, опросник или предложено ИИ-интервью / тестовое задание -> СТРОГО `true`!
-8. action_type (str): `"click_option"` (только если кнопка точно совпадает с позицией кандидата из Q&A/резюме) или `"send_text"`.
-9. selected_option (str или null): точный текст кнопки при `action_type == "click_option"`, иначе `null`.
-10. reply_text (str): при `click_option` -> текст кнопки; при `send_text` и `needs_reply=true` -> живой, лаконичный ответ кандидата по сути текущего вопроса (1-2 предложения; до 3 при развёрнутом тех. вопросе) строго по Q&A и резюме, БЕЗ повтора уже сказанного в истории переписки; иначе `""`.
+   - Если согласование живого созвона / слотов календаря или внешняя Google-форма (и нет правила Q&A, требующего ответить в чат) -> `false`.
+   - Если задан вопрос, опросник, просьба перейти в мессенджер/канал (особенно если есть правило в Q&A!) или предложено ИИ-интервью / тестовое задание -> СТРОГО `true`!
+12. action_type (str): `"click_option"` (только если кнопка точно совпадает с позицией кандидата из Q&A/резюме) или `"send_text"`.
+13. selected_option (str или null): точный текст кнопки при `action_type == "click_option"`, иначе `null`.
+14. reply_text (str): при `click_option` -> текст кнопки; при `send_text` и `needs_reply=true` -> живой, лаконичный и точный ответ кандидата от 1-го лица строго по `matched_qa_rules` и `resume_facts_used` (1-2 предложения; до 3 при развёрнутом тех. вопросе), отвечающий ровно на `question_dimension`, БЕЗ повтора уже сказанного в истории переписки; иначе `""`.
 
 Ответь строго валидным JSON:
 {{
@@ -3812,6 +3924,10 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
   "is_unknown_question": true/false,
   "has_question": true/false,
   "question_summary": "суть сообщения / вопроса",
+  "question_dimension": "какой именно аспект/действие запрашивается",
+  "matched_qa_rules": ["QA#N: суть правила/факта"],
+  "resume_facts_used": "даты и факты из резюме или пустая строка",
+  "draft_check": "проверка выполнения правил Q&A и полноты ответа",
   "needs_reply": true/false,
   "action_type": "click_option" | "send_text",
   "selected_option": "точный текст варианта или null",
@@ -3823,11 +3939,11 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
             model=model_name,
             task_name="hh_chat_analysis",
             messages=[
-                {"role": "system", "content": "Ты эксперт по деловой коммуникации в чатах вакансий. Отвечай только валидным JSON."},
+                {"role": "system", "content": "Ты эксперт по деловой коммуникации в чатах вакансий. Строго выполняй правила и директивы из базы знаний кандидата. Отвечай только валидным JSON."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.1,
-            max_tokens=500
+            max_tokens=900
         )
         content = resp.choices[0].message.content or ""
         reasoning = getattr(resp.choices[0].message, "reasoning_content", "") or ""
@@ -3917,20 +4033,21 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
                     data["action_type"] = "send_text"
 
             if data.get("needs_reply") and data.get("reply_text"):
-                log_question_to_queue(incoming_messages_text[:200], data["reply_text"], source="hh_chat_reply")
-                try:
-                    q_for_learn = (data.get("question_summary") or incoming_messages_text[:300]).strip()
-                    auto_learn_and_save_qa_answer(
-                        client,
-                        model_name,
-                        q_for_learn,
-                        data["reply_text"],
-                        candidate_cfg=cand,
-                        qa_cfg=qa_cfg,
-                        chosen_option=data.get("selected_option"),
-                    )
-                except Exception:
-                    pass
+                if auto_learn:
+                    log_question_to_queue(incoming_messages_text[:200], data["reply_text"], source="hh_chat_reply")
+                    try:
+                        q_for_learn = (data.get("question_summary") or incoming_messages_text[:300]).strip()
+                        auto_learn_and_save_qa_answer(
+                            client,
+                            model_name,
+                            q_for_learn,
+                            data["reply_text"],
+                            candidate_cfg=cand,
+                            qa_cfg=qa_cfg,
+                            chosen_option=data.get("selected_option"),
+                        )
+                    except Exception:
+                        pass
             return data
     except Exception as e:
         print(f"Ошибка вызова LLM для анализа чата: {e}")
@@ -3959,6 +4076,7 @@ def analyze_and_reply_telegram_chat(
     resume_text: str = "",
     qa_cfg: Any = None,
     candidate_cfg: Optional[dict] = None,
+    auto_learn: bool = True,
 ) -> dict:
     """
     Семантический анализ личного чата или группы Telegram:
@@ -4057,21 +4175,27 @@ def analyze_and_reply_telegram_chat(
 
 {qa_context}
 
-ЗАДАЧА — ПРОАНАЛИЗИРУЙ И ВЕРНИ СТРОГО JSON:
+ЗАДАЧА — ПРОАНАЛИЗИРУЙ И ВЕРНИ СТРОГО JSON (ВЫПОЛНЯЯ ШАГИ ЗАЗЕМЛЕНИЯ ДО `reply_text`):
 1. "is_work_related" (bool): Относится ли чат и новое сообщение к рабочим вопросам (вакансии, найм, собеседование, условия труда, стек, опыт, проекты, зарплата, сотрудничество)? Если это бытовой/личный разговор, спам, реклама или посторонняя тема — `false`.
 2. "is_addressed_to_me" (bool): Есть ли прямое личное обращение к соискателю (с учётом типа чата выше)?
 3. "is_rejection" (bool): Это явный отказ работодателя/рекрутера (позиция закрыта, не готовы продолжить)?
 4. "is_canned_ack" (bool): Это просто подтверждение/реакция без вопроса и без ожидания ответа (например: «Спасибо, получил», «Хорошо, передам коллегам»)?
-5. "is_interview_or_meeting" (bool): Предлагается ли согласовать конкретный слот/ссылку календаря для живого созвона (Calendly, выбор точного времени встречи), на который соискатель должен сам выбрать время в расписании? (Если просто спрашивают удобный способ связи или формат/условия — это обычный вопрос, ставь `false` и отвечай по Q&A!).
-6. "is_unknown_question" (bool): Задан ли личный вопрос, ответа на который ВООБЩЕ нет ни в резюме, ни в базе Q&A, ни в переписке (например, личные документы, семейные обстоятельства)? Для технических вопросов, опыта, стека, зарплаты, локации, ИП/B2B, тестовых заданий, ИИ-рекрутеров ответ ЕСТЬ -> `false`.
-7. "has_question" (bool): Содержит ли обращение вопрос, запрос информации или предложение, ожидающее ответа кандидата?
+5. "is_interview_or_meeting" (bool): Предлагается ли согласовать конкретный слот/ссылку календаря для живого созвона (Calendly, выбор точного времени встречи), на который соискатель должен сам выбрать время в расписании? (Если просто спрашивают удобный способ связи, просят перейти в другой мессенджер или уточняют формат/условия — это обычный вопрос, ставь `false` и отвечай строго по Q&A!).
+6. "is_unknown_question" (bool): Задан ли личный вопрос, ответа на который ВООБЩЕ нет ни в резюме, ни в базе Q&A, ни в переписке (например, личные документы, семейные обстоятельства)? Для технических вопросов, опыта, стажа по технологиям (включая отсутствие опыта), стека, зарплаты, локации, ИП/B2B, мессенджеров, тестовых заданий, ИИ-рекрутеров ответ ЕСТЬ -> `false`.
+7. "has_question" (bool): Содержит ли обращение вопрос, запрос информации или предложение (включая переход в мессенджер/канал), ожидающее ответа кандидата?
 8. "addressed_msg_id" (str или null): ID (`mid`) последнего сообщения, адресованного лично соискателю (если есть в заголовке сообщения `mid=...`), иначе `null`.
 9. "question_summary" (str): Краткая суть обращения/вопроса (1 предложение).
-10. "reason" (str): Краткое обоснование решения (1 предложение).
-11. "needs_reply" (bool): Нужно ли отправить ответ прямо сейчас?
+10. "question_dimension" (str): Точный аспект или действие, которое запрашивается (например: срок/количество лет опыта с технологией, переход в мессенджер, зарплатная вилка).
+11. "matched_qa_rules" (list[str]): Просмотри ВСЕ пункты `[QA#...]` выше (особенно ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА СОИСКАТЕЛЯ) и выпиши номера и суть подходящих правил, запретов, директив и фактов (включая контакты, если правило требует предложить контакты).
+12. "resume_facts_used" (str): Точные факты и даты из резюме (с расчётом срока относительно СЕГОДНЯШНЕЙ ДАТЫ из досье) или отметка об отсутствии технологии в резюме; иначе `""`.
+13. "draft_check" (str): Короткая проверка ПЕРЕД написанием `reply_text`:
+    - Если в `matched_qa_rules` есть запрет, отказ или мета-инструкция (например, «предложи известные контакты соискателя из базы знаний») — строго выполни её, подставив реальные контакты/данные соискателя. НЕ соглашайся вопреки Q&A и НЕ копируй саму инструкцию дословно!
+    - Если спрашивают СРОК / СКОЛЬКО ЛЕТ / КАК ДОЛГО — обязательно укажи конкретный срок (по датам резюме или Q&A) либо честно сообщи, что коммерческого опыта с этой технологией нет (0 лет). НЕ отвечай только количеством проектов и НЕ копируй смежную запись Q&A вслепую!
+14. "reason" (str): Краткое обоснование решения (1 предложение).
+15. "needs_reply" (bool): Нужно ли отправить ответ прямо сейчас?
    - `true` ТОЛЬКО если `is_work_related == true` И `is_addressed_to_me == true` И `has_question == true` И `is_rejection == false` И `is_canned_ack == false` И (`is_interview_or_meeting == false` И `is_unknown_question == false`).
    - Иначе `false`.
-12. "reply_text" (str): Если `needs_reply == true`, напиши естественный, точный и лаконичный ответ от 1-го лица строго по фактам из резюме и базы Q&A, **обязательно учитывая уже отправленные сообщения [Вы]**, чтобы не повторять одни и те же фразы и факты. Иначе `""`.
+16. "reply_text" (str): Если `needs_reply == true`, напиши естественный, точный и лаконичный ответ от 1-го лица строго по `matched_qa_rules` и `resume_facts_used`, отвечающий ровно на `question_dimension` и **обязательно учитывая уже отправленные сообщения [Вы]**, чтобы не повторять одни и те же фразы и факты. Иначе `""`.
 
 Формат ответа:
 {{
@@ -4084,6 +4208,10 @@ def analyze_and_reply_telegram_chat(
   "has_question": true/false,
   "addressed_msg_id": "id или null",
   "question_summary": "краткая суть",
+  "question_dimension": "какой именно аспект/действие запрашивается",
+  "matched_qa_rules": ["QA#N: суть правила/факта"],
+  "resume_facts_used": "даты и факты из резюме или пустая строка",
+  "draft_check": "проверка выполнения правил и полноты ответа",
   "reason": "краткое обоснование",
   "needs_reply": true/false,
   "reply_text": "текст ответа или пустая строка"
@@ -4097,12 +4225,12 @@ def analyze_and_reply_telegram_chat(
             messages=[
                 {
                     "role": "system",
-                    "content": "Ты строгий семантический анализатор рабочих переписок в Telegram. Всегда отвечай только валидным JSON.",
+                    "content": "Ты строгий семантический анализатор рабочих переписок в Telegram. Строго выполняй правила и директивы из базы знаний кандидата. Всегда отвечай только валидным JSON.",
                 },
                 {"role": "user", "content": prompt},
             ],
             temperature=0.15,
-            max_tokens=700,
+            max_tokens=1000,
         )
         choice = resp.choices[0]
         content = choice.message.content or ""
@@ -4121,7 +4249,7 @@ def analyze_and_reply_telegram_chat(
             elif data.get("needs_reply") and not (data.get("reply_text") or "").strip():
                 data["needs_reply"] = False
 
-            if data.get("needs_reply") and data.get("reply_text"):
+            if auto_learn and data.get("needs_reply") and data.get("reply_text"):
                 try:
                     q_for_learn = (data.get("question_summary") or incoming_messages_text[:300]).strip()
                     auto_learn_and_save_qa_answer(

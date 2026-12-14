@@ -343,6 +343,151 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
             "Нет",
         )
 
+    def test_build_qa_knowledge_context_separates_manual_priority_and_matches_short_tokens(self):
+        qa_cfg = {
+            "answers": [
+                {
+                    "keywords": ["длинный автоответ", "мессенджер"],
+                    "answer": "автосохранённый факт",
+                    "auto_learned": True,
+                },
+                {
+                    "keywords": ["написать в мессенджер max"],
+                    "answer": "не могу связаться с вами этим способом, предложи известные контакты соискателя из базы знаний",
+                    "auto_learned": False,
+                },
+                {
+                    "keywords": ["зарплата"],
+                    "answer": "От 200 000 руб",
+                    "auto_learned": False,
+                },
+            ],
+            "default_fallback": "fallback",
+        }
+        ctx = llm.build_qa_knowledge_context(
+            qa_cfg,
+            lang="ru",
+            target_query="Напишите, пожалуйста, в мессенджер MAX по номеру +79625474739",
+        )
+        self.assertIn("[QA#1]", ctx)
+        self.assertIn("ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА И ПРОВЕРЕННЫЕ ОТВЕТЫ СОИСКАТЕЛЯ", ctx)
+        self.assertIn("ДОПОЛНИТЕЛЬНЫЕ АВТОСОХРАНЁННЫЕ ФАКТЫ", ctx)
+        self.assertLess(
+            ctx.index("не могу связаться с вами этим способом"),
+            ctx.index("От 200 000 руб"),
+        )
+        self.assertLess(
+            ctx.index("От 200 000 руб"),
+            ctx.index("автосохранённый факт"),
+        )
+
+    def test_build_candidate_knowledge_context_includes_current_date(self):
+        ctx_ru = llm.build_candidate_knowledge_context(cand={"name": "Иван"}, lang="ru")
+        ctx_en = llm.build_candidate_knowledge_context(cand={"name_en": "Ivan"}, lang="en")
+        self.assertIn("СЕГОДНЯШНЯЯ ДАТА:", ctx_ru)
+        self.assertIn("CURRENT DATE:", ctx_en)
+
+    def test_analyze_and_reply_hh_chat_defers_auto_learn_when_disabled_and_includes_grounding(self):
+        captured = {}
+
+        def fake_completion(client, **kwargs):
+            captured["prompt"] = kwargs["messages"][1]["content"]
+            return _make_resp(json.dumps({
+                "is_rejection": False,
+                "is_canned_ack": False,
+                "is_interview_or_meeting": False,
+                "is_unknown_question": False,
+                "has_question": True,
+                "question_summary": "Предложение связаться в мессенджере MAX",
+                "question_dimension": "предложение перейти в мессенджер MAX",
+                "matched_qa_rules": ["QA#1: отказ от MAX, предложить контакты"],
+                "resume_facts_used": "",
+                "draft_check": "Выполняю директиву QA#1 и предлагаю Telegram.",
+                "needs_reply": True,
+                "action_type": "send_text",
+                "selected_option": None,
+                "reply_text": "Здравствуйте! К сожалению, не пользуюсь MAX — давайте продолжим в Telegram @A_lindemann.",
+            }, ensure_ascii=False))
+
+        with patch("core.llm.safe_chat_completion", side_effect=fake_completion), \
+             patch("core.llm.auto_learn_and_save_qa_answer") as mock_learn, \
+             patch("core.llm.log_question_to_queue") as mock_log:
+            res = llm.analyze_and_reply_hh_chat(
+                client=MagicMock(),
+                model_name="test-model",
+                vacancy_title="AI Developer",
+                company="Алабуга",
+                incoming_messages_text="Напишите в мессенджер MAX по номеру +79625474739",
+                auto_learn=False,
+            )
+
+        self.assertTrue(res["needs_reply"])
+        self.assertIn("@A_lindemann", res["reply_text"])
+        self.assertIn("matched_qa_rules", captured["prompt"])
+        self.assertIn("question_dimension", captured["prompt"])
+        self.assertIn("СЕГОДНЯШНЯЯ ДАТА:", captured["prompt"])
+        mock_learn.assert_not_called()
+        mock_log.assert_not_called()
+
+    def test_answer_screening_question_parses_grounded_json_answer(self):
+        resp_json = json.dumps({
+            "question_dimension": "срок опыта интеграции LLM",
+            "matched_qa_rules": ["QA#1: AI/LLM инженерия"],
+            "resume_facts_used": "SmartDeal с 03/2023 по текущую дату -> более 3 лет",
+            "draft_check": "Указан конкретный срок в годах.",
+            "answer": "Более 3 лет, с весны 2023 года интегрирую LLM в коммерческий продукт SmartDeal.",
+        }, ensure_ascii=False)
+        with patch("core.llm.safe_chat_completion", return_value=_make_resp(resp_json)), \
+             patch("core.llm.auto_learn_and_save_qa_answer", return_value=False), \
+             patch("core.llm.log_question_to_queue"):
+            ans = llm.answer_screening_question(
+                client=MagicMock(),
+                model_name="test-model",
+                question_text="Сколько времени вы занимаетесь интеграцией LLM в продукты?",
+                lang="ru",
+            )
+        self.assertIn("Более 3 лет", ans)
+        self.assertFalse(ans.endswith("."))
+
+    def test_auto_learn_create_does_not_hijack_existing_entry_on_generic_keyword(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            qa_path = os.path.join(tmpdir, "qa_answers.json")
+            initial = {
+                "answers": [
+                    {
+                        "keywords": ["фио", "связь"],
+                        "answer": "Александр Линдеманн",
+                        "auto_learned": False,
+                        "source_questions": [],
+                    }
+                ],
+                "default_fallback": "Senior Java",
+            }
+            with open(qa_path, "w", encoding="utf-8") as f:
+                json.dump(initial, f, ensure_ascii=False, indent=2)
+
+            create_resp = _make_resp(json.dumps({
+                "should_save": True,
+                "action": "create",
+                "merge_index": None,
+                "keywords": ["связь", "мессенджер max"],
+                "concise_answer": "Не использую мессенджер MAX, готов общаться в Telegram @A_lindemann",
+            }, ensure_ascii=False))
+            with patch("core.llm.safe_chat_completion", return_value=create_resp):
+                ok = llm.auto_learn_and_save_qa_answer(
+                    client=MagicMock(),
+                    model_name="test-model",
+                    question_text="Напишите в мессенджер MAX",
+                    answer_text="Не использую MAX, пишите в Telegram @A_lindemann",
+                    file_path=qa_path,
+                )
+            self.assertTrue(ok)
+            with open(qa_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(len(saved["answers"]), 2)
+            self.assertEqual(saved["answers"][0]["source_questions"], [])
+            self.assertIn("мессенджер max", saved["answers"][1]["keywords"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

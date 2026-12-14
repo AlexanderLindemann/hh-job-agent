@@ -58,6 +58,26 @@ def _resolve_python_executable(project_dir: Path) -> str:
 PYTHON_EXEC = _resolve_python_executable(PROJECT_DIR)
 EXECUTION_LOG_PATH = PROJECT_DIR / "pipeline_execution.log"
 LAUNCH_LOG_PATH = PROJECT_DIR / "app_launch.log"
+
+
+def _get_git_head_sha(project_dir: Path = PROJECT_DIR) -> str:
+    """Возвращает текущий SHA коммита git (или пустую строку, если это не git-репозиторий)."""
+    if not (project_dir / ".git").exists():
+        return ""
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(project_dir),
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        return res.stdout.strip() if res.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+SERVER_BOOT_COMMIT = _get_git_head_sha(PROJECT_DIR)
 BRIDGE_TOKEN_PATH = PROJECT_DIR / ".bridge_token"
 SERVER_START_TIME = time.time()
 
@@ -3158,6 +3178,209 @@ async def restart_agent():
     _spawn_restarted_server()
     _schedule_self_shutdown()
     return {"status": "restarting", "message": "Агент перезапускается с актуальным кодом"}
+
+
+def _check_and_apply_agent_update_stream(
+    project_dir: Path = PROJECT_DIR,
+    boot_commit: Optional[str] = None,
+    is_busy: bool = False,
+):
+    """
+    Потоковая проверка и автообновление локального агента на Шаге 1:
+    - Проверяет наличие новых коммитов на origin/<branch> (git fetch + git pull --ff-only) при чистом рабочем дереве.
+    - Если код на диске обновился (pull или сменился HEAD со времени старта сервера) — сигнализирует о перезапуске.
+    - При офлайне, отсутствии git или локальных незакоммиченных правках завершается безопасно без ошибок.
+    """
+    yield {"type": "stage", "stage": "check", "progress": 30, "label": "Проверка версии агента..."}
+
+    if is_busy:
+        yield {
+            "type": "result",
+            "updated": False,
+            "restarting": False,
+            "commits": 0,
+            "status": "busy",
+            "progress": 100,
+            "label": "Агент активен",
+        }
+        return
+
+    if not (project_dir / ".git").exists():
+        yield {
+            "type": "result",
+            "updated": False,
+            "restarting": False,
+            "commits": 0,
+            "status": "no_git",
+            "progress": 100,
+            "label": "Агент актуален",
+        }
+        return
+
+    def _git(args: List[str], timeout: float = 10.0):
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(project_dir),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    eff_boot = SERVER_BOOT_COMMIT if boot_commit is None else boot_commit
+    head_before = _get_git_head_sha(project_dir)
+    need_restart = bool(eff_boot and head_before and head_before != eff_boot)
+    updated = False
+    commits_pulled = 0
+
+    try:
+        st_res = _git(["status", "--porcelain"], timeout=5.0)
+        is_clean = (st_res.returncode == 0 and not st_res.stdout.strip())
+    except Exception:
+        is_clean = False
+
+    if is_clean:
+        try:
+            br_res = _git(["rev-parse", "--abbrev-ref", "HEAD"], timeout=4.0)
+            branch = br_res.stdout.strip() if br_res.returncode == 0 else ""
+            if branch and branch != "HEAD":
+                yield {"type": "stage", "stage": "fetch", "progress": 50, "label": "Проверка обновлений..."}
+                fetch_res = _git(["fetch", "origin", branch], timeout=8.0)
+                if fetch_res.returncode == 0:
+                    cnt_res = _git(["rev-list", "--count", f"HEAD..origin/{branch}"], timeout=4.0)
+                    behind = int(cnt_res.stdout.strip()) if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit() else 0
+                    if behind > 0:
+                        yield {
+                            "type": "stage",
+                            "stage": "pull",
+                            "progress": 68,
+                            "label": f"Загрузка обновлений агента ({behind})...",
+                        }
+                        pull_res = _git(["pull", "--ff-only", "origin", branch], timeout=25.0)
+                        if pull_res.returncode == 0:
+                            head_after = _get_git_head_sha(project_dir)
+                            if head_after and head_after != head_before:
+                                updated = True
+                                need_restart = True
+                                commits_pulled = behind
+                                diff_res = _git(["diff", "--name-only", head_before, head_after], timeout=5.0)
+                                changed_files = diff_res.stdout.splitlines() if diff_res.returncode == 0 else []
+                                if "requirements.txt" in changed_files:
+                                    yield {
+                                        "type": "stage",
+                                        "stage": "deps",
+                                        "progress": 80,
+                                        "label": "Обновление зависимостей агента...",
+                                    }
+                                    try:
+                                        py_exec = _resolve_python_executable(project_dir)
+                                        subprocess.run(
+                                            [py_exec, "-m", "pip", "install", "-q", "-r", "requirements.txt"],
+                                            cwd=str(project_dir),
+                                            capture_output=True,
+                                            timeout=60,
+                                        )
+                                    except Exception:
+                                        pass
+                                if any(f.startswith("frontend/src/") for f in changed_files) and _frontend_build_needed():
+                                    yield {
+                                        "type": "stage",
+                                        "stage": "build",
+                                        "progress": 88,
+                                        "label": "Обновление интерфейса...",
+                                    }
+                                    try:
+                                        subprocess.run(
+                                            ["npm", "run", "build"],
+                                            cwd=str(project_dir / "frontend"),
+                                            capture_output=True,
+                                            timeout=90,
+                                        )
+                                    except Exception:
+                                        pass
+        except Exception:
+            pass
+
+    if need_restart:
+        yield {
+            "type": "stage",
+            "stage": "restart",
+            "progress": 94,
+            "label": "Перезапуск агента с новой версией...",
+        }
+        yield {
+            "type": "result",
+            "updated": updated,
+            "restarting": True,
+            "commits": commits_pulled,
+            "status": "restarting",
+            "progress": 96,
+            "label": "Агент обновлён, перезапуск...",
+        }
+        return
+
+    yield {
+        "type": "result",
+        "updated": False,
+        "restarting": False,
+        "commits": 0,
+        "status": "up_to_date" if is_clean else "local_changes",
+        "progress": 100,
+        "label": "Агент актуален",
+    }
+
+
+@app.post("/api/agent/check_update_stream")
+async def check_agent_update_stream():
+    """Проверяет обновления локального агента и при наличии изменений автоматически обновляет и перезапускает его."""
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+    should_restart = {"flag": False}
+
+    def _worker():
+        try:
+            for event in _check_and_apply_agent_update_stream(
+                project_dir=PROJECT_DIR,
+                boot_commit=SERVER_BOOT_COMMIT,
+                is_busy=pipeline_mgr.is_running,
+            ):
+                if event.get("type") == "result" and event.get("restarting"):
+                    should_restart["flag"] = True
+                line = json.dumps(event, ensure_ascii=False) + "\n"
+                loop.call_soon_threadsafe(queue.put_nowait, line)
+        except Exception as e:
+            err_line = json.dumps(
+                {
+                    "type": "result",
+                    "updated": False,
+                    "restarting": False,
+                    "commits": 0,
+                    "status": "error",
+                    "progress": 100,
+                    "label": "Агент готов",
+                    "error": str(e),
+                },
+                ensure_ascii=False,
+            ) + "\n"
+            loop.call_soon_threadsafe(queue.put_nowait, err_line)
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    async def event_generator():
+        task = asyncio.create_task(asyncio.to_thread(_worker))
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield item
+        finally:
+            if not task.done():
+                task.cancel()
+            if should_restart["flag"]:
+                _spawn_restarted_server()
+                _schedule_self_shutdown(delay=0.6)
+
+    return StreamingResponse(event_generator(), media_type="application/x-ndjson", headers=NO_CACHE_HEADERS)
 
 def _schedule_self_shutdown(delay: float = 0.5) -> None:
     """Завершает текущий процесс сервера после ответа клиенту (новый процесс уже поднят с задержкой)."""

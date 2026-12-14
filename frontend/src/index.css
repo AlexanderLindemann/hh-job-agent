@@ -283,6 +283,45 @@ dialog::backdrop {
   animation: scanSweep 1.8s infinite cubic-bezier(0.4, 0, 0.2, 1);
 }
 
+.wizard-progress {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0 solid;
+  border-radius: 9999px;
+  overflow: clip;
+  background: rgba(255, 255, 255, 0.06);
+  display: block;
+}
+
+.wizard-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.wizard-progress::-webkit-progress-value {
+  background: var(--wizard-progress-fill, rgba(255, 255, 255, 0.72));
+  border-radius: 9999px;
+  transition: inline-size 400ms ease-out;
+}
+
+.wizard-progress::-moz-progress-bar {
+  background: var(--wizard-progress-fill, rgba(255, 255, 255, 0.72));
+  border-radius: 9999px;
+  transition: inline-size 400ms ease-out;
+}
+
+.wizard-progress[data-complete="true"] {
+  --wizard-progress-fill: #ffffff;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wizard-progress::-webkit-progress-value {
+    transition-duration: 0.01ms;
+  }
+  .wizard-progress::-moz-progress-bar {
+    transition-duration: 0.01ms;
+  }
+}
+
 @keyframes softGlow {
   0%,
   100% {

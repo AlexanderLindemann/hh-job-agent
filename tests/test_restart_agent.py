@@ -100,5 +100,80 @@ class FrontendBuildNeededTests(unittest.TestCase):
             self.assertTrue(app_server._frontend_build_needed(Path(tmp)))
 
 
+class AgentAutoUpdateTests(unittest.TestCase):
+    def test_check_update_pulls_from_real_bare_remote_and_triggers_restart(self):
+        import json
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_repo = tmp_path / "remote.git"
+            work_repo = tmp_path / "work"
+            other_repo = tmp_path / "other"
+
+            def _run(cmd, cwd):
+                subprocess.run(cmd, cwd=str(cwd), check=True, capture_output=True, text=True)
+
+            _run(["git", "init", "--bare", str(remote_repo)], tmp_path)
+            _run(["git", "clone", str(remote_repo), str(work_repo)], tmp_path)
+            _run(["git", "config", "user.email", "test@example.com"], work_repo)
+            _run(["git", "config", "user.name", "Test"], work_repo)
+            (work_repo / "app.txt").write_text("v1\n", encoding="utf-8")
+            _run(["git", "add", "app.txt"], work_repo)
+            _run(["git", "commit", "-m", "init"], work_repo)
+            _run(["git", "branch", "-M", "develop"], work_repo)
+            _run(["git", "push", "-u", "origin", "develop"], work_repo)
+
+            boot_sha = app_server._get_git_head_sha(work_repo)
+
+            # Up-to-date case: no restart
+            events_clean = list(
+                app_server._check_and_apply_agent_update_stream(
+                    project_dir=work_repo, boot_commit=boot_sha, is_busy=False
+                )
+            )
+            self.assertEqual(events_clean[-1]["type"], "result")
+            self.assertFalse(events_clean[-1]["updated"])
+            self.assertFalse(events_clean[-1]["restarting"])
+
+            # Push a new commit to origin/develop from a second clone
+            _run(["git", "clone", "-b", "develop", str(remote_repo), str(other_repo)], tmp_path)
+            _run(["git", "config", "user.email", "test@example.com"], other_repo)
+            _run(["git", "config", "user.name", "Test"], other_repo)
+            (other_repo / "app.txt").write_text("v2\n", encoding="utf-8")
+            _run(["git", "add", "app.txt"], other_repo)
+            _run(["git", "commit", "-m", "v2"], other_repo)
+            _run(["git", "push", "origin", "develop"], other_repo)
+
+            # Endpoint pulls v2 and triggers restart
+            client = TestClient(app_server.app)
+            with patch.object(app_server, "PROJECT_DIR", work_repo), \
+                 patch.object(app_server, "SERVER_BOOT_COMMIT", boot_sha), \
+                 patch.object(app_server, "_spawn_restarted_server") as spawn_mock, \
+                 patch.object(app_server, "_schedule_self_shutdown") as shutdown_mock:
+                res = client.post("/api/agent/check_update_stream")
+                self.assertEqual(res.status_code, 200)
+                lines = [json.loads(line) for line in res.text.splitlines() if line.strip()]
+                self.assertEqual(lines[-1]["type"], "result")
+                self.assertTrue(lines[-1]["updated"])
+                self.assertTrue(lines[-1]["restarting"])
+                self.assertEqual(lines[-1]["commits"], 1)
+                spawn_mock.assert_called_once()
+                shutdown_mock.assert_called_once()
+            self.assertEqual((work_repo / "app.txt").read_text(encoding="utf-8"), "v2\n")
+
+            # Dirty working tree must NOT pull or clobber local edits
+            (work_repo / "app.txt").write_text("local dirty\n", encoding="utf-8")
+            new_sha = app_server._get_git_head_sha(work_repo)
+            events_dirty = list(
+                app_server._check_and_apply_agent_update_stream(
+                    project_dir=work_repo, boot_commit=new_sha, is_busy=False
+                )
+            )
+            self.assertFalse(events_dirty[-1]["updated"])
+            self.assertFalse(events_dirty[-1]["restarting"])
+            self.assertEqual(events_dirty[-1]["status"], "local_changes")
+
+
 if __name__ == "__main__":
     unittest.main()
