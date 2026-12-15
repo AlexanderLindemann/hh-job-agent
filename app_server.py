@@ -178,18 +178,6 @@ NO_CACHE_HEADERS = {
 }
 
 STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
-    "retry_failed": {
-        "id": "retry_failed",
-        "name": "Повтор неуспешных откликов",
-        "platform": "Smart Retry",
-        "description": "Анализ откликов за последние 24ч через LLM и повторная отправка",
-        "command": [PYTHON_EXEC, "-u", "agents/retry_failed_agent.py"],
-        "login_command": None,
-        "enabled": True,
-        "period": "1",
-        "icon": "RotateCcw",
-        "color": "#a855f7"
-    },
     "hh_chats": {
         "id": "hh_chats",
         "name": "Чаты HeadHunter (hh.ru)",
@@ -325,6 +313,15 @@ STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
                 "icon": "Globe",
                 "enabled": True,
                 "description": "Автоматический переход и заполнение форм на карьерных сайтах компаний"
+            },
+            {
+                "id": "deferred_failed",
+                "substage_id": "failed",
+                "name": "Неуспешные отклики",
+                "channel_type": "failed",
+                "icon": "RotateCcw",
+                "enabled": True,
+                "description": "Повторная отправка и диагностика неуспешных откликов"
             }
         ]
     },
@@ -366,11 +363,24 @@ STAGES_CONFIG: Dict[str, Dict[str, Any]] = {
         "parent_stage_id": "deferred",
         "icon": "Globe",
         "color": "#3b82f6"
+    },
+    "deferred_failed": {
+        "id": "deferred_failed",
+        "name": "Отложенные: Неуспешные отклики",
+        "platform": "Smart Retry",
+        "description": "Повторная отправка неуспешных откликов из очереди",
+        "command": [PYTHON_EXEC, "-u", "agents/deferred_agent.py", "--channel", "failed"],
+        "login_command": None,
+        "enabled": True,
+        "is_substage": True,
+        "parent_stage_id": "deferred",
+        "icon": "RotateCcw",
+        "color": "#a855f7"
     }
 }
 
 DEFAULT_STAGE_ORDER = [
-    "retry_failed", "hh_chats", "hh", "habr", "getmatch", "hirify", "telegram", "gmail", "linkedin"
+    "hh_chats", "hh", "habr", "getmatch", "hirify", "telegram", "gmail", "linkedin"
 ]
 
 def _data_dir() -> Path:
@@ -619,11 +629,28 @@ def apply_saved_stages_settings():
                                     "color": "#06b6d4"
                                 }
                     elif sid == "deferred":
+                        if not any((s.get("channel_type") == "failed" or s.get("id") == "deferred_failed") for s in clean_subs):
+                            clean_subs = list(clean_subs) + [{
+                                "id": "deferred_failed",
+                                "substage_id": "failed",
+                                "name": "Неуспешные отклики",
+                                "channel_type": "failed",
+                                "icon": "RotateCcw",
+                                "enabled": True,
+                                "description": "Повторная отправка и диагностика неуспешных откликов"
+                            }]
+                            STAGES_CONFIG[sid]["substages"] = clean_subs
                         for sub in clean_subs:
                             sub_id = sub.get("id")
                             target = (sub.get("substage_id") or sub.get("channel_type") or "").lower().replace("deferred_", "")
                             if sub_id:
-                                if target == "ats" or sub.get("channel_type") == "ats":
+                                if target == "failed" or sub.get("channel_type") == "failed":
+                                    cmd = [PYTHON_EXEC, "-u", "agents/deferred_agent.py", "--channel", "failed"]
+                                    l_cmd = None
+                                    plat = "Smart Retry"
+                                    ic = "RotateCcw"
+                                    col = "#a855f7"
+                                elif target == "ats" or sub.get("channel_type") == "ats":
                                     cmd = [PYTHON_EXEC, "-u", "agents/deferred_agent.py", "--channel", "ats"]
                                     l_cmd = None
                                     plat = "ATS"
@@ -787,7 +814,7 @@ class PipelineManager:
         self.run_task: Optional[asyncio.Task] = None
         self.stats_task: Optional[asyncio.Task] = None
         self.stage_statuses: Dict[str, str] = {
-            s: "idle" for s in (DEFAULT_STAGE_ORDER + ["deferred", "deferred_telegram", "deferred_email", "deferred_ats"])
+            s: "idle" for s in (DEFAULT_STAGE_ORDER + ["deferred", "deferred_telegram", "deferred_email", "deferred_ats", "deferred_failed"])
         }
         self.stage_auth_needed: Dict[str, bool] = {}
         self.current_browser_state: Dict[str, Any] = {
@@ -1349,49 +1376,80 @@ for _cs in load_custom_stages():
     register_custom_stage(_cs)
     pipeline_mgr.stage_statuses[_cs["id"]] = "idle"
 
+_last_client_activity_at = time.time()
+BRIDGE_IDLE_TIMEOUT_SECONDS = int(os.environ.get("JOB_AGENT_BRIDGE_IDLE_TIMEOUT", "900"))
+
+
+def touch_client_activity() -> None:
+    global _last_client_activity_at
+    _last_client_activity_at = time.time()
+
+
+def _should_shutdown_for_idle(
+    *,
+    now: float,
+    server_started_at: float,
+    last_activity_at: float,
+    no_clients_since: Optional[float],
+    is_running: bool,
+    active_ws: int,
+    is_bridge: bool,
+    idle_timeout: float,
+    initial_grace: float,
+) -> tuple[bool, Optional[float]]:
+    if idle_timeout <= 0 or is_running or active_ws > 0:
+        return False, None
+    if is_bridge:
+        inactive_for = now - max(server_started_at, last_activity_at)
+        return inactive_for >= idle_timeout, max(server_started_at, last_activity_at)
+    if now - server_started_at < initial_grace:
+        return False, no_clients_since
+    since = now if no_clients_since is None else no_clients_since
+    return (now - since) >= idle_timeout, since
+
+
 async def idle_shutdown_monitor():
     """
-    Автоматически завершает работу сервера, когда окно Studio закрыто:
-    если нет активных WebSocket-клиентов (вкладок/окон) более IDLE_TIMEOUT_SECONDS
-    и пайплайн не запущен — сервер штатно выключается для освобождения ресурсов.
-    В режиме --bridge / JOB_AGENT_KEEP_ALIVE=1 автозавершение отключено, чтобы локальный
-    мост всегда ожидал подключения браузерного фронтенда.
+    Автоматически завершает работу сервера при простое, чтобы процесс не висел в памяти сутками:
+    - В обычном (desktop) режиме: через 30 сек после закрытия всех WS-клиентов.
+    - В режиме --bridge / JOB_AGENT_KEEP_ALIVE=1: через BRIDGE_IDLE_TIMEOUT_SECONDS (по умолчанию 15 мин)
+      при отсутствии активного пайплайна, открытых WS и любых HTTP-запросов (учитывает HTTP-polling fallback).
+      Отключить можно через JOB_AGENT_BRIDGE_IDLE_TIMEOUT=0.
     """
-    if os.environ.get("JOB_AGENT_KEEP_ALIVE") == "1" or "--bridge" in sys.argv:
+    is_bridge = os.environ.get("JOB_AGENT_KEEP_ALIVE") == "1" or "--bridge" in sys.argv
+    idle_timeout = (
+        int(os.environ.get("JOB_AGENT_BRIDGE_IDLE_TIMEOUT", str(BRIDGE_IDLE_TIMEOUT_SECONDS)))
+        if is_bridge
+        else 30
+    )
+    if idle_timeout <= 0:
         return
 
-    IDLE_TIMEOUT_SECONDS = 30
-    INITIAL_GRACE_PERIOD = 60
+    initial_grace = 60
     server_started_at = time.time()
-    no_clients_since = None
+    no_clients_since: Optional[float] = None
 
     while True:
-        await asyncio.sleep(3)
+        await asyncio.sleep(5 if is_bridge else 3)
         now = time.time()
-
-        if pipeline_mgr.is_running:
-            no_clients_since = None
-            continue
-
-        active_clients = len(pipeline_mgr.connected_websockets)
-        if active_clients > 0:
-            no_clients_since = None
-            continue
-
-        if now - server_started_at < INITIAL_GRACE_PERIOD:
-            continue
-
-        if no_clients_since is None:
-            no_clients_since = now
-            continue
-
-        idle_duration = now - no_clients_since
-        if idle_duration >= IDLE_TIMEOUT_SECONDS:
-            print(f"Нет открытых окон интерфейса ({int(idle_duration)} сек.) и пайплайн не активен.")
-            print("Автоматическое завершение сервера для освобождения памяти и порта 8000.")
+        should_stop, no_clients_since = _should_shutdown_for_idle(
+            now=now,
+            server_started_at=server_started_at,
+            last_activity_at=_last_client_activity_at,
+            no_clients_since=no_clients_since,
+            is_running=pipeline_mgr.is_running,
+            active_ws=len(pipeline_mgr.connected_websockets),
+            is_bridge=is_bridge,
+            idle_timeout=idle_timeout,
+            initial_grace=initial_grace,
+        )
+        if should_stop:
+            idle_duration = int(now - (no_clients_since or server_started_at))
+            print(f"Простой агента {idle_duration} сек. без активных клиентов и пайплайна — штатная выгрузка сервера.")
             try:
                 cleanup_browser_processes()
                 cleanup_chrome_code_sign_clones()
+                db.close_thread_connection()
             except Exception:
                 pass
             os.kill(os.getpid(), signal.SIGTERM)
@@ -1419,6 +1477,7 @@ class BridgeAuthMiddleware:
             await self.app(scope, receive, send)
             return
 
+        touch_client_activity()
         method = scope.get("method", "GET").upper()
         path = scope.get("path", "")
         if method == "OPTIONS" or not path.startswith("/api/") or path == "/api/health":
@@ -1484,13 +1543,19 @@ app.add_middleware(PrivateNetworkAccessMiddleware)
 
 @app.get("/api/health")
 def bridge_health():
-    """Открытый health-check для обнаружения локального агента из браузера."""
-    return {
-        "status": "ok",
+    """Открытый health-check для обнаружения локального агента и проверки доступности SQLite."""
+    db_ok, db_err = db.check_db_health()
+    payload = {
+        "status": "ok" if db_ok else "degraded",
         "app": "hh-job-agent",
         "platform": sys.platform,
         "requires_token": True,
+        "db_ok": db_ok,
     }
+    if not db_ok:
+        payload["detail"] = db_err
+        return JSONResponse(payload, status_code=503)
+    return payload
 
 @app.get("/api/lan_access")
 def get_lan_access(request: Request):
@@ -2144,7 +2209,12 @@ def compute_daily_stats():
         reason_raw = str(item.get("reason") or "").strip()
 
         is_manual = "ВРУЧНУЮ" in status_upper or bool(item.get("is_manual") or item.get("manual"))
-        is_applied = is_manual or "УСПЕШНО" in status_upper or "ОТПРАВЛЕН" in status_upper
+        is_post_apply_rejection = (
+            status_upper in ("МОЛЧАЛИВЫЙ_ОТКАЗ", "ОТКАЗ_В_ЧАТЕ")
+            or status_upper.startswith("ОТКАЗ (")
+            or status_upper.startswith("ОТКАЗ_")
+        )
+        is_applied = is_manual or "УСПЕШНО" in status_upper or "ОТПРАВЛЕН" in status_upper or is_post_apply_rejection
         if plat == "Telegram" and not is_applied:
             continue
         if not is_applied and status_upper in repeat_skip_statuses:
@@ -2319,6 +2389,7 @@ def get_deferred_messages(include_manual: bool = True, period: Optional[str] = N
             "cover_letter": it.get("cover_letter") or "",
             "status": item_status,
             "is_manual": item_status == "manual",
+            "error_msg": it.get("error_msg") or "",
             "created_at": it.get("created_at") or "",
             "updated_at": it.get("updated_at") or ""
         })
@@ -2338,7 +2409,12 @@ async def toggle_deferred_message_manual(item_id: int, req: DeferredManualToggle
 
     channel_type = (updated.get("channel_type") or "").lower()
     source_name = (updated.get("source") or "Отложенные").strip() or "Отложенные"
-    channel_label = "Telegram" if channel_type == "telegram" else ("Email" if channel_type == "email" else "ATS")
+    channel_label = {
+        "telegram": "Telegram",
+        "email": "Email",
+        "ats": "ATS",
+        "failed": "Повтор",
+    }.get(channel_type, "ATS")
     platform_label = f"{source_name.title()} ({channel_label})"
     vac_url = (updated.get("vac_url") or "").strip()
     target = (updated.get("target") or "").strip()
@@ -2402,6 +2478,7 @@ async def toggle_deferred_message_manual(item_id: int, req: DeferredManualToggle
             "cover_letter": updated.get("cover_letter") or "",
             "status": item_status,
             "is_manual": item_status == "manual",
+            "error_msg": updated.get("error_msg") or "",
             "created_at": updated.get("created_at") or "",
             "updated_at": updated.get("updated_at") or ""
         },
@@ -2422,7 +2499,7 @@ async def run_single_deferred_message(item_id: int):
         raise HTTPException(status_code=404, detail="Отложенное сообщение не найдено")
 
     ch = (item.get("channel_type") or "ats").lower()
-    if ch not in ("telegram", "email", "ats"):
+    if ch not in ("telegram", "email", "ats", "failed"):
         raise HTTPException(status_code=400, detail=f"Неподдерживаемый канал: {ch}")
 
     stage_id = f"deferred_{ch}"
@@ -2531,15 +2608,16 @@ async def mark_manual_application(req: MarkManualApplicationRequest):
     manual_status = "УСПЕШНО (ВРУЧНУЮ)"
     manual_reason = "Отклик успешно отправлен вручную пользователем"
 
+    fallback_dt = f"{req.date} {now_dt.strftime('%H:%M:%S')}" if req.date else now_str
     db.mark_vacancy_manual(
         url=url,
         title=req.title or "Вакансия",
         company=req.company or "Компания",
-        platform=req.platform or "Другое"
+        platform=req.platform or "Другое",
+        fallback_date=fallback_dt
     )
 
     try:
-        fallback_dt = f"{req.date} {now_dt.strftime('%H:%M:%S')}" if req.date else now_str
         update_application_log(
             url=url,
             status=manual_status,

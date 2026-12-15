@@ -1563,6 +1563,12 @@ def rescue_with_universal_react(
                 browser_resilience.wait_for_page_stability(page, timeout_ms=4000)
             except Exception:
                 pass
+            if platform_key == "habr":
+                try:
+                    from agents.habr_agent import wait_for_habr_vue_hydration
+                    wait_for_habr_vue_hydration(page, timeout_sec=20.0)
+                except Exception:
+                    pass
 
         from agents.universal_agent import run_universal_react_agent
         candidate_cfg = candidate_cfg or cfg.get("candidate", {})

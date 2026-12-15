@@ -3,7 +3,7 @@ export const BRIDGE_TOKEN_STORAGE_KEY = 'hh_agent_bridge_token'
 export const DEFAULT_LOCAL_API_BASE = 'http://127.0.0.1:8000'
 export const AUTH_REQUIRED_EVENT = 'hh-agent-auth-required'
 
-export type BridgeProbeState = 'checking' | 'online' | 'auth_required' | 'offline'
+export type BridgeProbeState = 'checking' | 'online' | 'auth_required' | 'degraded' | 'offline'
 
 export interface BridgeHealthResult {
   state: BridgeProbeState
@@ -209,10 +209,19 @@ export async function probeBridgeHealth(
     const healthRes = await fetch(`${base}/api/health`, {
       signal: controller.signal
     })
+    const health = await healthRes.json().catch(() => ({}))
+    if (healthRes.status === 503 || health.status === 'degraded' || health.db_ok === false) {
+      return {
+        state: 'degraded',
+        requiresToken: Boolean(health.requires_token),
+        version: health.version,
+        platform: health.platform,
+        error: health.detail || `HTTP ${healthRes.status}`
+      }
+    }
     if (!healthRes.ok) {
       return { state: 'offline', error: `HTTP ${healthRes.status}` }
     }
-    const health = await healthRes.json().catch(() => ({}))
     const headers: Record<string, string> = {}
     if (token) headers['X-Bridge-Token'] = token
 
@@ -226,6 +235,15 @@ export async function probeBridgeHealth(
         requiresToken: true,
         version: health.version,
         platform: health.platform
+      }
+    }
+    if (statusRes.status >= 500) {
+      return {
+        state: 'degraded',
+        requiresToken: Boolean(health.requires_token),
+        version: health.version,
+        platform: health.platform,
+        error: `HTTP ${statusRes.status}`
       }
     }
     if (!statusRes.ok) {

@@ -29,6 +29,7 @@ def test_all():
     assert len(settled) > 0, "Settled URLs должны быть заполнены!"
 
     test_url = "https://hh.ru/vacancy/999999999"
+    orig_applied_at = "2026-11-10T10:00:00"
     test_data = {
         "url": test_url,
         "platform": "HeadHunter",
@@ -38,11 +39,13 @@ def test_all():
         "status": "УСПЕШНО ОТПРАВЛЕНО",
         "reason": "Тестовый отклик через SQLite",
         "verdict": "Идеально подходит",
-        "cover_letter": "Письмо тест"
+        "cover_letter": "Письмо тест",
+        "applied_at": orig_applied_at,
     }
     rec = db.upsert_vacancy(test_data)
     assert rec["url"] == test_url
     assert rec["score"] == 9
+    assert rec["applied_at"] == orig_applied_at
     print("✓ 3. Вставка новой вакансии прошла успешно")
 
     fetched = db.get_vacancy_by_url(test_url)
@@ -53,7 +56,9 @@ def test_all():
     updated = db.update_vacancy_status(test_url, status="ОТКАЗ (почта)", reason="Позиция закрыта")
     assert updated["status"] == "ОТКАЗ (почта)"
     assert updated["reason"] == "Позиция закрыта"
-    print("✓ 5. Обновление статуса прошло успешно")
+    assert updated["applied_at"] == orig_applied_at, f"applied_at не должен перезаписываться: {updated['applied_at']}"
+    assert updated["updated_at"] != orig_applied_at
+    print("✓ 5. Обновление статуса сохранило applied_at и обновило updated_at")
 
     with db.get_connection() as conn:
         conn.execute("DELETE FROM vacancies WHERE url = ?", (test_url,))

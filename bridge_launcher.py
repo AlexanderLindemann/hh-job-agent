@@ -6,8 +6,11 @@ and opens the web frontend with #token=<BRIDGE_TOKEN> so users never touch a ter
 """
 
 import argparse
+import json
 import os
 import plistlib
+import signal
+import socket
 import subprocess
 import sys
 import time
@@ -44,42 +47,160 @@ def _resolve_cli_python() -> str:
     return sys.executable
 
 
+def is_port_listening(port: int = DEFAULT_PORT) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.4):
+            return True
+    except OSError:
+        return False
+
+
 def is_bridge_alive(port: int = DEFAULT_PORT) -> bool:
     try:
         req = Request(f"http://127.0.0.1:{port}/api/health", headers={"User-Agent": "JobAgentLauncher/1.0"})
-        with urlopen(req, timeout=1.2) as resp:
-            return resp.status == 200
+        with urlopen(req, timeout=1.5) as resp:
+            if resp.status != 200:
+                return False
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            if not raw:
+                return True
+            data = json.loads(raw)
+            return data.get("status") == "ok" and data.get("db_ok", True) is not False
     except Exception:
         return False
 
 
-def ensure_bridge_running(port: int = DEFAULT_PORT, wait_seconds: float = 18.0) -> bool:
-    if is_bridge_alive(port):
+def _find_bridge_pids_on_port(port: int) -> list[int]:
+    """Возвращает PID процессов app_server.py, слушающих указанный TCP-порт."""
+    pids: list[int] = []
+    try:
+        if sys.platform == "win32":
+            ps_cmd = (
+                f"Get-NetTCPConnection -LocalPort {int(port)} -State Listen -ErrorAction SilentlyContinue "
+                "| Select-Object -ExpandProperty OwningProcess -Unique"
+            )
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+            for line in out.splitlines():
+                line = line.strip()
+                if not line.isdigit():
+                    continue
+                pid = int(line)
+                cmd_out = subprocess.check_output(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine",
+                    ],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+                if "app_server.py" in cmd_out:
+                    pids.append(pid)
+        else:
+            out = subprocess.check_output(
+                ["lsof", f"-tiTCP:{int(port)}", "-sTCP:LISTEN"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+            for line in out.splitlines():
+                line = line.strip()
+                if not line.isdigit():
+                    continue
+                pid = int(line)
+                if pid == os.getpid():
+                    continue
+                cmd_out = subprocess.check_output(
+                    ["ps", "-p", str(pid), "-o", "command="],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+                if "app_server.py" in cmd_out:
+                    pids.append(pid)
+    except Exception:
+        pass
+    return pids
+
+
+def _terminate_bridge_on_port(port: int, wait_seconds: float = 3.5) -> bool:
+    """Мягко останавливает зависший/деградировавший app_server.py на порту (SIGTERM -> SIGKILL)."""
+    pids = _find_bridge_pids_on_port(port)
+    if not pids:
+        return False
+
+    for pid in pids:
+        try:
+            if sys.platform == "win32":
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    deadline = time.time() + wait_seconds
+    while time.time() < deadline:
+        if not is_port_listening(port):
+            return True
+        time.sleep(0.2)
+
+    if sys.platform != "win32":
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(0.3)
+    return not is_port_listening(port)
+
+
+def ensure_bridge_running(
+    port: int = DEFAULT_PORT,
+    wait_seconds: float = 18.0,
+    force_restart: bool = False,
+) -> bool:
+    if force_restart:
+        _terminate_bridge_on_port(port)
+    elif is_bridge_alive(port):
         return True
+    elif is_port_listening(port):
+        # Порт занят, но /api/health не отвечает 200 OK (например, деградировал SQLite) — перезапускаем.
+        _terminate_bridge_on_port(port)
 
     py_exec = _resolve_cli_python()
     log_path = PROJECT_DIR / "studio_bridge.log"
-    log_f = open(log_path, "a", encoding="utf-8")
+    with open(log_path, "a", encoding="utf-8") as log_f:
+        popen_kwargs = {
+            "cwd": str(PROJECT_DIR),
+            "stdin": subprocess.DEVNULL,
+            "stdout": log_f,
+            "stderr": subprocess.STDOUT,
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
 
-    popen_kwargs = {
-        "cwd": str(PROJECT_DIR),
-        "stdin": subprocess.DEVNULL,
-        "stdout": log_f,
-        "stderr": subprocess.STDOUT,
-    }
-    if sys.platform == "win32":
-        popen_kwargs["creationflags"] = (
-            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            | getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.Popen(
+            [py_exec, "-u", str(PROJECT_DIR / "app_server.py"), "--bridge", "--port", str(port)],
+            **popen_kwargs,
         )
-    else:
-        popen_kwargs["start_new_session"] = True
-
-    subprocess.Popen(
-        [py_exec, "-u", str(PROJECT_DIR / "app_server.py"), "--bridge", "--port", str(port)],
-        **popen_kwargs,
-    )
 
     deadline = time.time() + wait_seconds
     while time.time() < deadline:
@@ -235,6 +356,9 @@ def main():
         if uri_action in ("pair", "auth", "open"):
             url = open_web_ui(web_url=args.web_url, port=args.port)
             print(f"Bridge paired. Opened: {url.split('#')[0]}")
+        elif uri_action == "restart":
+            ok = ensure_bridge_running(port=args.port, force_restart=True)
+            print("Bridge restarted" if ok else f"Failed to restart bridge: {_bridge_failure_reason(args.port)}")
         else:
             ok = ensure_bridge_running(port=args.port)
             print("Bridge running" if ok else f"Failed to start bridge: {_bridge_failure_reason(args.port)}")

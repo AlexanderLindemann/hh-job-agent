@@ -429,7 +429,7 @@ export const HorizontalWorkspaceLayout = forwardRef<
       >
         <div
           style={{ width: `${statsWidthPct}%`, minWidth: `${MIN_LEFT_PX}px` }}
-          className="h-full shrink-0 snap-start flex flex-col min-h-0 overflow-hidden pr-3 pb-2"
+          className="h-full shrink-0 snap-start flex flex-col min-h-0 overflow-hidden pr-5 pb-2"
         >
           {statsPanel}
         </div>
@@ -493,8 +493,8 @@ export const HorizontalWorkspaceLayout = forwardRef<
             isDragging ? '' : 'transition-[padding] duration-300'
           } ${
             activeView === 'browser'
-              ? 'pl-8 pr-1'
-              : 'pl-1 pr-8'
+              ? 'pl-9 pr-4'
+              : 'pl-4 pr-9'
           }`}
         >
           {logsPanel}

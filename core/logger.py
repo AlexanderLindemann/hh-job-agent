@@ -12,6 +12,59 @@ def _is_failure_status(status: str) -> bool:
     return any(tok in st for tok in ("НЕ УДАЛОСЬ", "ОШИБКА", "FAILED", "ERROR"))
 
 
+def _is_success_status(status: str) -> bool:
+    st = (status or "").strip().upper()
+    if not st:
+        return False
+    return any(tok in st for tok in ("УСПЕШ", "ОТПРАВЛЕНО", "ОТКЛИКНУЛИСЬ", "ДОСТАВЛЕНО"))
+
+
+def _get_min_fit_score() -> int:
+    try:
+        import json
+        cfg_path = db.get_data_path("config.json")
+        if cfg_path.exists():
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            val = int(data.get("min_fit_score", 7))
+            if val > 0:
+                return val
+    except Exception:
+        pass
+    return 7
+
+
+def _sync_failed_queue_state(
+    platform: str,
+    title: str,
+    company: str,
+    url: str,
+    score: int,
+    lang: str,
+    status: str,
+    reason: str,
+    cover_letter: str = "",
+) -> None:
+    if not url:
+        return
+    try:
+        if _is_success_status(status):
+            db.resolve_failed_queue_items_by_url(url)
+            return
+        if _is_failure_status(status) and score >= _get_min_fit_score():
+            db.enqueue_failed_application(
+                source=platform or "external",
+                url=url,
+                title=title,
+                company=company,
+                cover_letter=cover_letter or "",
+                score=score,
+                lang=lang or "ru",
+                reason=reason or status,
+            )
+    except Exception:
+        pass
+
+
 def _infer_caller_location() -> tuple[str, str]:
     """Определяет вызывающий файл и функцию агента (пропуская logger.py)."""
     try:
@@ -108,6 +161,17 @@ def log_application(
             status=status,
             reason=clean_reason,
         )
+        _sync_failed_queue_state(
+            platform=platform,
+            title=clean_title,
+            company=clean_company,
+            url=url,
+            score=score_val,
+            lang=lang or "ru",
+            status=status,
+            reason=clean_reason,
+            cover_letter=cover_letter or "",
+        )
         return res
     except Exception as e_db:
         print(f"Ошибка сохранения в SQLite (log_application): {e_db}")
@@ -122,7 +186,7 @@ def update_application_log(
     title: Optional[str] = None,
     score: Optional[int] = None,
     lang: str = "ru",
-    keep_date: bool = False,
+    keep_date: bool = True,
     fallback_date: Optional[str] = None
 ) -> Dict[str, Any]:
     """
@@ -152,6 +216,17 @@ def update_application_log(
             status=status,
             reason=clean_reason,
         )
+        if _is_success_status(status):
+            _sync_failed_queue_state(
+                platform=platform or "",
+                title=title or "",
+                company=company or "",
+                url=url,
+                score=score_val or 0,
+                lang=lang or "ru",
+                status=status,
+                reason=clean_reason,
+            )
         return res
     except Exception as e_db:
         print(f"Ошибка обновления в SQLite (update_application_log): {e_db}")

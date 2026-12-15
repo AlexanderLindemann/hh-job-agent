@@ -387,7 +387,17 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
   const handleLaunchAgent = () => {
     setConnectStage('wake')
-    window.location.href = bridgeState === 'auth_required' ? 'hhagent://pair' : 'hhagent://start'
+    setBridgeFeedback(null)
+    if (bridgeState === 'auth_required') {
+      window.location.href = 'hhagent://pair'
+      return
+    }
+    if (bridgeState === 'degraded') {
+      window.location.href = 'hhagent://restart'
+      void apiFetch('/api/restart_agent', { method: 'POST' }).catch(() => {})
+      return
+    }
+    window.location.href = 'hhagent://start'
   }
 
   const handleBridgeConnect = async (e?: React.FormEvent) => {
@@ -395,18 +405,44 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     if (isConnectingBridge) return
     setIsConnectingBridge(true)
     setBridgeFeedback(null)
+
+    // Синхронно запускаем обработчик протокола прямо внутри клика, пока активен user gesture Chrome.
+    if (bridgeState === 'auth_required') {
+      setConnectStage('wake')
+      window.location.href = 'hhagent://pair'
+    } else if (bridgeState === 'degraded') {
+      setConnectStage('wake')
+      try {
+        const restartRes = await apiFetch('/api/restart_agent', { method: 'POST' })
+        if (!restartRes.ok) {
+          window.location.href = 'hhagent://restart'
+        }
+      } catch {
+        window.location.href = 'hhagent://restart'
+      }
+    } else if (bridgeState === 'offline') {
+      setConnectStage('wake')
+      window.location.href = 'hhagent://start'
+    }
+
     try {
-      const res = await onRetryBridge()
-      if (res.state === 'auth_required') {
-        setConnectStage('wake')
-        window.location.href = 'hhagent://pair'
-        setBridgeFeedback('Открываем локального агента для автоматического подключения...')
-      } else if (res.state === 'offline') {
-        setConnectStage('wake')
-        window.location.href = 'hhagent://start'
-        setBridgeFeedback('Агент ещё не запущен на этом компьютере.')
+      for (let attempt = 0; attempt < 8; attempt++) {
+        await new Promise((r) => window.setTimeout(r, attempt === 0 ? 900 : 1200))
+        const res = await onRetryBridge()
+        if (res.state === 'online') {
+          setBridgeFeedback(null)
+          await onRefreshOnboarding()
+          return
+        }
+        if (res.state === 'auth_required') {
+          setBridgeFeedback('Подтвердите подключение в окне браузера.')
+          return
+        }
+      }
+      if (bridgeState === 'degraded') {
+        setBridgeFeedback('Перезапуск агента затянулся — нажмите ещё раз или подтвердите открытие в браузере.')
       } else {
-        await onRefreshOnboarding()
+        setBridgeFeedback('Подтвердите открытие HH Job Agent Bridge в окне браузера, если появилось уведомление.')
       }
     } finally {
       setIsConnectingBridge(false)
@@ -546,9 +582,11 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const connectSteps = [
     {
       label:
-        bridgeState === 'offline'
-          ? 'Пробуждение установленного агента'
-          : 'Подключение к локальному агенту',
+        bridgeState === 'degraded'
+          ? 'Перезапуск локального агента'
+          : bridgeState === 'offline'
+            ? 'Запуск локального агента'
+            : 'Подключение к локальному агенту',
       done: bridgeState === 'online',
       active: bridgeState !== 'online'
     },
@@ -648,10 +686,16 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const primaryLabel =
     activeStep === 1
       ? isConnectingBridge || step1Working
-        ? 'Проверка...'
+        ? bridgeState === 'degraded'
+          ? 'Перезапуск...'
+          : 'Запуск...'
         : step1Done
           ? 'Продолжить'
-          : 'Подключить'
+          : bridgeState === 'degraded'
+            ? 'Перезапустить агента'
+            : bridgeState === 'offline'
+              ? 'Запустить агента'
+              : 'Подключить'
       : activeStep === 2
         ? isSettingUpLlm
           ? 'Подключение...'
@@ -748,9 +792,13 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                       ? agentUpdateLabel
                       : step1Working
                         ? agentUpdateLabel
-                        : connectStage === 'wake'
-                          ? 'Будим установленного агента'
-                          : 'Устанавливаем соединение'}
+                        : bridgeState === 'degraded'
+                          ? 'Восстанавливаем работу локального агента'
+                          : bridgeState === 'offline' && !isConnectingBridge && connectElapsedSec >= 2
+                            ? 'Агент выгружен — нажмите «Запустить агента»'
+                            : connectStage === 'wake'
+                              ? 'Запускаем установленного агента'
+                              : 'Устанавливаем соединение'}
                   </span>
                   <span className="text-neutral-500 font-mono tabular-nums">
                     {bridgeState === 'online'
@@ -799,10 +847,26 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
               </div>
 
               <div className="mt-5 flex-1 min-h-0 overflow-y-auto scroll-dark space-y-3">
-                {(bridgeFeedback || bridgeError) && (
-                  <p className="text-xs text-red-300/90" role="alert">
-                    {bridgeFeedback || bridgeError}
+                {bridgeFeedback && (
+                  <p className="text-xs text-neutral-300" role="status">
+                    {bridgeFeedback}
                   </p>
+                )}
+
+                {bridgeState === 'degraded' && (
+                  <div className="bg-white/[0.03] rounded-xl p-4 flex items-center justify-between gap-3">
+                    <span className="text-xs text-neutral-300" title={bridgeError || undefined}>
+                      Локальный агент перестал отвечать — перезапускаем его автоматически.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleBridgeConnect()}
+                      disabled={isConnectingBridge}
+                      className="text-xs font-medium text-neutral-950 bg-white hover:bg-neutral-200 px-3 py-1.5 rounded-lg transition-colors shrink-0 cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+                    >
+                      Перезапустить
+                    </button>
+                  </div>
                 )}
 
                 {bridgeState === 'auth_required' && (
@@ -820,16 +884,17 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                   </div>
                 )}
 
-                {!step1Done && bridgeState !== 'online' && connectElapsedSec >= 15 && (
+                {bridgeState === 'offline' && connectElapsedSec >= 2 && (
+                  <div className="bg-white/[0.03] rounded-xl p-4 space-y-2.5">
+                    <p className="text-xs text-neutral-300 leading-relaxed">
+                      Агент выгружается после простоя. Нажмите «Запустить агента» и подтвердите открытие в окне браузера (можно поставить галочку «Всегда разрешать»).
+                    </p>
+                  </div>
+                )}
+
+                {!step1Done && bridgeState !== 'online' && connectElapsedSec >= 2 && (
                   <div className="space-y-3 pt-1 border-t border-white/[0.06]">
                     <div className="flex flex-wrap items-center gap-4 text-xs text-neutral-500">
-                      <button
-                        type="button"
-                        onClick={handleLaunchAgent}
-                        className="hover:text-neutral-200 transition-colors cursor-pointer"
-                      >
-                        Запустить агента вручную
-                      </button>
                       <button
                         type="button"
                         onClick={() => setShowInstallFallback((v) => !v)}

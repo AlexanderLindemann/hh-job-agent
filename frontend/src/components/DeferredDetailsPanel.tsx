@@ -25,6 +25,7 @@ export interface DeferredItem {
   cover_letter: string
   status: string
   is_manual: boolean
+  error_msg?: string
   created_at: string
   updated_at: string
 }
@@ -119,8 +120,8 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
 }) => {
   const [data, setData] = useState<DeferredResponse>({
     total: 0,
-    counts: { telegram: 0, email: 0, ats: 0 },
-    manual_counts: { telegram: 0, email: 0, ats: 0 },
+    counts: { telegram: 0, email: 0, ats: 0, failed: 0 },
+    manual_counts: { telegram: 0, email: 0, ats: 0, failed: 0 },
     manual_total: 0,
     items: []
   })
@@ -369,11 +370,11 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
   }
 
   const orderedChannels = (() => {
-    const base = substagesOrder && substagesOrder.length > 0 ? substagesOrder : ['telegram', 'email', 'ats']
+    const base = substagesOrder && substagesOrder.length > 0 ? substagesOrder : ['telegram', 'email', 'ats', 'failed']
     const normalized = base.map((c) => (c === 'gmail' ? 'email' : c.replace(/^deferred_/, '')))
     const unique: string[] = []
-    for (const c of [...normalized, 'telegram', 'email', 'ats']) {
-      if (['telegram', 'email', 'ats'].includes(c) && !unique.includes(c)) {
+    for (const c of [...normalized, 'telegram', 'email', 'ats', 'failed']) {
+      if (['telegram', 'email', 'ats', 'failed'].includes(c) && !unique.includes(c)) {
         unique.push(c)
       }
     }
@@ -402,6 +403,11 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
       title: 'Сторонние сайты (ATS)',
       stageId: 'deferred_ats',
       emptyText: 'Нет сторонних сайтов в очереди'
+    },
+    failed: {
+      title: 'Неуспешные отклики',
+      stageId: 'deferred_failed',
+      emptyText: 'Нет неуспешных откликов в очереди'
     }
   }
 
@@ -627,23 +633,23 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
                               </>
                             )}
 
-                            {ch === 'ats' && (
+                            {(ch === 'ats' || ch === 'failed') && (
                               <>
                                 <button
                                   type="button"
-                                  onClick={() => openExternalUrl(item.target)}
+                                  onClick={() => openExternalUrl(item.target || item.vac_url)}
                                   className="inline-flex items-center gap-1 text-[11px] font-mono text-neutral-700 hover:text-neutral-950 hover:underline cursor-pointer truncate max-w-full"
-                                  title={`Перейти на сайт для ручного заполнения: ${item.target}`}
+                                  title={`Перейти на сайт для ручного заполнения: ${item.target || item.vac_url}`}
                                 >
-                                  <span className="truncate">{formatShortUrl(item.target)}</span>
+                                  <span className="truncate">{formatShortUrl(item.target || item.vac_url)}</span>
                                   <ExternalLink className="w-2.5 h-2.5 text-neutral-500 shrink-0" />
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => copyText(item.target, `ats-${item.id}`)}
+                                  onClick={() => copyText(item.target || item.vac_url, `ats-${item.id}`)}
                                   className="p-0.5 text-neutral-400 hover:text-neutral-950 cursor-pointer shrink-0"
                                   title="Скопировать ссылку"
-                                  aria-label={`Скопировать ссылку ${item.target}`}
+                                  aria-label={`Скопировать ссылку ${item.target || item.vac_url}`}
                                 >
                                   {copiedKey === `ats-${item.id}` ? (
                                     <Check className="w-3 h-3 text-neutral-950" />
@@ -654,6 +660,11 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
                               </>
                             )}
                           </div>
+                          {ch === 'failed' && item.error_msg && (
+                            <div className="text-[10px] text-neutral-500 truncate" title={item.error_msg}>
+                              {item.error_msg}
+                            </div>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-1 shrink-0 pt-0.5">
@@ -675,7 +686,7 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
                             <span>{ch === 'email' ? 'Письмо' : 'Текст'}</span>
                           </button>
 
-                          {ch === 'ats' && !isChecked && (
+                          {(ch === 'ats' || ch === 'failed') && !isChecked && (
                             <button
                               type="button"
                               disabled={isRunning}
@@ -685,7 +696,7 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
                                   ? 'bg-neutral-950 text-white animate-pulse'
                                   : 'bg-neutral-950 hover:bg-neutral-800 text-white'
                               }`}
-                              title="Запустить отправку резюме на этом сайте нашими инструментами"
+                              title={ch === 'failed' ? 'Повторить отклик на эту вакансию' : 'Запустить отправку резюме на этом сайте нашими инструментами'}
                               aria-label={`Запустить автоотклик для ${item.title || item.target}`}
                             >
                               <Play className="w-3 h-3 fill-current" />

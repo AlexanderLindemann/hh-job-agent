@@ -21,6 +21,7 @@ from playwright_stealth import Stealth
 from core.llm import get_llm_client, analyze_recruiter_chat_history
 from core.browser_streamer import update_stream, get_active_streamer, BrowserStreamer
 from core.browser_resilience import is_renderer_crash_error
+from auth.auth_verifier import launch_auth_browser
 from core import db
 
 CONFIG_PATH = os.path.abspath("./config.json")
@@ -73,7 +74,19 @@ def recover_page_after_renderer_crash(context, page, target_url: str = TG_ROOT_U
     Возвращает живую страницу или None, если восстановление не удалось."""
     new_page = None
     try:
+        try:
+            setattr(context, "_recovering_page", True)
+        except Exception:
+            pass
         new_page = context.new_page()
+        try:
+            setattr(new_page, "_is_intentional", True)
+        except Exception:
+            pass
+        try:
+            Stealth().apply_stealth_sync(new_page)
+        except Exception:
+            pass
         new_page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
         print(f"[Telegram Web] Рендерер упал — страница восстановлена новой вкладкой ({target_url}).")
     except Exception as e:
@@ -84,8 +97,14 @@ def recover_page_after_renderer_crash(context, page, target_url: str = TG_ROOT_U
             except Exception:
                 pass
         return None
+    finally:
+        try:
+            setattr(context, "_recovering_page", False)
+        except Exception:
+            pass
     try:
-        page.close()
+        if page is not None:
+            page.close()
     except Exception:
         pass
     if streamer is not None:
@@ -1075,23 +1094,14 @@ def _execute_telegram_web_flow(
     """Выполняет вход, проверку истории диалога и отправку сообщения в Telegram Web."""
     cleanup_stale_singleton_lock(TG_USER_DATA_DIR)
     is_headless = os.environ.get("AGENT_HEADLESS", "1") == "1"
-    
-    context = p.chromium.launch_persistent_context(
+
+    context = launch_auth_browser(
+        p,
         user_data_dir=TG_USER_DATA_DIR,
         headless=is_headless,
-        chromium_sandbox=True,
         viewport={"width": 1080, "height": 1920},
-        user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-        ignore_default_args=["--enable-automation"],
-        args=[
-            "--test-type",
-            "--disable-blink-features=AutomationControlled",
-            "--start-maximized",
-            "--no-default-browser-check",
-            "--no-first-run",
-            "--disable-dev-shm-usage",
-            "--disable-gpu"
-        ]
+        offscreen_mode=False,
+        prefer_system_chrome=False,
     )
     
     try:
@@ -1295,22 +1305,13 @@ def batch_send_telegram_applications(
 
     def run_flow_with_p(p):
         is_headless = os.environ.get("AGENT_HEADLESS", "1") == "1"
-        ctx = p.chromium.launch_persistent_context(
+        ctx = launch_auth_browser(
+            p,
             user_data_dir=TG_USER_DATA_DIR,
             headless=is_headless,
-            chromium_sandbox=True,
             viewport={"width": 1080, "height": 1920},
-            user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-            ignore_default_args=["--enable-automation"],
-            args=[
-                "--test-type",
-                "--disable-blink-features=AutomationControlled",
-                "--start-maximized",
-                "--no-default-browser-check",
-                "--no-first-run",
-                "--disable-dev-shm-usage",
-                "--disable-gpu"
-            ]
+            offscreen_mode=False,
+            prefer_system_chrome=False,
         )
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
@@ -1413,7 +1414,11 @@ def batch_send_telegram_applications(
                     status=log_status,
                     reason=f"Telegram (@{username}): {reason}"
                 )
-                page.wait_for_timeout(2000)
+                if page is not None:
+                    try:
+                        page.wait_for_timeout(2000)
+                    except Exception:
+                        time.sleep(2.0)
 
             return tasks
         finally:

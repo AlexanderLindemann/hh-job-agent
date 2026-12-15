@@ -52,7 +52,7 @@ export default function App() {
   const [isStagesFlipped, setIsStagesFlipped] = useState(false)
   const [deferredRefreshTick, setDeferredRefreshTick] = useState(0)
   const [deferredCount, setDeferredCount] = useState(0)
-  const [deferredSubstagesOrder, setDeferredSubstagesOrder] = useState<string[]>(['telegram', 'email', 'ats'])
+  const [deferredSubstagesOrder, setDeferredSubstagesOrder] = useState<string[]>(['telegram', 'email', 'ats', 'failed'])
   const [bridgeState, setBridgeState] = useState<BridgeProbeState>(() =>
     isLocalOrigin() ? 'online' : 'checking'
   )
@@ -121,6 +121,13 @@ export default function App() {
   }, [bridgeState])
 
   const autoWakeAttemptedRef = useRef(false)
+  const autoRestartDegradedRef = useRef(false)
+
+  useEffect(() => {
+    if (bridgeState === 'online') {
+      autoRestartDegradedRef.current = false
+    }
+  }, [bridgeState])
 
   useEffect(() => {
     if (isLocalOrigin() || bridgeState !== 'offline' || autoWakeAttemptedRef.current) return
@@ -131,9 +138,28 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [bridgeState])
 
+  useEffect(() => {
+    if (bridgeState !== 'degraded' || autoRestartDegradedRef.current) return
+    autoRestartDegradedRef.current = true
+    void (async () => {
+      try {
+        const res = await apiFetch('/api/restart_agent', { method: 'POST' })
+        if (!res.ok && !isLocalOrigin()) {
+          window.location.href = 'hhagent://restart'
+        }
+      } catch {
+        if (!isLocalOrigin()) {
+          window.location.href = 'hhagent://restart'
+        }
+      }
+    })()
+  }, [bridgeState])
+
   const handleReconnectClick = () => {
     if (isLocalOrigin()) {
       window.location.reload()
+    } else if (bridgeState === 'degraded') {
+      window.location.href = 'hhagent://restart'
     } else {
       window.location.href = 'hhagent://start'
     }
@@ -789,11 +815,11 @@ export default function App() {
     !isWizardManuallyOpen
 
   return (
-    <div className="h-[100dvh] w-screen bg-[#09090b] text-neutral-100 font-sans p-2.5 sm:p-4 lg:p-6 flex flex-col overflow-hidden">
+    <div className="h-[100dvh] w-screen bg-[#09090b] text-neutral-100 font-sans p-3 sm:p-5 lg:p-7 flex flex-col overflow-hidden">
       {showMainApp && (
         <Fragment key={bridgeGeneration}>
-      <header className="relative z-40 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 lg:gap-3 pb-3 lg:pb-4 border-b border-neutral-900 shrink-0 min-w-0">
-        <h1 className="order-1 font-bold text-base lg:text-lg tracking-tight text-white uppercase shrink-0 whitespace-nowrap">
+      <header className="relative z-40 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 lg:gap-4 pb-4 lg:pb-5 shrink-0 min-w-0">
+        <h1 className="order-1 font-bold text-lg lg:text-2xl leading-none tracking-tight text-white uppercase shrink-0 whitespace-nowrap">
           JOB AGENT
         </h1>
 
@@ -858,7 +884,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="w-full flex-1 min-h-0 pt-2.5 lg:pt-4 overflow-hidden">
+      <main className="w-full flex-1 min-h-0 pt-2 lg:pt-3 overflow-hidden">
         <HorizontalWorkspaceLayout
           ref={layoutRef}
           activeView={activeWorkspaceView}
@@ -866,7 +892,7 @@ export default function App() {
           isRunning={isRunning}
           isBrowserActive={isRunning || Boolean(browserState?.url) || Boolean(browserState?.frame)}
           statsPanel={
-            <div className="w-full h-full flex flex-col min-h-0 overflow-hidden gap-3">
+            <div className="w-full h-full flex flex-col min-h-0 overflow-hidden gap-4">
               <div className="shrink-0">
                 <DailyStatsCarousel
                   stats={dailyStats}

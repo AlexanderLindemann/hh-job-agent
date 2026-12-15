@@ -30,6 +30,7 @@ from unittest.mock import patch, MagicMock
 from core import db
 from core.browser_resilience import is_renderer_crash_error
 from agents import telegram_sender
+from agents import telegram_job_agent
 
 
 # ---------- Браузерная граница (fake Playwright) ----------
@@ -178,15 +179,22 @@ class FakeContext:
         self.fail_new_page = False
         self.fail_goto_on_new = False
         self.closed = False
+        self._page_listeners = []
+
+    def on(self, event, cb):
+        if event == "page":
+            self._page_listeners.append(cb)
 
     def new_page(self):
         if self.fail_new_page:
             raise RuntimeError("Не удалось создать новую вкладку")
-        pg = FakePage(url=telegram_sender.TG_ROOT_URL)
+        pg = FakePage(url="about:blank")
         if self.fail_goto_on_new:
             pg.fail_goto = True
         self.new_pages_created.append(pg)
         self.pages.append(pg)
+        for cb in list(self._page_listeners):
+            cb(pg)
         return pg
 
     def close(self):
@@ -196,8 +204,10 @@ class FakeContext:
 class FakeChromium:
     def __init__(self, ctx):
         self._ctx = ctx
+        self.launch_calls = []
 
     def launch_persistent_context(self, *args, **kwargs):
+        self.launch_calls.append(kwargs)
         return self._ctx
 
 
@@ -441,6 +451,251 @@ class TestSingleFlowCrashRecovery(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("краша рендерера", reason)
         self.assertTrue(ctx.closed)
+
+    def test_sender_launches_with_chromium_channel(self):
+        ctx = FakeContext([FakePage()])
+        fp = FakePlaywright(ctx)
+        ok, reason = telegram_sender._execute_telegram_web_flow(
+            p=fp, username="viktoria_stihina",
+            message_text="Здравствуйте! Откликаюсь на вакансию.", cv_file=None,
+            vacancy_title="QA Engineer", company="Gamma", llm_client=None,
+        )
+        self.assertTrue(ok, reason)
+        self.assertGreaterEqual(len(fp.chromium.launch_calls), 1)
+        self.assertEqual(fp.chromium.launch_calls[0].get("channel"), "chromium")
+
+
+class TestTelegramJobAgentCrashRecovery(unittest.TestCase):
+    def setUp(self):
+        self.stealth_patch = patch("agents.telegram_sender.Stealth", MagicMock())
+        self.stealth_patch.start()
+
+    def tearDown(self):
+        self.stealth_patch.stop()
+
+    def test_recover_page_protects_new_tab_from_on_extra_page_listener(self):
+        old_page = FakePage()
+        old_page.crashed = True
+        ctx = FakeContext([old_page])
+        active_ref = {"page": old_page}
+
+        def on_extra_page(p_extra):
+            if getattr(ctx, "_recovering_page", False) or getattr(p_extra, "_is_intentional", False):
+                return
+            if "telegram.org" in (getattr(p_extra, "url", "") or ""):
+                return
+            if p_extra != active_ref["page"] and not p_extra.is_closed():
+                p_extra.close()
+
+        ctx.on("page", on_extra_page)
+
+        new_page = telegram_sender.recover_page_after_renderer_crash(ctx, old_page)
+
+        self.assertIsNotNone(new_page)
+        self.assertFalse(new_page.is_closed())
+        self.assertFalse(getattr(ctx, "_recovering_page", False))
+        self.assertTrue(old_page.is_closed())
+
+    def test_ensure_active_page_recovers_crashed_tab_even_when_not_closed(self):
+        crashed = FakePage()
+        crashed.crashed = True
+        ctx = FakeContext([crashed])
+        streamer = FakeStreamer()
+
+        recovered = telegram_job_agent.ensure_active_page(ctx, crashed, streamer=streamer)
+
+        self.assertIsNotNone(recovered)
+        self.assertIsNot(recovered, crashed)
+        self.assertTrue(crashed.is_closed())
+        self.assertFalse(recovered.is_closed())
+        self.assertIn((recovered, ctx), streamer.attached)
+
+    def test_get_active_chat_meta_propagates_renderer_crash(self):
+        crashed = FakePage()
+        crashed.crashed = True
+
+        with self.assertRaises(FakeCrashError):
+            telegram_job_agent._get_active_chat_meta(crashed)
+
+    def test_run_telegram_channel_with_recovery_handles_mid_channel_crash_and_continues(self):
+        page_a = FakePage()
+        ctx = FakeContext([page_a])
+        streamer = FakeStreamer()
+        call_pages = []
+
+        def fake_process_channel(**kwargs):
+            pg = kwargs["page"]
+            ch = kwargs["ch_target"]
+            call_pages.append((ch, pg))
+            if pg is page_a:
+                pg.crashed = True
+                raise FakeCrashError("query_selector")
+            return 1, 2, 3
+
+        common_kwargs = dict(
+            tg_period="1",
+            streamer=streamer,
+            cfg={},
+            applied_hashes=set(),
+            queued_vac_urls=set(),
+            contacted_tgs=set(),
+            contacted_emails=set(),
+            contacted_ext_urls=set(),
+            processed_vacancies=set(),
+            contacts_cache={},
+            llm_client=None,
+            model_name="test-model",
+            resume_text="",
+            candidate_cfg={},
+            min_score=7,
+            default_pdf_ru="",
+            default_pdf_en="",
+            chat_states={},
+            reply_stats={"replied": 0},
+        )
+
+        with patch.object(telegram_job_agent, "process_telegram_channel", side_effect=fake_process_channel):
+            page, q1, s1, p1 = telegram_job_agent.run_telegram_channel_with_recovery(
+                page_a, ctx, ch_target="alljvmjobs", ch_label="Geekjob", **common_kwargs
+            )
+            page, q2, s2, p2 = telegram_job_agent.run_telegram_channel_with_recovery(
+                page, ctx, ch_target="job_javadevs", ch_label="Java Job", **common_kwargs
+            )
+
+        self.assertEqual((q1, s1, p1), (1, 2, 3))
+        self.assertEqual((q2, s2, p2), (1, 2, 3))
+        self.assertEqual(len(ctx.new_pages_created), 1)
+        recovered_page = ctx.new_pages_created[0]
+        self.assertIs(page, recovered_page)
+        self.assertTrue(page_a.is_closed())
+        self.assertEqual(
+            call_pages,
+            [("alljvmjobs", page_a), ("alljvmjobs", recovered_page), ("job_javadevs", recovered_page)],
+        )
+
+    def test_run_telegram_channel_with_recovery_recovers_pre_crashed_page_before_channel(self):
+        page_a = FakePage()
+        page_a.crashed = True
+        ctx = FakeContext([page_a])
+        streamer = FakeStreamer()
+        seen_pages = []
+
+        def fake_process_channel(**kwargs):
+            seen_pages.append(kwargs["page"])
+            return 0, 1, 1
+
+        with patch.object(telegram_job_agent, "process_telegram_channel", side_effect=fake_process_channel):
+            page, q, s, p_cnt = telegram_job_agent.run_telegram_channel_with_recovery(
+                page_a,
+                ctx,
+                ch_target="job_javadevs",
+                ch_label="Java Job",
+                tg_period="1",
+                streamer=streamer,
+                cfg={},
+                applied_hashes=set(),
+                queued_vac_urls=set(),
+                contacted_tgs=set(),
+                contacted_emails=set(),
+                contacted_ext_urls=set(),
+                processed_vacancies=set(),
+                contacts_cache={},
+                llm_client=None,
+                model_name="test-model",
+                resume_text="",
+                candidate_cfg={},
+                min_score=7,
+                default_pdf_ru="",
+                default_pdf_en="",
+                chat_states={},
+                reply_stats={"replied": 0},
+            )
+
+        self.assertEqual((q, s, p_cnt), (0, 1, 1))
+        self.assertEqual(len(ctx.new_pages_created), 1)
+        self.assertIs(page, ctx.new_pages_created[0])
+        self.assertEqual(seen_pages, [ctx.new_pages_created[0]])
+        self.assertTrue(page_a.is_closed())
+
+
+    def test_end_to_end_real_process_and_open_channel_recovers_after_query_selector_crash(self):
+        """Реальная цепочка: run_telegram_channel_with_recovery -> process_telegram_channel -> open_telegram_channel."""
+        class ScannerFakePage(FakePage):
+            def evaluate(self, js, *args):
+                self._guard()
+                js = js or ""
+                if js.strip() == "() => 1":
+                    return 1
+                if "bubblesCount" in js:  # _get_active_chat_meta
+                    return {
+                        "exists": True,
+                        "peerId": "-100123456",
+                        "title": "JVM Jobs",
+                        "hash": "#@alljvmjobs",
+                        "bubblesCount": 3,
+                    }
+                if "hasActiveChat:" in js:  # detect_telegram_chat_peer_type
+                    return {
+                        "hasActiveChat": True, "peerId": "-100123456", "subtitle": "1000 subscribers",
+                        "title": "JVM Jobs", "buttons": [], "controlText": "Mute",
+                        "hasVisibleControl": True, "isCenteringToControl": False,
+                        "isBroadcast": True, "hasEditableInput": False,
+                    }
+                if "maxPosts" in js or "results.slice" in js:  # extract_channel_posts
+                    return []
+                if "scroller.scrollTop" in js or "atTop" in js:  # _scroll_to_bottom_and_load_period
+                    return {"atTop": True}
+                return None
+
+            def wait_for_selector(self, sel, **kwargs):
+                self._guard()
+                return None
+
+        class ScannerFakeContext(FakeContext):
+            def new_page(self):
+                pg = ScannerFakePage(url="about:blank")
+                self.new_pages_created.append(pg)
+                self.pages.append(pg)
+                for cb in list(self._page_listeners):
+                    cb(pg)
+                return pg
+
+        page_a = ScannerFakePage()
+        page_a.crash_query_selector = True
+        ctx = ScannerFakeContext([page_a])
+        streamer = FakeStreamer()
+
+        page, q, s, p_cnt = telegram_job_agent.run_telegram_channel_with_recovery(
+            page_a,
+            ctx,
+            ch_target="alljvmjobs",
+            ch_label="Geekjob (@alljvmjobs)",
+            tg_period="1",
+            streamer=streamer,
+            cfg={},
+            applied_hashes=set(),
+            queued_vac_urls=set(),
+            contacted_tgs=set(),
+            contacted_emails=set(),
+            contacted_ext_urls=set(),
+            processed_vacancies=set(),
+            contacts_cache={},
+            llm_client=None,
+            model_name="test-model",
+            resume_text="",
+            candidate_cfg={},
+            min_score=7,
+            default_pdf_ru="",
+            default_pdf_en="",
+            chat_states={},
+            reply_stats={"replied": 0},
+        )
+
+        self.assertEqual((q, s, p_cnt), (0, 0, 0))
+        self.assertEqual(len(ctx.new_pages_created), 1)
+        self.assertIs(page, ctx.new_pages_created[0])
+        self.assertTrue(page_a.is_closed())
+        self.assertIn("https://web.telegram.org/k/#@alljvmjobs", page.goto_urls)
 
 
 if __name__ == "__main__":

@@ -191,9 +191,25 @@ def run_deferred_ats(
         item_id=item_id
     )
 
+def run_deferred_failed(
+    source: Optional[str] = "all",
+    period: Optional[str] = "all",
+    item_id: Optional[int] = None
+) -> int:
+    """Повторная отправка неуспешных откликов из очереди отложенных сообщений."""
+    src_filter = None if (not source or source.lower() == "all") else source.lower()
+    items = db.get_pending_queue_items(channel_type="failed", source=src_filter, period=period, item_id=item_id)
+    if not items:
+        print("[Отложенные Неуспешные] В очереди нет ожидающих неуспешных откликов.")
+        return 0
+    from agents.retry_failed_agent import run_retry_failed_vacancies
+    sent, _ = run_retry_failed_vacancies(hours_limit=None, target_items=items)
+    return sent
+
+
 def get_deferred_substages_config():
     """Считывает порядок и включенность подэтапов deferred из stages_settings.json."""
-    default_order = ["telegram", "email", "ats"]
+    default_order = ["telegram", "email", "ats", "failed"]
     default_settings = {k: True for k in default_order}
     try:
         import json
@@ -203,7 +219,9 @@ def get_deferred_substages_config():
             with open(cfg_path, "r", encoding="utf-8") as f:
                 settings = json.load(f)
             def_cfg = settings.get("deferred", {})
-            order = def_cfg.get("substages_order") or default_order
+            order = list(def_cfg.get("substages_order") or default_order)
+            if "failed" not in order:
+                order.append("failed")
             sub_cfg = {}
             for s in def_cfg.get("substages", []):
                 sid = (s.get("substage_id") or s.get("channel_type") or "").lower()
@@ -258,6 +276,11 @@ def run_deferred_all(
                 source=source,
                 period=period
             )
+        elif st_lower == "failed" and playwright_instance is None:
+            total_sent += run_deferred_failed(
+                source=source,
+                period=period
+            )
 
     print("\n" + "=" * 70)
     print(f"[Отложенные сообщения] ЦИКЛ ЗАВЕРШЕН. Всего отправлено: {total_sent}")
@@ -268,9 +291,9 @@ def main():
     parser = argparse.ArgumentParser(description="Запуск отложенных отправлений (Telegram, Gmail, ATS).")
     parser.add_argument(
         "--channel",
-        choices=["telegram", "email", "ats", "all"],
+        choices=["telegram", "email", "ats", "failed", "all"],
         default="all",
-        help="Какой канал запустить: telegram, email, ats или all (все последовательно)"
+        help="Какой канал запустить: telegram, email, ats, failed или all (все последовательно)"
     )
     parser.add_argument(
         "--source",
@@ -313,20 +336,28 @@ def main():
             "telegram": "Telegram Web",
             "email": "Gmail Web",
             "ats": "ATS Portal",
+            "failed": "Неуспешные отклики",
         }.get(args.channel, "Отложенные сообщения")
         streamer = BrowserStreamer(stage_name=stage_label)
         created_streamer = True
 
     try:
-        with sync_playwright() as p:
-            if args.channel == "telegram":
-                run_deferred_telegram(streamer=streamer, playwright_instance=p, source=args.source, period=args.period, item_id=args.item_id)
-            elif args.channel == "email":
-                run_deferred_email(streamer=streamer, playwright_instance=p, source=args.source, period=args.period, item_id=args.item_id)
-            elif args.channel == "ats":
-                run_deferred_ats(streamer=streamer, playwright_instance=p, is_headless=args.headless, source=args.source, period=args.period, item_id=args.item_id)
-            else:
-                run_deferred_all(streamer=streamer, playwright_instance=p, is_headless=args.headless, source=args.source, period=args.period)
+        if args.channel == "failed":
+            run_deferred_failed(source=args.source, period=args.period, item_id=args.item_id)
+        else:
+            with sync_playwright() as p:
+                if args.channel == "telegram":
+                    run_deferred_telegram(streamer=streamer, playwright_instance=p, source=args.source, period=args.period, item_id=args.item_id)
+                elif args.channel == "email":
+                    run_deferred_email(streamer=streamer, playwright_instance=p, source=args.source, period=args.period, item_id=args.item_id)
+                elif args.channel == "ats":
+                    run_deferred_ats(streamer=streamer, playwright_instance=p, is_headless=args.headless, source=args.source, period=args.period, item_id=args.item_id)
+                else:
+                    run_deferred_all(streamer=streamer, playwright_instance=p, is_headless=args.headless, source=args.source, period=args.period)
+            if args.channel == "all":
+                order, sub_cfg = get_deferred_substages_config()
+                if "failed" in [s.lower().strip() for s in order] and sub_cfg.get("failed", True):
+                    run_deferred_failed(source=args.source, period=args.period)
     finally:
         if created_streamer:
             try:

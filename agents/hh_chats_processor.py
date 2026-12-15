@@ -1751,13 +1751,20 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                                 h["status"] = "ОТКАЗ_В_ЧАТЕ"
                                 h["reason"] = f"Работодатель отклонил отклик в чате ({co})"
                                 hist_updated = True
+                        orig_dt = curr_state.get("applied_at")
+                        if not orig_dt and card_time:
+                            parsed_card_dt = parse_hh_russian_date(card_time)
+                            if parsed_card_dt:
+                                orig_dt = parsed_card_dt.isoformat()
                         db.update_vacancy_status(
                             url=clean_vac_url,
                             status="ОТКАЗ_В_ЧАТЕ",
                             reason=f"Работодатель отклонил отклик в чате ({co})",
                             platform="HeadHunter",
                             company=co,
-                            title=vt
+                            title=vt,
+                            keep_date=True,
+                            fallback_date=orig_dt,
                         )
                     break
 
@@ -2075,7 +2082,10 @@ def _handle_followup_for_chat(
             url=clean_vac_url,
             status="МОЛЧАЛИВЫЙ_ОТКАЗ",
             reason=f"Работодатель ({co}) не ответил на напоминание о резюме в течение недели",
-            company=co
+            company=co,
+            title=vt or None,
+            keep_date=True,
+            fallback_date=action_dt.isoformat(),
         )
     return False
 
@@ -2273,13 +2283,16 @@ def _process_single_reminder_chat(
                     has_unanswered_question=False,
                 )
                 if clean_vac_url:
+                    orig_dt = curr_state.get("applied_at") or (card_dt.isoformat() if card_dt else None)
                     db.update_vacancy_status(
                         url=clean_vac_url,
                         status="ОТКАЗ_В_ЧАТЕ",
                         reason=f"Работодатель отклонил отклик в чате ({co})",
                         platform="HeadHunter",
                         company=co,
-                        title=vt
+                        title=vt,
+                        keep_date=True,
+                        fallback_date=orig_dt,
                     )
                 return 0, 0, page
 

@@ -70,49 +70,148 @@ def set_active_data_dir(new_dir: Path) -> None:
     init_db()
 
 _local = threading.local()
+_pool_lock = threading.Lock()
+_conn_pool: List[sqlite3.Connection] = []
+_pool_key: Optional[Tuple[int, str]] = None
+_MAX_POOL_SIZE = 4
 
-def get_connection(timeout: float = 30.0) -> sqlite3.Connection:
-    """
-    Возвращает постоянное соединение текущего потока (Thread-Local Connection Pattern).
-    Соединение открывается ровно один раз на поток и безопасно переиспользуется для всех последующих операций.
-    
-    Почему это промышленный стандарт:
-    1. Исключает утечку и постоянное открытие/закрытие файлов ОС: процесс держит ровно 3 дескриптора
-       (.db, -wal, -shm), сколько бы тысяч запросов ни выполнялось.
-    2. Устраняет накладные расходы на постоянный connect/close и парсинг заголовков WAL.
-    3. Полностью исключает необходимость модификации системных лимитов ОС (setrlimit).
-    4. Автоматически пересоздает соединение при fork процесса (os.getpid() check).
-    """
-    current_pid = os.getpid()
-    target_db = str(DB_PATH)
-    if getattr(_local, "pid", None) != current_pid or getattr(_local, "db_path", None) != target_db:
-        close_thread_connection()
-        _local.connection = None
-        _local.pid = current_pid
-        _local.db_path = target_db
 
-    conn = getattr(_local, "connection", None)
-    if conn is None:
-        conn = sqlite3.connect(target_db, timeout=timeout)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.execute("PRAGMA busy_timeout = 30000;")
-        conn.execute("PRAGMA foreign_keys = ON;")
-        _local.connection = conn
-        _local.pid = current_pid
-        _local.db_path = target_db
+def _open_new_connection(target_db: str, timeout: float = 30.0) -> sqlite3.Connection:
+    conn = sqlite3.connect(target_db, timeout=timeout, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA busy_timeout = 30000;")
+    conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
-def close_thread_connection():
-    """Закрывает соединение текущего потока (вызывается автоматически при завершении процесса)."""
-    conn = getattr(_local, "connection", None)
-    if conn is not None:
+
+def _safe_close_conn(conn: Optional[sqlite3.Connection]) -> None:
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _acquire_pooled_connection(target_db: str, timeout: float = 30.0) -> sqlite3.Connection:
+    global _pool_key
+    key = (os.getpid(), target_db)
+    stale_to_close: List[sqlite3.Connection] = []
+    reused: Optional[sqlite3.Connection] = None
+
+    with _pool_lock:
+        if _pool_key != key:
+            # После fork или смены DB_PATH очищаем старые соединения;
+            # после fork в дочернем процессе закрывать чужие соединения не нужно.
+            if _pool_key is not None and _pool_key[0] == key[0]:
+                stale_to_close = list(_conn_pool)
+            _conn_pool.clear()
+            _pool_key = key
+        if _conn_pool:
+            reused = _conn_pool.pop()
+
+    for old_conn in stale_to_close:
+        _safe_close_conn(old_conn)
+
+    if reused is not None:
+        return reused
+    return _open_new_connection(target_db, timeout=timeout)
+
+
+def _release_pooled_connection(conn: sqlite3.Connection, key: Tuple[int, str], broken: bool = False) -> None:
+    if broken:
+        _safe_close_conn(conn)
+        return
+    current_key = (os.getpid(), str(DB_PATH))
+    if key != current_key:
+        _safe_close_conn(conn)
+        return
+
+    keep = False
+    with _pool_lock:
+        if _pool_key == current_key and len(_conn_pool) < _MAX_POOL_SIZE:
+            _conn_pool.append(conn)
+            keep = True
+    if not keep:
+        _safe_close_conn(conn)
+
+
+@contextmanager
+def get_connection(timeout: float = 30.0):
+    """
+    Ограниченный пул SQLite-соединений с поддержкой вложенных вызовов внутри одного потока.
+
+    Почему это важно для FastAPI/anyio на Python 3.14:
+    anyio.WorkerThread регулярно создаёт и уничтожает простаивающие потоки (MAX_IDLE_TIME=10s).
+    Хранение соединений в threading.local() без явного возврата приводило к зависанию
+    сотен незакрытых FD (.db + -wal) до прохода GC и исчерпанию лимита maxfiles=256 на macOS.
+    Здесь поток держит ссылку только на время блока `with`, после чего соединение возвращается
+    в ограниченный пул (<= _MAX_POOL_SIZE) или явно закрывается.
+    """
+    key = (os.getpid(), str(DB_PATH))
+    active_conn: Optional[sqlite3.Connection] = getattr(_local, "active_conn", None)
+    active_key: Optional[Tuple[int, str]] = getattr(_local, "active_key", None)
+
+    if active_conn is not None and active_key == key:
+        _local.depth = getattr(_local, "depth", 1) + 1
         try:
-            conn.close()
+            yield active_conn
+        finally:
+            _local.depth = max(0, getattr(_local, "depth", 1) - 1)
+        return
+
+    conn = _acquire_pooled_connection(key[1], timeout=timeout)
+    _local.active_conn = conn
+    _local.active_key = key
+    _local.depth = 1
+    broken = False
+    try:
+        yield conn
+        conn.commit()
+    except Exception as exc:
+        try:
+            conn.rollback()
         except Exception:
-            pass
-        _local.connection = None
+            broken = True
+        if isinstance(exc, sqlite3.Error):
+            broken = True
+        raise
+    finally:
+        _local.active_conn = None
+        _local.active_key = None
+        _local.depth = 0
+        _release_pooled_connection(conn, key, broken=broken)
+
+
+def close_thread_connection():
+    """Закрывает активное соединение текущего потока и все простаивающие соединения в пуле."""
+    global _pool_key
+    active = getattr(_local, "active_conn", None)
+    if active is not None:
+        _safe_close_conn(active)
+        _local.active_conn = None
+        _local.active_key = None
+        _local.depth = 0
+
+    with _pool_lock:
+        pooled = list(_conn_pool)
+        _conn_pool.clear()
+        _pool_key = None
+    for conn in pooled:
+        _safe_close_conn(conn)
+
+
+def check_db_health(timeout: float = 2.0) -> Tuple[bool, str]:
+    """Быстрая проверка доступности SQLite для /api/health."""
+    try:
+        with get_connection(timeout=timeout) as conn:
+            conn.execute("SELECT 1").fetchone()
+        return True, "ok"
+    except Exception as exc:
+        return False, str(exc)
+
 
 atexit.register(close_thread_connection)
 
@@ -420,6 +519,7 @@ def upsert_vacancy(data: Dict[str, Any]) -> Dict[str, Any]:
             rec.update(data)
             rec["url"] = existing["url"]
             rec["canonical_url"] = canon or existing["canonical_url"]
+            rec["applied_at"] = existing["applied_at"] or data.get("applied_at") or now_iso
             rec["updated_at"] = now_iso
             
             ext_urls_val = json.dumps(rec.get("ext_urls", []), ensure_ascii=False) if rec.get("ext_urls") else None
@@ -576,11 +676,11 @@ def update_vacancy_status(
     title: Optional[str] = None,
     score: Optional[int] = None,
     lang: str = "ru",
-    keep_date: bool = False,
+    keep_date: bool = True,
     fallback_date: Optional[str] = None,
     cover_letter: Optional[str] = None
 ) -> Dict[str, Any]:
-    """Обновляет статус и причину вакансии (замена update_application_log)."""
+    """Обновляет статус и причину вакансии, сохраняя исходную дату создания applied_at и обновляя updated_at."""
     norm_url = (url or "").strip()
     canon = canonical_url(norm_url)
     now_iso = fallback_date or datetime.now().isoformat()
@@ -648,7 +748,8 @@ def mark_vacancy_manual(
     company: str = "",
     platform: str = "",
     score: Optional[int] = None,
-    cover_letter: Optional[str] = None
+    cover_letter: Optional[str] = None,
+    fallback_date: Optional[str] = None
 ) -> Dict[str, Any]:
     """Помечает отклик на вакансию как успешно отправленный вручную."""
     return update_vacancy_status(
@@ -660,7 +761,8 @@ def mark_vacancy_manual(
         title=title or None,
         score=score,
         cover_letter=cover_letter or None,
-        keep_date=False
+        keep_date=True,
+        fallback_date=fallback_date
     )
 
 def revert_manual_vacancy_if_created(url: str) -> bool:
@@ -1192,6 +1294,87 @@ def get_queue_item_by_id(item_id: int) -> Optional[Dict[str, Any]]:
         row = cur.fetchone()
         return dict(row) if row else None
 
+def enqueue_failed_application(
+    source: str,
+    url: str,
+    title: str = "",
+    company: str = "",
+    cover_letter: str = "",
+    score: int = 0,
+    lang: str = "ru",
+    reason: str = "",
+) -> bool:
+    """Добавляет неуспешный веб-отклик в очередь отложенных сообщений (channel_type='failed')."""
+    clean_url = (url or "").strip()
+    if not clean_url or not clean_url.lower().startswith(("http://", "https://")):
+        return False
+
+    canon = canonical_url(clean_url)
+    src = (source or "external").strip().lower() or "external"
+    now_iso = datetime.now().isoformat()
+
+    with get_connection() as conn:
+        existing_rows = conn.execute(
+            "SELECT id, vac_url, target, status FROM multichannel_queue WHERE channel_type = 'failed'"
+        ).fetchall()
+        for row in existing_rows:
+            row_canon = canonical_url(row["vac_url"] or row["target"] or "")
+            if row_canon and row_canon == canon:
+                if row["status"] in ("sent", "manual", "dismissed", "skipped_auth"):
+                    return False
+                conn.execute(
+                    """
+                    UPDATE multichannel_queue
+                    SET error_msg = ?, title = COALESCE(NULLIF(?, ''), title),
+                        company = COALESCE(NULLIF(?, ''), company),
+                        cover_letter = COALESCE(NULLIF(?, ''), cover_letter),
+                        status = 'pending', updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (reason or "", title or "", company or "", cover_letter or "", now_iso, row["id"]),
+                )
+                return True
+
+        conn.execute(
+            """
+            INSERT INTO multichannel_queue
+                (source, channel_type, target, vac_url, title, company, cover_letter, pdf_path, score, lang, status, error_msg, created_at, updated_at)
+            VALUES (?, 'failed', ?, ?, ?, ?, ?, '', ?, ?, 'pending', ?, ?, ?)
+            ON CONFLICT(source, channel_type, target, vac_url) DO UPDATE SET
+                error_msg = excluded.error_msg,
+                cover_letter = COALESCE(NULLIF(excluded.cover_letter, ''), multichannel_queue.cover_letter),
+                status = 'pending',
+                updated_at = excluded.updated_at
+            WHERE multichannel_queue.status NOT IN ('sent', 'manual', 'dismissed', 'skipped_auth')
+            """,
+            (src, clean_url, clean_url, title or "", company or "", cover_letter or "", int(score or 0), lang or "ru", reason or "", now_iso, now_iso),
+        )
+        return True
+
+
+def resolve_failed_queue_items_by_url(url: str) -> int:
+    """Помечает ожидающие неуспешные отклики в очереди как 'sent', когда отклик по URL стал успешным."""
+    clean_url = (url or "").strip()
+    if not clean_url:
+        return 0
+    canon = canonical_url(clean_url)
+    now_iso = datetime.now().isoformat()
+    updated = 0
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT id, vac_url, target FROM multichannel_queue WHERE channel_type = 'failed' AND status IN ('pending', 'failed')"
+        ).fetchall()
+        for row in rows:
+            row_canon = canonical_url(row["vac_url"] or row["target"] or "")
+            if row_canon and row_canon == canon:
+                conn.execute(
+                    "UPDATE multichannel_queue SET status = 'sent', error_msg = NULL, updated_at = ? WHERE id = ?",
+                    (now_iso, row["id"]),
+                )
+                updated += 1
+    return updated
+
+
 def dismiss_queue_item(item_id: int) -> Optional[Dict[str, Any]]:
     """Удаляет невалидную/устаревшую ссылку из активной очереди (status='dismissed', чтобы не добавилась повторно)."""
     now_iso = datetime.now().isoformat()
@@ -1326,7 +1509,7 @@ def get_queue_counts(source: Optional[str] = None, period: Optional[str] = None,
             WHERE {where_clause}
             GROUP BY channel_type
         """, tuple(params))
-        counts = {"telegram": 0, "email": 0, "ats": 0}
+        counts = {"telegram": 0, "email": 0, "ats": 0, "failed": 0}
         for row in cur.fetchall():
             c_type = row["channel_type"]
             if c_type in counts:
@@ -1349,8 +1532,8 @@ def get_queued_vac_urls(source: Optional[str] = None) -> Set[str]:
     return urls
 
 def get_active_queue_targets() -> Dict[str, Set[str]]:
-    """Возвращает нормализованные цели (telegram, email, ats), уже находящиеся в очереди в статусах pending/sent/manual/dismissed/skipped_auth."""
-    res: Dict[str, Set[str]] = {"telegram": set(), "email": set(), "ats": set()}
+    """Возвращает нормализованные цели (telegram, email, ats, failed), уже находящиеся в очереди в статусах pending/sent/manual/dismissed/skipped_auth."""
+    res: Dict[str, Set[str]] = {"telegram": set(), "email": set(), "ats": set(), "failed": set()}
     with get_connection() as conn:
         cur = conn.execute("SELECT channel_type, target FROM multichannel_queue WHERE status IN ('pending', 'sent', 'manual', 'dismissed', 'skipped_auth')")
         for r in cur.fetchall():

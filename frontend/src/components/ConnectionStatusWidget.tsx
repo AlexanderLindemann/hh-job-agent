@@ -131,6 +131,21 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
           outcome = 'auth'
           break
         }
+        if (res.state === 'degraded') {
+          if (!agentWoken) {
+            agentWoken = true
+            push(`Сервер ответил с ошибкой (${res.error || 'degraded'}) — автоматический перезапуск агента...`)
+            const restartRes = await apiFetch('/api/restart_agent', { method: 'POST' }).catch(() => null)
+            if (!restartRes || !restartRes.ok) {
+              window.location.href = 'hhagent://restart'
+            }
+          } else {
+            push(`Попытка ${attempt}: ожидание восстановления агента...`)
+          }
+          if (probeStopRef.current) return
+          await new Promise((r) => setTimeout(r, 2000))
+          continue
+        }
         if (!agentWoken) {
           agentWoken = true
           push('Сервер недоступен — пробуждение агента на компьютере (hhagent://start)...')
@@ -252,12 +267,13 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
 
   return (
     <div
-      className={`relative w-auto lg:w-[245px] shrink-0 ${isOpen ? 'shadow-2xl z-50' : ''}`}
+      className={`relative w-auto lg:w-[260px] shrink-0 ${isOpen ? 'shadow-2xl z-50' : ''}`}
       ref={containerRef}
     >
       <button
         type="button"
         title="Подключение к компьютеру"
+        aria-expanded={isOpen}
         onClick={() => setIsOpen((prev) => !prev)}
         className={`w-full h-8 flex items-center justify-between gap-1.5 lg:gap-0 px-2 lg:px-3 text-[11px] lg:text-xs font-mono font-semibold rounded-none cursor-pointer select-none transition-colors ${
           isOpen
@@ -279,7 +295,7 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
       </button>
 
       <div
-        className={`absolute top-full left-0 min-w-[260px] lg:w-full max-w-[calc(100vw-1.25rem)] mt-0 bg-white text-neutral-950 p-3 pt-2.5 z-50 text-xs font-mono rounded-none shadow-2xl transition-[opacity,transform] duration-150 ease-out ${
+        className={`absolute top-full left-0 w-[260px] lg:w-full max-w-[calc(100vw-1.25rem)] mt-0 bg-white text-neutral-950 p-3 pt-2.5 z-50 text-xs font-mono rounded-none shadow-2xl transition-[opacity,transform] duration-150 ease-out ${
           isOpen
             ? 'opacity-100 translate-y-0 pointer-events-auto'
             : 'opacity-0 -translate-y-1 pointer-events-none'
@@ -287,18 +303,18 @@ export const ConnectionStatusWidget: React.FC<ConnectionStatusWidgetProps> = ({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="space-y-1.5 pb-2">
-          <div className="flex items-center justify-between">
-            <span className="text-neutral-500">Сервер:</span>
-            <div className="flex items-center gap-1.5">
-              <span className="text-neutral-950 font-bold">{getDisplayServerAddress().split(':')[0]}:{data?.port || getDisplayServerAddress().split(':')[1] || 8000}</span>
-              <span className="text-neutral-400 text-[10px]">PID {data?.pid || '—'}</span>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-neutral-500 shrink-0">Сервер:</span>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="text-neutral-950 font-bold truncate">{getDisplayServerAddress().split(':')[0]}:{data?.port || getDisplayServerAddress().split(':')[1] || 8000}</span>
+              <span className="text-neutral-400 text-[10px] shrink-0">PID {data?.pid || '—'}</span>
             </div>
           </div>
 
-          <div className="flex items-center justify-between">
-            <span className="text-neutral-500">Канал связи:</span>
-            <div className="flex items-center gap-1.5">
-              <span className="text-neutral-950 font-bold">{isConnected ? 'WS Активен' : online ? 'HTTP-опрос (WS недоступен)' : 'Разрыв связи'}</span>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-neutral-500 shrink-0">Канал связи:</span>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="text-neutral-950 font-bold truncate">{isConnected ? 'WS Активен' : online ? 'HTTP-опрос (WS недоступен)' : 'Разрыв связи'}</span>
               {renderDot(isConnected, true)}
             </div>
           </div>

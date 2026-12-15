@@ -1,5 +1,6 @@
 import React from 'react'
-import { Clock, ChevronDown } from 'lucide-react'
+import { Clock, ChevronDown, CheckCircle2, Circle } from 'lucide-react'
+import { cn } from '@/lib/utils'
 import { StagesModeSwitcher } from './StagesModeSwitcher'
 
 export interface SubStage {
@@ -59,7 +60,6 @@ export const getDefaultPeriodForStage = (stageId: string): string => {
   if (stageId === 'getmatch') return '7'
   if (stageId === 'hirify') return '1'
   if (stageId === 'linkedin') return '1'
-  if (stageId === 'retry_failed') return '1'
   if (stageId === 'hh_chats') return '3'
   return 'all'
 }
@@ -87,8 +87,8 @@ interface PipelineOrchestratorProps {
 }
 
 const STAGE_PILL_BTN_BASE_CLS =
-  'h-5 px-2 text-[11px] leading-none rounded-full transition-colors font-medium flex items-center justify-center cursor-pointer select-none disabled:opacity-30'
-const STAGE_PILL_BTN_CLS = `${STAGE_PILL_BTN_BASE_CLS} bg-neutral-800 text-neutral-200 hover:text-white hover:bg-neutral-700`
+  'h-6 px-2.5 text-[11px] leading-none rounded-full transition-colors font-medium flex items-center justify-center cursor-pointer select-none disabled:opacity-30'
+const STAGE_PILL_BTN_CLS = `${STAGE_PILL_BTN_BASE_CLS} bg-neutral-800/80 text-neutral-300 hover:text-white hover:bg-neutral-700`
 
 export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
   stages,
@@ -233,16 +233,6 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
     inputRef.current?.focus()
   }
 
-  const moveStage = (index: number, direction: 'up' | 'down') => {
-    if (isRunning) return
-    const targetIndex = direction === 'up' ? index - 1 : index + 1
-    if (targetIndex < 0 || targetIndex >= stages.length) return
-    const updated = [...stages]
-    const [moved] = updated.splice(index, 1)
-    updated.splice(targetIndex, 0, moved)
-    onReorder(updated)
-  }
-
   const handleDragStart = (e: React.DragEvent, index: number) => {
     if (isRunning) return
     setDraggedIndex(index)
@@ -288,7 +278,7 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
 
   return (
     <div className="h-full flex flex-col bg-neutral-950 px-0 pt-0.5 pb-0 rounded-none overflow-hidden">
-      <div className="flex items-center justify-between gap-2 pb-2.5 text-xs text-neutral-400 shrink-0 flex-wrap">
+      <div className="flex items-center justify-between gap-2 pb-3.5 text-xs text-neutral-400 shrink-0 flex-wrap">
         <StagesModeSwitcher
           activeMode="stages"
           theme="dark"
@@ -323,116 +313,144 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-1.5 transition-all duration-300 scroll-dark">
-        {stages.map((stage, idx) => {
-          const hasSubstages = stage.id === 'telegram' || Boolean(stage.substages && stage.substages.length > 0)
-          const isExpanded = Boolean(expandedStages[stage.id])
-          const status = stageStatuses[stage.id] || 'idle'
-          const isThisRunning =
-            currentStage === stage.id ||
-            Boolean(stage.substages?.some((sub) => sub.id === currentStage || sub.substage_id === currentStage)) ||
-            currentStage === `login_${stage.id}`
-          const isExcluded = !stage.enabled
-          const activePeriod = stage.period || getDefaultPeriodForStage(stage.id)
-          const currentOption =
-            PERIOD_OPTIONS.find((opt) => opt.value === activePeriod) || PERIOD_OPTIONS[PERIOD_OPTIONS.length - 1]
+      <div className="flex-1 min-h-0 overflow-y-auto pr-1.5 transition-all duration-300 scroll-dark">
+        <div className="w-full pl-0.5">
+          {stages.map((stage, idx) => {
+            const hasSubstages = stage.id === 'telegram' || Boolean(stage.substages && stage.substages.length > 0)
+            const isExpanded = Boolean(expandedStages[stage.id])
+            const status = stageStatuses[stage.id] || 'idle'
+            const isCompleted = status === 'success'
+            const isThisRunning =
+              currentStage === stage.id ||
+              Boolean(stage.substages?.some((sub) => sub.id === currentStage || sub.substage_id === currentStage)) ||
+              currentStage === `login_${stage.id}`
+            const isExcluded = !stage.enabled
+            const activePeriod = stage.period || getDefaultPeriodForStage(stage.id)
+            const currentOption =
+              PERIOD_OPTIONS.find((opt) => opt.value === activePeriod) || PERIOD_OPTIONS[PERIOD_OPTIONS.length - 1]
+            const nextStage = idx < stages.length - 1 ? stages[idx + 1] : null
+            const isNextActiveOrDone = Boolean(
+              nextStage &&
+                (stageStatuses[nextStage.id] === 'success' ||
+                  currentStage === nextStage.id ||
+                  nextStage.substages?.some((sub) => sub.id === currentStage || sub.substage_id === currentStage) ||
+                  currentStage === `login_${nextStage.id}`)
+            )
+            const isThisActiveOrDone = isCompleted || isThisRunning
 
-          return (
-            <div
-              key={stage.id}
-              draggable={!isRunning}
-              onDragStart={(e) => handleDragStart(e, idx)}
-              onDragOver={(e) => handleDragOver(e, idx)}
-              onDragEnd={handleDragEnd}
-              className={`transition-all duration-200 select-none ${draggedIndex === idx ? 'opacity-20' : ''}`}
-            >
+            return (
               <div
-                className={`flex items-center gap-3 pl-3 pr-2 py-2.5 rounded-none transition-all duration-200 ease-out select-none ${
-                  stage.is_custom
-                    ? 'border-l-2 border-l-neutral-400 animate-slide-down'
-                    : ''
-                } ${
-                  isThisRunning
-                    ? 'bg-neutral-800 text-white'
-                    : isExcluded
-                    ? 'bg-neutral-950/75 border border-neutral-850/80 hover:bg-neutral-950'
-                    : 'bg-neutral-900 hover:bg-neutral-850 border border-transparent'
-                }`}
+                key={stage.id}
+                draggable={!isRunning}
+                onDragStart={(e) => handleDragStart(e, idx)}
+                onDragOver={(e) => handleDragOver(e, idx)}
+                onDragEnd={handleDragEnd}
+                className={cn(
+                  'flex transition-opacity duration-200 select-none',
+                  stage.is_custom && 'animate-slide-down',
+                  draggedIndex === idx && 'opacity-20'
+                )}
               >
-                <span
-                  className="cursor-grab active:cursor-grabbing text-neutral-500 hover:text-neutral-300 font-mono text-xs px-1 select-none"
-                  title="Потяните для изменения порядка"
-                >
-                  ::
-                </span>
-
-                <span className="w-4 text-center font-mono text-xs text-neutral-400">
-                  {idx + 1}
-                </span>
-
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    disabled={isRunning || idx === 0}
-                    onClick={() => moveStage(idx, 'up')}
-                    className="px-1.5 py-0.5 text-xs text-neutral-400 hover:text-white disabled:opacity-20 bg-neutral-950 hover:bg-neutral-800 rounded-none transition-colors"
-                    title="Поднять выше"
-                  >
-                    ↑
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isRunning || idx === stages.length - 1}
-                    onClick={() => moveStage(idx, 'down')}
-                    className="px-1.5 py-0.5 text-xs text-neutral-400 hover:text-white disabled:opacity-20 bg-neutral-950 hover:bg-neutral-800 rounded-none transition-colors"
-                    title="Опустить ниже"
-                  >
-                    ↓
-                  </button>
-                </div>
-
-                <div className="flex-1 min-w-0 flex items-center gap-2.5">
-                  {isThisRunning ? (
-                    <span className="w-2 h-2 rounded-full bg-white shrink-0 animate-pulse" />
-                  ) : status === 'success' ? (
-                    <span className="w-2 h-2 rounded-full bg-white shrink-0" />
-                  ) : status === 'error' || status === 'auth_required' ? (
-                    <span className="w-2 h-2 rounded-full bg-neutral-400 ring-1 ring-white shrink-0" />
-                  ) : isExcluded ? (
-                    <span className="w-2 h-2 rounded-full border border-neutral-600 bg-transparent shrink-0" title="Этап выключен" />
+                <div className="flex flex-col items-center shrink-0">
+                  {idx > 0 ? (
+                    <div
+                      className={cn(
+                        'w-[1.5px] h-3 shrink-0',
+                        isThisActiveOrDone ? 'bg-white/70' : 'bg-neutral-700/80'
+                      )}
+                    />
                   ) : (
-                    <span className="w-2 h-2 rounded-full bg-neutral-600 shrink-0" />
+                    <div className="h-3 shrink-0" />
                   )}
 
-                  {stage.is_custom ? (
-                    <div className="min-w-0 flex items-center gap-2 flex-1">
-                      <span className="text-[10px] uppercase font-mono px-1 py-0.2 bg-neutral-800 text-neutral-300 shrink-0 font-bold border border-neutral-750">
-                        САЙТ
-                      </span>
-                      <a
-                        href={stage.url || stage.name}
-                        target="_blank"
-                        rel="noreferrer"
-                        onClick={(e) => e.stopPropagation()}
-                        className={`text-xs font-mono truncate underline-offset-2 hover:underline transition-colors ${
-                          isExcluded
-                            ? 'text-neutral-400 hover:text-neutral-200'
-                            : 'text-neutral-200 hover:text-white'
-                        }`}
-                        title={stage.url || stage.name}
-                      >
-                        {stage.url || stage.name}
-                      </a>
-                    </div>
+                  {isCompleted ? (
+                    <CheckCircle2 className="h-5 w-5 shrink-0 text-white/80" />
+                  ) : isThisRunning ? (
+                    <Circle className="h-5 w-5 shrink-0 text-white fill-white/20 animate-pulse" />
+                  ) : status === 'error' || status === 'auth_required' ? (
+                    <Circle className="h-5 w-5 shrink-0 text-neutral-200 fill-neutral-400/25" />
+                  ) : isExcluded ? (
+                    <Circle
+                      className="h-5 w-5 shrink-0 text-neutral-700"
+                      aria-label="Этап выключен"
+                    />
                   ) : (
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
-                      <span
-                        className={`text-xs truncate ${
-                          isExcluded ? 'text-neutral-300 font-medium' : 'text-neutral-100 font-semibold'
-                        }`}
-                      >
-                        {stage.name}
-                      </span>
+                    <Circle className="h-5 w-5 shrink-0 text-neutral-500" />
+                  )}
+
+                  {idx < stages.length - 1 && (
+                    <div
+                      className={cn(
+                        'w-[1.5px] grow',
+                        isNextActiveOrDone ? 'bg-white/70' : 'bg-neutral-700/80'
+                      )}
+                    />
+                  )}
+                </div>
+
+                <div
+                  className={cn(
+                    'ml-3.5 flex-1 min-w-0',
+                    idx < stages.length - 1 ? 'pb-2.5' : 'pb-1'
+                  )}
+                >
+                  <div
+                    className={cn(
+                      'flex items-center gap-3 px-3.5 py-2.5 rounded-lg transition-colors duration-200',
+                      isThisRunning
+                        ? 'bg-neutral-800/90 text-white'
+                        : isExcluded
+                          ? 'bg-neutral-900/40 hover:bg-neutral-900/60'
+                          : 'bg-neutral-900/80 hover:bg-neutral-900'
+                    )}
+                  >
+                    <span
+                      className="cursor-grab active:cursor-grabbing text-neutral-600 hover:text-neutral-300 font-mono text-xs shrink-0 select-none"
+                      title="Потяните для изменения порядка"
+                    >
+                      ::
+                    </span>
+
+                    <span className="font-mono text-xs text-neutral-500 shrink-0 w-4 text-center">
+                      {idx + 1}
+                    </span>
+
+                    <div className="flex-1 min-w-0 flex items-center gap-2">
+                      {stage.is_custom ? (
+                        <div className="min-w-0 flex items-center gap-2 flex-1">
+                          <span className="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded bg-neutral-800 text-neutral-300 shrink-0 font-bold">
+                            САЙТ
+                          </span>
+                          <a
+                            href={stage.url || stage.name}
+                            target="_blank"
+                            rel="noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                            className={cn(
+                              'text-[13px] font-mono truncate underline-offset-2 hover:underline transition-colors',
+                              isExcluded
+                                ? 'text-neutral-500 hover:text-neutral-300'
+                                : 'text-neutral-100 hover:text-white'
+                            )}
+                            title={stage.url || stage.name}
+                          >
+                            {stage.url || stage.name}
+                          </a>
+                        </div>
+                      ) : (
+                        <span
+                          className={cn(
+                            'text-[13px] truncate',
+                            isThisRunning
+                              ? 'text-white font-semibold'
+                              : isExcluded
+                                ? 'text-neutral-500 font-medium'
+                                : 'text-neutral-100 font-medium'
+                          )}
+                        >
+                          {stage.name}
+                        </span>
+                      )}
 
                       {hasSubstages && (
                         <button
@@ -441,359 +459,405 @@ export const PipelineOrchestrator: React.FC<PipelineOrchestratorProps> = ({
                             e.stopPropagation()
                             toggleExpandStage(stage.id)
                           }}
-                          className="p-1 text-neutral-400 hover:text-white transition-colors cursor-pointer flex items-center justify-center rounded-none"
+                          className="p-0.5 text-neutral-400 hover:text-white transition-colors cursor-pointer flex items-center justify-center shrink-0"
                           title={isExpanded ? 'Свернуть подэтапы' : 'Раскрыть подэтапы'}
                           aria-label={isExpanded ? 'Свернуть подэтапы' : 'Раскрыть подэтапы'}
                         >
                           <ChevronDown
-                            className={`w-3.5 h-3.5 text-neutral-400 hover:text-white transition-transform duration-300 ease-in-out ${
-                              isExpanded ? 'rotate-180 text-white' : ''
-                            }`}
+                            className={cn(
+                              'w-3.5 h-3.5 text-neutral-400 hover:text-white transition-transform duration-300 ease-in-out',
+                              isExpanded && 'rotate-180 text-white'
+                            )}
                           />
                         </button>
                       )}
                     </div>
-                  )}
-                </div>
 
-                {stage.queue_count !== undefined && stage.queue_count > 0 && (
-                  <span
-                    className="font-mono text-xs text-neutral-300 font-medium select-none ml-auto mr-1 shrink-0"
-                    title={`В очереди откликов: ${stage.queue_count}`}
-                  >
-                    {stage.queue_count}
-                  </span>
-                )}
-
-                <div className="flex items-center gap-1 shrink-0">
-                  {stage.login_command && (
-                    <button
-                      type="button"
-                      disabled={isRunning}
-                      onClick={() => onLogin(stage.id)}
-                      className={
-                        shouldHighlightLogin(stage)
-                          ? `${STAGE_PILL_BTN_CLS} login-btn-blink`
-                          : STAGE_PILL_BTN_CLS
-                      }
-                      title={
-                        shouldHighlightLogin(stage)
-                          ? `Требуется авторизация — нажмите «Логин» (${stage.name})`
-                          : undefined
-                      }
-                    >
-                      Логин
-                    </button>
-                  )}
-
-                  <div className="relative">
-                    <button
-                      type="button"
-                      disabled={isRunning}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        setOpenPeriodMenuId(openPeriodMenuId === stage.id ? null : stage.id)
-                      }}
-                      className={`${STAGE_PILL_BTN_BASE_CLS} font-mono gap-1 ${
-                        openPeriodMenuId === stage.id
-                          ? 'bg-neutral-700 text-white'
-                          : 'bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white'
-                      }`}
-                      title={`Срок поиска/анализа: ${currentOption.label} (${currentOption.desc})`}
-                      aria-label={`Выбрать срок поиска для ${stage.name}`}
-                    >
-                      <Clock className="w-2.5 h-2.5 text-neutral-400 group-hover:text-white shrink-0" />
-                      <span className="text-[10px] font-mono font-medium">{currentOption.shortLabel}</span>
-                    </button>
-
-                    {openPeriodMenuId === stage.id && (
-                      <div
-                        ref={menuRef}
-                        className={`absolute right-0 ${
-                          idx >= Math.max(0, stages.length - 2) ? 'bottom-full mb-1' : 'top-full mt-1'
-                        } w-48 bg-neutral-900 border border-neutral-750 shadow-2xl py-1 z-50 animate-in fade-in zoom-in-95 duration-100`}
-                        onClick={(e) => e.stopPropagation()}
+                    {stage.queue_count !== undefined && stage.queue_count > 0 && (
+                      <span
+                        className="font-mono text-xs text-neutral-400 font-medium select-none shrink-0"
+                        title={`В очереди откликов: ${stage.queue_count}`}
                       >
-                        <div className="px-2.5 py-1 text-[10px] font-semibold text-neutral-400 uppercase tracking-wider border-b border-neutral-800 flex items-center justify-between">
-                          <span>Срок анализа</span>
-                          <span className="text-neutral-500 font-mono text-[9px] truncate max-w-[80px]">
-                            {stage.name}
-                          </span>
-                        </div>
-                        <div className="py-0.5">
-                          {PERIOD_OPTIONS.map((opt) => {
-                            const isSelected = activePeriod === opt.value
-                            return (
-                              <button
-                                key={opt.value}
-                                type="button"
-                                onClick={() => {
-                                  setOpenPeriodMenuId(null)
-                                  if (onChangePeriod) {
-                                    onChangePeriod(stage.id, opt.value)
-                                  } else {
-                                    const updated = stages.map((s) =>
-                                      s.id === stage.id ? { ...s, period: opt.value } : s
-                                    )
-                                    onReorder(updated)
-                                  }
-                                }}
-                                className={`w-full flex items-center justify-between px-2.5 py-1.5 text-xs text-left transition-colors cursor-pointer ${
-                                  isSelected
-                                    ? 'bg-neutral-800 text-white font-medium'
-                                    : 'text-neutral-300 hover:bg-neutral-850 hover:text-white'
-                                }`}
-                              >
-                                <div className="flex items-center gap-2">
-                                  <span className="font-mono text-[10px] w-6 text-neutral-400">
-                                    {opt.shortLabel}
-                                  </span>
-                                  <span>{opt.label}</span>
-                                </div>
-                                {isSelected && <span className="text-white text-xs">✓</span>}
-                              </button>
-                            )
-                          })}
-                        </div>
-                      </div>
+                        {stage.queue_count}
+                      </span>
                     )}
-                  </div>
 
-                  <button
-                    type="button"
-                    disabled={isRunning}
-                    onClick={() => onRunSingle(stage.id)}
-                    className={STAGE_PILL_BTN_CLS}
-                    title="Запустить только этот этап"
-                  >
-                    <svg className="w-2.5 h-2.5 fill-white text-white" viewBox="0 0 24 24">
-                      <polygon points="6 4 20 12 6 20 6 4" />
-                    </svg>
-                  </button>
-
-                  {stage.is_custom && onDeleteStage && (
-                    <button
-                      type="button"
-                      disabled={isRunning}
-                      onClick={() => onDeleteStage(stage.id)}
-                      className="px-2 py-1 text-xs rounded-none bg-neutral-800 hover:bg-neutral-700 text-neutral-400 hover:text-white disabled:opacity-30 transition-colors font-medium flex items-center justify-center cursor-pointer"
-                      title="Удалить этот этап"
-                      aria-label="Удалить этап"
-                    >
-                      <svg className="w-3 h-3 stroke-current" fill="none" viewBox="0 0 24 24" strokeWidth={2}>
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-                      </svg>
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    disabled={isRunning}
-                    onClick={() => onToggle(stage.id)}
-                    className={`relative inline-flex h-4 w-7 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
-                      stage.enabled
-                        ? 'bg-white'
-                        : 'bg-black border border-neutral-700'
-                    }`}
-                    title={stage.enabled ? 'Отключить этап' : 'Включить этап'}
-                  >
-                    <span
-                      className={`inline-block h-2.5 w-2.5 rounded-full transition-transform ${
-                        stage.enabled
-                          ? 'translate-x-3.5 bg-black'
-                          : 'translate-x-0.5 bg-neutral-500'
-                      }`}
-                    />
-                  </button>
-                </div>
-              </div>
-
-              {hasSubstages && (
-                <div
-                  className={`grid transition-[grid-template-rows,opacity] duration-300 ease-in-out ${
-                    isExpanded
-                      ? 'grid-rows-[1fr] opacity-100'
-                      : 'grid-rows-[0fr] opacity-0 pointer-events-none'
-                  }`}
-                >
-                  <div className="overflow-hidden">
-                    <div className="mt-1 ml-6 border-l-2 border-neutral-800 space-y-1 py-0.5">
-                      {(stage.substages ?? []).map((sub, subIdx) => {
-                        const isSubRunning = currentStage === sub.id || currentStage === sub.substage_id
-                        const subStatus = stageStatuses[sub.id] || 'idle'
-                        const isSubExcluded = !sub.enabled
-                        const queueCount = sub.queue_count ?? 0
-                        const isAtsSubstage = sub.channel_type === 'ats' || sub.id === 'telegram_ats' || sub.id === 'deferred_ats'
-                        const isTelegramStage = stage.id === 'telegram'
-                        const atsIdx = isTelegramStage ? (stage.substages ?? []).findIndex((s) => s.channel_type === 'ats' || s.id === 'telegram_ats') : -1
-                        const isMoveUpDisabled = isRunning || subIdx === 0 || (isTelegramStage && subIdx === atsIdx)
-                        const isMoveDownDisabled = isRunning || subIdx === (stage.substages ?? []).length - 1 || (isTelegramStage && atsIdx !== -1 && (subIdx === atsIdx || subIdx === atsIdx - 1))
-
-                        return (
-                          <div
-                            key={sub.id}
-                            className={`flex items-center gap-2.5 pl-3 pr-2 py-2 transition-all duration-200 select-none ${
-                              isSubRunning
-                                ? 'bg-neutral-800 text-white border-l-2 border-l-white'
-                                : isSubExcluded
-                                ? 'bg-neutral-950/70 border border-neutral-850/60 hover:bg-neutral-950'
-                                : 'bg-neutral-900 hover:bg-neutral-850 border border-transparent'
-                            }`}
-                          >
-                            <div className="flex items-center gap-1">
-                              <button
-                                type="button"
-                                disabled={isMoveUpDisabled}
-                                onClick={() => moveSubstage(stage.id, subIdx, 'up')}
-                                className="px-1.5 py-0.5 text-xs text-neutral-400 hover:text-white disabled:opacity-20 bg-neutral-950 hover:bg-neutral-800 rounded-none transition-colors cursor-pointer"
-                                title="Поднять выше"
-                              >
-                                ↑
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isMoveDownDisabled}
-                                onClick={() => moveSubstage(stage.id, subIdx, 'down')}
-                                className="px-1.5 py-0.5 text-xs text-neutral-400 hover:text-white disabled:opacity-20 bg-neutral-950 hover:bg-neutral-800 rounded-none transition-colors cursor-pointer"
-                                title="Опустить ниже"
-                              >
-                                ↓
-                              </button>
-                            </div>
-
-                            {isSubRunning ? (
-                              <span className="w-2 h-2 rounded-full bg-white shrink-0 animate-pulse" />
-                            ) : subStatus === 'success' ? (
-                              <span className="w-2 h-2 rounded-full bg-white shrink-0" />
-                            ) : subStatus === 'error' ? (
-                              <span className="w-2 h-2 rounded-full bg-neutral-400 ring-1 ring-white shrink-0" />
-                            ) : isSubExcluded ? (
-                              <span className="w-2 h-2 rounded-full border border-neutral-600 bg-transparent shrink-0" title="Подэтап выключен" />
-                            ) : (
-                              <span className="w-2 h-2 rounded-full bg-neutral-600 shrink-0" />
-                            )}
-
-                            <span
-                              className={`text-xs truncate flex-1 min-w-0 ${
-                                isSubExcluded ? 'text-neutral-300 font-medium' : 'text-neutral-100 font-semibold'
-                              }`}
-                              title={sub.description}
-                            >
-                              {sub.name}
-                            </span>
-
-                            <span
-                              className={`w-8 text-right font-mono text-xs shrink-0 select-none mr-1 ${
-                                queueCount > 0
-                                  ? isSubExcluded
-                                    ? 'text-neutral-400 font-medium'
-                                    : 'text-neutral-200 font-medium'
-                                  : 'text-neutral-600'
-                              }`}
-                              title={`Найдено контактов: ${queueCount}`}
-                            >
-                              {queueCount}
-                            </span>
-
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                type="button"
-                                disabled={isRunning}
-                                onClick={() => onRunSingle(sub.id)}
-                                className={STAGE_PILL_BTN_CLS}
-                                title={`Запустить только этот этап (${sub.name})`}
-                              >
-                                <svg className="w-2.5 h-2.5 fill-white text-white" viewBox="0 0 24 24">
-                                  <polygon points="6 4 20 12 6 20 6 4" />
-                                </svg>
-                              </button>
-
-                              {(isTelegramStage ? !isAtsSubstage : sub.is_custom) && onDeleteSubstage && (
-                                <button
-                                  type="button"
-                                  disabled={isRunning}
-                                  onClick={() => onDeleteSubstage(stage.id, sub.id)}
-                                  className="px-1.5 py-1 text-xs rounded-none bg-neutral-800 hover:bg-neutral-700 text-neutral-400 hover:text-white disabled:opacity-30 transition-colors font-medium flex items-center justify-center cursor-pointer"
-                                  title="Удалить этот канал"
-                                  aria-label="Удалить канал"
-                                >
-                                  <svg className="w-3 h-3 stroke-current" fill="none" viewBox="0 0 24 24" strokeWidth={2}>
-                                    <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-                                  </svg>
-                                </button>
-                              )}
-
-                              <button
-                                type="button"
-                                disabled={isRunning}
-                                onClick={() => handleToggleSubstageClick(stage.id, sub.id)}
-                                className={`relative inline-flex h-4 w-7 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
-                                  sub.enabled
-                                    ? 'bg-white'
-                                    : 'bg-black border border-neutral-700'
-                                }`}
-                                title={sub.enabled ? 'Отключить этап' : 'Включить этап'}
-                              >
-                                <span
-                                  className={`inline-block h-2.5 w-2.5 rounded-full transition-transform ${
-                                    sub.enabled
-                                      ? 'translate-x-3.5 bg-black'
-                                      : 'translate-x-0.5 bg-neutral-500'
-                                  }`}
-                                />
-                              </button>
-                            </div>
-                          </div>
-                        )
-                      })}
-
-                      {stage.id === 'telegram' && onAddTelegramSubstage && (
-                        <div className="flex items-center gap-2.5 pl-3 pr-3 py-2 bg-neutral-950/70 border-t border-neutral-800 hover:bg-neutral-900/50 transition-colors">
-                          <div className="w-8 shrink-0 flex items-center justify-center text-neutral-500 font-mono text-xs font-bold select-none">
-                            +
-                          </div>
-                          <form
-                            onSubmit={(e) => {
-                              e.preventDefault()
-                              if (newTgChannel.trim()) {
-                                onAddTelegramSubstage(newTgChannel.trim())
-                                setNewTgChannel('')
-                              }
-                            }}
-                            className="flex-1 flex items-center gap-2 min-w-0"
-                          >
-                            <input
-                              type="text"
-                              value={newTgChannel}
-                              onChange={(e) => setNewTgChannel(e.target.value)}
-                              placeholder="Добавить канал или группу (https://t.me/..., t.me/c/..., @имя)..."
-                              className="w-full bg-transparent border-b border-dashed border-neutral-800 hover:border-neutral-600 focus:border-neutral-400 py-1 text-xs text-neutral-200 placeholder-neutral-500 focus:outline-none transition-colors font-mono"
-                            />
-                            <button
-                              type="submit"
-                              disabled={!newTgChannel.trim() || isRunning}
-                              className="px-2.5 py-1 text-xs rounded-none bg-neutral-800 hover:bg-neutral-700 text-white disabled:opacity-20 transition-colors font-medium cursor-pointer shrink-0"
-                              title="Добавить канал или группу перед этапом сторонних сайтов ATS"
-                            >
-                              Добавить
-                            </button>
-                          </form>
-                        </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {stage.login_command && (
+                        <button
+                          type="button"
+                          disabled={isRunning}
+                          onClick={() => onLogin(stage.id)}
+                          className={
+                            shouldHighlightLogin(stage)
+                              ? `${STAGE_PILL_BTN_CLS} login-btn-blink`
+                              : STAGE_PILL_BTN_CLS
+                          }
+                          title={
+                            shouldHighlightLogin(stage)
+                              ? `Требуется авторизация — нажмите «Логин» (${stage.name})`
+                              : undefined
+                          }
+                        >
+                          Логин
+                        </button>
                       )}
+
+                      <div className="relative">
+                        <button
+                          type="button"
+                          disabled={isRunning}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setOpenPeriodMenuId(openPeriodMenuId === stage.id ? null : stage.id)
+                          }}
+                          className={`${STAGE_PILL_BTN_BASE_CLS} font-mono gap-1 ${
+                            openPeriodMenuId === stage.id
+                              ? 'bg-neutral-700 text-white'
+                              : 'bg-neutral-800/80 hover:bg-neutral-700 text-neutral-300 hover:text-white'
+                          }`}
+                          title={`Срок поиска/анализа: ${currentOption.label} (${currentOption.desc})`}
+                          aria-label={`Выбрать срок поиска для ${stage.name}`}
+                        >
+                          <Clock className="w-2.5 h-2.5 text-neutral-400 shrink-0" />
+                          <span className="text-[10px] font-mono font-medium">{currentOption.shortLabel}</span>
+                        </button>
+
+                        {openPeriodMenuId === stage.id && (
+                          <div
+                            ref={menuRef}
+                            className={`absolute right-0 ${
+                              idx >= Math.max(0, stages.length - 2) ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
+                            } w-48 bg-neutral-900 border border-neutral-800 rounded-lg shadow-2xl py-1 z-50 animate-in fade-in zoom-in-95 duration-100`}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <div className="px-2.5 py-1 text-[10px] font-semibold text-neutral-400 uppercase tracking-wider border-b border-neutral-800 flex items-center justify-between">
+                              <span>Срок анализа</span>
+                              <span className="text-neutral-500 font-mono text-[9px] truncate max-w-[80px]">
+                                {stage.name}
+                              </span>
+                            </div>
+                            <div className="py-0.5">
+                              {PERIOD_OPTIONS.map((opt) => {
+                                const isSelected = activePeriod === opt.value
+                                return (
+                                  <button
+                                    key={opt.value}
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenPeriodMenuId(null)
+                                      if (onChangePeriod) {
+                                        onChangePeriod(stage.id, opt.value)
+                                      } else {
+                                        const updated = stages.map((s) =>
+                                          s.id === stage.id ? { ...s, period: opt.value } : s
+                                        )
+                                        onReorder(updated)
+                                      }
+                                    }}
+                                    className={`w-full flex items-center justify-between px-2.5 py-1.5 text-xs text-left transition-colors cursor-pointer ${
+                                      isSelected
+                                        ? 'bg-neutral-800 text-white font-medium'
+                                        : 'text-neutral-300 hover:bg-neutral-850 hover:text-white'
+                                    }`}
+                                  >
+                                    <div className="flex items-center gap-2">
+                                      <span className="font-mono text-[10px] w-6 text-neutral-400">
+                                        {opt.shortLabel}
+                                      </span>
+                                      <span>{opt.label}</span>
+                                    </div>
+                                    {isSelected && <span className="text-white text-xs">✓</span>}
+                                  </button>
+                                )
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() => onRunSingle(stage.id)}
+                        className={STAGE_PILL_BTN_CLS}
+                        title="Запустить только этот этап"
+                      >
+                        <svg className="w-2.5 h-2.5 fill-white text-white" viewBox="0 0 24 24">
+                          <polygon points="6 4 20 12 6 20 6 4" />
+                        </svg>
+                      </button>
+
+                      {stage.is_custom && onDeleteStage && (
+                        <button
+                          type="button"
+                          disabled={isRunning}
+                          onClick={() => onDeleteStage(stage.id)}
+                          className={`${STAGE_PILL_BTN_CLS} px-1.5 text-neutral-400`}
+                          title="Удалить этот этап"
+                          aria-label="Удалить этап"
+                        >
+                          <svg className="w-3 h-3 stroke-current" fill="none" viewBox="0 0 24 24" strokeWidth={2}>
+                            <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                          </svg>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() => onToggle(stage.id)}
+                        className={`relative inline-flex h-4 w-7 shrink-0 cursor-pointer items-center rounded-full transition-colors ml-0.5 ${
+                          stage.enabled
+                            ? 'bg-white'
+                            : 'bg-neutral-800'
+                        }`}
+                        title={stage.enabled ? 'Отключить этап' : 'Включить этап'}
+                      >
+                        <span
+                          className={`inline-block h-2.5 w-2.5 rounded-full transition-transform ${
+                            stage.enabled
+                              ? 'translate-x-3.5 bg-black'
+                              : 'translate-x-0.5 bg-neutral-500'
+                          }`}
+                        />
+                      </button>
                     </div>
                   </div>
+
+                  {hasSubstages && (
+                    <div
+                      className={`grid transition-[grid-template-rows,opacity] duration-300 ease-in-out ${
+                        isExpanded
+                          ? 'grid-rows-[1fr] opacity-100'
+                          : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                      }`}
+                    >
+                      <div className="overflow-hidden">
+                        <div className="mt-2.5 pl-1">
+                          {(stage.substages ?? []).map((sub, subIdx, allSubs) => {
+                            const isSubRunning = currentStage === sub.id || currentStage === sub.substage_id
+                            const subStatus = stageStatuses[sub.id] || 'idle'
+                            const isSubCompleted = subStatus === 'success'
+                            const isSubExcluded = !sub.enabled
+                            const queueCount = sub.queue_count ?? 0
+                            const isAtsSubstage = sub.channel_type === 'ats' || sub.id === 'telegram_ats' || sub.id === 'deferred_ats'
+                            const isTelegramStage = stage.id === 'telegram'
+                            const atsIdx = isTelegramStage ? allSubs.findIndex((s) => s.channel_type === 'ats' || s.id === 'telegram_ats') : -1
+                            const isMoveUpDisabled = isRunning || subIdx === 0 || (isTelegramStage && subIdx === atsIdx)
+                            const isMoveDownDisabled = isRunning || subIdx === allSubs.length - 1 || (isTelegramStage && atsIdx !== -1 && (subIdx === atsIdx || subIdx === atsIdx - 1))
+                            const nextSub = subIdx < allSubs.length - 1 ? allSubs[subIdx + 1] : null
+                            const isNextSubDone = Boolean(
+                              nextSub &&
+                                (stageStatuses[nextSub.id] === 'success' ||
+                                  currentStage === nextSub.id ||
+                                  currentStage === nextSub.substage_id)
+                            )
+                            const isThisSubDone = isSubCompleted || isSubRunning
+
+                            return (
+                              <div key={sub.id} className="flex select-none">
+                                <div className="flex flex-col items-center shrink-0">
+                                  {subIdx > 0 ? (
+                                    <div
+                                      className={cn(
+                                        'w-[1.5px] h-2.5 shrink-0',
+                                        isThisSubDone ? 'bg-white/70' : 'bg-neutral-800'
+                                      )}
+                                    />
+                                  ) : (
+                                    <div className="h-2.5 shrink-0" />
+                                  )}
+                                  {isSubCompleted ? (
+                                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-white/80" />
+                                  ) : isSubRunning ? (
+                                    <Circle className="h-3.5 w-3.5 shrink-0 text-white fill-white/20 animate-pulse" />
+                                  ) : subStatus === 'error' ? (
+                                    <Circle className="h-3.5 w-3.5 shrink-0 text-neutral-200 fill-neutral-400/25" />
+                                  ) : isSubExcluded ? (
+                                    <Circle
+                                      className="h-3.5 w-3.5 shrink-0 text-neutral-700"
+                                      aria-label="Подэтап выключен"
+                                    />
+                                  ) : (
+                                    <Circle className="h-3.5 w-3.5 shrink-0 text-neutral-500" />
+                                  )}
+                                  {subIdx < allSubs.length - 1 && (
+                                    <div
+                                      className={cn(
+                                        'w-[1.5px] grow',
+                                        isNextSubDone ? 'bg-white/70' : 'bg-neutral-800'
+                                      )}
+                                    />
+                                  )}
+                                </div>
+
+                                <div
+                                  className={cn(
+                                    'ml-2.5 flex-1 min-w-0',
+                                    subIdx < allSubs.length - 1 ? 'pb-2' : 'pb-1'
+                                  )}
+                                >
+                                  <div
+                                    className={cn(
+                                      'flex items-center gap-2.5 px-3 py-2 rounded-md transition-colors',
+                                      isSubRunning
+                                        ? 'bg-neutral-800/90 text-white'
+                                        : isSubExcluded
+                                          ? 'bg-neutral-900/30 hover:bg-neutral-900/50'
+                                          : 'bg-neutral-900/60 hover:bg-neutral-900/90'
+                                    )}
+                                  >
+                                    <span
+                                      className={cn(
+                                        'text-xs truncate flex-1 min-w-0',
+                                        isSubRunning
+                                          ? 'text-white font-semibold'
+                                          : isSubExcluded
+                                            ? 'text-neutral-500 font-medium'
+                                            : 'text-neutral-200 font-medium'
+                                      )}
+                                      title={sub.description}
+                                    >
+                                      {sub.name}
+                                    </span>
+
+                                    <span
+                                      className={cn(
+                                        'font-mono text-[11px] shrink-0 select-none',
+                                        queueCount > 0
+                                          ? isSubExcluded
+                                            ? 'text-neutral-500 font-medium'
+                                            : 'text-neutral-300 font-medium'
+                                          : 'text-neutral-600'
+                                      )}
+                                      title={`Найдено контактов: ${queueCount}`}
+                                    >
+                                      {queueCount}
+                                    </span>
+
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      <button
+                                        type="button"
+                                        disabled={isMoveUpDisabled}
+                                        onClick={() => moveSubstage(stage.id, subIdx, 'up')}
+                                        className="h-5 px-1.5 text-[10px] leading-none text-neutral-400 hover:text-white disabled:opacity-20 bg-neutral-800/70 hover:bg-neutral-700 rounded-full transition-colors cursor-pointer"
+                                        title="Поднять выше"
+                                      >
+                                        ↑
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isMoveDownDisabled}
+                                        onClick={() => moveSubstage(stage.id, subIdx, 'down')}
+                                        className="h-5 px-1.5 text-[10px] leading-none text-neutral-400 hover:text-white disabled:opacity-20 bg-neutral-800/70 hover:bg-neutral-700 rounded-full transition-colors cursor-pointer"
+                                        title="Опустить ниже"
+                                      >
+                                        ↓
+                                      </button>
+
+                                      <button
+                                        type="button"
+                                        disabled={isRunning}
+                                        onClick={() => onRunSingle(sub.id)}
+                                        className={`${STAGE_PILL_BTN_CLS} h-5 px-2`}
+                                        title={`Запустить только этот этап (${sub.name})`}
+                                      >
+                                        <svg className="w-2.5 h-2.5 fill-white text-white" viewBox="0 0 24 24">
+                                          <polygon points="6 4 20 12 6 20 6 4" />
+                                        </svg>
+                                      </button>
+
+                                      {(isTelegramStage ? !isAtsSubstage : sub.is_custom) && onDeleteSubstage && (
+                                        <button
+                                          type="button"
+                                          disabled={isRunning}
+                                          onClick={() => onDeleteSubstage(stage.id, sub.id)}
+                                          className={`${STAGE_PILL_BTN_CLS} h-5 px-1.5 text-neutral-400`}
+                                          title="Удалить этот канал"
+                                          aria-label="Удалить канал"
+                                        >
+                                          <svg className="w-3 h-3 stroke-current" fill="none" viewBox="0 0 24 24" strokeWidth={2}>
+                                            <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                                          </svg>
+                                        </button>
+                                      )}
+
+                                      <button
+                                        type="button"
+                                        disabled={isRunning}
+                                        onClick={() => handleToggleSubstageClick(stage.id, sub.id)}
+                                        className={`relative inline-flex h-4 w-7 shrink-0 cursor-pointer items-center rounded-full transition-colors ml-0.5 ${
+                                          sub.enabled
+                                            ? 'bg-white'
+                                            : 'bg-neutral-800'
+                                        }`}
+                                        title={sub.enabled ? 'Отключить этап' : 'Включить этап'}
+                                      >
+                                        <span
+                                          className={`inline-block h-2.5 w-2.5 rounded-full transition-transform ${
+                                            sub.enabled
+                                              ? 'translate-x-3.5 bg-black'
+                                              : 'translate-x-0.5 bg-neutral-500'
+                                          }`}
+                                        />
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+                            )
+                          })}
+
+                          {stage.id === 'telegram' && onAddTelegramSubstage && (
+                            <div className="mt-1.5 flex items-center gap-2 px-3 py-2 rounded-md bg-neutral-900/40">
+                              <span className="text-neutral-500 font-mono text-xs font-bold select-none shrink-0">
+                                +
+                              </span>
+                              <form
+                                onSubmit={(e) => {
+                                  e.preventDefault()
+                                  if (newTgChannel.trim()) {
+                                    onAddTelegramSubstage(newTgChannel.trim())
+                                    setNewTgChannel('')
+                                  }
+                                }}
+                                className="flex-1 flex items-center gap-2 min-w-0"
+                              >
+                                <input
+                                  type="text"
+                                  value={newTgChannel}
+                                  onChange={(e) => setNewTgChannel(e.target.value)}
+                                  placeholder="Добавить канал или группу (https://t.me/..., t.me/c/..., @имя)..."
+                                  className="w-full bg-transparent border-b border-dashed border-neutral-800 hover:border-neutral-600 focus:border-neutral-400 py-1 text-xs text-neutral-200 placeholder-neutral-500 focus:outline-none transition-colors font-mono"
+                                />
+                                <button
+                                  type="submit"
+                                  disabled={!newTgChannel.trim() || isRunning}
+                                  className="h-6 px-2.5 text-[11px] rounded-full bg-neutral-800 hover:bg-neutral-700 text-white disabled:opacity-20 transition-colors font-medium cursor-pointer shrink-0"
+                                  title="Добавить канал или группу перед этапом сторонних сайтов ATS"
+                                >
+                                  Добавить
+                                </button>
+                              </form>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-          )
-        })}
+              </div>
+            )
+          })}
+        </div>
       </div>
 
-      <div className="shrink-0 pt-2">
+      <div className="shrink-0 pt-3">
         <form
           onSubmit={handleAddSubmit}
           onClick={() => inputRef.current?.focus()}
-          className="flex items-center gap-2 bg-neutral-900 border border-neutral-800 px-2.5 py-1.5 transition-all focus-within:border-neutral-500 focus-within:bg-neutral-850 cursor-text select-text"
+          className="flex items-center gap-2 bg-neutral-900/80 rounded-lg px-3 py-2 transition-all focus-within:bg-neutral-900 cursor-text select-text"
         >
         <div className="flex items-center text-neutral-500 shrink-0 pointer-events-none">
           <svg className="w-4 h-4 stroke-current" fill="none" viewBox="0 0 24 24" strokeWidth={2}>

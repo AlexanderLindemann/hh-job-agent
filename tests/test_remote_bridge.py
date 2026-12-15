@@ -302,6 +302,115 @@ class TestRemoteBridgeAndCrossPlatform(unittest.TestCase):
             self.assertIn("Использование существующей установки", proc2.stdout)
             self.assertIn(str(home / "hh-job-agent"), proc2.stdout)
 
+    def test_health_returns_503_degraded_when_db_unavailable_with_cors_headers(self):
+        client = TestClient(app_server.app)
+
+        ok = client.get("/api/health", headers={"Origin": "https://hh-job-agent.vercel.app"})
+        self.assertEqual(ok.status_code, 200)
+        self.assertTrue(ok.json().get("db_ok"))
+
+        with patch.object(app_server.db, "check_db_health", return_value=(False, "unable to open database file")):
+            degraded = client.get(
+                "/api/health",
+                headers={"Origin": "https://hh-job-agent.vercel.app"},
+            )
+        self.assertEqual(degraded.status_code, 503)
+        payload = degraded.json()
+        self.assertEqual(payload["status"], "degraded")
+        self.assertFalse(payload["db_ok"])
+        self.assertIn("unable to open database file", payload["detail"])
+        self.assertEqual(
+            degraded.headers.get("access-control-allow-origin"),
+            "https://hh-job-agent.vercel.app",
+        )
+        self.assertEqual(
+            degraded.headers.get("access-control-allow-private-network"),
+            "true",
+        )
+
+    def test_bridge_idle_shutdown_respects_http_activity_ws_and_pipeline(self):
+        # Активный пайплайн — не выгружаем
+        stop, _ = app_server._should_shutdown_for_idle(
+            now=2000.0, server_started_at=0.0, last_activity_at=0.0,
+            no_clients_since=None, is_running=True, active_ws=0,
+            is_bridge=True, idle_timeout=900, initial_grace=60,
+        )
+        self.assertFalse(stop)
+
+        # Есть недавний HTTP-запрос (polling fallback при заблокированном WS) — не выгружаем
+        stop, _ = app_server._should_shutdown_for_idle(
+            now=1500.0, server_started_at=0.0, last_activity_at=1000.0,
+            no_clients_since=None, is_running=False, active_ws=0,
+            is_bridge=True, idle_timeout=900, initial_grace=60,
+        )
+        self.assertFalse(stop)
+
+        # Прошло >= 900 сек без HTTP, без WS и без пайплайна — штатная выгрузка
+        stop, _ = app_server._should_shutdown_for_idle(
+            now=2000.0, server_started_at=0.0, last_activity_at=1000.0,
+            no_clients_since=None, is_running=False, active_ws=0,
+            is_bridge=True, idle_timeout=900, initial_grace=60,
+        )
+        self.assertTrue(stop)
+
+        # Явное отключение (idle_timeout=0)
+        stop, _ = app_server._should_shutdown_for_idle(
+            now=99999.0, server_started_at=0.0, last_activity_at=0.0,
+            no_clients_since=None, is_running=False, active_ws=0,
+            is_bridge=True, idle_timeout=0, initial_grace=60,
+        )
+        self.assertFalse(stop)
+
+    def test_db_connection_pool_does_not_leak_fds_across_worker_threads(self):
+        import threading
+        from core import db
+
+        orig_path = db.DB_PATH
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                db.DB_PATH = Path(tmp) / "pool_test.db"
+                db.close_thread_connection()
+                db.init_db()
+                fd_dir = Path("/dev/fd")
+                baseline = len(list(fd_dir.iterdir())) if fd_dir.exists() else 0
+
+                def _worker():
+                    with db.get_connection() as conn:
+                        conn.execute("SELECT 1").fetchone()
+
+                for _ in range(60):
+                    t = threading.Thread(target=_worker)
+                    t.start()
+                    t.join()
+
+                if fd_dir.exists():
+                    after = len(list(fd_dir.iterdir()))
+                    self.assertLessEqual(after - baseline, 10)
+        finally:
+            db.close_thread_connection()
+            db.DB_PATH = orig_path
+
+    def test_bridge_launcher_recovers_unhealthy_bridge_and_supports_restart_uri(self):
+        import bridge_launcher
+
+        # Порт занят, но /api/health деградирован -> _terminate_bridge_on_port вызывается до запуска
+        with patch.object(bridge_launcher, "is_bridge_alive", side_effect=[False, True]), \
+             patch.object(bridge_launcher, "is_port_listening", return_value=True), \
+             patch.object(bridge_launcher, "_terminate_bridge_on_port", return_value=True) as term, \
+             patch.object(bridge_launcher.subprocess, "Popen") as popen:
+            ok = bridge_launcher.ensure_bridge_running(port=8000, wait_seconds=2.0)
+        self.assertTrue(ok)
+        term.assert_called_once_with(8000)
+        popen.assert_called_once()
+
+        # hhagent://restart принудительно перезапускает без повторного открытия браузера
+        with patch.object(bridge_launcher, "ensure_bridge_running", return_value=True) as ensure, \
+             patch.object(bridge_launcher.webbrowser, "open") as wb_open, \
+             patch.object(sys, "argv", ["bridge_launcher.py", "hhagent://restart"]):
+            bridge_launcher.main()
+        ensure.assert_called_once_with(port=8000, force_restart=True)
+        wb_open.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -74,14 +74,6 @@ def main():
 
     history_before = db.get_vacancies_count()
 
-    print("\n" + "=" * 70)
-    print("ЭТАП 0: Анализ прошедшей работы за 24 часа и повторная отправка неуспешных откликов...")
-    print("=" * 70)
-    _run_stage_script("agents/retry_failed_agent.py")
-
-    cleanup_browser_processes()
-    time.sleep(2)
-
     if not selected_stages or "hh" in selected_stages or "headhunter" in selected_stages:
         print("\n" + "=" * 70)
         print("ЭТАП 1: Обработка чатов и авто-отклики на HeadHunter (hh.ru)...")

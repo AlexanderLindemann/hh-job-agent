@@ -45,7 +45,9 @@ from core.llm import (
     load_qa_answers,
     get_qa_answers_hash,
 )
+from auth.auth_verifier import launch_auth_browser
 from agents.telegram_sender import (
+    TG_ROOT_URL,
     cleanup_stale_singleton_lock,
     extract_tg_username,
     parse_telegram_channel_target,
@@ -54,6 +56,8 @@ from agents.telegram_sender import (
     find_writable_chat_input,
     extract_telegram_chat_messages,
     send_text_reply_on_active_telegram_chat,
+    page_renderer_is_crashed,
+    recover_page_after_renderer_crash,
 )
 
 browser_resilience.patch_playwright_resilience()
@@ -64,29 +68,27 @@ TG_MID_OFFSET = 4294967296
 TRIAGE_BATCH_SIZE = 8
 
 
-def ensure_active_page(context, page=None):
-    """Гарантирует наличие живой активной страницы, восстанавливая или создавая новую при закрытии."""
+def ensure_active_page(context, page=None, streamer=None):
+    """Гарантирует наличие живой активной страницы (не закрытой и без краша рендерера)."""
     try:
         if page and not page.is_closed():
-            return page
+            if not page_renderer_is_crashed(page):
+                return page
+            print("[Telegram Web] Обнаружен краш рендерера активной вкладки — восстанавливаю новой вкладкой.")
+            return recover_page_after_renderer_crash(context, page, target_url=TG_ROOT_URL, streamer=streamer)
     except Exception:
         pass
 
     try:
         if context:
-            for tab in context.pages:
+            for tab in list(getattr(context, "pages", []) or []):
                 try:
-                    if not tab.is_closed():
+                    if not tab.is_closed() and not page_renderer_is_crashed(tab):
                         return tab
                 except Exception:
                     pass
 
-            new_p = context.new_page()
-            try:
-                Stealth().apply_stealth_sync(new_p)
-            except Exception:
-                pass
-            return new_p
+            return recover_page_after_renderer_crash(context, page, target_url=TG_ROOT_URL, streamer=streamer)
     except Exception as e:
         print(f"[ensure_active_page] Ошибка восстановления страницы: {e}")
     return None
@@ -374,7 +376,9 @@ def _get_active_chat_meta(page) -> dict:
                 bubblesCount: bubblesCount
             };
         }""")
-    except Exception:
+    except Exception as e:
+        if browser_resilience.is_renderer_crash_error(e):
+            raise
         return {"exists": False, "peerId": "", "title": "", "hash": "", "bubblesCount": 0}
 
 
@@ -388,8 +392,9 @@ def _dismiss_telegram_prompts(page):
         if cancel_btn and cancel_btn.is_visible():
             cancel_btn.click()
             page.wait_for_timeout(800)
-    except Exception:
-        pass
+    except Exception as e:
+        if browser_resilience.is_renderer_crash_error(e):
+            raise
 
     try:
         join_btn = page.query_selector(
@@ -400,8 +405,9 @@ def _dismiss_telegram_prompts(page):
         if join_btn and join_btn.is_visible():
             join_btn.click()
             page.wait_for_timeout(1800)
-    except Exception:
-        pass
+    except Exception as e:
+        if browser_resilience.is_renderer_crash_error(e):
+            raise
 
     try:
         if not find_writable_chat_input(page):
@@ -413,8 +419,9 @@ def _dismiss_telegram_prompts(page):
             if send_msg_btn and send_msg_btn.is_visible():
                 send_msg_btn.click()
                 page.wait_for_timeout(1200)
-    except Exception:
-        pass
+    except Exception as e:
+        if browser_resilience.is_renderer_crash_error(e):
+            raise
 
 
 def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool, str]:
@@ -476,6 +483,8 @@ def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool,
                     except Exception:
                         pass
             except Exception as e_search:
+                if browser_resilience.is_renderer_crash_error(e_search):
+                    raise
                 print(f"Поиск @{norm_target} через строку поиска: {e_search}")
 
     if not switched:
@@ -495,7 +504,9 @@ def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool,
                 page.wait_for_timeout(2200)
                 _dismiss_telegram_prompts(page)
                 switched = True
-            except Exception:
+            except Exception as e_click:
+                if browser_resilience.is_renderer_crash_error(e_click):
+                    raise
                 switched = False
 
     cur_meta = _get_active_chat_meta(page)
@@ -526,6 +537,8 @@ def open_telegram_channel(page, clean_target: str, ch_label: str) -> tuple[bool,
             page.wait_for_timeout(3500)
             _dismiss_telegram_prompts(page)
         except Exception as e_nav:
+            if browser_resilience.is_renderer_crash_error(e_nav):
+                raise
             return False, f"Ошибка перехода к {tg_url}: {e_nav}"
 
     for _ in range(8):
@@ -584,8 +597,9 @@ def _scroll_to_bottom_and_load_period(page, tg_period: str, max_scroll_ups: int 
         if go_down and go_down.is_visible():
             go_down.click()
             page.wait_for_timeout(1200)
-    except Exception:
-        pass
+    except Exception as e:
+        if browser_resilience.is_renderer_crash_error(e):
+            raise
 
     try:
         page.evaluate("""() => {
@@ -595,8 +609,9 @@ def _scroll_to_bottom_and_load_period(page, tg_period: str, max_scroll_ups: int 
             if (scroller) scroller.scrollTop = scroller.scrollHeight;
         }""")
         page.wait_for_timeout(1200)
-    except Exception:
-        pass
+    except Exception as e:
+        if browser_resilience.is_renderer_crash_error(e):
+            raise
 
     p_str = str(tg_period).lower().strip()
     want_more = p_str == "all" or (p_str.replace(".", "", 1).isdigit() and float(p_str) >= 1)
@@ -629,7 +644,9 @@ def _scroll_to_bottom_and_load_period(page, tg_period: str, max_scroll_ups: int 
                 if (scroller) scroller.scrollTop = Math.max(0, scroller.scrollTop - 1800);
             }""")
             page.wait_for_timeout(1000)
-        except Exception:
+        except Exception as e:
+            if browser_resilience.is_renderer_crash_error(e):
+                raise
             break
 
 
@@ -917,7 +934,9 @@ def _resolve_telegram_peer_type_with_hydration(page) -> tuple[str, str]:
                 }
                 return true;
             }""")
-        except Exception:
+        except Exception as e:
+            if browser_resilience.is_renderer_crash_error(e):
+                raise
             has_hydrating_input = False
 
         if has_hydrating_input:
@@ -1264,7 +1283,7 @@ def process_telegram_channel(
     if not clean_target:
         return 0, 0, 0
 
-    page = ensure_active_page(context, page)
+    page = ensure_active_page(context, page, streamer=streamer)
     if not page:
         return 0, 0, 0
 
@@ -1553,6 +1572,99 @@ def process_telegram_channel(
     return queued_cnt, skp_cnt, prc_cnt
 
 
+def run_telegram_channel_with_recovery(
+    page,
+    context,
+    *,
+    ch_target: str,
+    ch_label: str,
+    tg_period: str,
+    streamer,
+    cfg: dict,
+    applied_hashes: set,
+    queued_vac_urls: set,
+    contacted_tgs: set,
+    contacted_emails: set,
+    contacted_ext_urls: set,
+    processed_vacancies: set,
+    contacts_cache: dict,
+    llm_client,
+    model_name: str,
+    resume_text: str,
+    candidate_cfg: dict,
+    min_score: int,
+    default_pdf_ru: str,
+    default_pdf_en: str,
+    chat_states: dict | None = None,
+    reply_stats: dict | None = None,
+):
+    """Запускает обработку канала/чата с зондом живости и восстановлением вкладки при краше рендерера."""
+    if page is None or page.is_closed() or page_renderer_is_crashed(page):
+        print(f"[Telegram Web] Вкладка недоступна перед {ch_label} — восстанавливаю новой вкладкой.")
+        page = ensure_active_page(context, page, streamer=streamer)
+        if page is None:
+            print(f"[Telegram Web] Не удалось восстановить вкладку для {ch_label} — пропускаю канал.")
+            return None, 0, 0, 0
+        try:
+            page.wait_for_selector(".chatlist-chat, a.chatlist-chat", timeout=15000)
+        except Exception:
+            pass
+
+    def _run_once(active_page):
+        return process_telegram_channel(
+            page=active_page,
+            context=context,
+            ch_target=ch_target,
+            ch_label=ch_label,
+            tg_period=tg_period,
+            streamer=streamer,
+            cfg=cfg,
+            applied_hashes=applied_hashes,
+            queued_vac_urls=queued_vac_urls,
+            contacted_tgs=contacted_tgs,
+            contacted_emails=contacted_emails,
+            contacted_ext_urls=contacted_ext_urls,
+            processed_vacancies=processed_vacancies,
+            contacts_cache=contacts_cache,
+            llm_client=llm_client,
+            model_name=model_name,
+            resume_text=resume_text,
+            candidate_cfg=candidate_cfg,
+            min_score=min_score,
+            default_pdf_ru=default_pdf_ru,
+            default_pdf_en=default_pdf_en,
+            chat_states=chat_states,
+            reply_stats=reply_stats,
+        )
+
+    try:
+        q, s, p_cnt = _run_once(page)
+        return page, q, s, p_cnt
+    except Exception as e:
+        if browser_resilience.is_renderer_crash_error(e):
+            print(f"[Telegram Web] Краш рендерера при обработке {ch_label} — восстанавливаю вкладку и повторяю канал.")
+            page = recover_page_after_renderer_crash(context, page, target_url=TG_ROOT_URL, streamer=streamer)
+            if page is None:
+                print(f"[Telegram Web] Не удалось восстановить вкладку после краша на {ch_label}.")
+                return None, 0, 0, 0
+            try:
+                page.wait_for_selector(".chatlist-chat, a.chatlist-chat", timeout=15000)
+            except Exception:
+                pass
+            try:
+                q, s, p_cnt = _run_once(page)
+                return page, q, s, p_cnt
+            except Exception as e_retry:
+                print(f"[Telegram Web] Повторная ошибка на {ch_label} после восстановления: {e_retry}")
+                if browser_resilience.is_renderer_crash_error(e_retry):
+                    page = recover_page_after_renderer_crash(context, page, target_url=TG_ROOT_URL, streamer=streamer)
+                return page, 0, 0, 0
+
+        print(f"[Telegram Web] Ошибка обработки {ch_label}: {e}")
+        page = ensure_active_page(context, page, streamer=streamer)
+        return page, 0, 0, 0
+
+
 def load_telegram_seen_hashes(history: list, queued_vac_urls: set) -> set:
     """Собирает единое множество обработанных постов Telegram из истории, очереди и таблицы telegram_seen_posts."""
     hashes = set(
@@ -1671,28 +1783,20 @@ def run_telegram_job_agent():
         is_headless = os.environ.get("AGENT_HEADLESS", "1") == "1"
 
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
+        context = launch_auth_browser(
+            p,
             user_data_dir=TG_USER_DATA_DIR,
             headless=is_headless,
             viewport={"width": 1080, "height": 1920},
-            chromium_sandbox=True,
-            user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-            ignore_default_args=["--enable-automation"],
-            args=[
-                "--test-type",
-                "--disable-blink-features=AutomationControlled",
-                "--start-maximized",
-                "--no-default-browser-check",
-                "--no-first-run",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-            ],
+            offscreen_mode=False,
+            prefer_system_chrome=False,
         )
         try:
             context.route("mailto:*", lambda route: route.abort())
         except Exception:
             pass
         page = context.pages[0] if context.pages else context.new_page()
+        active_page_ref = {"page": page}
 
         try:
             from auth.auth_verifier import inject_platform_cookies
@@ -1701,7 +1805,7 @@ def run_telegram_job_agent():
             pass
 
         def on_extra_page(p_extra):
-            if getattr(p_extra, "_is_intentional", False):
+            if getattr(context, "_recovering_page", False) or getattr(p_extra, "_is_intentional", False):
                 return
             try:
                 curr = getattr(p_extra, "url", "") or ""
@@ -1709,7 +1813,7 @@ def run_telegram_job_agent():
                     return
             except Exception:
                 pass
-            if p_extra != page and not p_extra.is_closed():
+            if p_extra != active_page_ref["page"] and not p_extra.is_closed():
                 try:
                     p_extra.close()
                 except Exception:
@@ -1758,7 +1862,7 @@ def run_telegram_job_agent():
         if args.channel:
             ch_target = args.channel.strip()
             print(f"\n [Одиночный запуск канала] Обработка: {ch_target}")
-            q, s, p_cnt = process_telegram_channel(
+            page, q, s, p_cnt = run_telegram_channel_with_recovery(
                 page=page,
                 context=context,
                 ch_target=ch_target,
@@ -1783,6 +1887,7 @@ def run_telegram_job_agent():
                 chat_states=chat_states,
                 reply_stats=reply_stats,
             )
+            active_page_ref["page"] = page
             queued_count += q
             skipped_count += s
             processed_count += p_cnt
@@ -1793,7 +1898,7 @@ def run_telegram_job_agent():
                 if not ch_target:
                     continue
 
-                q, s, p_cnt = process_telegram_channel(
+                page, q, s, p_cnt = run_telegram_channel_with_recovery(
                     page=page,
                     context=context,
                     ch_target=ch_target,
@@ -1818,6 +1923,7 @@ def run_telegram_job_agent():
                     chat_states=chat_states,
                     reply_stats=reply_stats,
                 )
+                active_page_ref["page"] = page
                 queued_count += q
                 skipped_count += s
                 processed_count += p_cnt

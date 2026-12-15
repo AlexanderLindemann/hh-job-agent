@@ -933,5 +933,77 @@ class TestAtsQueueFirstFailureStaysPending(unittest.TestCase):
         mock_rep.assert_called_once()
 
 
+class TestFailedApplicationsInDeferredQueue(unittest.TestCase):
+    def setUp(self):
+        db.close_thread_connection()
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmp.close()
+        self.orig_db_path = db.DB_PATH
+        db.DB_PATH = db.Path(self.tmp.name)
+        db.init_db()
+
+    def tearDown(self):
+        db.close_thread_connection()
+        db.DB_PATH = self.orig_db_path
+        try:
+            os.unlink(self.tmp.name)
+        except Exception:
+            pass
+
+    def test_failed_application_enqueues_and_resolves_on_success(self):
+        from core import logger as app_logger
+
+        vac_url = "https://hh.ru/vacancy/999888777"
+        with patch("core.logger._maybe_report_failure_incident"), \
+             patch("core.logger._get_min_fit_score", return_value=7):
+            app_logger.log_application(
+                platform="HeadHunter",
+                title="Senior Java Developer",
+                company="Acme",
+                url=vac_url,
+                score=8,
+                lang="ru",
+                status="НЕ УДАЛОСЬ",
+                reason="Кнопка отправки не сработала",
+                cover_letter="Добрый день!",
+            )
+
+        counts = db.get_queue_counts(status="pending")
+        self.assertEqual(counts.get("failed"), 1)
+        items = db.get_deferred_queue_items(channel_type="failed")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["vac_url"], vac_url)
+        self.assertIn("Кнопка отправки", items[0]["error_msg"])
+
+        with patch("core.logger._maybe_report_failure_incident"), \
+             patch("core.logger._get_min_fit_score", return_value=7):
+            app_logger.log_application(
+                platform="HeadHunter",
+                title="Senior Java Developer",
+                company="Acme",
+                url=vac_url,
+                score=8,
+                lang="ru",
+                status="Успешно",
+                reason="Отклик отправлен",
+            )
+
+        counts_after = db.get_queue_counts(status="pending")
+        self.assertEqual(counts_after.get("failed"), 0)
+
+    def test_stages_api_excludes_retry_failed_and_exposes_deferred_failed(self):
+        import app_server
+
+        self.assertNotIn("retry_failed", app_server.DEFAULT_STAGE_ORDER)
+        self.assertNotIn("retry_failed", app_server.STAGES_CONFIG)
+        self.assertIn("deferred_failed", app_server.STAGES_CONFIG)
+
+        payload = app_server.get_stages()
+        stage_ids = [s["id"] for s in payload["stages"]]
+        self.assertNotIn("retry_failed", stage_ids)
+        deferred_sub_ids = [sub["id"] for sub in payload["deferred"]["substages"]]
+        self.assertIn("deferred_failed", deferred_sub_ids)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

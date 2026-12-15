@@ -42,16 +42,48 @@ HABR_VACANCY_READY_SELECTOR = "h1"
 HABR_HYDRATION_TIMEOUT_SEC = 60.0
 
 HABR_BLOCKED_AD_URL_RE = re.compile(
-    r"^https?://(?:"
+    r"^https?://(?:[^/]+\.)?(?:"
     # реклама Adfox/Yandex (битый async-тег на Хабре блокирует DOMContentLoaded)
-    r"(?:[^/]+\.)?(?:yandex\.ru/ads|an\.yandex\.ru|ads\.adfox\.ru|adfox\.yandex\.ru|yastatic\.net/pcode/adfox)/"
-    # синхронные Adfox-чанки assets.habr.com: чистая реклама, замедляют парсинг страницы (DCL и так недостижим)
-    r"|assets\.habr\.com/[^\"\s]*adfox"
+    r"yandex\.ru/ads|an\.yandex\.ru|ads\.adfox\.ru|adfox\.yandex\.ru|yastatic\.net/pcode/adfox"
     # сторонние трекеры-виджеты, которые висят на медленных сетях и тянут за собой загрузку
-    r"|(?:[^/]+\.)?(?:vk\.com/js/api|browser\.sentry-cdn\.com|cdn\.mxpnl\.com|code\.jivosite\.com|googletagmanager\.com)/"
-    r")",
+    r"|vk\.com/js/api|browser\.sentry-cdn\.com|cdn\.mxpnl\.com|code\.jivosite\.com|googletagmanager\.com"
+    r")/",
     re.IGNORECASE,
 )
+
+
+def wait_for_habr_vue_hydration(page, timeout_sec: float = 20.0, poll_ms: int = 250) -> bool:
+    """Дожидается гидратации Vue-приложения на странице career.habr.com перед кликом по кнопкам.
+    При навигации по wait_until='commit' SSR-HTML (h1, button «Откликнуться») появляется раньше
+    выполнения JS-чанков assets.habr.com; клик до монтирования __vue__ уходит впустую."""
+    if not page:
+        return False
+    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+    while True:
+        try:
+            hydrated = page.evaluate(
+                """() => {
+                    const btn = document.querySelector('button.button-comp--appearance-main, article.vacancy-show button, .vacancy-header button');
+                    let cur = btn;
+                    while (cur) {
+                        if (cur.__vue__) return true;
+                        cur = cur.parentElement;
+                    }
+                    const root = document.querySelector('article.vacancy-show, .vacancy-show');
+                    if (root && root.__vue__) return true;
+                    return Array.from(document.querySelectorAll('article, main, section, button')).some(el => Boolean(el.__vue__));
+                }"""
+            )
+            if hydrated:
+                return True
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        try:
+            page.wait_for_timeout(poll_ms)
+        except Exception:
+            time.sleep(poll_ms / 1000.0)
 
 
 def install_habr_ad_blocker(context) -> bool:
@@ -398,6 +430,18 @@ def submit_habr_application_on_page(
         return ok, ats_reason, "Хабр Карьера (ATS)"
 
     if internal_btn:
+        is_plain_nav_link = False
+        try:
+            is_plain_nav_link = bool(
+                internal_btn.evaluate(
+                    "el => el.tagName === 'A' && Boolean(el.getAttribute('href')) && !el.getAttribute('href').startsWith('#')"
+                )
+            )
+        except Exception:
+            pass
+        if not is_plain_nav_link and not wait_for_habr_vue_hydration(page, timeout_sec=20.0):
+            print("[Хабр Карьера] Предупреждение: Vue-приложение не успело гидратироваться за 20с перед кликом «Откликнуться».")
+        internal_btn = page.query_selector('a[href*="/responses/new"], button:has-text("Откликнуться"), a:has-text("Откликнуться")') or internal_btn
         internal_btn.click()
         page.wait_for_timeout(2000)
         success, habr_reason = fill_habr_response(

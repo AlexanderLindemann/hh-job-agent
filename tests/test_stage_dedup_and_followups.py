@@ -448,6 +448,77 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
         self.assertEqual(day2_stat["platforms"]["HeadHunter"]["applied"], 1)
         self.assertEqual(day2_stat["platforms"]["Хабр"]["scanned"], 2)
 
+    def test_status_updates_preserve_applied_at_and_keep_rejections_in_original_day_stats(self):
+        """Смена статуса (МОЛЧАЛИВЫЙ_ОТКАЗ / ОТКАЗ_В_ЧАТЕ / upsert) не перезаписывает applied_at, обновляет updated_at и сохраняет отклик в исходном дне."""
+        old_dt = (datetime.now() - timedelta(days=10)).replace(microsecond=0).isoformat()
+        today_dt = datetime.now().replace(microsecond=0).isoformat()
+
+        url_existing = "https://hh.ru/vacancy/950001"
+        created = db.upsert_vacancy({
+            "url": url_existing,
+            "platform": "HeadHunter",
+            "title": "Senior Java Engineer",
+            "company": "OldApplyCorp",
+            "score": 9,
+            "status": "УСПЕШНО ОТПРАВЛЕНО",
+            "applied_at": old_dt,
+        })
+        self.assertEqual(created["applied_at"], old_dt)
+
+        # Повторный upsert с новой датой не затирает исходный applied_at
+        reupserted = db.upsert_vacancy({
+            "url": url_existing,
+            "platform": "HeadHunter",
+            "title": "Senior Java Engineer",
+            "company": "OldApplyCorp",
+            "status": "УСПЕШНО ОТПРАВЛЕНО",
+            "applied_at": today_dt,
+        })
+        self.assertEqual(reupserted["applied_at"], old_dt)
+
+        # Перевод в МОЛЧАЛИВЫЙ_ОТКАЗ обновляет updated_at, но оставляет applied_at на исходной дате
+        updated = db.update_vacancy_status(
+            url=url_existing,
+            status="МОЛЧАЛИВЫЙ_ОТКАЗ",
+            reason="Нет ответа в течение недели",
+            company="OldApplyCorp",
+        )
+        self.assertEqual(updated["applied_at"], old_dt)
+        self.assertNotEqual(updated["updated_at"], old_dt)
+
+        # Старый чат без записи в vacancies при передаче fallback_date создаётся с датой чата, а не today
+        url_old_chat = "https://hh.ru/vacancy/950002"
+        inserted_old = db.update_vacancy_status(
+            url=url_old_chat,
+            status="ОТКАЗ_В_ЧАТЕ",
+            reason="Отказ в чате",
+            platform="HeadHunter",
+            company="OldChatCorp",
+            title="Java Lead",
+            fallback_date=old_dt,
+        )
+        self.assertEqual(inserted_old["applied_at"], old_dt)
+
+        # Сегодняшний реальный скан
+        db.upsert_vacancy({
+            "url": "https://hh.ru/vacancy/950003",
+            "platform": "HeadHunter",
+            "title": "Java Backend",
+            "company": "TodayCorp",
+            "status": "ПРОПУЩЕНО (не Java)",
+            "applied_at": today_dt,
+        })
+
+        stats_days = app_server.compute_daily_stats()
+        old_day_stat = next(d for d in stats_days if d["date"] == old_dt[:10])
+        today_stat = next(d for d in stats_days if d["date"] == today_dt[:10])
+
+        # Старые отказы остались в исходном дне и учтены в applied, а сегодняшний scanned = 1
+        self.assertEqual(old_day_stat["scanned"], 2)
+        self.assertEqual(old_day_stat["applied"], 2)
+        self.assertEqual(today_stat["scanned"], 1)
+        self.assertEqual(today_stat["applied"], 0)
+
     def test_private_telegram_channel_tme_c_parsing_open_and_enqueue_real_chain(self):
         """Приватные каналы/группы (t.me/c/<id>/<msg>, web.telegram.org/k/#-<id>): парсинг API, открытие в DOM и постановка в multichannel_queue."""
         import app_server
@@ -2235,8 +2306,91 @@ class TestHabrResilienceAndAdBlocking(unittest.TestCase):
 
         self.assertIsNotNone(habr_agent.HABR_BLOCKED_AD_URL_RE.match("https://yandex.ru/ads/system/context.js"))
         self.assertIsNotNone(habr_agent.HABR_BLOCKED_AD_URL_RE.match("https://an.yandex.ru/system/context.js"))
+        self.assertIsNotNone(habr_agent.HABR_BLOCKED_AD_URL_RE.match("https://ads.adfox.ru/123/getCode"))
         self.assertIsNone(habr_agent.HABR_BLOCKED_AD_URL_RE.match("https://smartcaptcha.yandexcloud.net/captcha.js"))
         self.assertIsNone(habr_agent.HABR_BLOCKED_AD_URL_RE.match("https://career.habr.com/vacancies?q=Java"))
+        # Shared Webpack vendor chunks on assets.habr.com contain 'adfox_banner' alongside 'application'
+        # (Vue.js core + VueUse) and MUST NOT be blocked, otherwise Vue never hydrates and buttons are dead.
+        self.assertIsNone(
+            habr_agent.HABR_BLOCKED_AD_URL_RE.match(
+                "https://assets.habr.com/career/assets/packs/js/_vendors~active_admin~adfox_banner~application~company_context_menu~1a860d4c-714b70b0db69c83b61c6.chunk.js"
+            )
+        )
+        self.assertIsNone(
+            habr_agent.HABR_BLOCKED_AD_URL_RE.match(
+                "https://assets.habr.com/career/assets/packs/js/_vendors~active_admin~adfox_banner~application~connect_tg_to_account~59794813-d4552b1eb07b34f79965.chunk.js"
+            )
+        )
+
+    def test_habr_wait_for_vue_hydration_before_apply_click(self):
+        """Реальный Playwright: submit_habr_application_on_page ждёт монтирования Vue (__vue__),
+        прежде чем кликнуть «Откликнуться», чтобы клик не ушёл в пустой SSR-элемент."""
+        html = """<!doctype html><html><body>
+        <article class="vacancy-show">
+          <h1>AI-first, fullstack разработчик</h1>
+          <button id="apply-btn" class="button-comp button-comp--appearance-main">Откликнуться</button>
+          <div id="form-host"></div>
+        </article>
+        <script>
+          window.__clickedBeforeHydration = 0;
+          window.__responseSubmitted = false;
+          const btn = document.getElementById('apply-btn');
+          btn.addEventListener('click', () => {
+            if (!btn.__vue__) {
+              window.__clickedBeforeHydration += 1;
+            }
+          });
+          setTimeout(() => {
+            const art = document.querySelector('article.vacancy-show');
+            art.__vue__ = { $options: { name: 'VacancyShow' } };
+            btn.__vue__ = { $options: { name: 'ButtonComp' } };
+            btn.addEventListener('click', () => {
+              document.getElementById('form-host').innerHTML =
+                '<textarea name="body"></textarea><button id="send-btn" type="submit">Дополнить отклик</button>';
+              document.getElementById('send-btn').addEventListener('click', () => {
+                window.__responseSubmitted = true;
+              });
+            });
+          }, 450);
+        </script>
+        </body></html>"""
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                ctx = browser.new_context()
+                habr_agent.install_habr_ad_blocker(ctx)
+                ctx.route(
+                    "https://career.habr.com/vacancies/1000171105",
+                    lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html),
+                )
+                page = ctx.new_page()
+                page.goto("https://career.habr.com/vacancies/1000171105", wait_until="domcontentloaded")
+                with patch.object(habr_agent, "audit_submission_visual_proof", return_value=(True, "Отклик успешно изменен", "ok")), \
+                     patch.object(habr_agent.time, "sleep"):
+                    ok, reason, tag = habr_agent.submit_habr_application_on_page(
+                        page=page,
+                        vacancy_title="AI-first, fullstack разработчик",
+                        company="MobileUp",
+                        chosen_letter="Здравствуйте! Отклик на вакансию.",
+                        pdf_path="",
+                        lang="ru",
+                        candidate_cfg={},
+                        qa_cfg={},
+                        cfg={},
+                        llm_client=object(),
+                        check_button_state=False,
+                    )
+                self.assertTrue(ok, reason)
+                self.assertEqual(tag, "Хабр Карьера")
+                self.assertEqual(page.evaluate("() => window.__clickedBeforeHydration"), 0)
+                self.assertTrue(page.evaluate("() => window.__responseSubmitted"))
+                self.assertEqual(
+                    page.evaluate("() => document.querySelector('textarea[name=\"body\"]').value"),
+                    "Здравствуйте! Отклик на вакансию.",
+                )
+            finally:
+                browser.close()
 
     def test_attach_streamer_if_needed_avoids_redundant_reattach(self):
         """_attach_streamer_if_needed не переподключает CDP на той же живой странице."""

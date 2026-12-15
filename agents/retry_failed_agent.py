@@ -165,7 +165,7 @@ def get_browser_dir_for_platform(platform, url):
         return GETMATCH_USER_DATA_DIR
     return USER_DATA_DIR
 
-def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
+def run_retry_failed_vacancies(only_platform=None, hours_limit=24, target_items=None):
     print("\n" + "=" * 70)
     print("АНАЛИЗ ПРОШЕДШЕЙ РАБОТЫ ЗА 24 ЧАСА: ПОВТОРНАЯ ОБРАБОТКА НЕУСПЕШНЫХ ОТКЛИКОВ")
     print("=" * 70)
@@ -190,12 +190,37 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
     model_name = cfg.get("model_name", "qwen/qwen3.5-9b")
 
     candidates_to_retry = []
-    for item in history:
-        if is_failed_application(item, min_score=min_score, hours_limit=hours_limit):
-            plat = detect_item_platform(item)
-            if only_platform and only_platform.lower() not in plat.lower():
+    if target_items is not None:
+        history_by_canon = {
+            db.canonical_url(h.get("url", "")): h for h in history if h.get("url")
+        }
+        for q_it in target_items:
+            q_url = (q_it.get("vac_url") or q_it.get("target") or "").strip()
+            if not q_url:
                 continue
-            candidates_to_retry.append(item)
+            matched = history_by_canon.get(db.canonical_url(q_url))
+            if matched:
+                merged = dict(matched)
+                merged["_queue_id"] = q_it.get("id")
+                candidates_to_retry.append(merged)
+            else:
+                candidates_to_retry.append({
+                    "_queue_id": q_it.get("id"),
+                    "url": q_url,
+                    "platform": q_it.get("source") or "External",
+                    "title": q_it.get("title") or "Вакансия",
+                    "company": q_it.get("company") or "Компания",
+                    "score": q_it.get("score") or min_score,
+                    "lang": q_it.get("lang") or "ru",
+                    "reason": q_it.get("error_msg") or "",
+                })
+    else:
+        for item in history:
+            if is_failed_application(item, min_score=min_score, hours_limit=hours_limit):
+                plat = detect_item_platform(item)
+                if only_platform and only_platform.lower() not in plat.lower():
+                    continue
+                candidates_to_retry.append(item)
 
     if not candidates_to_retry:
         print("Все отклики за последние 24 часа либо успешно отправлены, либо уже имеют подтверждённую окончательную причину отказа. Повторная обработка не требуется.")
@@ -1050,6 +1075,19 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24):
                     score=score,
                     lang=lang
                 )
+
+                q_id = item.get("_queue_id")
+                if q_id:
+                    if applied_successfully:
+                        db.mark_queue_item_status(q_id, "sent")
+                    elif retry_skipped_auth:
+                        db.mark_queue_item_status(q_id, "skipped_auth", new_reason)
+                    else:
+                        fails = db.bump_queue_item_fail_count(q_id)
+                        if fails >= 2:
+                            db.mark_queue_item_status(q_id, "failed", new_reason)
+                        else:
+                            db.mark_queue_item_status(q_id, "pending", new_reason)
 
                 is_dry = cfg.get("dry_run", False)
                 if not is_dry:
