@@ -13,7 +13,7 @@ import time
 from datetime import datetime, timedelta
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
-from core.llm import get_llm_client, llm_diagnose_application_failure, clean_screening_answer, llm_analyze_modal_action, llm_analyze_next_step
+from core.llm import get_llm_client, llm_diagnose_application_failure, clean_screening_answer, llm_analyze_modal_action, llm_analyze_next_step, format_custom_cover_letter
 from core.logger import update_application_log, log_application
 from ats.ats_handler import apply_to_external_site, extract_interactive_dom_elements, dismiss_cookie_banners
 from ats.captcha_solver import check_and_solve_captcha, solve_robot_verification_or_captcha
@@ -293,16 +293,11 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24, target_items=
                 if platform == "LinkedIn" or "linkedin.com" in vac_url.lower():
                     lang = "en"
                     base_letter = default_letter_en
-                    clean_base = re.sub(r'^(добрый день!|hello!|здравствуйте!)\s*', '', base_letter, flags=re.IGNORECASE).strip()
-                    chosen_letter = f"Hello!\nApplying for the {title} position at {company}.\n\n" + clean_base
+                    chosen_letter = format_custom_cover_letter(base_letter, lang="en", vacancy_title=title)
                     pdf_path = default_pdf_en
                 else:
                     base_letter = default_letter_en if lang == "en" else default_letter_ru
-                    clean_base = re.sub(r'^(добрый день!|hello!|здравствуйте!)\s*', '', base_letter, flags=re.IGNORECASE).strip()
-                    if lang == "en":
-                        chosen_letter = f"Hello!\nApplying for the {title} position at {company}.\n\n" + clean_base
-                    else:
-                        chosen_letter = f"Добрый день!\nОткликаюсь на вакансию: {title} в {company}.\n\n" + clean_base
+                    chosen_letter = format_custom_cover_letter(base_letter, lang=lang, vacancy_title=title)
                     pdf_path = default_pdf_en if lang == "en" else default_pdf_ru
 
                 applied_successfully = False

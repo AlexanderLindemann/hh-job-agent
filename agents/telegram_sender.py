@@ -18,7 +18,7 @@ import subprocess
 from datetime import datetime
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
-from core.llm import get_llm_client, analyze_recruiter_chat_history
+from core.llm import get_llm_client, analyze_recruiter_chat_history, ensure_vacancy_in_cover_letter
 from core.browser_streamer import update_stream, get_active_streamer, BrowserStreamer
 from core.browser_resilience import is_renderer_crash_error
 from auth.auth_verifier import launch_auth_browser
@@ -829,6 +829,7 @@ def _execute_telegram_flow_on_page(
 ) -> tuple[bool, str]:
     """Выполняет проверку диалога, истории и отправку сообщения рекрутеру на активной странице Telegram Web."""
     clean_u = username.lower().replace("@", "").strip()
+    message_text = ensure_vacancy_in_cover_letter(message_text, vacancy_title)
 
     cached = load_telegram_contacts_cache().get(clean_u)
     if cached:
@@ -1342,7 +1343,8 @@ def batch_send_telegram_applications(
                 username = extract_tg_username(raw_target)
                 title = task.get("vacancy_title", "")
                 company = task.get("company", "")
-                message = task.get("message_text", "")
+                message = ensure_vacancy_in_cover_letter(task.get("message_text", ""), title, lang=task.get("lang"))
+                task["message_text"] = message
                 cv_file = task.get("cv_file") or cfg.get("cv_files", {}).get("ru")
                 vac_url = task.get("vac_url", "")
                 score = task.get("score", 8)

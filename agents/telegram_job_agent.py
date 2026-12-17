@@ -43,6 +43,8 @@ from core.llm import (
     organize_extracted_contacts,
     analyze_and_reply_telegram_chat,
     load_qa_answers,
+    format_custom_cover_letter,
+    ensure_vacancy_in_cover_letter,
     get_qa_answers_hash,
 )
 from auth.auth_verifier import launch_auth_browser
@@ -1535,9 +1537,10 @@ def process_telegram_channel(
 
             ai_letter = (analysis.get("cover_letter") or "").strip()
             if ai_letter and len(ai_letter) > 25:
-                chosen_letter = ai_letter
+                chosen_letter = ensure_vacancy_in_cover_letter(ai_letter, title, lang=lang)
             else:
-                chosen_letter = cfg.get("cover_letters", {}).get(lang, cfg.get("cover_letters", {}).get("ru", ""))
+                fallback_letter = cfg.get("cover_letters", {}).get(lang, cfg.get("cover_letters", {}).get("ru", ""))
+                chosen_letter = format_custom_cover_letter(fallback_letter, lang=lang, vacancy_title=title)
             pdf_path = default_pdf_en if lang == "en" else default_pdf_ru
 
             ok_q, skp_q = _enqueue_and_log_vacancy(

@@ -2387,7 +2387,7 @@ class TestHabrResilienceAndAdBlocking(unittest.TestCase):
                 self.assertTrue(page.evaluate("() => window.__responseSubmitted"))
                 self.assertEqual(
                     page.evaluate("() => document.querySelector('textarea[name=\"body\"]').value"),
-                    "Здравствуйте! Отклик на вакансию.",
+                    "Здравствуйте!\nОткликаюсь на вакансию «AI-first, fullstack разработчик».\nОтклик на вакансию.",
                 )
             finally:
                 browser.close()

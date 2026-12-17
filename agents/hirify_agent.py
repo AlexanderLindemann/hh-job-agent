@@ -17,7 +17,7 @@ from datetime import datetime, date
 from typing import Optional
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
-from core.llm import get_llm_client, analyze_vacancy, answer_screening_question, llm_analyze_modal_action
+from core.llm import get_llm_client, analyze_vacancy, answer_screening_question, llm_analyze_modal_action, format_custom_cover_letter, ensure_vacancy_in_cover_letter
 from core.logger import log_application
 from ats.ats_handler import apply_to_external_site, dismiss_cookie_banners
 from ats.captcha_solver import check_and_solve_captcha
@@ -1143,15 +1143,11 @@ def run_hirify_agent():
     
                     ai_letter = analysis.get("cover_letter", "").strip()
                     if ai_letter and len(ai_letter) > 25:
-                        chosen_letter = ai_letter
+                        chosen_letter = ensure_vacancy_in_cover_letter(ai_letter, title, lang=lang)
                         print(f"[Нейро-письмо] Сгенерировано персональное письмо под вакансию")
                     else:
                         base_letter = cfg.get("cover_letters", {}).get(lang, cfg.get("cover_letters", {}).get("ru", ""))
-                        clean_base = re.sub(r'^(добрый день!|hello!|здравствуйте!)\s*', '', base_letter, flags=re.IGNORECASE).strip()
-                        if lang == "en":
-                            chosen_letter = f"Hello!\nApplying for the {title} position at {company}.\n\n" + clean_base
-                        else:
-                            chosen_letter = f"Добрый день!\nОткликаюсь на вакансию: {title} в {company}.\n\n" + clean_base
+                        chosen_letter = format_custom_cover_letter(base_letter, lang=lang, vacancy_title=title)
     
                     pdf_path = default_pdf_en if lang == "en" else default_pdf_ru
     

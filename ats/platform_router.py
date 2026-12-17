@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 
 from core import db
 from core import browser_resilience
+from core.llm import ensure_vacancy_in_cover_letter, format_custom_cover_letter
 from playwright_stealth import Stealth
 from auth.auth_verifier import (
     AuthState,
@@ -546,10 +547,10 @@ def _rescore_vacancy_on_page(
     cover_letters = cfg.get("cover_letters", {})
     ai_letter = (eval_res.get("cover_letter") or "").strip()
     if ai_letter and len(ai_letter) > 25:
-        chosen_letter = ai_letter
+        chosen_letter = ensure_vacancy_in_cover_letter(ai_letter, title, lang=effective_lang)
     else:
         raw_default = cover_letters.get(effective_lang) or fallback_letter or cover_letters.get("ru", "")
-        chosen_letter = format_custom_cover_letter(raw_default, lang=effective_lang)
+        chosen_letter = format_custom_cover_letter(raw_default, lang=effective_lang, vacancy_title=title)
 
     if enforce_min_score and int(eval_score) < min_score:
         return {
@@ -591,6 +592,8 @@ def _route_telegram_url(
 ) -> RouteOutcome:
     from ats.ats_handler import is_valid_recruiter_telegram
     from agents.telegram_sender import extract_tg_username, send_telegram_message, load_telegram_contacts_cache
+
+    cover_letter = ensure_vacancy_in_cover_letter(cover_letter, vacancy_title, lang=lang)
 
     tg_user = extract_tg_username(tg_url)
     if not tg_user or not is_valid_recruiter_telegram(tg_user):
@@ -692,6 +695,7 @@ def _route_mailto_url(
     playwright_instance=None,
 ) -> RouteOutcome:
     to_email = mailto_url.split(":", 1)[1].split("?")[0].strip().lower()
+    cover_letter = ensure_vacancy_in_cover_letter(cover_letter, vacancy_title, lang=lang)
     if not to_email or "@" not in to_email:
         return RouteOutcome(
             success=False,
@@ -1169,6 +1173,9 @@ def _handle_hirify_page(
                 title=eff_title, company=eff_company, final_url=page.url,
                 score=eff_score, lang=eff_lang, verdict=eff_verdict,
             )
+
+    if eff_letter:
+        eff_letter = ensure_vacancy_in_cover_letter(eff_letter, eff_title, lang=eff_lang)
 
     ext_tab, err_status, err_reason = _click_hirify_contacts_and_handle_modal(
         page=page,
@@ -2308,7 +2315,9 @@ def _handle_linkedin_post_page(
     eff_letter = (cover_letter or "").strip()
     if not eff_letter:
         raw_def = cfg.get("cover_letters", {}).get(lang) or cfg.get("cover_letters", {}).get("ru", "")
-        eff_letter = format_custom_cover_letter(raw_def, lang=lang)
+        eff_letter = format_custom_cover_letter(raw_def, lang=lang, vacancy_title=vacancy_title)
+    else:
+        eff_letter = ensure_vacancy_in_cover_letter(eff_letter, vacancy_title, lang=lang)
 
     update_stream(action="LinkedIn Post: извлечение ссылок и контактов...", url=curr_url, page=page)
     contacts = _extract_linkedin_post_content_and_contacts(
@@ -2850,10 +2859,21 @@ def _dispatch_on_open_page_impl(
             effective_pdf = cfg.get("cv_files", {}).get(effective_lang, effective_pdf)
             letter_has_cyr = bool(re.search(r"[а-яА-ЯёЁ]", effective_letter or ""))
             if effective_lang == "en" and letter_has_cyr:
-                effective_letter = cfg.get("cover_letters", {}).get("en", effective_letter)
+                effective_letter = format_custom_cover_letter(
+                    cfg.get("cover_letters", {}).get("en", effective_letter),
+                    lang="en",
+                    vacancy_title=effective_title,
+                )
             elif effective_lang == "ru" and not letter_has_cyr:
-                effective_letter = cfg.get("cover_letters", {}).get("ru", effective_letter)
+                effective_letter = format_custom_cover_letter(
+                    cfg.get("cover_letters", {}).get("ru", effective_letter),
+                    lang="ru",
+                    vacancy_title=effective_title,
+                )
         print(f"[Router] Сторонняя форма уже оценена ({effective_score}/10), перескоринг пропущен (язык формы: {effective_lang.upper()}).")
+
+    if effective_letter:
+        effective_letter = ensure_vacancy_in_cover_letter(effective_letter, effective_title, lang=effective_lang)
 
     def _external_callback(page, candidate_cfg, cover_letter, pdf_path, qa_cfg=None, vacancy_title="", company="", playwright_instance=None, lang=None, outcome_meta=None):
         next_visited = set(visited)
@@ -2916,7 +2936,7 @@ def _dispatch_on_open_page_impl(
         else:
             target_resume = resume_titles.get("ru", "Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Разработчик")
 
-        hh_letter = format_custom_cover_letter(effective_letter, lang=hh_lang) if effective_letter else ""
+        hh_letter = format_custom_cover_letter(effective_letter, lang=hh_lang, vacancy_title=effective_title) if effective_letter else ""
         is_avail, vac_stat, vac_reason, hh_btn = inspect_hh_vacancy_status(page)
         if not is_avail:
             already = (vac_stat == "Уже откликнулись" or vac_stat == "Приглашение")

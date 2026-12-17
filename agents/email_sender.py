@@ -6,7 +6,7 @@ from datetime import datetime
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
 from core import browser_resilience
-from core.llm import get_llm_client, parse_general_json, safe_chat_completion
+from core.llm import get_llm_client, parse_general_json, safe_chat_completion, ensure_vacancy_in_cover_letter
 
 CONFIG_PATH = os.path.abspath("./config.json")
 GMAIL_USER_DATA_DIR = os.path.abspath("./gmail_browser_data")
@@ -827,6 +827,7 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
             page.wait_for_timeout(600)
 
         print("[Gmail] Вставляем текст сопроводительного письма...")
+        cover_letter = ensure_vacancy_in_cover_letter(cover_letter, vacancy_title)
         body_field.click()
         is_en = any(w in vacancy_title.lower() for w in ["software", "developer", "engineer", "architect", "lead"]) and not any(w in vacancy_title.lower() for w in ["разработчик", "архитектор"])
         rich_html = build_rich_cover_letter_html(cover_letter, is_en=is_en)
@@ -1022,7 +1023,8 @@ def batch_send_gmail_applications(
                     to_email = task.get("to_email", "").strip()
                     title = task.get("vacancy_title", "")
                     company = task.get("company", "")
-                    letter = task.get("cover_letter", "")
+                    letter = ensure_vacancy_in_cover_letter(task.get("cover_letter", ""), title, lang=task.get("lang"))
+                    task["cover_letter"] = letter
                     cv_pdf = task.get("cv_pdf_path") or DEFAULT_CV
                     vac_url = task.get("vac_url", "")
                     score = task.get("score", 8)

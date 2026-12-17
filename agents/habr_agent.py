@@ -15,7 +15,7 @@ from datetime import datetime
 from typing import Optional
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
-from core.llm import get_llm_client, analyze_vacancy, answer_screening_question
+from core.llm import get_llm_client, analyze_vacancy, answer_screening_question, format_custom_cover_letter, ensure_vacancy_in_cover_letter
 from core.logger import log_application
 from ats.ats_handler import apply_to_external_site
 from ats.captcha_solver import check_and_solve_captcha, is_any_captcha_on_page
@@ -309,6 +309,7 @@ def submit_habr_application_on_page(
     Возвращает (success: bool, reason: str, platform_tag: str),
     где platform_tag: 'already_applied' | 'closed' | 'deferred_external' | 'Хабр Карьера' | 'Хабр Карьера (ATS)'.
     """
+    chosen_letter = ensure_vacancy_in_cover_letter(chosen_letter, vacancy_title, lang=lang)
     context = page.context
     streamer = None
     try:
@@ -781,7 +782,11 @@ def main():
                         desc_text = desc_el.inner_text().strip() if desc_el else page.inner_text("body")[:3500]
 
                         lang = detect_language(item["title"] + " " + desc_text)
-                        chosen_letter = cover_letters.get(lang, cover_letters.get("ru", ""))
+                        chosen_letter = format_custom_cover_letter(
+                            cover_letters.get(lang, cover_letters.get("ru", "")),
+                            lang=lang,
+                            vacancy_title=item.get("title", ""),
+                        )
                         pdf_path = f"/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_{lang}.pdf"
                         print(f"Компания: {company} | Язык: {'Английский' if lang == 'en' else 'Русский'}")
 
@@ -812,8 +817,10 @@ def main():
                             
                             ai_letter = analysis.get("cover_letter", "").strip()
                             if ai_letter and len(ai_letter) > 25:
-                                chosen_letter = ai_letter
+                                chosen_letter = ensure_vacancy_in_cover_letter(ai_letter, item.get("title", ""), lang=lang)
                                 print(f"[Нейро-письмо] Сгенерировано персональное письмо под вакансию")
+                            else:
+                                chosen_letter = ensure_vacancy_in_cover_letter(chosen_letter, item.get("title", ""), lang=lang)
                             
                             def _defer_habr_external(ext_target_url: str):
                                 from ats import platform_router

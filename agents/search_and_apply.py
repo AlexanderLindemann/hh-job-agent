@@ -14,7 +14,7 @@ import urllib.parse
 from datetime import datetime
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
-from core.llm import get_llm_client, analyze_vacancy, answer_screening_question, validate_questionnaire_answers, pick_checkbox_options, format_custom_cover_letter, safe_chat_completion, load_qa_answers, parse_general_json, auto_learn_and_save_qa_answer, _extract_multi_options_from_llm_output, _remap_answer_to_option_with_llm
+from core.llm import get_llm_client, analyze_vacancy, answer_screening_question, validate_questionnaire_answers, pick_checkbox_options, format_custom_cover_letter, ensure_vacancy_in_cover_letter, safe_chat_completion, load_qa_answers, parse_general_json, auto_learn_and_save_qa_answer, _extract_multi_options_from_llm_output, _remap_answer_to_option_with_llm
 from core.logger import log_application, update_application_log
 from ats.ats_handler import apply_to_external_site
 from agents.hh_chats_processor import process_all_unread_chats
@@ -2868,7 +2868,7 @@ def main():
                             target_resume_title = cfg.get("resume_titles", {}).get("en", "Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Engineer")
                             pdf_path = cfg.get("cv_files", {}).get("en", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_en.pdf")
                             fallback_letter = cover_letters.get("en", cover_letters.get("ru", ""))
-                        chosen_letter = format_custom_cover_letter(fallback_letter, lang=lang)
+                        chosen_letter = format_custom_cover_letter(fallback_letter, lang=lang, vacancy_title=item["title"])
 
                         is_available, vac_status, vac_reason, apply_btn = inspect_hh_vacancy_status(page)
 
@@ -2937,14 +2937,14 @@ def main():
                         if score >= min_fit_score:
                             ai_letter = analysis.get("cover_letter", "").strip()
                             if ai_letter and len(ai_letter) > 25:
-                                chosen_letter = ai_letter
+                                chosen_letter = ensure_vacancy_in_cover_letter(ai_letter, item["title"], lang=lang)
                                 print(f"[Нейро-письмо] Сгенерировано персональное письмо под вакансию")
                             elif prev_record and prev_record.get("cover_letter") and len(prev_record.get("cover_letter", "").strip()) > 25:
-                                chosen_letter = prev_record.get("cover_letter").strip()
+                                chosen_letter = ensure_vacancy_in_cover_letter(prev_record.get("cover_letter").strip(), item["title"], lang=lang)
                                 print(f"[Нейро-письмо] Использовано ранее подготовленное письмо под вакансию")
                             else:
                                 fallback_letter = cover_letters.get(lang, cover_letters.get("ru", ""))
-                                chosen_letter = format_custom_cover_letter(fallback_letter, lang=lang)
+                                chosen_letter = format_custom_cover_letter(fallback_letter, lang=lang, vacancy_title=item["title"])
 
                             print(f"Оценка {score} >= {min_fit_score}. Отправляем отклик с письмом...")
                             print(f"Текст письма:\n---\n{chosen_letter}\n---")
