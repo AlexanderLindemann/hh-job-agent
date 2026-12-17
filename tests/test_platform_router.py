@@ -1074,7 +1074,8 @@ def test_mid_react_mailto_and_telegram_deferred_in_ats_mode():
     mock_add_q.assert_called_once()
     assert mock_add_q.call_args.kwargs["channel_type"] == "email"
     assert mock_add_q.call_args.kwargs["target"] == "hr@finerymarkets.com"
-    assert mock_add_q.call_args.kwargs["cover_letter"] == "Hello!"
+    assert "Hello!" in mock_add_q.call_args.kwargs["cover_letter"]
+    assert "Senior Java Backend Engineer" in mock_add_q.call_args.kwargs["cover_letter"]
     print("✓ test_mid_react_mailto_and_telegram_deferred_in_ats_mode")
 
 
@@ -1382,6 +1383,40 @@ def test_route_and_apply_preresolves_hirify_go_redirect_before_opening_hirify_pr
     print("✓ test_route_and_apply_preresolves_hirify_go_redirect_before_opening_hirify_profile")
 
 
+def test_external_prescored_lang_mismatch_formats_cover_letter_no_unbound_local():
+    """Регрессия BrainShells: prescored external (score=9, lang=ru -> EN page) не падает с UnboundLocalError."""
+    page = _make_fake_page(
+        "https://www.brainshells.io/vacancy/senior-java-developer",
+        title="Senior Java Developer — BrainShells",
+        body_text="Apply now Full Name Email Resume Upload Cover Letter Submit application",
+    )
+    with patch("ats.platform_router.check_and_solve_captcha", return_value=True), \
+         patch("ats.platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("core.llm.analyze_vacancy") as mock_score, \
+         patch("agents.universal_agent.run_universal_react_agent", return_value=(True, "Отклик отправлен")) as mock_react:
+        out = platform_router.dispatch_on_open_page(
+            page=page,
+            cfg={
+                "min_fit_score": 7,
+                "cv_files": {"en": "/tmp/cv_en.pdf", "ru": "/tmp/cv_ru.pdf"},
+                "cover_letters": {"en": "Hello! I am excited to join your engineering team.", "ru": "Добрый день!"},
+            },
+            vacancy_title="Senior Java Developer",
+            company="BrainShells",
+            cover_letter="Добрый день! Откликаюсь на вакансию Senior Java Developer.",
+            pdf_path="/tmp/cv_ru.pdf",
+            score=9,
+            lang="ru",
+            rescore=True,
+            enforce_min_score=True,
+        )
+    assert out.success and out.status == "applied", out
+    mock_score.assert_not_called()
+    assert mock_react.call_args.kwargs["lang"] == "en"
+    assert "Senior Java Developer" in mock_react.call_args.kwargs["cover_letter"]
+    print("✓ test_external_prescored_lang_mismatch_formats_cover_letter_no_unbound_local")
+
+
 if __name__ == "__main__":
     test_detect_platform_and_profiles()
     test_known_platform_auth_required_blocks_react_fallback()
@@ -1412,4 +1447,5 @@ if __name__ == "__main__":
     test_unified_cross_domain_apply_deferral_and_custom_url_and_hh()
     test_portal_discovered_low_score_propagates_skipped_low_score()
     test_route_and_apply_preresolves_hirify_go_redirect_before_opening_hirify_profile()
+    test_external_prescored_lang_mismatch_formats_cover_letter_no_unbound_local()
     print("\n ALL PLATFORM ROUTER TESTS PASSED!")

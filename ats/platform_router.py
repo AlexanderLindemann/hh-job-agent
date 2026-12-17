@@ -500,7 +500,7 @@ def _rescore_vacancy_on_page(
     Выполняет обязательный семантический скоринг полной страницы вакансии через LLM
     и подбирает корректные язык, резюме и сопроводительное письмо.
     """
-    from core.llm import get_llm_client, analyze_vacancy, analyze_linkedin_vacancy, format_custom_cover_letter
+    from core.llm import get_llm_client, analyze_vacancy, analyze_linkedin_vacancy
 
     title, company, desc_text = _extract_vacancy_details_from_page(
         platform_key, page, fallback_title=fallback_title, fallback_company=fallback_company
@@ -510,6 +510,8 @@ def _rescore_vacancy_on_page(
     model_name = cfg.get("model_name", "qwen/qwen3.5-9b")
     resume_text = cfg.get("resume", "")
     min_score = int(cfg.get("min_fit_score", 7))
+    cv_files = cfg.get("cv_files", {})
+    cover_letters = cfg.get("cover_letters", {})
 
     print(f"[Router Скоринг] Перепроверка '{title}' ({company}) [{platform_key}] через {model_name}...")
     update_stream(action=f"Перепроверка вакансии: {title[:35]}...", url=page.url, title=f"{title} - {company}", page=page)
@@ -541,10 +543,8 @@ def _rescore_vacancy_on_page(
     llm_lang = eval_res.get("language")
     effective_lang = llm_lang if llm_lang in ("ru", "en") else detect_page_language(page, fallback=fallback_lang)
 
-    cv_files = cfg.get("cv_files", {})
     pdf_path = cv_files.get(effective_lang) or fallback_pdf or cv_files.get("ru", "")
 
-    cover_letters = cfg.get("cover_letters", {})
     ai_letter = (eval_res.get("cover_letter") or "").strip()
     if ai_letter and len(ai_letter) > 25:
         chosen_letter = ensure_vacancy_in_cover_letter(ai_letter, title, lang=effective_lang)
@@ -2310,8 +2310,6 @@ def _handle_linkedin_post_page(
     2. Проверяет на странице поста, не оставляли ли мы уже комментарий.
     3. Публикует ранее сгенерированное сопроводительное письмо в комментарии к посту.
     """
-    from core.llm import format_custom_cover_letter
-
     eff_letter = (cover_letter or "").strip()
     if not eff_letter:
         raw_def = cfg.get("cover_letters", {}).get(lang) or cfg.get("cover_letters", {}).get("ru", "")
@@ -2922,7 +2920,6 @@ def _dispatch_on_open_page_impl(
         from agents.search_and_apply import (
             apply_with_letter_in_modal,
             inspect_hh_vacancy_status,
-            format_custom_cover_letter,
         )
         from core.llm import get_llm_client
 

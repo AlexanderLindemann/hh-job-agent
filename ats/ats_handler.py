@@ -930,7 +930,7 @@ def _run_ats_queue_internal(
 
                 elif outcome.status == "skipped_low_score":
                     print(f"[Router] Пропущено по скорингу: {outcome.reason}")
-                    db.mark_queue_item_status(q_id, "failed", outcome.reason)
+                    db.mark_queue_item_status(q_id, "dismissed", outcome.reason)
                     log_application(
                         platform=platform_label,
                         title=final_title,

@@ -2848,6 +2848,9 @@ _GENERIC_VACANCY_TITLES = {
     "job",
     "position",
     "позиция",
+    "post",
+    "application form",
+    "форма отклика",
 }
 
 
