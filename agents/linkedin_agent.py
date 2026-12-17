@@ -31,6 +31,8 @@ from core.llm import (
     is_technical_question,
     llm_find_linkedin_expand_button,
     llm_analyze_linkedin_external_modal,
+    format_custom_cover_letter,
+    ensure_vacancy_in_cover_letter,
 )
 from core import db
 
@@ -1932,8 +1934,11 @@ def run_linkedin_agent():
 
                                             if ext_href and _is_usable_external_ats_url(ext_href):
                                                 ai_letter = analysis.get("cover_letter", "").strip()
-                                                fallback_letter = cover_letters.get(vac_lang, default_letter_en)
-                                                chosen_letter = ai_letter if (ai_letter and len(ai_letter) > 20) else fallback_letter
+                                                if ai_letter and len(ai_letter) > 20:
+                                                    chosen_letter = ensure_vacancy_in_cover_letter(ai_letter, title, lang=vac_lang)
+                                                else:
+                                                    fallback_letter = cover_letters.get(vac_lang, default_letter_en)
+                                                    chosen_letter = format_custom_cover_letter(fallback_letter, lang=vac_lang, vacancy_title=title)
                                                 chosen_pdf = cfg.get("cv_files", {}).get(vac_lang, pdf_path_en)
 
                                                 from ats import platform_router

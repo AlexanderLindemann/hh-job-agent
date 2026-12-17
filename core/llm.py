@@ -2835,12 +2835,147 @@ def validate_questionnaire_answers(client, model_name, qa_list, resume_text="", 
 
     return corrections
 
-def format_custom_cover_letter(body_text: str, lang: str = "ru") -> str:
+_GENERIC_VACANCY_TITLES = {
+    "вакансия",
+    "vacancy",
+    "unknown",
+    "не указано",
+    "не указана",
+    "без названия",
+    "untitled",
+    "n/a",
+    "none",
+    "job",
+    "position",
+    "позиция",
+}
+
+
+def _normalize_vacancy_title_for_letter(vacancy_title: str) -> str:
+    """Нормализует название вакансии для естественной вставки в сопроводительное письмо."""
+    raw = str(vacancy_title or "").strip()
+    if not raw:
+        return ""
+    raw = raw.replace("—", "-").replace("–", "-")
+    raw = re.sub(r"\s+", " ", raw).strip()
+    raw = re.sub(r"^(?:вакансия|позиция|vacancy|position|role)\s*[:\-]?\s+", "", raw, flags=re.I).strip()
+    raw = raw.strip(" \"'«»„“:;.,-")
+    if not raw or len(raw) < 2 or raw.lower() in _GENERIC_VACANCY_TITLES:
+        return ""
+    if len(raw) > 140:
+        clipped = raw[:140].rsplit(" ", 1)[0].strip(" \"'«»„“:;.,-")
+        raw = clipped if len(clipped) >= 10 else raw[:140].strip()
+    return raw
+
+
+def _norm_text_for_vacancy_match(text: str) -> str:
+    s = str(text or "").lower().replace("ё", "е")
+    s = re.sub(r"[^0-9a-zа-я+#]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _cover_letter_mentions_vacancy(cover_letter: str, clean_title: str) -> bool:
+    """Проверяет, упоминается ли уже название вакансии в теле письма (до подписи)."""
+    if not cover_letter or not clean_title:
+        return False
+    body_for_check = re.split(
+        r"(?i)\b(?:best\s+regards|kind\s+regards|regards|с\s+уважением)\b",
+        cover_letter,
+        maxsplit=1,
+    )[0]
+    norm_body = _norm_text_for_vacancy_match(body_for_check)
+    norm_title = _norm_text_for_vacancy_match(clean_title)
+    if not norm_body or not norm_title:
+        return False
+    padded_body = f" {norm_body}"
+    if f" {norm_title}" in padded_body:
+        return True
+    core_title = re.sub(r"\s*[\(\[\|].*$", "", clean_title).strip(" -:;.,")
+    if core_title and core_title != clean_title:
+        norm_core = _norm_text_for_vacancy_match(core_title)
+        if norm_core and (len(norm_core.split()) >= 2 or len(norm_core) >= 8):
+            if f" {norm_core}" in padded_body:
+                return True
+    return False
+
+
+def ensure_vacancy_in_cover_letter(
+    cover_letter: str,
+    vacancy_title: str = "",
+    lang: Optional[str] = None,
+) -> str:
+    """
+    Гарантирует, что сопроводительное письмо явно содержит название вакансии,
+    на которую идёт отклик. Если название уже есть в тексте или не задано — возвращает текст без изменений.
+    """
+    text = str(cover_letter or "").strip()
+    if not text:
+        return ""
+    clean_title = _normalize_vacancy_title_for_letter(vacancy_title)
+    if not clean_title:
+        return text
+    if _cover_letter_mentions_vacancy(text, clean_title):
+        return text
+
+    cyr_cnt = len(re.findall(r"[а-яА-ЯёЁ]", text))
+    lat_cnt = len(re.findall(r"[a-zA-Z]", text))
+    norm_lang = str(lang or "").strip().lower()
+    if cyr_cnt >= 10:
+        eff_lang = "ru"
+    elif lat_cnt >= 20 and cyr_cnt == 0:
+        eff_lang = "en"
+    elif norm_lang in ("ru", "en"):
+        eff_lang = norm_lang
+    else:
+        eff_lang = _detect_fallback_language(text)
+
+    if eff_lang == "en":
+        if re.search(r"\b(?:position|role)\s*$", clean_title, re.I):
+            vacancy_line = f"Applying for the {clean_title}."
+        else:
+            vacancy_line = f"Applying for the {clean_title} position."
+    else:
+        vacancy_line = f"Откликаюсь на вакансию «{clean_title}»."
+
+    lines = text.split("\n")
+    first_line = lines[0].strip()
+    standalone_greeting_re = re.compile(
+        r"^(?:добрый\s+(?:день|вечер|утро)|доброе\s+утро|здравствуйте|привет(?:ствую)?|коллеги|"
+        r"hello|hi(?:\s+there)?|hey(?:\s+there)?|good\s+(?:day|morning|afternoon|evening)|"
+        r"dear\s+[^.!?\n]{1,40})[!.,:]?$",
+        re.I,
+    )
+    if standalone_greeting_re.match(first_line):
+        rest_lines = lines[1:]
+        if rest_lines:
+            return "\n".join([first_line, vacancy_line] + rest_lines)
+        return f"{first_line}\n{vacancy_line}"
+
+    inline_greeting_re = re.compile(
+        r"^((?:добрый\s+(?:день|вечер|утро)|доброе\s+утро|здравствуйте|привет(?:ствую)?|"
+        r"hello|hi(?:\s+there)?|hey(?:\s+there)?|good\s+(?:day|morning|afternoon|evening)|"
+        r"dear\s+(?:hiring\s+team|team|recruiter|hr|sir/madam))[!.,:])\s+(.+)$",
+        re.I,
+    )
+    m_inline = inline_greeting_re.match(first_line)
+    if m_inline:
+        greet_part = m_inline.group(1).strip()
+        tail_part = m_inline.group(2).strip()
+        if greet_part.endswith(",") and tail_part and tail_part[0].islower():
+            tail_part = tail_part[0].upper() + tail_part[1:]
+        new_lines = [greet_part, vacancy_line, tail_part] + lines[1:]
+        return "\n".join(new_lines)
+
+    return f"{vacancy_line}\n{text}"
+
+
+def format_custom_cover_letter(body_text: str, lang: str = "ru", vacancy_title: str = "") -> str:
     """
     Форматирует сопроводительное письмо, делая его максимально естественным и живым:
     - Убирает длинные тире («—» заменяется на дефис или убирается).
     - Убирает навязчивые точки в конце предложений перед ссылками.
     - Очищает от лишних клише и дублей контактов.
+    - Гарантирует упоминание названия вакансии (если передан vacancy_title).
     - Обязательно добавляет правильные контакты соискателя:
       https://aleksandrs.store/cv
       Telegram: https://t.me/A_lindemann
@@ -2852,9 +2987,9 @@ def format_custom_cover_letter(body_text: str, lang: str = "ru") -> str:
     cleaned = body_text.replace("—", "-").replace("–", "-")
 
     cleaned = re.sub(r'https?://\S+', '', cleaned)
-    cleaned = re.sub(r'(?i)(telegram|email|резюме|resume|контакты|contacts|tg|mail):\s*', '', cleaned)
-    cleaned = re.sub(r'@[\w_]+', '', cleaned)
+    cleaned = re.sub(r'(?im)^\s*(telegram|email|резюме|resume|контакты|contacts|tg|mail):\s*', '', cleaned)
     cleaned = re.sub(r'[\w\.-]+@[\w\.-]+', '', cleaned)
+    cleaned = re.sub(r'@[\w_]+', '', cleaned)
 
     cleaned = re.sub(r'(?i)\b(проживаю|живу|нахожусь|локация|г\.|город)?\s*(во вьетнаме|в дананг[еа]|в ленинск[еа]?-кузнецк[еом]*|вьетнам[еа]?|дананг[еа]?|ленинск-кузнецк\w*)\b[^,\.;]*[,\.;]?', '', cleaned)
     cleaned = re.sub(r'(?i)\s*\b(?:откликаюсь|наш[её]л(?:\s+вакансию)?|увидел(?:\s+вакансию)?|переш[её]л|applying|found(?:\s+the\s+role)?)\s+(?:с\s+сайта|на\s+сайте|через\s+сайт|через|из\s+(?:канала|чата|группы)|в\s+(?:канале|чате)|via|from|on)\s+(?:hirify(?:\.me)?|getmatch(?:\.ru)?|habr(?:\s+career)?|хабр(?:\s+карьер[аыуе])?|hh\.ru|headhunter|linkedin|telegram)\b', lambda m: m.group(0).split()[0], cleaned)
@@ -2902,7 +3037,7 @@ def format_custom_cover_letter(body_text: str, lang: str = "ru") -> str:
         eff_email = ""
 
     if is_en:
-        if not re.match(r'^(hello|hi|good day|dear)\b', cleaned_body, re.I):
+        if not re.match(r'^(hello|hi|good day|dear)\b', cleaned_body, re.I) or len(cleaned_body) <= 15:
             greeting = "Hello!"
         else:
             greeting = ""
@@ -2916,7 +3051,7 @@ def format_custom_cover_letter(body_text: str, lang: str = "ru") -> str:
             contact_lines.append(f"Email: {eff_email}")
         contacts = "\n".join(contact_lines)
     else:
-        if not re.match(r'^(добрый день|привет|здравствуйте)\b', cleaned_body, re.I):
+        if not re.match(r'^(добрый день|привет|здравствуйте)\b', cleaned_body, re.I) or len(cleaned_body) <= 15:
             greeting = "Добрый день!"
         else:
             greeting = ""
@@ -2938,7 +3073,10 @@ def format_custom_cover_letter(body_text: str, lang: str = "ru") -> str:
     if contacts:
         parts.append(contacts)
 
-    return "\n".join(parts)
+    formatted = "\n".join(parts)
+    if vacancy_title:
+        formatted = ensure_vacancy_in_cover_letter(formatted, vacancy_title=vacancy_title, lang=lang)
+    return formatted
 
 def _detect_fallback_language(text: str) -> str:
     """Определяет базовый язык текста по соотношению кириллицы и латиницы."""
@@ -2994,13 +3132,25 @@ def _merge_llm_stats(first: Optional[dict], second: Optional[dict], model_name: 
     }
 
 
-def _build_cover_letter_rules_block(is_international: bool = False) -> str:
+def _build_cover_letter_rules_block(is_international: bool = False, vacancy_title: str = "") -> str:
     tone = get_cover_letter_tone()
     tone_instruction = (
         f"\n  * ТОН И АКЦЕНТЫ ПИСЬМА (настройка соискателя): {tone}"
         if tone
         else ""
     )
+    clean_title = _normalize_vacancy_title_for_letter(vacancy_title)
+    if clean_title:
+        vacancy_title_rule = (
+            f"    0. ОБЯЗАТЕЛЬНО укажи в письме точное название вакансии, на которую идёт отклик "
+            f"(«{clean_title}»), например в начале обращения («Откликаюсь на вакансию «{clean_title}»...» / "
+            f"«Applying for the {clean_title} position...»), чтобы рекрутер сразу понимал, о какой позиции речь.\n"
+        )
+    else:
+        vacancy_title_rule = (
+            "    0. ОБЯЗАТЕЛЬНО явно укажи в письме название вакансии/позиции, на которую идёт отклик, "
+            "чтобы рекрутер сразу понимал, о какой позиции речь.\n"
+        )
     tpl_ru = get_cover_letter_template("ru")
     tpl_en = get_cover_letter_template("en")
     tpl_parts = []
@@ -3021,7 +3171,7 @@ def _build_cover_letter_rules_block(is_international: bool = False) -> str:
 - "language": определи язык вакансии. Строго "ru", если вакансия написана на русском языке. Строго "en", если на английском или любом другом иностранном языке.
 - "cover_letter": если fit_score >= 7, напиши 1-2 коротких живых предложения от 1-го лица на языке вакансии (ru или en) по сути опыта под главные требования вакансии.{tone_instruction}{template_instruction}
   * ПРАВИЛА СТИЛЯ ДЛЯ cover_letter:
-    1. Пиши живо и естественно — как живой разработчик пишет тимлиду или рекрутеру.
+{vacancy_title_rule}    1. Пиши живо и естественно — как живой разработчик пишет тимлиду или рекрутеру.
     2. ЗАПРЕЩЕНЫ нейросетевые штампы («с интересом ознакомился», «хочу предложить свою кандидатуру», «мои навыки идеально подходят», "I am excited to apply", "I was thrilled").
     3. ЗАПРЕЩЕНЫ длинные тире «—» (используй дефис «-» или строй фразы без него).
     4. Не ставь точки в конце предложений перед ссылками.
@@ -3047,7 +3197,7 @@ def _finalize_cover_letter_for_result(
         role_hint = str(vacancy_title or "this").strip()
         comp_hint = str(company_name or "your company").strip()
         cleaned = f"I have relevant commercial backend/engineering experience matching the core requirements for the {role_hint} role at {comp_hint}."
-    return format_custom_cover_letter(cleaned, lang=vac_lang)
+    return format_custom_cover_letter(cleaned, lang=vac_lang, vacancy_title=vacancy_title)
 
 
 def classify_vacancy_market(client, model_name, vacancy_title, company_name, vacancy_text) -> dict:
@@ -3169,7 +3319,7 @@ def _score_rf_domestic_vacancy(
     cand = get_candidate_profile()
     cand_name = str(cand.get("name") or cand.get("name_en") or "Соискатель").strip()
     cand_title = str(cand.get("title") or "").strip()
-    cover_rules = _build_cover_letter_rules_block(is_international=False)
+    cover_rules = _build_cover_letter_rules_block(is_international=False, vacancy_title=vacancy_title)
     only_remote = bool(_load_config_cached().get("only_remote", False))
     format_pref = (
         "кандидат рассматривает ТОЛЬКО удалённый формат работы (Full Remote)"
@@ -3319,7 +3469,7 @@ def _score_international_vacancy(
     resume_block = get_structured_resume_context(lang=vac_lang, resume_text=resume_text)
     qa_context = build_qa_knowledge_context(load_qa_answers(), lang=vac_lang, max_items=None)
     validation_rules = get_vacancy_validation_prompt("en")
-    cover_rules = _build_cover_letter_rules_block(is_international=True)
+    cover_rules = _build_cover_letter_rules_block(is_international=True, vacancy_title=vacancy_title)
     salary_line = f"- Ожидания по доходу: {' / '.join(p for p in [cand_salary_usd, cand_salary_eur] if p)}\n" if (cand_salary_usd or cand_salary_eur) else ""
 
     prompt = f"""Проведи строгий многофакторный анализ международной вакансии (или русскоязычной команды за пределами РФ) для кандидата.

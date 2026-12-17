@@ -1837,7 +1837,9 @@ def test_ashby_yes_no_button_groups_cover_letter_and_na_skip():
                 assert ok is True, reason
                 assert "{{COVER_LETTER}}" in prompts_seen[0], prompts_seen[0]
                 assert page.locator("#opt-note").input_value() == "", "Optional field must not receive N/A"
-                assert page.locator("#req-cover").input_value() == "Experienced Senior Java Engineer."
+                assert page.locator("#req-cover").input_value() == (
+                    "Applying for the Staff Software Engineer position.\nExperienced Senior Java Engineer."
+                )
                 assert page.locator("#q1-no").get_attribute("aria-pressed") == "true"
                 assert page.locator("#q2-yes").get_attribute("aria-pressed") == "true"
                 assert mock_pre_vis.call_count == 0, mock_pre_vis.call_count

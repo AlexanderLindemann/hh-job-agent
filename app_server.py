@@ -35,6 +35,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from pydantic import BaseModel
 from core.logger import _matches_url, update_application_log
+from core.llm import ensure_vacancy_in_cover_letter
 from core import browser_resilience
 from core import db
 
@@ -2334,17 +2335,19 @@ def compute_daily_stats():
         deferred_pending_items = db.get_pending_queue_items()
         clean_deferred_items = []
         for it in deferred_pending_items:
+            it_title = it.get("title") or "Вакансия"
+            it_letter = ensure_vacancy_in_cover_letter(it.get("cover_letter") or "", it_title, lang=it.get("lang") or None)
             clean_deferred_items.append({
                 "id": it["id"],
                 "source": it.get("source") or "",
                 "channel_type": it.get("channel_type") or "",
                 "target": it.get("target") or "",
                 "vac_url": it.get("vac_url") or "",
-                "title": it.get("title") or "Вакансия",
+                "title": it_title,
                 "company": it.get("company") or "Компания",
                 "score": str(it.get("score") or ""),
                 "lang": it.get("lang") or "",
-                "cover_letter": (it.get("cover_letter") or "")[:300],
+                "cover_letter": it_letter[:300],
                 "created_at": it.get("created_at") or ""
             })
 
@@ -2376,17 +2379,19 @@ def get_deferred_messages(include_manual: bool = True, period: Optional[str] = N
     clean_items = []
     for it in items:
         item_status = it.get("status") or "pending"
+        it_title = it.get("title") or "Вакансия"
+        it_letter = ensure_vacancy_in_cover_letter(it.get("cover_letter") or "", it_title, lang=it.get("lang") or None)
         clean_items.append({
             "id": it["id"],
             "source": it.get("source") or "",
             "channel_type": it.get("channel_type") or "",
             "target": it.get("target") or "",
             "vac_url": it.get("vac_url") or "",
-            "title": it.get("title") or "Вакансия",
+            "title": it_title,
             "company": it.get("company") or "Компания",
             "score": str(it.get("score") or ""),
             "lang": it.get("lang") or "",
-            "cover_letter": it.get("cover_letter") or "",
+            "cover_letter": it_letter,
             "status": item_status,
             "is_manual": item_status == "manual",
             "error_msg": it.get("error_msg") or "",

@@ -23,6 +23,7 @@ from core.llm import (
     check_discovered_vacancy_fit,
     distill_ats_playbook,
     format_ats_playbook_for_prompt,
+    ensure_vacancy_in_cover_letter,
 )
 from ats.captcha_solver import (
     is_any_captcha_on_page,
@@ -2263,6 +2264,7 @@ def run_universal_react_agent(
 
     effective_lang = _detect_effective_lang(page, vacancy_title, company, cover_letter, explicit_lang=lang)
     is_ru = (effective_lang == "ru")
+    cover_letter = ensure_vacancy_in_cover_letter(cover_letter, vacancy_title, lang=effective_lang)
 
     email = candidate_cfg.get("email", "contact.lindemann@gmail.com")
     if is_ru:
@@ -3067,6 +3069,7 @@ def run_universal_react_agent(
                         pdf_path = cfg.get("cv_files", {}).get(effective_lang, pdf_path)
                         if fit_res.get("cover_letter"):
                             cover_letter = fit_res["cover_letter"]
+                    cover_letter = ensure_vacancy_in_cover_letter(cover_letter, vacancy_title, lang=effective_lang)
 
         cur_y = scroll_info.get("scrollY", 0)
         win_h = scroll_info.get("viewportHeight", 800)
@@ -3453,7 +3456,7 @@ DECISION RULES:
      For multi-checkbox groups (`[CHECKBOX GROUP ...]`), check ALL options matching candidate profile (up to {MAX_CHECKBOX_MICROBATCH} per step); continue until `[CHECKBOX GROUP]` reaches `[STATUS: COMPLETE]` (or Vision reports `missing_matching_options` is empty). Do NOT check unrelated skills/technologies the candidate does not have!
      Prefer uploading the CV first (it may auto-fill fields), then simple text inputs together, then dropdowns/checkboxes in small groups of 3-5 (or up to {MAX_CHECKBOX_MICROBATCH} checkboxes).
      ONLY include `"action": "upload"` when a file input (`[EXPECTS: RESUME_FILE]` or `type='file'`) or an explicit Upload/Attach CV button is actually listed in INTERACTIVE ELEMENTS. NEVER invent an upload action on navigation links or unrelated elements!
-     For long motivation / cover letter / "about me" fields, you MAY pass "{{{{COVER_LETTER}}}}" as the value — it will automatically expand to the full prepared cover letter verbatim (saving tokens and avoiding JSON truncation). IMPORTANT: If a field shows `[MAX_LEN: N]` or mentions a character limit (e.g. <= 255 chars) shorter than the full cover letter, do NOT pass "{{{{COVER_LETTER}}}}" verbatim — write a concise summary strictly within that character limit!
+     For long motivation / cover letter / "about me" fields, you MAY pass "{{{{COVER_LETTER}}}}" as the value — it will automatically expand to the full prepared cover letter verbatim (saving tokens and avoiding JSON truncation). IMPORTANT: If a field shows `[MAX_LEN: N]` or mentions a character limit (e.g. <= 255 chars) shorter than the full cover letter, do NOT pass "{{{{COVER_LETTER}}}}" verbatim — write a concise summary strictly within that character limit that still mentions the target vacancy title (`{vacancy_title or 'target role'}`)!
      Do NOT fill OPTIONAL (non-required) company-specific or open-ended fields (e.g. "Have you built anything in <Product>?", "Additional notes") with placeholder junk like "N/A", "None", or "-" — simply OMIT optional fields when the candidate has no genuine answer!
      Example (replace `<...>` with real `id`s from INTERACTIVE ELEMENTS):
      {{

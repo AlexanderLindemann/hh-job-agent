@@ -17,6 +17,7 @@ import urllib.parse
 from typing import Optional, Tuple, Dict, Any, List
 
 from core import db
+from core.llm import ensure_vacancy_in_cover_letter
 from core.logger import log_application
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
@@ -839,7 +840,7 @@ def _run_ats_queue_internal(
             default_pdf = cfg.get("cv_files", {}).get(item_lang, cfg.get("cv_files", {}).get("ru", ""))
             p_path = item.get("pdf_path") or default_pdf
             default_letter = cfg.get("cover_letters", {}).get(item_lang, "")
-            c_letter = item.get("cover_letter") or default_letter
+            c_letter = ensure_vacancy_in_cover_letter(item.get("cover_letter") or default_letter, v_title, lang=item_lang)
 
             source_prefix = {
                 "hirify": "Hirify.me",
