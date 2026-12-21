@@ -3987,7 +3987,8 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
             "needs_reply": False,
             "action_type": "send_text",
             "selected_option": None,
-            "reply_text": ""
+            "reply_text": "",
+            "form_url": None,
         }
 
     cand = candidate_cfg or get_candidate_profile()
@@ -4081,6 +4082,7 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
    ВАЖНО:
    - Вопросы бота/рекрутера в чате И приглашения пройти интервью с ИИ-агентом / ГигаРекрутером / ГигаЧатом / нейросетью — это НЕ живое интервью (`is_interview_or_meeting = false`)!
    - Предложение связаться в мессенджере (например, MAX или Telegram) без согласования слотов времени — это запрос контакта/канала связи (`is_interview_or_meeting = false`, `has_question = true`), на который нужно ответить строго по базе Q&A!
+   - Если в сообщении есть ссылка на внешнюю форму / анкету / опросник, которую просят заполнить соискателя (Google Forms, Яндекс.Формы, Typeform, HubSpot-форму, форму на сайте компании и т.п.) — ОБЯЗАТЕЛЬНО скопируй ЭТУ ТОЧНУЮ ССЫЛКУ в поле `form_url` (полный URL из сообщения, ничего не додумывай и не изменяй), иначе `form_url = null`.
 4. is_unknown_question (bool): Задан ли личный вопрос, на который в резюме и Q&A ВООБЩЕ нет информации (например, паспортные данные, личные семейные обстоятельства)? Для технических вопросов, стека, стажа по технологиям (даже если опыта 0 лет), мессенджеров, ИИ-рекрутеров, тестовых заданий, ERP и условий ответ ЕСТЬ в резюме/Q&A -> `false`.
 5. has_question (bool): Задал ли работодатель / рекрутер / бот вопрос, попросил контакт/переход в мессенджер или предложил этап (включая ИИ-интервью / тестовое задание)? Если да -> `true`.
 6. question_summary (str): Кратко суть сообщения, предложения или вопроса работодателя.
@@ -4105,6 +4107,7 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
   "is_rejection": true/false,
   "is_canned_ack": true/false,
   "is_interview_or_meeting": true/false,
+  "form_url": "точная ссылка на внешнюю форму/анкету из сообщения или null",
   "is_unknown_question": true/false,
   "has_question": true/false,
   "question_summary": "суть сообщения / вопроса",
@@ -4245,6 +4248,7 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
         "question_summary": "Сбой анализа LLM (нейтральный статус)",
         "needs_reply": False,
         "reply_text": "",
+        "form_url": None,
         "llm_error": True,
     }
 

@@ -237,8 +237,8 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
             self.assertEqual((q2, s2, p2), (0, 0, 0))
             browser.close()
 
-    def test_low_score_telegram_post_not_written_to_vacancies_and_stats_exclude_unapplied_tg(self):
-        """Низкоскорные/отфильтрованные посты Telegram пишутся только в telegram_seen_posts, а compute_daily_stats не считает проанализированный шум Telegram."""
+    def test_low_score_telegram_post_written_to_vacancies_and_counted_in_stats(self):
+        """Проанализированный LLM низкоскорной пост Telegram пишется в vacancies (ПРОПУЩЕНО) и считается в статистике как analyzed; не-вакансионный шум остаётся только в telegram_seen_posts."""
         now_dt = datetime.now()
         today_iso = now_dt.isoformat()
         now_ts = int(now_dt.timestamp())
@@ -307,7 +307,12 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
                 )
 
             self.assertEqual((q1, s1, p1), (0, 1, 1))
-            self.assertEqual(db.get_vacancies_count(), 0)
+            self.assertEqual(db.get_vacancies_count(), 1)
+            low_score_vac = db.get_vacancy_by_url("https://t.me/test_chan/105")
+            self.assertIsNotNone(low_score_vac)
+            self.assertEqual(low_score_vac["status"], "ПРОПУЩЕНО")
+            self.assertEqual(low_score_vac["score"], 1)
+            self.assertIn("Скор 1/10", low_score_vac["reason"])
             self.assertIn("https://t.me/test_chan/105", db.get_seen_telegram_post_keys())
 
             applied_run2 = telegram_job_agent.load_telegram_seen_hashes(
@@ -378,11 +383,13 @@ class TestTelegramPersistenceAndDomRealChain(unittest.TestCase, _TempDbMixin):
         stats_days = app_server.compute_daily_stats()
         today_stat = next(d for d in stats_days if d["date"] == today_iso[:10])
 
+        # Telegram теперь считается целиком: проанализированные/пропущенные посты + успешные отклики.
+        # 1 проанализированный low-score пост из реального прогона + 3 ручных TG-записи + 1 HH.
         self.assertEqual(today_stat["applied"], 1)
-        self.assertEqual(today_stat["scanned"], 2)
+        self.assertEqual(today_stat["scanned"], 5)
         self.assertEqual(today_stat["platforms"]["Telegram"]["applied"], 1)
-        self.assertEqual(today_stat["platforms"]["Telegram"]["scanned"], 1)
-        self.assertEqual(len(today_stat["platforms"]["Telegram"]["vacancies"]), 1)
+        self.assertEqual(today_stat["platforms"]["Telegram"]["scanned"], 4)
+        self.assertEqual(len(today_stat["platforms"]["Telegram"]["vacancies"]), 4)
         self.assertEqual(today_stat["platforms"]["HeadHunter"]["scanned"], 1)
 
     def test_compute_daily_stats_deduplicates_city_clones_cross_platform_and_already_applied(self):

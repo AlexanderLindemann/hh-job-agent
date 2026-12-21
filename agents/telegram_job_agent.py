@@ -33,6 +33,7 @@ from playwright_stealth import Stealth
 
 from core import db
 from core import llm as core_llm
+from core.logger import log_application
 from core import browser_resilience
 from core.browser_streamer import BrowserStreamer, get_active_streamer
 from core.llm import (
@@ -859,6 +860,17 @@ def _enqueue_and_log_vacancy(
             "post_link": post_link,
             "reason": f"already_contacted:{skip_reason}",
         }])
+        log_application(
+            platform=f"Telegram (@{clean_target})",
+            title=title,
+            company=company,
+            url=post_link,
+            score=score,
+            lang=lang,
+            status="ПРОПУЩЕНО",
+            reason=f"Пропуск отклика: {skip_reason}",
+            verdict=verdict,
+        )
         return False, True
 
     has_max = (
@@ -874,6 +886,17 @@ def _enqueue_and_log_vacancy(
         "post_link": post_link,
         "reason": reason_key,
     }])
+    log_application(
+        platform=f"Telegram (@{clean_target})",
+        title=title,
+        company=company,
+        url=post_link,
+        score=score,
+        lang=lang,
+        status="ПРОПУЩЕНО",
+        reason="Мессенджер MAX недоступен соискателю" if has_max else "Контакты рекрутера не найдены",
+        verdict=verdict,
+    )
     return False, has_max
 
 
@@ -1506,6 +1529,17 @@ def process_telegram_channel(
                     "post_link": post["post_link"],
                     "reason": f"low_score:{score}/{min_score}",
                 })
+                log_application(
+                    platform=f"Telegram (@{clean_target})",
+                    title=title,
+                    company=company,
+                    url=post["post_link"],
+                    score=score,
+                    lang=lang,
+                    status="ПРОПУЩЕНО",
+                    reason=f"Скор {score}/10 < {min_score}",
+                    verdict=verdict,
+                )
                 skp_cnt += 1
                 continue
 

@@ -44,6 +44,58 @@ def test_detect_platform_and_profiles():
     print("✓ test_detect_platform_and_profiles")
 
 
+def test_detect_platform_classifies_external_forms():
+    """Ссылки на анкеты (Google Forms, Яндекс.Формы, Typeform) — отдельный класс 'external_form'."""
+    assert platform_router.detect_platform("https://docs.google.com/forms/d/e/1FAIpQLScXYZ/viewform") == "external_form"
+    assert platform_router.detect_platform("https://docs.google.com/forms/d/1abcYzQ/edit") == "external_form"
+    assert platform_router.detect_platform("https://forms.gle/9ZxAbCdEf123") == "external_form"
+    assert platform_router.detect_platform("https://forms.yandex.ru/u/665f1234abcd/") == "external_form"
+    assert platform_router.detect_platform("https://forms.yandex.net/u/665f1234/") == "external_form"
+    assert platform_router.detect_platform("https://acme.typeform.com/to/xyz789") == "external_form"
+    # Другие документы Google — не анкеты, остаются 'external'
+    assert platform_router.detect_platform("https://docs.google.com/spreadsheets/d/1abc/edit") == "external"
+    assert platform_router.detect_platform("https://docs.google.com/document/d/1abc/edit") == "external"
+    # Анкеты сортируются в той же группе, что и внешние ссылки (общий профиль Chromium)
+    assert platform_router.get_platform_sort_priority("external_form") == platform_router.get_platform_sort_priority("external")
+    assert platform_router.PLATFORM_STAGE_NAMES["external_form"] == "Внешняя анкета"
+    print("✓ test_detect_platform_classifies_external_forms")
+
+
+def test_external_form_dispatch_skips_scoring_and_disables_fit_enforcement():
+    """Страница анкеты работодателя: без fit-скоринга, ReAct без enforce_discovered_vacancy_fit."""
+    form_page = _make_fake_page(
+        "https://docs.google.com/forms/d/e/1FAIpQLScXYZ/viewform",
+        title="Анкета кандидата",
+        body_text="Заполните анкету: имя, телефон, ссылка на резюме",
+    )
+
+    with patch("ats.platform_router.check_and_solve_captcha", return_value=True), \
+         patch("ats.platform_router.browser_resilience.is_page_loaded", return_value=(True, "")), \
+         patch("ats.platform_router._rescore_vacancy_on_page") as mock_rescore, \
+         patch("core.llm.analyze_vacancy") as mock_score, \
+         patch("agents.universal_agent.run_universal_react_agent", return_value=(True, "Анкета заполнена и отправлена")) as mock_react:
+        out = platform_router.dispatch_on_open_page(
+            page=form_page,
+            cfg={"min_fit_score": 7, "cv_files": {"ru": "/tmp/cv_ru.pdf"}},
+            vacancy_title="AI Automation Specialist",
+            company="Blue White",
+            cover_letter="Добрый день!",
+            pdf_path="/tmp/cv_ru.pdf",
+            score=0,
+            lang="ru",
+            rescore=True,
+            enforce_min_score=True,
+        )
+
+    assert out.success and out.status == "applied"
+    assert out.platform_key == "external_form"
+    assert out.platform_label == "Внешняя анкета"
+    mock_rescore.assert_not_called()
+    mock_score.assert_not_called()
+    assert mock_react.call_args.kwargs["enforce_discovered_vacancy_fit"] is False
+    print("✓ test_external_form_dispatch_skips_scoring_and_disables_fit_enforcement")
+
+
 def _make_fake_page(url: str, title: str = "Java Developer", body_text: str = "Senior Java Kotlin Developer remote"):
     page = MagicMock()
     page.url = url
@@ -1419,6 +1471,8 @@ def test_external_prescored_lang_mismatch_formats_cover_letter_no_unbound_local(
 
 if __name__ == "__main__":
     test_detect_platform_and_profiles()
+    test_detect_platform_classifies_external_forms()
+    test_external_form_dispatch_skips_scoring_and_disables_fit_enforcement()
     test_known_platform_auth_required_blocks_react_fallback()
     test_mandatory_rescore_rejects_low_score_even_with_initial_high_score()
     test_llm_error_keeps_pending_status()

@@ -430,6 +430,53 @@ def save_to_interviews(company: str, vac_title: str, url: str, message: str, rea
     print("=" * 70 + "\n")
     notify_user_macos("HH.ru Интервью / Согласование", f"{company}: {vac_title}")
 
+_URL_IN_MESSAGE_RE = re.compile(r"https?://[^\s\"'<>()\[\]]+", re.IGNORECASE)
+
+def enqueue_interview_form_for_autofill(
+    analysis: Dict[str, Any],
+    company: str,
+    vac_title: str,
+    vac_url: str,
+    incoming_text: str,
+) -> int:
+    """
+    Ставит ссылку на внешнюю форму/анкету из сообщения работодателя в отложенные сообщения
+    (multichannel_queue, канал 'ats'), чтобы она была автоматически заполнена
+    на следующем этапе отложенных отправок без участия пользователя.
+
+    Ссылку извлекает нейросеть (поле `form_url` в результате анализа чата);
+    если модель её не вернула, дополнительно извлекаются http(s)-ссылки из текста сообщения
+    (механическая операция поиска ссылок, без семантических решений).
+    """
+    links: List[str] = []
+    form_url = str(analysis.get("form_url") or "").strip().strip("'\"`<>")
+    if form_url and form_url.lower() not in ("null", "none"):
+        links.append(form_url.rstrip(".,;:!?"))
+    elif analysis.get("is_interview_or_meeting"):
+        for raw in _URL_IN_MESSAGE_RE.findall(incoming_text or ""):
+            clean = raw.rstrip(".,;:!?)")
+            if clean and clean not in links:
+                links.append(clean)
+    if not links:
+        return 0
+
+    queued = 0
+    for link in links:
+        try:
+            queued += db.add_to_multichannel_queue(
+                source="hh",
+                channel_type="ats",
+                target=link,
+                title=vac_title or "",
+                company=company or "",
+                vac_url=vac_url or "",
+                lang="ru",
+            )
+            print(f"   [Чат] Форма/ссылка добавлена в отложенные сообщения для автозаполнения ({company}): {link}")
+        except Exception as e:
+            print(f"   [Чат] Не удалось добавить форму в отложенные сообщения ({company}): {e}")
+    return queued
+
 def _read_hh_unread_filter_state(page) -> Dict[str, Any]:
     """Считывает актуальное DOM-состояние фильтра 'Только непрочитанные' на hh.ru/chat."""
     try:
@@ -1790,6 +1837,9 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                 if (analysis.get("is_interview_or_meeting") or analysis.get("is_unknown_question")) and not analysis.get("needs_reply"):
                     q_sum = analysis.get("question_summary")
                     reason = q_sum if q_sum else ("Согласование интервью" if analysis.get("is_interview_or_meeting") else "Вопрос, требующий личного ответа кандидата")
+                    form_queued = enqueue_interview_form_for_autofill(analysis, co, vt, clean_vac_url, incoming_text)
+                    if form_queued:
+                        reason = f"{reason} | Внешняя форма добавлена в отложенные сообщения (автозаполнение)"
                     save_to_interviews(co, vt, clean_vac_url, incoming_text, reason, chat_id=chat_id)
                     save_or_update_chat_state(
                         chat_states, final_key,
@@ -2318,6 +2368,9 @@ def _process_single_reminder_chat(
             if (analysis.get("is_interview_or_meeting") or analysis.get("is_unknown_question")) and not analysis.get("needs_reply"):
                 q_sum = analysis.get("question_summary")
                 reason = q_sum if q_sum else ("Согласование интервью" if analysis.get("is_interview_or_meeting") else "Вопрос, требующий личного ответа кандидата")
+                form_queued = enqueue_interview_form_for_autofill(analysis, co, vt, clean_vac_url, incoming_text)
+                if form_queued:
+                    reason = f"{reason} | Внешняя форма добавлена в отложенные сообщения (автозаполнение)"
                 save_to_interviews(co, vt, clean_vac_url, incoming_text, reason, chat_id=chat_id)
                 save_or_update_chat_state(
                     chat_states, final_key,

@@ -2217,8 +2217,6 @@ def compute_daily_stats():
             or status_upper.startswith("ОТКАЗ_")
         )
         is_applied = is_manual or "УСПЕШНО" in status_upper or "ОТПРАВЛЕН" in status_upper or is_post_apply_rejection
-        if plat == "Telegram" and not is_applied:
-            continue
         if not is_applied and status_upper in repeat_skip_statuses:
             continue
 
