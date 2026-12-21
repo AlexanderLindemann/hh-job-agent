@@ -1038,7 +1038,8 @@ class PipelineManager:
             env = dict(
                 os.environ,
                 PYTHONUNBUFFERED="1",
-                AGENT_HEADLESS="0" if is_login else os.environ.get("AGENT_HEADLESS", "1"),
+                # macOS BTM убивает Chrome без видимого UI (force quit) — агенты по умолчанию headed.
+                AGENT_HEADLESS="0",
                 BROWSER_STREAM="1",
                 LLM_PREFLIGHT_VERIFIED="0" if is_login else "1",
                 JOB_AGENT_DATA_DIR=str(_data_dir()),

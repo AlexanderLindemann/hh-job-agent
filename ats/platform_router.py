@@ -260,12 +260,16 @@ class BrowserContextManager:
 
         stage_label = PLATFORM_STAGE_NAMES.get(target_key, "ATS Portal")
         print(f"[Router] Запуск нативного профиля браузера для {stage_label}: {os.path.basename(target_dir)}")
+        # hide_window=True: окно не появляется на рабочем столе (launch-флаги подавления +
+        # CGS alpha=0); работа видна в CDP-стриме Studio. Логин-режим здесь не используется —
+        # при LOGIN_REQUIRED роутер возвращает ошибку с подсказкой, а не окно логина.
         ctx = launch_auth_browser(
             self.p,
             user_data_dir=target_dir,
             headless=self.is_headless,
             offscreen_mode=False,
             prefer_system_chrome=False,
+            hide_window=True,
         )
 
         if target_key == "habr":

@@ -248,6 +248,8 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24, target_items=
             cleanup_stale_singleton_lock(p_dir)
             try:
                 is_headless = os.environ.get("AGENT_HEADLESS", "1") == "1"
+                from core.browser_resilience import arm_macos_early_hide
+                arm_macos_early_hide(p_dir, is_headless)
                 context = p.chromium.launch_persistent_context(
                     user_data_dir=p_dir,
                     headless=is_headless,
@@ -256,6 +258,9 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24, target_items=
                     ignore_default_args=["--enable-automation"],
                     args=["--disable-blink-features=AutomationControlled", "--start-maximized", "--test-type"]
                 )
+                if not is_headless:
+                    from core.browser_resilience import hide_agent_window
+                    hide_agent_window(context, user_data_dir=p_dir)
                 context.add_init_script("""
                     // Prevent websites from opening separate popup windows with custom dimensions
                     const _origOpen = window.open;

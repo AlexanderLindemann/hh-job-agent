@@ -868,6 +868,63 @@ class TestHhChatsVirtualizedFollowupRealChain(unittest.TestCase, _TempDbMixin):
         self.assertEqual(silent_vac["status"], "МОЛЧАЛИВЫЙ_ОТКАЗ")
 
 
+def make_parsed_thread(thread_id, sender_name, sender_email, subject, snippet, date,
+                       msg_count=1, last_msg_id=None, is_unread=False,
+                       last_sender_email=None, to="", messages=None):
+    """Фейк полностью разобранного трета Gmail API (формат core/gmail_api.get_thread_parsed)."""
+    if messages is None:
+        messages = [{
+            "msg_id": last_msg_id or "m_1",
+            "sender_name": sender_name,
+            "sender_email": sender_email.lower(),
+            "to": to,
+            "subject": subject,
+            "body": snippet,
+            "snippet": snippet,
+            "internal_ms": int(date.timestamp() * 1000),
+            "date": date,
+            "is_unread": is_unread,
+            "message_id": f"<{last_msg_id or 'm_1'}@example.com>",
+            "in_reply_to": "",
+            "references": "",
+        }]
+    last = messages[-1]
+    return {
+        "thread_id": thread_id,
+        "sender_name": last["sender_name"],
+        "sender_email": last["sender_email"],
+        "subject": subject,
+        "body": "\n---\n".join(m["body"] for m in messages),
+        "snippet": last["snippet"],
+        "date": last["date"],
+        "date_ms": last["internal_ms"],
+        "msg_count": msg_count,
+        "last_msg_id": last_msg_id or last["msg_id"],
+        "last_sender_email": last_sender_email or last["sender_email"],
+        "is_unread": is_unread,
+        "labels": [],
+        "headers": {
+            "to": last["to"], "message_id": last["message_id"],
+            "in_reply_to": "", "references": "", "first_subject": subject,
+        },
+        "messages": messages,
+    }
+
+
+class FakeGmailService:
+    """Мок внешней границы Gmail API: отдаёт заранее разобранные треды."""
+
+    def __init__(self, inbox_threads=None, sent_threads=None):
+        self.inbox_threads = inbox_threads or []
+        self.sent_threads = sent_threads or []
+
+    def list_inbox_threads(self, unread_only=False, max_total=500):
+        return self.inbox_threads
+
+    def list_sent_threads(self, max_total=300):
+        return self.sent_threads
+
+
 class TestGmailInboxAndFollowupsDedupRealChain(unittest.TestCase, _TempDbMixin):
     def setUp(self):
         self._setup_temp_db()
@@ -876,126 +933,22 @@ class TestGmailInboxAndFollowupsDedupRealChain(unittest.TestCase, _TempDbMixin):
         self._teardown_temp_db()
 
     def test_inbox_skips_already_processed_threads_until_new_reply_arrives(self):
-        """Реальный DOM Gmail + SQLite: письма (вкл. оставшиеся во Входящих и рекламу) не перепроверяются до нового ответа."""
-        html = """
-        <html><body>
-          <div id="toolbar" class="D E G-atb" style="display:none;">
-            <div class="G-atb"><div act="19" role="button" title="Назад к входящим">Назад</div></div>
-          </div>
-          <div id="list-view" role="main">
-            <table><tbody id="rows-body"></tbody></table>
-          </div>
-          <div id="thread-view" style="display:none;">
-            <h2 class="hP" id="thread-subj"></h2>
-            <div id="thread-messages"></div>
-          </div>
-          <script>
-            window.__openedThreads = [];
-            window.__threads = [
-              {
-                rowTid: '193b0001',
-                lastMsgId: 'msg_news_1',
-                unread: true,
-                sender: 'Tech Digest',
-                email: 'digest@news.example.com',
-                subject: 'Weekly Backend News',
-                snippet: 'Top 10 Java articles this week',
-                dateStr: '5 дек.',
-                dateTitle: '5 дек. 2026 г., 10:00',
-                msgCount: 1,
-                urlHash: '#inbox/FMfcgzNews1',
-                isAd: false,
-                msgs: [{sender: 'digest@news.example.com', body: 'Top 10 Java articles this week'}]
-              },
-              {
-                rowTid: '193b0002',
-                lastMsgId: 'msg_wait_1',
-                unread: true,
-                sender: 'Acme HR',
-                email: 'hr@acme.example.com',
-                subject: 'Your application to Acme',
-                snippet: 'Thank you for applying, we received your resume',
-                dateStr: '5 дек.',
-                dateTitle: '5 дек. 2026 г., 11:00',
-                msgCount: 1,
-                urlHash: '#inbox/FMfcgzWait2',
-                isAd: false,
-                msgs: [{sender: 'hr@acme.example.com', body: 'Thank you for applying, we received your resume'}]
-              },
-              {
-                rowTid: '',
-                lastMsgId: '',
-                unread: false,
-                sender: 'Global Plus',
-                email: 'promo@globalplus.example.com',
-                subject: 'Реклама·Global Plus: 50% Off',
-                snippet: 'Limited time offer for new users',
-                dateStr: '',
-                dateTitle: '',
-                msgCount: 1,
-                urlHash: '#inbox/135',
-                isAd: true,
-                msgs: [{sender: 'promo@globalplus.example.com', body: 'Limited time offer for new users'}]
-              }
-            ];
-
-            function renderInbox() {
-              document.getElementById('list-view').style.display = 'block';
-              document.getElementById('thread-view').style.display = 'none';
-              document.getElementById('toolbar').style.display = 'none';
-              if (location.hash !== '#inbox') {
-                history.replaceState(null, '', '#inbox');
-              }
-              const tbody = document.getElementById('rows-body');
-              tbody.innerHTML = window.__threads.map((t, idx) => `
-                <tr class="zA ${t.unread ? 'zE' : 'yO'}"
-                    ${t.rowTid ? `data-legacy-thread-id="${t.rowTid}"` : ''}
-                    ${t.lastMsgId ? `data-legacy-last-message-id="${t.lastMsgId}"` : ''}
-                    data-idx="${idx}">
-                  <td class="yX xY">
-                    <div class="yW">
-                      <span class="bA4"><span class="${t.unread ? 'zF' : 'yP'}" email="${t.email}">${t.sender}</span></span>
-                      ${t.msgCount > 1 ? `<span class="bx0">${t.msgCount}</span>` : ''}
-                    </div>
-                  </td>
-                  <td>
-                    <span class="bog">${t.subject}</span>
-                    <span class="y2"> - ${t.snippet}</span>
-                  </td>
-                  <td class="xW xY"><span title="${t.dateTitle}">${t.dateStr}</span></td>
-                </tr>
-              `).join('');
-
-              tbody.querySelectorAll('tr.zA').forEach((tr) => {
-                const idx = parseInt(tr.getAttribute('data-idx'), 10);
-                const openFn = () => {
-                  const t = window.__threads[idx];
-                  t.unread = false;
-                  window.__openedThreads.push(t.urlHash);
-                  history.replaceState(null, '', t.urlHash);
-                  document.getElementById('list-view').style.display = 'none';
-                  document.getElementById('toolbar').style.display = 'block';
-                  document.getElementById('thread-view').style.display = 'block';
-                  document.getElementById('thread-subj').innerText = t.subject;
-                  document.getElementById('thread-messages').innerHTML = t.msgs.map(m => `
-                    <div role="listitem">
-                      <span class="gD" email="${m.sender}">${m.sender}</span>
-                      <div class="a3s aiL">${m.body}</div>
-                    </div>
-                  `).join('');
-                };
-                tr.onclick = openFn;
-              });
-            }
-
-            document.querySelector('[act="19"]').onclick = () => {
-              renderInbox();
-            };
-            history.replaceState(null, '', '#inbox');
-            renderInbox();
-          </script>
-        </body></html>
-        """
+        """Gmail API + SQLite: треды приходят полными из API; учтённые письма не перепроверяются до нового ответа."""
+        d5 = datetime(2026, 12, 5, 10, 0, 0)
+        service = FakeGmailService(inbox_threads=[
+            make_parsed_thread(
+                "FMfcgzNews1", "Tech Digest", "digest@news.example.com",
+                "Weekly Backend News", "Top 10 Java articles this week", d5,
+            ),
+            make_parsed_thread(
+                "FMfcgzWait2", "Acme HR", "hr@acme.example.com",
+                "Your application to Acme", "Thank you for applying, we received your resume", d5,
+            ),
+            make_parsed_thread(
+                "135", "Global Plus", "promo@globalplus.example.com",
+                "Реклама·Global Plus: 50% Off", "Limited time offer for new users", d5,
+            ),
+        ])
 
         llm_calls = []
 
@@ -1015,317 +968,171 @@ class TestGmailInboxAndFollowupsDedupRealChain(unittest.TestCase, _TempDbMixin):
                 }
             return {"is_job_related": True, "classification": "confirmation", "company": "Acme", "reason": "автоподтверждение", "action_details": {}}
 
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            context = browser.new_context()
-            context.route(
-                "https://mail.google.com/**",
-                lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html),
+        def run_scan():
+            cache = gmail_inbox_agent.load_processed_threads()
+            idx = gmail_inbox_agent._build_gmail_cache_index(cache)
+            res = {"total_scanned": 0, "rejections": 0, "attentions": 0, "waiting": 0, "replied": 0, "skipped": 0, "errors": 0}
+            gmail_inbox_agent.scan_inbox_threads(
+                service=service, llm_client=object(), model_name="test-model", cfg={},
+                cache=cache, cache_index=idx, results=res, threads=service.inbox_threads,
             )
-            page = context.new_page()
-            page.goto("https://mail.google.com/mail/u/0/#inbox", wait_until="domcontentloaded")
+            return res
 
-            with patch.object(gmail_inbox_agent, "analyze_email_with_llm", side_effect=fake_analyze), \
-                 patch.object(gmail_inbox_agent, "apply_label_and_remove_inbox", return_value=False), \
-                 patch.object(gmail_inbox_agent, "notify_user_macos"):
-                cache1 = gmail_inbox_agent.load_processed_threads()
-                idx1 = gmail_inbox_agent._build_gmail_cache_index(cache1)
-                res1 = {"total_scanned": 0, "rejections": 0, "attentions": 0, "waiting": 0, "replied": 0, "skipped": 0, "errors": 0}
-                context, page = gmail_inbox_agent.scan_gmail_inbox_pages(
-                    context=context, page=page, llm_client=object(), model_name="test-model", cfg={},
-                    cache=cache1, cache_index=idx1, results=res1, streamer=None,
-                )
+        with patch.object(gmail_inbox_agent, "analyze_email_with_llm", side_effect=fake_analyze), \
+             patch.object(gmail_inbox_agent, "apply_label_and_remove_inbox", return_value=False), \
+             patch.object(gmail_inbox_agent, "notify_user_macos"):
+            res1 = run_scan()
+            self.assertEqual(res1["total_scanned"], 3)
+            self.assertEqual(len(llm_calls), 3)
 
-                self.assertEqual(res1["total_scanned"], 3)
-                self.assertEqual(len(llm_calls), 3)
-                opened_run1 = page.evaluate("() => window.__openedThreads")
-                self.assertEqual(len(opened_run1), 3)
+            res2 = run_scan()
+            self.assertEqual(res2["total_scanned"], 0)
+            self.assertEqual(res2["skipped"], 3)
+            self.assertEqual(len(llm_calls), 3)
 
-                page.evaluate("""() => {
-                  window.__openedThreads = [];
-                  window.__threads[2].urlHash = '#inbox/999';
-                  renderInbox();
-                }""")
-                cache2 = gmail_inbox_agent.load_processed_threads()
-                idx2 = gmail_inbox_agent._build_gmail_cache_index(cache2)
-                res2 = {"total_scanned": 0, "rejections": 0, "attentions": 0, "waiting": 0, "replied": 0, "skipped": 0, "errors": 0}
-                context, page = gmail_inbox_agent.scan_gmail_inbox_pages(
-                    context=context, page=page, llm_client=object(), model_name="test-model", cfg={},
-                    cache=cache2, cache_index=idx2, results=res2, streamer=None,
-                )
+            t = service.inbox_threads[1]
+            t["msg_count"] = 2
+            t["is_unread"] = True
+            t["last_msg_id"] = "msg_wait_2"
+            t["snippet"] = "Приглашаем на техническое интервью во вторник!"
+            t["date"] = datetime(2026, 12, 6, 15, 0, 0)
+            t["messages"].append({
+                "msg_id": "msg_wait_2", "sender_name": "Acme HR", "sender_email": "hr@acme.example.com",
+                "to": "", "subject": t["subject"],
+                "body": "Приглашаем на техническое интервью во вторник!",
+                "snippet": t["snippet"],
+                "internal_ms": int(datetime(2026, 12, 6, 15, 0, 0).timestamp() * 1000),
+                "date": datetime(2026, 12, 6, 15, 0, 0), "is_unread": True,
+                "message_id": "<msg_wait_2@example.com>", "in_reply_to": "", "references": "",
+            })
+            t["body"] = "\n---\n".join(m["body"] for m in t["messages"])
 
-                self.assertEqual(res2["total_scanned"], 0)
-                self.assertEqual(res2["skipped"], 3)
-                self.assertEqual(len(llm_calls), 3)
-                self.assertEqual(page.evaluate("() => window.__openedThreads"), [])
+            res3 = run_scan()
+            self.assertEqual(res3["total_scanned"], 1)
+            self.assertEqual(res3["attentions"], 1)
+            self.assertEqual(res3["skipped"], 2)
+            self.assertEqual(len(llm_calls), 4)
 
-                page.evaluate("""() => {
-                  window.__openedThreads = [];
-                  const t = window.__threads[1];
-                  t.unread = true;
-                  t.msgCount = 2;
-                  t.lastMsgId = 'msg_wait_2';
-                  t.snippet = 'Приглашаем на техническое интервью во вторник!';
-                  t.dateStr = '6 дек.';
-                  t.dateTitle = '6 дек. 2026 г., 15:00';
-                  t.msgs.push({sender: 'hr@acme.example.com', body: 'Приглашаем на техническое интервью во вторник!'});
-                  renderInbox();
-                }""")
-                cache3 = gmail_inbox_agent.load_processed_threads()
-                idx3 = gmail_inbox_agent._build_gmail_cache_index(cache3)
-                res3 = {"total_scanned": 0, "rejections": 0, "attentions": 0, "waiting": 0, "replied": 0, "skipped": 0, "errors": 0}
-                context, page = gmail_inbox_agent.scan_gmail_inbox_pages(
-                    context=context, page=page, llm_client=object(), model_name="test-model", cfg={},
-                    cache=cache3, cache_index=idx3, results=res3, streamer=None,
-                )
-
-                self.assertEqual(res3["total_scanned"], 1)
-                self.assertEqual(res3["attentions"], 1)
-                self.assertEqual(res3["skipped"], 2)
-                self.assertEqual(len(llm_calls), 4)
-                self.assertEqual(page.evaluate("() => window.__openedThreads"), ["#inbox/FMfcgzWait2"])
-
-                persisted = db.get_gmail_threads()
-                self.assertEqual(persisted["FMfcgzWait2"]["status"], "attention_required")
-                self.assertEqual(persisted["FMfcgzWait2"]["msg_count"], 2)
-
-            browser.close()
+            persisted = db.get_gmail_threads()
+            self.assertEqual(persisted["FMfcgzWait2"]["status"], "attention_required")
+            self.assertEqual(persisted["FMfcgzWait2"]["msg_count"], 2)
 
     def test_sent_followups_accounted_once_and_skip_replied_or_done_until_reminder_or_timeout(self):
-        """Реальный DOM #sent + SQLite: письма с ответом/no-reply/отправленным follow-up не открываются повторно до таймаута."""
+        """Gmail API #sent + SQLite: письма с ответом/no-reply/отправленным follow-up не обрабатываются повторно до таймаута."""
         now_base = datetime(2026, 12, 6, 15, 0, 0)
-        d2 = (now_base - timedelta(days=2)).strftime("%-d дек. %Y г., 12:00")
-        d6 = (now_base - timedelta(days=6)).strftime("%-d нояб. %Y г., 12:00")
-        month_ru = {11: "нояб.", 12: "дек."}
         dt2 = now_base - timedelta(days=2)
         dt6 = now_base - timedelta(days=6)
-        d2_str = f"{dt2.day} {month_ru[dt2.month]}"
-        d2_title = f"{dt2.day} {month_ru[dt2.month]} {dt2.year} г., 12:00"
-        d6_str = f"{dt6.day} {month_ru[dt6.month]}"
-        d6_title = f"{dt6.day} {month_ru[dt6.month]} {dt6.year} г., 12:00"
 
-        html = f"""
-        <html><body>
-          <div id="toolbar" class="D E G-atb" style="display:none;">
-            <div class="G-atb"><div act="19" role="button" title="Назад к отправленным">Назад</div></div>
-          </div>
-          <div role="main">
-            <div id="sent-list">
-              <table><tbody id="sent-body"></tbody></table>
-            </div>
-            <div id="thread-view" style="display:none;">
-              <h2 class="hP" id="thread-subj"></h2>
-              <div id="thread-to"></div>
-              <div id="thread-messages"></div>
-            </div>
-          </div>
-          <script>
-            window.__openedSent = [];
-            window.__sentThreads = [
-              {{
-                rowTid: 'sent_fresh_1',
-                lastMsgId: 'm_fresh',
-                subject: 'Отклик на вакансию: Java Dev в FreshCo — Александр Линдеманн',
-                snippet: 'Добрый день! Направляю резюме',
-                dateStr: '{d2_str}',
-                dateTitle: '{d2_title}',
-                msgCount: 1,
-                urlHash: '#sent/KtbxFresh1',
-                toEmail: 'hr@freshco.example.com',
-                msgs: [{{sender: 'contact.lindemann@gmail.com', body: 'Резюме'}}]
-              }},
-              {{
-                rowTid: 'sent_replied_2',
-                lastMsgId: 'm_rep_2',
-                subject: 'Отклик на вакансию: Senior Java в RepliedCo — Александр Линдеманн',
-                snippet: 'Здравствуйте, спасибо за отклик!',
-                dateStr: '{d6_str}',
-                dateTitle: '{d6_title}',
-                msgCount: 2,
-                urlHash: '#sent/KtbxReplied2',
-                toEmail: 'hr@repliedco.example.com',
-                msgs: [
-                  {{sender: 'contact.lindemann@gmail.com', body: 'Резюме'}},
-                  {{sender: 'hr@repliedco.example.com', body: 'Здравствуйте, спасибо за отклик!'}}
-                ]
-              }},
-              {{
-                rowTid: 'sent_noreply_3',
-                lastMsgId: 'm_nr_1',
-                subject: 'Отклик на вакансию: Kotlin Dev в NoReplyCo — Александр Линдеманн',
-                snippet: 'Добрый день! Отклик',
-                dateStr: '{d6_str}',
-                dateTitle: '{d6_title}',
-                msgCount: 1,
-                urlHash: '#sent/KtbxNoReply3',
-                toEmail: 'no-reply@ats.noreply.example.com',
-                msgs: [{{sender: 'contact.lindemann@gmail.com', body: 'Резюме'}}]
-              }},
-              {{
-                rowTid: 'sent_fu_4',
-                lastMsgId: 'm_fu_1',
-                subject: 'Отклик на вакансию: Tech Lead в FollowCo — Александр Линдеманн',
-                snippet: 'Добрый день! Отклик',
-                dateStr: '{d6_str}',
-                dateTitle: '{d6_title}',
-                msgCount: 1,
-                urlHash: '#sent/KtbxFollow4',
-                toEmail: 'hr@followco.example.com',
-                msgs: [{{sender: 'contact.lindemann@gmail.com', body: 'Резюме'}}]
-              }}
-            ];
+        def own_msg(body, to, msg_id, date):
+            return {
+                "msg_id": msg_id, "sender_name": "Aleksandr Lindemann",
+                "sender_email": "contact.lindemann@gmail.com", "to": to, "subject": "",
+                "body": body, "snippet": body,
+                "internal_ms": int(date.timestamp() * 1000),
+                "date": date, "is_unread": False,
+                "message_id": "", "in_reply_to": "", "references": "",
+            }
 
-            function renderSent() {{
-              document.getElementById('sent-list').style.display = 'block';
-              document.getElementById('thread-view').style.display = 'none';
-              document.getElementById('toolbar').style.display = 'none';
-              if (location.hash !== '#sent') {{
-                history.replaceState(null, '', '#sent');
-              }}
-              const tbody = document.getElementById('sent-body');
-              tbody.innerHTML = window.__sentThreads.map((t, idx) => `
-                <tr class="zA yO" data-legacy-thread-id="${{t.rowTid}}" data-legacy-last-message-id="${{t.lastMsgId}}" data-idx="${{idx}}">
-                  <td class="yX xY">
-                    <div class="yW">
-                      <span class="bA4"><span class="yP">Кому: ${{t.toEmail}}</span></span>
-                      ${{t.msgCount > 1 ? `<span class="bx0">${{t.msgCount}}</span>` : ''}}
-                    </div>
-                  </td>
-                  <td>
-                    <span class="bog">${{t.subject}}</span>
-                    <span class="y2"> - ${{t.snippet}}</span>
-                  </td>
-                  <td class="xW xY"><span title="${{t.dateTitle}}">${{t.dateStr}}</span></td>
-                </tr>
-              `).join('');
-
-              tbody.querySelectorAll('tr.zA').forEach((tr) => {{
-                const idx = parseInt(tr.getAttribute('data-idx'), 10);
-                const openFn = () => {{
-                  const t = window.__sentThreads[idx];
-                  window.__openedSent.push(t.urlHash);
-                  history.replaceState(null, '', t.urlHash);
-                  document.getElementById('sent-list').style.display = 'none';
-                  document.getElementById('toolbar').style.display = 'block';
-                  document.getElementById('thread-view').style.display = 'block';
-                  document.getElementById('thread-subj').innerText = t.subject;
-                  document.getElementById('thread-to').innerHTML = `<span email="${{t.toEmail}}">${{t.toEmail}}</span>`;
-                  document.getElementById('thread-messages').innerHTML = t.msgs.map(m => `
-                    <div role="listitem">
-                      <span class="gD" email="${{m.sender}}">${{m.sender}}</span>
-                      <div class="a3s aiL">${{m.body}}</div>
-                    </div>
-                  `).join('');
-                }};
-                tr.onclick = openFn;
-              }});
-            }}
-
-            document.querySelector('[act="19"]').onclick = () => {{
-              renderSent();
-            }};
-            history.replaceState(null, '', '#sent');
-            renderSent();
-          </script>
-        </body></html>
-        """
+        threads = [
+            make_parsed_thread(
+                "KtbxFresh1", "Aleksandr Lindemann", "contact.lindemann@gmail.com",
+                "Отклик на вакансию: Java Dev в FreshCo — Александр Линдеманн",
+                "Добрый день! Направляю резюме", dt2,
+                last_sender_email="contact.lindemann@gmail.com",
+                messages=[own_msg("Резюме", "hr@freshco.example.com", "m_fresh", dt2)],
+            ),
+            make_parsed_thread(
+                "KtbxReplied2", "Aleksandr Lindemann", "contact.lindemann@gmail.com",
+                "Отклик на вакансию: Senior Java в RepliedCo — Александр Линдеманн",
+                "Здравствуйте, спасибо за отклик!", dt6, msg_count=2, last_msg_id="m_rep_2",
+                last_sender_email="hr@repliedco.example.com",
+                messages=[
+                    own_msg("Резюме", "hr@repliedco.example.com", "m_rep_1", dt6),
+                    {
+                        "msg_id": "m_rep_2", "sender_name": "RepliedCo HR",
+                        "sender_email": "hr@repliedco.example.com",
+                        "to": "contact.lindemann@gmail.com", "subject": "",
+                        "body": "Здравствуйте, спасибо за отклик!",
+                        "snippet": "Здравствуйте, спасибо за отклик!",
+                        "internal_ms": int(dt6.timestamp() * 1000),
+                        "date": dt6, "is_unread": False,
+                        "message_id": "", "in_reply_to": "", "references": "",
+                    },
+                ],
+            ),
+            make_parsed_thread(
+                "KtbxNoReply3", "Aleksandr Lindemann", "contact.lindemann@gmail.com",
+                "Отклик на вакансию: Kotlin Dev в NoReplyCo — Александр Линдеманн",
+                "Добрый день! Отклик", dt6,
+                last_sender_email="contact.lindemann@gmail.com",
+                messages=[own_msg("Резюме", "no-reply@ats.noreply.example.com", "m_nr_1", dt6)],
+            ),
+            make_parsed_thread(
+                "KtbxFollow4", "Aleksandr Lindemann", "contact.lindemann@gmail.com",
+                "Отклик на вакансию: Tech Lead в FollowCo — Александр Линдеманн",
+                "Добрый день! Отклик", dt6,
+                last_sender_email="contact.lindemann@gmail.com",
+                messages=[own_msg("Резюме", "hr@followco.example.com", "m_fu_1", dt6)],
+            ),
+        ]
+        service = FakeGmailService(sent_threads=threads)
 
         sent_replies = []
         applied_labels = []
 
-        def fake_reply(page, reply_text, attach_cv=False, cv_lang="ru", cfg=None):
+        def fake_reply(service, thread_id, reply_text, attach_cv=False, cv_lang="ru", cfg=None):
             sent_replies.append(reply_text)
             return True
 
-        def fake_label(page, label_name):
-            applied_labels.append((page.url, label_name))
+        def fake_label(service, thread_id, label_name):
+            applied_labels.append((thread_id, label_name))
             return True
 
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            context = browser.new_context()
-            context.route(
-                "https://mail.google.com/**",
-                lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html),
+        def run_followups(run_now):
+            return gmail_inbox_agent.process_followups_and_stale_applications(
+                service=service, cfg={}, followup_min_days=5.0, timeout_days=14.0,
+                max_followups=5, dry_run=False, now=run_now,
             )
-            page = context.new_page()
-            page.goto("https://mail.google.com/mail/u/0/#sent", wait_until="domcontentloaded")
 
-            with patch.object(gmail_inbox_agent, "reply_to_thread", side_effect=fake_reply), \
-                 patch.object(gmail_inbox_agent, "apply_label_to_thread", side_effect=fake_label), \
-                 patch.object(gmail_inbox_agent, "notify_user_macos"):
-                _, page, st1 = gmail_inbox_agent.process_followups_and_stale_applications(
-                    context=context, page=page, cfg={}, followup_min_days=5.0, timeout_days=14.0,
-                    max_followups=5, dry_run=False, streamer=None, now=now_base,
-                )
-                self.assertEqual(st1["followups_sent"], 1)
-                self.assertEqual(st1["auto_rejected"], 0)
-                self.assertEqual(len(sent_replies), 1)
-                opened_1 = page.evaluate("() => window.__openedSent")
-                self.assertEqual(opened_1, ["#sent/KtbxReplied2", "#sent/KtbxNoReply3", "#sent/KtbxFollow4"])
+        with patch.object(gmail_inbox_agent, "reply_to_thread", side_effect=fake_reply), \
+             patch.object(gmail_inbox_agent, "apply_label_to_thread", side_effect=fake_label), \
+             patch.object(gmail_inbox_agent, "notify_user_macos"):
+            st1 = run_followups(now_base)
+            self.assertEqual(st1["followups_sent"], 1)
+            self.assertEqual(st1["auto_rejected"], 0)
+            self.assertEqual(st1["skipped"], 3)
+            self.assertEqual(len(sent_replies), 1)
+            self.assertEqual(applied_labels, [("KtbxFollow4", gmail_inbox_agent.LABEL_WAITING)])
 
-                fu_prefix = sent_replies[0][:60]
-                page.evaluate(
-                    """([fuPrefix]) => {
-                      window.__openedSent = [];
-                      const fu = window.__sentThreads[3];
-                      fu.msgCount = 2;
-                      fu.lastMsgId = 'm_fu_2';
-                      fu.snippet = fuPrefix;
-                      fu.dateStr = '6 дек.';
-                      fu.dateTitle = '6 дек. 2026 г., 15:05';
-                      fu.msgs.push({sender: 'contact.lindemann@gmail.com', body: fuPrefix});
-                      renderSent();
-                    }""",
-                    [fu_prefix],
-                )
+            # After follow-up our own reply appears -> thread must sync and not resend
+            fu_prefix = sent_replies[0][:60]
+            t4 = threads[3]
+            t4["msg_count"] = 2
+            t4["last_msg_id"] = "m_fu_2"
+            t4["snippet"] = fu_prefix
+            t4["date"] = datetime(2026, 12, 6, 15, 5, 0)
+            t4["messages"].append(own_msg(fu_prefix, "hr@followco.example.com", "m_fu_2", datetime(2026, 12, 6, 15, 5, 0)))
+            t4["body"] = "\n---\n".join(m["body"] for m in t4["messages"])
 
-                _, page, st2 = gmail_inbox_agent.process_followups_and_stale_applications(
-                    context=context, page=page, cfg={}, followup_min_days=5.0, timeout_days=14.0,
-                    max_followups=5, dry_run=False, streamer=None, now=now_base + timedelta(days=1),
-                )
-                self.assertEqual(st2["followups_sent"], 0)
-                self.assertEqual(st2["auto_rejected"], 0)
-                self.assertEqual(page.evaluate("() => window.__openedSent"), [])
+            st2 = run_followups(now_base + timedelta(days=1))
+            self.assertEqual(st2["followups_sent"], 0)
+            self.assertEqual(st2["auto_rejected"], 0)
 
-                _, page, st3 = gmail_inbox_agent.process_followups_and_stale_applications(
-                    context=context, page=page, cfg={}, followup_min_days=5.0, timeout_days=14.0,
-                    max_followups=5, dry_run=False, streamer=None, now=now_base + timedelta(days=2),
-                )
-                self.assertEqual(page.evaluate("() => window.__openedSent"), [])
+            st3 = run_followups(now_base + timedelta(days=2))
+            self.assertEqual(st3["followups_sent"], 0)
+            self.assertEqual(st3["auto_rejected"], 0)
 
-                page.evaluate("""() => {
-                  window.__sentThreads[0].dateStr = '5 дек.';
-                  window.__sentThreads[0].dateTitle = '5 дек. 2026 г., 12:00';
-                  window.__openedSent = [];
-                  renderSent();
-                }""")
-                page.evaluate("""() => {
-                  window.__sentThreads[0].dateStr = '12 дек.';
-                  window.__sentThreads[0].dateTitle = '12 дек. 2026 г., 12:00';
-                  renderSent();
-                }""")
-                _, page, st4 = gmail_inbox_agent.process_followups_and_stale_applications(
-                    context=context, page=page, cfg={}, followup_min_days=5.0, timeout_days=14.0,
-                    max_followups=5, dry_run=False, streamer=None, now=now_base + timedelta(days=9),
-                )
-                self.assertEqual(st4["auto_rejected"], 1)
-                self.assertEqual(page.evaluate("() => window.__openedSent"), ["#sent/KtbxFollow4"])
+            threads[0]["date"] = datetime(2026, 12, 12, 12, 0, 0)
+            st4 = run_followups(now_base + timedelta(days=9))
+            self.assertEqual(st4["auto_rejected"], 1)
 
-                page.evaluate("() => { window.__openedSent = []; renderSent(); }")
-                _, page, st5 = gmail_inbox_agent.process_followups_and_stale_applications(
-                    context=context, page=page, cfg={}, followup_min_days=5.0, timeout_days=14.0,
-                    max_followups=5, dry_run=False, streamer=None, now=now_base + timedelta(days=10),
-                )
-                self.assertEqual(st5["auto_rejected"], 0)
-                self.assertEqual(page.evaluate("() => window.__openedSent"), [])
+            st5 = run_followups(now_base + timedelta(days=10))
+            self.assertEqual(st5["auto_rejected"], 0)
 
-                persisted = db.get_gmail_threads()
-                self.assertEqual(persisted["KtbxReplied2"]["status"], "employer_replied")
-                self.assertEqual(persisted["KtbxNoReply3"]["status"], "no_reply_skipped")
-                self.assertEqual(persisted["KtbxFollow4"]["status"], "auto_rejected_timeout")
-
-            browser.close()
+            persisted = db.get_gmail_threads()
+            self.assertEqual(persisted["KtbxReplied2"]["status"], "employer_replied")
+            self.assertEqual(persisted["KtbxNoReply3"]["status"], "no_reply_skipped")
+            self.assertEqual(persisted["KtbxFollow4"]["status"], "auto_rejected_timeout")
 
 
 class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempDbMixin):
@@ -1952,120 +1759,36 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
         self.assertEqual(persisted["https://hh.ru/vacancy/9999001"]["status"], "reminded")
         self.assertEqual(persisted["https://hh.ru/vacancy/9999001"]["remind_count"], 1)
 
-    def test_gmail_sent_followups_unlimited_paginates_and_reminds_older_than_14_days(self):
-        """Gmail #sent: без лимита 5/40, пагинирует на стр. 2 и шлёт напоминания даже письмам старше 14 дней без follow-up."""
+    def test_gmail_sent_followups_unlimited_reminds_all_stale_threads(self):
+        """Gmail API #sent: без лимита агент шлёт напоминания всем просроченным откликам, включая письма старше 14 дней без follow-up."""
         now_base = datetime(2026, 12, 7, 15, 0, 0)
-        month_ru = {11: "нояб.", 12: "дек."}
-
-        def make_entry(idx, days_old):
+        threads = []
+        for i in range(1, 7):
+            days_old = 18 if i == 6 else (10 if i == 5 else 9)
             dt = now_base - timedelta(days=days_old)
-            return {
-                "rowTid": f"sent_old_{idx}",
-                "lastMsgId": f"m_old_{idx}",
-                "subject": f"Отклик на вакансию: Java Dev {idx} в OldCo{idx} — Александр Линдеманн",
-                "snippet": "Добрый день! Резюме",
-                "dateStr": f"{dt.day} {month_ru[dt.month]}",
-                "dateTitle": f"{dt.day} {month_ru[dt.month]} {dt.year} г., 12:00",
-                "msgCount": 1,
-                "urlHash": f"#sent/KtbxOld{idx}",
-                "toEmail": f"hr{idx}@oldco{idx}.example.com",
-                "msgs": [{"sender": "contact.lindemann@gmail.com", "body": "Резюме"}],
-            }
-
-        page1_items = [make_entry(i, 9) for i in range(1, 5)]
-        page2_items = [make_entry(5, 10), make_entry(6, 18)]
-
-        html = f"""
-        <html><body>
-          <div id="toolbar" class="D E G-atb" style="display:none;">
-            <div class="G-atb"><div act="19" role="button" title="Назад к отправленным">Назад</div></div>
-          </div>
-          <div id="pager">
-            <div id="older-btn" role="button" aria-label="Старые">Старые</div>
-          </div>
-          <div role="main">
-            <div id="sent-list"><table><tbody id="sent-body"></tbody></table></div>
-            <div id="thread-view" style="display:none;">
-              <h2 class="hP" id="thread-subj"></h2>
-              <div id="thread-to"></div>
-              <div id="thread-messages"></div>
-            </div>
-          </div>
-          <script>
-            window.__page = 1;
-            window.__pages = {{
-              1: {json.dumps(page1_items, ensure_ascii=False)},
-              2: {json.dumps(page2_items, ensure_ascii=False)}
-            }};
-            function renderSent() {{
-              document.getElementById('sent-list').style.display = 'block';
-              document.getElementById('thread-view').style.display = 'none';
-              document.getElementById('toolbar').style.display = 'none';
-              const targetHash = window.__page === 1 ? '#sent' : '#sent/p2';
-              if (location.hash !== targetHash) history.replaceState(null, '', targetHash);
-              const older = document.getElementById('older-btn');
-              older.setAttribute('aria-disabled', window.__page >= 2 ? 'true' : 'false');
-              const rows = window.__pages[window.__page] || [];
-              const tbody = document.getElementById('sent-body');
-              tbody.innerHTML = rows.map((t, idx) => `
-                <tr class="zA yO" data-legacy-thread-id="${{t.rowTid}}" data-legacy-last-message-id="${{t.lastMsgId}}" data-idx="${{idx}}">
-                  <td class="yX xY"><div class="yW"><span class="bA4"><span class="yP">Кому: ${{t.toEmail}}</span></span></div></td>
-                  <td><span class="bog">${{t.subject}}</span><span class="y2"> - ${{t.snippet}}</span></td>
-                  <td class="xW xY"><span title="${{t.dateTitle}}">${{t.dateStr}}</span></td>
-                </tr>
-              `).join('');
-              tbody.querySelectorAll('tr.zA').forEach((tr) => {{
-                const idx = parseInt(tr.getAttribute('data-idx'), 10);
-                tr.onclick = () => {{
-                  const t = rows[idx];
-                  history.replaceState(null, '', t.urlHash);
-                  document.getElementById('sent-list').style.display = 'none';
-                  document.getElementById('toolbar').style.display = 'block';
-                  document.getElementById('thread-view').style.display = 'block';
-                  document.getElementById('thread-subj').innerText = t.subject;
-                  document.getElementById('thread-to').innerHTML = `<span email="${{t.toEmail}}">${{t.toEmail}}</span>`;
-                  document.getElementById('thread-messages').innerHTML = t.msgs.map(m => `
-                    <div role="listitem"><span class="gD" email="${{m.sender}}">${{m.sender}}</span><div class="a3s aiL">${{m.body}}</div></div>
-                  `).join('');
-                }};
-              }});
-            }}
-            document.getElementById('older-btn').onclick = () => {{
-              if (window.__page < 2) {{ window.__page += 1; renderSent(); }}
-            }};
-            document.querySelector('[act="19"]').onclick = () => {{ renderSent(); }};
-            history.replaceState(null, '', '#sent');
-            renderSent();
-          </script>
-        </body></html>
-        """
+            threads.append(make_parsed_thread(
+                f"KtbxOld{i}", "Aleksandr Lindemann", "contact.lindemann@gmail.com",
+                f"Отклик на вакансию: Java Dev {i} в OldCo{i} — Александр Линдеманн",
+                "Добрый день! Резюме", dt,
+                last_sender_email="contact.lindemann@gmail.com",
+                messages=[{
+                    "msg_id": f"m_old_{i}", "sender_name": "Aleksandr Lindemann",
+                    "sender_email": "contact.lindemann@gmail.com", "to": f"hr{i}@oldco{i}.example.com",
+                    "subject": "", "body": "Резюме", "snippet": "Резюме",
+                    "internal_ms": int(dt.timestamp() * 1000), "date": dt, "is_unread": False,
+                    "message_id": "", "in_reply_to": "", "references": "",
+                }],
+            ))
+        service = FakeGmailService(sent_threads=threads)
 
         sent_replies = []
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            context = browser.new_context()
-            context.route(
-                "https://mail.google.com/**",
-                lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html),
+        with patch.object(gmail_inbox_agent, "reply_to_thread", side_effect=lambda svc, tid, txt, **kw: sent_replies.append(txt) or True), \
+             patch.object(gmail_inbox_agent, "apply_label_to_thread", return_value=True), \
+             patch.object(gmail_inbox_agent, "notify_user_macos"):
+            st = gmail_inbox_agent.process_followups_and_stale_applications(
+                service=service, cfg={}, followup_min_days=7.0, timeout_days=14.0,
+                max_followups=0, dry_run=False, now=now_base,
             )
-            page = context.new_page()
-            page.goto("https://mail.google.com/mail/u/0/#sent", wait_until="domcontentloaded")
-
-            with patch.object(gmail_inbox_agent, "reply_to_thread", side_effect=lambda pg, txt, **kw: sent_replies.append(txt) or True), \
-                 patch.object(gmail_inbox_agent, "apply_label_to_thread", return_value=True), \
-                 patch.object(gmail_inbox_agent, "notify_user_macos"):
-                _, page, st = gmail_inbox_agent.process_followups_and_stale_applications(
-                    context=context,
-                    page=page,
-                    cfg={},
-                    followup_min_days=7.0,
-                    timeout_days=14.0,
-                    max_followups=0,
-                    dry_run=False,
-                    streamer=None,
-                    now=now_base,
-                )
-            browser.close()
 
         self.assertEqual(st["followups_sent"], 6)
         self.assertEqual(st["auto_rejected"], 0)

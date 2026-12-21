@@ -211,13 +211,65 @@ def _find_chrome_browser_pid(user_data_dir: str) -> Optional[int]:
     return None
 
 
+def _make_chrome_windows_invisible_cgs(pid: Optional[int]) -> bool:
+    """Делает все окна процесса Chrome на экране полностью прозрачными (alpha=0).
+
+    Работает через приватный CGS-API WindowServer и НЕ требует TCC-разрешений
+    (в отличие от osascript/System Events, который на macOS 27 падает с ошибкой -1743).
+    Окно остаётся в списке окон, но визуально invisible; CDP Screencast в Studio
+    продолжает работать, т.к. снимает кадр через композитор, а не с экрана.
+    """
+    if sys.platform != "darwin" or not pid:
+        return False
+    try:
+        import ctypes
+        import ctypes.util
+        import Quartz  # pyobjc установлен в .venv проекта
+        cg = ctypes.CDLL(ctypes.util.find_library("CoreGraphics"))
+        cg.CGSMainConnectionID.restype = ctypes.c_uint
+        cg.CGSSetWindowAlpha.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_float]
+        cg.CGSSetWindowAlpha.restype = ctypes.c_int
+        conn = cg.CGSMainConnectionID()
+        hidden = 0
+        for w in Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+            Quartz.kCGNullWindowID,
+        ):
+            win_id = w.get("kCGWindowNumber")
+            if w.get("kCGWindowOwnerPID") == pid and win_id:
+                if cg.CGSSetWindowAlpha(conn, int(win_id), 0.0) == 0:
+                    hidden += 1
+        if hidden == 0:
+            return False
+        # На macOS 27 CGSSetWindowAlpha может вернуть «успех», но WindowServer
+        # игнорирует установку — обязательна реальная верификация alpha после
+        # установки, иначе fallback (System Events) не срабатывает и окно
+        # остаётся видимым.
+        for w in Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+            Quartz.kCGNullWindowID,
+        ):
+            if w.get("kCGWindowOwnerPID") == pid and w.get("kCGWindowNumber"):
+                if (w.get("kCGWindowAlpha") or 1.0) > 0.01:
+                    return False
+        return True
+    except Exception:
+        return False
+
+
 def _hide_macos_chrome_by_pid(pid: Optional[int], user_data_dir: str = "") -> bool:
-    """Скрывает окно конкретного процесса Chrome на macOS без сворачивания других окон браузера."""
+    """Скрывает окно конкретного процесса Chrome на macOS без сворачивания других окон браузера.
+
+    Основной механизм — CGS alpha=0 (не требует разрешений). Fallback — System Events
+    через osascript (срабатывает только если пользователю выдано TCC-разрешение Automation).
+    """
     if sys.platform != "darwin":
         return False
     target_pid = pid or _find_chrome_browser_pid(user_data_dir)
     if not target_pid:
         return False
+    if _make_chrome_windows_invisible_cgs(target_pid):
+        return True
     try:
         script = f'tell application "System Events" to set visible of (first process whose unix id is {target_pid}) to false'
         res = subprocess.run(
@@ -229,6 +281,54 @@ def _hide_macos_chrome_by_pid(pid: Optional[int], user_data_dir: str = "") -> bo
         return res.returncode == 0
     except Exception:
         return False
+
+
+def _schedule_early_hide(user_data_dir: str, timeout: float = 30.0) -> None:
+    """Скрывает окно Chrome-агента ДО возврата из блокирующего launch_persistent_context.
+
+    Окно появляется в момент создания браузерного процесса; пока лаунч блочится,
+    оно видно на рабочем столе (~0.5-2с) и перехватывает фокус ОС. Фоновый поток
+    ловит PID сразу после появления процесса и гасит alpha=0 до первого рендера —
+    без вспышки окна на экране.
+    """
+    if sys.platform != "darwin" or not user_data_dir:
+        return
+
+    def _loop():
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            pid = _find_chrome_browser_pid(user_data_dir)
+            if pid and _hide_macos_chrome_by_pid(pid, user_data_dir):
+                return
+            time.sleep(0.03)
+
+    threading.Thread(target=_loop, daemon=True, name="chrome-early-hide").start()
+
+
+def _start_macos_hide_watchdog(user_data_dir: str, pid: Optional[int] = None) -> None:
+    """Постоянный watchdog скрытия окон Chrome-агента на macOS.
+
+    Chrome сам может снова активировать окно (новая вкладка, CDP bring_to_front
+    при работе на внешних сайтах) — окно становится видимым на рабочем столе.
+    Тихо перескрываем его (alpha=0). Скрытое окно не может стать frontmost —
+    macOS не даёт фокус приложению с невидимыми окнами (проверено эмпирически),
+    поэтому перехвата фокуса пользователя не происходит.
+    Демон-поток завершается сам.
+    """
+    if sys.platform != "darwin":
+        return
+
+    def _loop():
+        while True:
+            current = pid or _find_chrome_browser_pid(user_data_dir)
+            if not current:
+                current = _find_chrome_browser_pid(user_data_dir)
+                if not current:
+                    return
+            _hide_macos_chrome_by_pid(current, user_data_dir)
+            time.sleep(0.25)
+
+    threading.Thread(target=_loop, daemon=True, name="chrome-hide-watchdog").start()
 
 
 def _schedule_hide_macos_chrome(user_data_dir: str, pid: Optional[int] = None, delay: float = 0.15):
@@ -250,6 +350,7 @@ def launch_auth_browser(
     locale: Optional[str] = None,
     timezone_id: Optional[str] = None,
     prefer_system_chrome: Optional[bool] = None,
+    hide_window: Optional[bool] = None,
 ) -> BrowserContext:
     """
     Универсальный запуск браузера для авторизации и работы агентов:
@@ -261,7 +362,8 @@ def launch_auth_browser(
       в Studio идёт через CDP Screencast.
     - Отдельное видимое окно открывается только при headless=False (режим логина).
     - Для системного Google Chrome (prefer_system_chrome=True + offscreen_mode=True, например Gmail)
-      используется скрытие по PID и минимизация окна, чтобы обойти 30-секундный таймаут --headless.
+      headful запуск необходим (Google отклоняет headless-вход), а окно скрывается через CGS alpha=0
+      по PID — видимого окна на рабочем столе нет, работа видна только в встроенном стриме Studio.
     """
     cleanup_stale_singleton_lock(user_data_dir)
     os.makedirs(user_data_dir, exist_ok=True)
@@ -289,7 +391,16 @@ def launch_auth_browser(
     if use_offscreen:
         launch_args.extend(["--window-position=-3200,-3200", "--start-minimized"])
     elif not actual_headless:
-        launch_args.append("--start-maximized")
+        if hide_window:
+            # Рабочая автоматизация (не логин): окно не должно появляться на экране вообще.
+            # Launch-флаг (проверено эмпирически на macOS 27): окно не появляется on-screen —
+            # вспышки при лаунче нет. --window-position здесь НЕ добавляем (в отличие от
+            # offscreen-режима Gmail): он порождает мелькающие вспомогательные окна.
+            # CGS alpha=0 (early-hide + watchdog) остаётся запасным контуром скрытия.
+            launch_args.append("--start-minimized")
+        else:
+            # Режим логина: видимое окно намеренно.
+            launch_args.append("--start-maximized")
     if sys.platform.startswith("linux"):
         launch_args.extend(["--disable-dev-shm-usage", "--disable-gpu"])
 
@@ -308,6 +419,11 @@ def launch_auth_browser(
         kwargs["locale"] = locale
     if timezone_id:
         kwargs["timezone_id"] = timezone_id
+
+    # Раннее скрытие окна: гасим alpha=0 сразу после появления процесса Chrome,
+    # до первого рендера — иначе headed-окно мелькает на рабочем столе ~1-2с.
+    if sys.platform == "darwin" and (use_offscreen or (not actual_headless and hide_window)):
+        _schedule_early_hide(user_data_dir)
 
     if prefer_system_chrome:
         try:
@@ -338,23 +454,10 @@ def launch_auth_browser(
                 break
             time.sleep(0.05)
         _hide_macos_chrome_by_pid(chrome_pid, user_data_dir)
-        try:
-            for p_init in list(getattr(context, "pages", []) or []):
-                try:
-                    cdp = context.new_cdp_session(p_init)
-                    win_info = cdp.send("Browser.getWindowForTarget")
-                    if isinstance(win_info, dict) and win_info.get("windowId") is not None:
-                        cdp.send("Browser.setWindowBounds", {
-                            "windowId": win_info["windowId"],
-                            "bounds": {"windowState": "minimized"}
-                        })
-                except Exception:
-                    pass
-        except Exception:
-            pass
         _schedule_hide_macos_chrome(user_data_dir, chrome_pid, delay=0.15)
         _schedule_hide_macos_chrome(user_data_dir, chrome_pid, delay=0.5)
         _schedule_hide_macos_chrome(user_data_dir, chrome_pid, delay=1.2)
+        _start_macos_hide_watchdog(user_data_dir, chrome_pid)
         try:
             context.on("page", lambda _p: _schedule_hide_macos_chrome(user_data_dir, chrome_pid, delay=0.05))
         except Exception:
@@ -366,19 +469,28 @@ def launch_auth_browser(
             if chrome_pid:
                 break
             time.sleep(0.2)
-        try:
-            if context.pages:
-                context.pages[0].bring_to_front()
-        except Exception:
-            pass
-        try:
-            if chrome_pid:
-                script = f'tell application "System Events" to set frontmost of (first process whose unix id is {chrome_pid}) to true'
-                subprocess.run(["osascript", "-e", script], capture_output=True, timeout=1.5)
-            else:
-                subprocess.run(["osascript", "-e", 'tell application "Google Chrome" to activate'], capture_output=True, timeout=1.5)
-        except Exception:
-            pass
+        if hide_window:
+            # Режим рабочей автоматизации (не логина): окно скрываем по PID
+            # с постоянным watchdog — видимого окна на рабочем столе нет,
+            # работа видна только в CDP-стриме Studio; скрытое окно не может
+            # перехватить фокус ОС.
+            _hide_macos_chrome_by_pid(chrome_pid, user_data_dir)
+            _start_macos_hide_watchdog(user_data_dir, chrome_pid)
+            print(f"[BROWSER] Рабочее окно агента скрыто (PID {chrome_pid}) + watchdog перескрытия — трансляция CDP продолжается.")
+        else:
+            try:
+                if context.pages:
+                    context.pages[0].bring_to_front()
+            except Exception:
+                pass
+            try:
+                if chrome_pid:
+                    script = f'tell application "System Events" to set frontmost of (first process whose unix id is {chrome_pid}) to true'
+                    subprocess.run(["osascript", "-e", script], capture_output=True, timeout=1.5)
+                else:
+                    subprocess.run(["osascript", "-e", 'tell application "Google Chrome" to activate'], capture_output=True, timeout=1.5)
+            except Exception:
+                pass
 
     try:
         context.add_init_script("""

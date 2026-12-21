@@ -22,13 +22,18 @@ from ats.captcha_solver import check_and_solve_captcha, is_any_captcha_on_page
 from ats.vision_inspector import audit_submission_visual_proof
 from core.browser_streamer import BrowserStreamer, update_stream
 from core import browser_resilience
-from core.browser_resilience import wait_for_page_stability
+from core.browser_resilience import wait_for_page_stability, launch_persistent_context_prefer_system_chrome, hard_reset_browser_session
 from core import db
 from core import error_reporter
 
 CONFIG_PATH = os.path.abspath("./config.json")
 QA_PATH = os.path.abspath("./qa_answers.json")
 USER_DATA_DIR = os.path.abspath("./browser_data")
+
+# Готовность страниц hh.ru определяется явными селекторами контента (commit-навигация:
+# сторонние скрипты вешают DOMContentLoaded/readyState при уже готовом SSR-контенте).
+HH_SEARCH_READY_SELECTOR = 'a[data-qa="serp-item__title"], a[data-qa="vacancy-serp__vacancy-title"], [data-qa="pager-page"]'
+HH_VACANCY_READY_SELECTOR = 'h1, [data-qa="vacancy-title"]'
 
 def cleanup_stale_singleton_lock(data_dir):
     lock_file = os.path.join(data_dir, "SingletonLock")
@@ -2585,7 +2590,10 @@ def main():
             print(f"Пропуск этапа повторной проверки HH: {e_retry}")
 
     cleanup_stale_singleton_lock(USER_DATA_DIR)
-    is_headless = os.environ.get("AGENT_HEADLESS", "1") == "1"
+    # macOS BTM (Background Task Management) убивает Chrome без видимого UI:
+    # «not allowed to run non-foreground and has never been user-visible → force quit».
+    # Поэтому по умолчанию headed; headless — только явный opt-in через AGENT_HEADLESS=1.
+    is_headless = os.environ.get("AGENT_HEADLESS", "0") == "1"
     with sync_playwright() as p:
         def open_browser_context():
             cleanup_stale_singleton_lock(USER_DATA_DIR)
@@ -2608,10 +2616,14 @@ def main():
                     "--no-default-browser-check",
                     "--no-first-run",
                     "--disable-dev-shm-usage",
-                    "--disable-gpu"
+                    "--disable-gpu",
+                    # Диагностика тишины Chrome: Playwright по умолчанию передаёт --disable-breakpad,
+                    # поэтому крахи агента не оставляют DiagnosticReports. --enable-logging на macOS
+                    # записывает логи Chrome в browser_data/chrome_debug.log — причину смерти видно.
+                    "--enable-logging"
                 ]
             }
-            ctx = p.chromium.launch_persistent_context(**kwargs)
+            ctx = launch_persistent_context_prefer_system_chrome(p, **kwargs)
             if storage_state_arg and os.path.exists(storage_state_arg):
                 try:
                     with open(storage_state_arg, "r", encoding="utf-8") as f:
@@ -2673,7 +2685,7 @@ def main():
 
             print("Автоматическое восстановление сессии браузера...")
             try:
-                cleanup_stale_singleton_lock(USER_DATA_DIR)
+                hard_reset_browser_session(context, USER_DATA_DIR)
                 context = open_browser_context()
                 page = context.pages[0] if context.pages else context.new_page()
                 Stealth().apply_stealth_sync(page)
@@ -2710,12 +2722,30 @@ def main():
                 print(f"\n [HH.ru | '{query}'] Страница {page_idx + 1} (из макс. {max_pages})...")
                 print(f"URL: {search_url}")
 
+                # Сырой page.goto(wait_until='domcontentloaded') таймаутит, если сторонние скрипты
+                # hh.ru висят на медленной сети: грузим по commit (SSR-контент готов до завершения
+                # чужих скриптов) и ждём готовности по явным селекторам SERP. Без wait_selector
+                # commit-фолбэк проваливает is_page_loaded(require_ready_state=True) — у hh.ru
+                # readyState застревает в 'loading' при живом контенте (ложный «не загрузилось»).
+                nav_ok, page, nav_reason = browser_resilience.navigate_and_verify(
+                    get_valid_page,
+                    search_url,
+                    max_attempts=3,
+                    timeout_ms=60000,
+                    commit_fallback=True,
+                    wait_until="commit",
+                    wait_selector=HH_SEARCH_READY_SELECTOR,
+                    hydration_timeout_sec=15,
+                    label=f"поиск HH '{query}' стр. {page_idx + 1}"
+                )
+                if not nav_ok:
+                    print(f"Ошибка загрузки страницы поиска ({nav_reason}): пропускаем запрос '{query}'.")
+                    break
                 try:
-                    page.goto(search_url, wait_until="domcontentloaded")
                     page.wait_for_timeout(2500)
                     check_and_solve_captcha(page)
                 except Exception as e:
-                    print(f"Ошибка загрузки страницы поиска: {e}")
+                    print(f"Ошибка обработки страницы поиска: {e}")
                     break
 
                 if not checked_hh_auth:
@@ -2838,8 +2868,11 @@ def main():
                             get_valid_page,
                             item["url"],
                             max_attempts=2,
-                            timeout_ms=45000,
+                            timeout_ms=60000,
                             commit_fallback=True,
+                            wait_until="commit",
+                            wait_selector=HH_VACANCY_READY_SELECTOR,
+                            hydration_timeout_sec=20,
                             label="вакансии HH"
                         )
                         if not nav_ok_hh:

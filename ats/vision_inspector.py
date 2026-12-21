@@ -1023,7 +1023,7 @@ Respond strictly in valid JSON:
                 },
             ],
             temperature=0.1,
-            max_tokens=250,
+            max_tokens=500,
             retries=1,
             task_name="hh_unread_filter_vision_check",
         )

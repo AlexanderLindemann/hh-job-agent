@@ -608,6 +608,111 @@ def select_dropdown_option(
                 active_page.wait_for_timeout(450)
         return _isolate_dropdown_container()
 
+    def _dismiss_open_list() -> str:
+        """Закрывает открытый список опций безопасно для модальных окон.
+
+        Gotcha EPAM ApplyWizardModal: bare Escape внутри модала (dialog[open] /
+        [aria-modal="true"] / [role="dialog"]) закрывает ВЕСЬ модал — форма теряется
+        на этапе выбора в дропдауне. Внутри модала bare Escape НЕ жмётся: вместо него
+        синтетические pointerdown/mousedown/pointerup/mouseup/click диспатчатся СТРОГО
+        внутри модала — на нейтральный неинтерактивный элемент (структурное определение
+        по tag/role/атрибутам, не по ключевым словам). События всплывают до document,
+        outside-click-хендлер react-select закрывает список, а «клик по бэкдропу»
+        хендлер модала не срабатывает (клик приходится на панель, а не на бэкдроп).
+        Вне модала — прежнее поведение: keyboard.press("Escape").
+        Возвращает пройденный путь: "escape" | "modal-click" | "modal-no-target".
+        """
+        path = "escape"
+        try:
+            res = target_frame.evaluate(
+                """([id]) => {
+""" + find_el_js + """
+                    const isVis = (n) => {
+                        if (!n) return false;
+                        const r = n.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) return false;
+                        const s = window.getComputedStyle(n);
+                        return s.display !== 'none' && s.visibility !== 'hidden';
+                    };
+                    const isInteractive = (n) => {
+                        const tag = (n.tagName || '').toLowerCase();
+                        const role = (n.getAttribute('role') || '').toLowerCase();
+                        const type = (n.getAttribute('type') || '').toLowerCase();
+                        return ['button', 'a', 'input', 'textarea', 'select', 'label', 'summary'].includes(tag)
+                            || ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'option', 'combobox'].includes(role)
+                            || n.isContentEditable
+                            || (tag === 'input' && ['checkbox', 'radio', 'submit', 'button', 'file'].includes(type));
+                    };
+                    const panelish = (n) => ['div', 'section', 'main', 'article', 'form'].includes((n.tagName || '').toLowerCase());
+                    const anchors = [];
+                    const dd = _queryAllDeep('[data-agent-dd-active="1"]')[0];
+                    const el = _findAgentEl(id);
+                    if (dd) anchors.push(dd);
+                    if (el) anchors.push(el);
+                    let modal = null;
+                    for (const a of anchors) {
+                        modal = a && a.closest('dialog[open], [aria-modal="true"], [role="dialog"]');
+                        if (modal) break;
+                    }
+                    if (!modal) return {path: 'escape'};
+                    let clickTarget = null;
+                    if (modal.tagName === 'DIALOG') {
+                        // Нативный <dialog> не закрывается кликом внутри себя — корень безопасен
+                        clickTarget = modal;
+                    } else {
+                        const r = modal.getBoundingClientRect();
+                        const coversViewport = r.width >= 0.9 * window.innerWidth && r.height >= 0.9 * window.innerHeight;
+                        if (!coversViewport) {
+                            clickTarget = modal;
+                        } else {
+                            // role=dialog на весь вьюпорт = оверлей/бэкдроп: кликаем только во внутреннюю панель,
+                            // НИКОГДА на сам оверлей (хендлер «закрытия по клику на фон» сработает иначе)
+                            clickTarget = Array.from(modal.children).find(n => panelish(n) && !isInteractive(n) && isVis(n)) || null;
+                            if (!clickTarget) {
+                                // Первый безопасный неинтерактивный предок между якорем дропдауна и корнем модала
+                                for (const a of anchors) {
+                                    let p = a && a.parentElement;
+                                    while (p && p !== modal) {
+                                        if (!isInteractive(p) && isVis(p)) { clickTarget = p; break; }
+                                        p = p.parentElement;
+                                    }
+                                    if (clickTarget) break;
+                                }
+                            }
+                        }
+                    }
+                    if (!clickTarget) return {path: 'modal-no-target'};
+                    const opts = {bubbles: true, cancelable: true};
+                    clickTarget.dispatchEvent(new PointerEvent('pointerdown', opts));
+                    clickTarget.dispatchEvent(new MouseEvent('mousedown', opts));
+                    clickTarget.dispatchEvent(new PointerEvent('pointerup', opts));
+                    clickTarget.dispatchEvent(new MouseEvent('mouseup', opts));
+                    clickTarget.dispatchEvent(new MouseEvent('click', opts));
+                    return {path: 'modal-click'};
+                }""",
+                [eid],
+            )
+            if isinstance(res, dict) and res.get("path"):
+                path = str(res.get("path"))
+        except Exception:
+            path = "escape"
+        if path == "escape":
+            try:
+                active_page.keyboard.press("Escape")
+            except Exception:
+                pass
+        elif path == "modal-no-target":
+            print("[Dropdown] Модал найден, безопасная цель клика не найдена — bare Escape пропущен, список мог остаться открытым")
+        else:
+            print("[Dropdown] Список закрыт синтетическим кликом внутри модала — модал не затронут")
+        if isinstance(meta_out, dict):
+            meta_out["dismiss_path"] = path
+        try:
+            active_page.wait_for_timeout(150)
+        except Exception:
+            pass
+        return path
+
     def _find_search_input() -> bool:
         try:
             res = target_frame.evaluate(
@@ -1255,11 +1360,7 @@ def select_dropdown_option(
             ok_sel, after_st, used_strat = _click_and_verify_option(chosen_raw_idx, chosen_text)
             if ok_sel:
                 if (after_st or {}).get("expanded") or (after_st or {}).get("anyListboxVisible"):
-                    try:
-                        active_page.keyboard.press("Escape")
-                        active_page.wait_for_timeout(150)
-                    except Exception:
-                        pass
+                    _dismiss_open_list()
                 if isinstance(meta_out, dict):
                     meta_out.update({"strategy_id": used_strat, "in_progress": False, "opened_options": real_options[:15]})
                 return True, f"Selected '{chosen_text}'"
@@ -1271,11 +1372,7 @@ def select_dropdown_option(
                 ok_retry, after_st, used_strat_retry = _click_and_verify_option(retry_idx, retry_collected[retry_idx])
                 if ok_retry:
                     if (after_st or {}).get("expanded") or (after_st or {}).get("anyListboxVisible"):
-                        try:
-                            active_page.keyboard.press("Escape")
-                            active_page.wait_for_timeout(150)
-                        except Exception:
-                            pass
+                        _dismiss_open_list()
                     if isinstance(meta_out, dict):
                         meta_out.update({"strategy_id": used_strat_retry, "in_progress": False, "opened_options": real_options[:15]})
                     return True, f"Selected '{retry_collected[retry_idx]}'"
@@ -1296,11 +1393,7 @@ def select_dropdown_option(
                 )
                 return False, f"Dropdown open with options, awaiting pick/confirm.{opts_hint}{scroll_hint}"
 
-            try:
-                active_page.keyboard.press("Escape")
-                active_page.wait_for_timeout(150)
-            except Exception:
-                pass
+            _dismiss_open_list()
             if isinstance(meta_out, dict):
                 meta_out.update({"strategy_id": used_strat, "in_progress": False, "opened_options": real_options[:20]})
             opts_hint = f" Available options ({len(real_options)}): {real_options[:20]}" if real_options else ""
@@ -1320,11 +1413,7 @@ def select_dropdown_option(
                 if dd_profile.get("scrollable") else ""
             )
             return False, f"Option '{val_str}' not matched directly, dropdown stays open.{opts_hint}{scroll_hint}"
-        try:
-            active_page.keyboard.press("Escape")
-            active_page.wait_for_timeout(150)
-        except Exception:
-            pass
+        _dismiss_open_list()
         if isinstance(meta_out, dict):
             meta_out.update({"strategy_id": "S1_search_open", "in_progress": False, "opened_options": report_opts[:25]})
         if search_used and not had_initial_options and not report_opts:

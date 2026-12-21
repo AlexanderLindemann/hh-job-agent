@@ -1103,7 +1103,8 @@ def _execute_telegram_web_flow(
         viewport={"width": 1080, "height": 1920},
         offscreen_mode=False,
         prefer_system_chrome=False,
-    )
+        hide_window=True,
+        )
     
     try:
         page = context.pages[0] if context.pages else context.new_page()
@@ -1313,7 +1314,8 @@ def batch_send_telegram_applications(
             viewport={"width": 1080, "height": 1920},
             offscreen_mode=False,
             prefer_system_chrome=False,
-        )
+            hide_window=True,
+            )
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             Stealth().apply_stealth_sync(page)

@@ -80,6 +80,7 @@ class ActionResult:
     opened_options: List[str] = field(default_factory=list)
     selected_value: str = ""
     dom_changed: bool = False
+    soft_attached: bool = False
 
     @property
     def ok(self) -> bool:
@@ -959,6 +960,54 @@ def _capture_file_input_rect(loc) -> Optional[Dict[str, int]]:
     return None
 
 
+def _chip_rect_for(page, basename: str):
+    """Абсолютный rect самого глубокого узла с точным именем файла (или None)."""
+    try:
+        return page.evaluate(
+            """(name) => {
+                let deepest = null;
+                for (const n of document.querySelectorAll('div, span, p, li, strong, b, em, a, label, td')) {
+                    if ((n.innerText || '').includes(name)) {
+                        if (!deepest || deepest.contains(n)) deepest = n;
+                    }
+                }
+                if (!deepest) return null;
+                const r = deepest.getBoundingClientRect();
+                return { x: Math.round(r.x + window.scrollX), y: Math.round(r.y + window.scrollY) };
+            }""",
+            basename,
+        )
+    except Exception:
+        return None
+
+
+def _file_input_near_scan_y(active_page, target_el: dict):
+    """Ближайший input[type=file] к scan-time позиции целевого элемента (геометрический fallback,
+    когда data-agent-id locator устарел после React re-render и loc не разрешается).
+    Возвращает Locator или None; лимит 400px по Y — только структурная геометрия."""
+    y = target_el.get("y")
+    if y is None:
+        return None
+    try:
+        idx = active_page.evaluate(
+            """(scanY) => {
+                const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+                let best = -1, bestDist = Infinity;
+                inputs.forEach((el, i) => {
+                    const r = el.getBoundingClientRect();
+                    const y = r.y + window.scrollY;
+                    const dist = Math.abs(y - scanY);
+                    if (dist < bestDist) { bestDist = dist; best = i; }
+                });
+                return bestDist <= 400 ? best : -1;
+            }""", int(y))
+    except Exception:
+        return None
+    if idx is None or int(idx) < 0:
+        return None
+    return active_page.locator('input[type="file"]').nth(int(idx))
+
+
 def _page_upload_progress_active(page) -> bool:
     """Структурный DOM-сигнал хода загрузки: индикатор прогресса/spinner присутствует на странице.
 
@@ -984,7 +1033,8 @@ def _await_upload_dom_confirmation(
     poll_ms: int = 300,
     anchor_rect: Optional[Dict[str, int]] = None,
     extend_while_progress_ms: int = 15000,
-) -> Tuple[bool, str]:
+    chip_grace_ms: int = 4000,
+) -> Tuple[bool, str, bool]:
     """
     Ожидание ЗАВЕРШЕНИЯ прикрепления резюме через структурные DOM-сигналы (без ключевых слов):
     оба сигнала опрашиваются ПАРАЛЛЕЛЬНО на каждом тике:
@@ -1004,28 +1054,8 @@ def _await_upload_dom_confirmation(
     if anchor_rect is None and input_locator is not None:
         anchor_rect = _capture_file_input_rect(input_locator)
 
-    def _chip_rect():
-        """Абсолютный rect самого глубокого узла с точным именем файла (или None)."""
-        try:
-            return page.evaluate(
-                """(name) => {
-                    let deepest = null;
-                    for (const n of document.querySelectorAll('div, span, p, li, strong, b, em, a, label, td')) {
-                        if ((n.innerText || '').includes(name)) {
-                            if (!deepest || deepest.contains(n)) deepest = n;
-                        }
-                    }
-                    if (!deepest) return null;
-                    const r = deepest.getBoundingClientRect();
-                    return { x: Math.round(r.x + window.scrollX), y: Math.round(r.y + window.scrollY) };
-                }""",
-                basename,
-            )
-        except Exception:
-            return None
-
     def _chip_state():
-        chip = _chip_rect()
+        chip = _chip_rect_for(page, basename)
         if not isinstance(chip, dict):
             return "missing", None
         if anchor_rect is None:
@@ -1067,6 +1097,20 @@ def _await_upload_dom_confirmation(
         except Exception:
             break
 
+    # Grace-окно: input.files подтверждён, но чип ещё не виден — виджет может дорендерить чип
+    # после серверного ответа (Greenhouse чип появляется лишь после 201 от S3). Короткое дедлайн-
+    # окно на чип защищает от преждевременного вердикта по files_ok.
+    if in_file_ok and chip_state != "ok" and chip_grace_ms > 0:
+        grace_deadline = time.monotonic() + chip_grace_ms / 1000.0
+        while time.monotonic() < grace_deadline:
+            chip_state, chip_rect = _chip_state()
+            if chip_state in ("ok", "far"):
+                break
+            try:
+                page.wait_for_timeout(poll_ms)
+            except Exception:
+                break
+
     # Адаптивное продление: индикатор хода загрузки активен — серверная выгрузка может идти долго
     # (Greenhouse грузит файл на presigned S3; чип появляется только после успешного ответа).
     if not in_file_ok and chip_state != "ok" and saw_progress and extend_while_progress_ms > 0:
@@ -1087,16 +1131,24 @@ def _await_upload_dom_confirmation(
 
     if in_file_ok:
         if chip_state == "ok":
-            return True, "input.files подтверждён + чип с именем файла на месте поля"
-        return True, "input.files подтверждён (виджет без имени файла)"
+            return True, "input.files подтверждён + чип с именем файла на месте поля", False
+        if chip_state == "far":
+            return False, (
+                f"input.files заполнен, но чип с именем файла далеко от поля (chip={chip_rect}) — "
+                "attach мог уйти в другой виджет"
+            ), False
+        # input.files заполнен, но чип не появился даже после grace-окна: виджет мог проигнорировать
+        # синтетическое событие (React требует нативный file chooser). Стратегия НЕ считает успех —
+        # soft_attached позволяет execute_upload_cv попробовать следующую стратегию.
+        return False, "input.files заполнен, но чип с именем файла не появился — виджет мог проигнорировать синтетическое событие", True
     if chip_state == "ok":
-        return True, "input был заменён React; чип с именем файла на месте оригинального поля"
+        return True, "input был заменён React; чип с именем файла на месте оригинального поля", False
     if chip_state == "far":
         return False, (
             f"input.files пуст; чип с именем файла далеко от поля (chip={chip_rect}) — "
             "attach ушёл в другой виджет"
-        )
-    return False, f"input.files пуст после {timeout_ms} мс и чип с именем файла не найден — прикрепление не состоялось"
+        ), False
+    return False, f"input.files пуст после {timeout_ms} мс и чип с именем файла не найден — прикрепление не состоялось", False
 
 
 def _upload_result_after_verify(
@@ -1107,8 +1159,11 @@ def _upload_result_after_verify(
     label: str,
     upload_path: str,
     strategy_id: str,
+    soft: bool = False,
 ) -> ActionResult:
-    """Вердикт UPLOAD_CV по факту DOM-верификации прикрепления (DOM_CHANGED либо FAILED_RETRYABLE)."""
+    """Вердикт UPLOAD_CV по факту DOM-верификации прикрепления (DOM_CHANGED либо FAILED_RETRYABLE).
+    soft=True: файл установлен в input, но чип не подтверждён — стратегия не засчитывает успех,
+    execute_upload_cv пробует следующую стратегию (sites без чипа верифицируются в конце перебора)."""
     basename = os.path.basename(upload_path)
     if confirmed:
         try:
@@ -1135,6 +1190,7 @@ def _upload_result_after_verify(
         strategy_id=strategy_id,
         detail=f"DOM НЕ подтвердил прикрепление: {confirm_detail}",
         dom_changed=False,
+        soft_attached=soft,
     )
 
 
@@ -1148,11 +1204,11 @@ def _upload_result_after_set(
     anchor_rect: Optional[Dict[str, int]] = None,
 ) -> ActionResult:
     """Вердикт UPLOAD_CV после DOM-верификации прикрепления (для стратегий с Direct set_input_files)."""
-    confirmed, confirm_detail = _await_upload_dom_confirmation(
+    confirmed, confirm_detail, soft = _await_upload_dom_confirmation(
         active_page, input_locator, upload_path, anchor_rect=anchor_rect
     )
     return _upload_result_after_verify(
-        active_page, confirmed, confirm_detail, eid, label, upload_path, strategy_id
+        active_page, confirmed, confirm_detail, eid, label, upload_path, strategy_id, soft=soft
     )
 
 
@@ -1186,12 +1242,24 @@ def _upload_strategy_s1(active_page, target_frame, loc, eid, target_el, upload_p
         if file_input.count() == 1:
             candidate = file_input.first
     if candidate is None:
+        candidate = _file_input_near_scan_y(active_page, target_el)
+    if candidate is None:
         return None
     anchor = _capture_file_input_rect(candidate)
     try:
         candidate.set_input_files(upload_path, timeout=5000)
     except Exception as e:
-        return _upload_fail(eid, label, upload_path, "S1_set_input_files", f"set_input_files failed: {str(e)[:80]}")
+        # loc устарел — повторить через геометрический fallback на ближайший file input.
+        fallback = _file_input_near_scan_y(active_page, target_el)
+        if fallback is not None and fallback is not candidate:
+            try:
+                fallback.set_input_files(upload_path, timeout=5000)
+                anchor = _capture_file_input_rect(fallback) or anchor
+                candidate = fallback
+            except Exception:
+                return _upload_fail(eid, label, upload_path, "S1_set_input_files", f"set_input_files failed: {str(e)[:80]}")
+        else:
+            return _upload_fail(eid, label, upload_path, "S1_set_input_files", f"set_input_files failed: {str(e)[:80]}")
     return _upload_result_after_set(
         active_page, candidate, eid, label, upload_path, "S1_set_input_files", anchor_rect=anchor
     )
@@ -1213,22 +1281,63 @@ def _upload_strategy_s2(active_page, target_frame, loc, eid, target_el, upload_p
     return None
 
 
+# Структурный триггер file chooser для скрытого file-input: label[for=id] (видимый) либо ближайшая
+# кнопка внутри виджета (до 5 родителей вверх). Никаких ключевых слов — только DOM-структура.
+_UPLOAD_TRIGGER_JS = """(el) => {
+    let trig = null;
+    if (el.id) {
+        try { trig = document.querySelector(`label[for="${CSS.escape(el.id)}"]`); } catch (_) {}
+        if (trig && !(trig.offsetWidth || trig.offsetHeight || trig.getClientRects().length)) trig = null;
+    }
+    if (!trig) {
+        let node = el;
+        for (let d = 0; d < 5 && node; d++) {
+            node = node.parentElement;
+            if (node) { const b = node.querySelector('button'); if (b) { trig = b; break; } }
+        }
+    }
+    if (!trig) return false;
+    trig.click();
+    return true;
+}"""
+
+
 def _upload_strategy_s3(active_page, target_frame, loc, eid, target_el, upload_path, label):
     """S3: нативный file chooser — клик по виджету/элементу, перехват системного диалога выбора файла.
 
     Универсальный путь для виджетов, где целевой элемент не является file-input (кнопка «Attach», label,
-    контейнер). Верификация чипом на месте виджета; input_locator=None — сайт может очистить input
-    сразу после выгрузки файла на сервер (Greenhouse).
+    контейнер). Если целевой элемент САМ является file-input и сайт блокирует нативный пикер на нём
+    (Greenhouse скрывает input за виджетом), клик выполняется по структурному триггеру: label[for=id]
+    либо ближайшая button внутри виджета. Верификация чипом на месте виджета; input_locator=None —
+    сайт может очистить input сразу после выгрузки файла на сервер (Greenhouse).
     """
     anchor = _capture_file_input_rect(loc)
+    is_file_input = False
     try:
-        with active_page.expect_file_chooser(timeout=4000) as fc_info:
-            loc.click(force=True, timeout=3000)
+        is_file_input = bool(loc.evaluate("el => el.tagName === 'INPUT' && el.type === 'file'"))
+    except Exception:
+        pass
+    try:
+        with active_page.expect_file_chooser(timeout=6000) as fc_info:
+            triggered = False
+            if is_file_input:
+                # Нативный пикер на самом input может быть заблокирован виджетом —
+                # кликаем структурный триггер (label/кнопка), он откроет chooser.
+                try:
+                    triggered = bool(loc.evaluate(_UPLOAD_TRIGGER_JS))
+                except Exception:
+                    triggered = False
+            if not triggered:
+                try:
+                    loc.click(force=True, timeout=3000)
+                except Exception:
+                    # нативный клик заблокирован (overlay/скрытый элемент) — JS-клик по элементу.
+                    loc.evaluate("el => el.click()", timeout=2000)
         fc_info.value.set_files(upload_path)
     except Exception as e:
         return _upload_fail(eid, label, upload_path, "S3_file_chooser", f"file chooser failed: {str(e)[:80]}")
-    confirmed, detail = _await_upload_dom_confirmation(active_page, None, upload_path, anchor_rect=anchor)
-    return _upload_result_after_verify(active_page, confirmed, detail, eid, label, upload_path, "S3_file_chooser")
+    confirmed, detail, soft = _await_upload_dom_confirmation(active_page, None, upload_path, anchor_rect=anchor)
+    return _upload_result_after_verify(active_page, confirmed, detail, eid, label, upload_path, "S3_file_chooser", soft=soft)
 
 
 def _upload_strategy_s4(active_page, target_frame, loc, eid, target_el, upload_path, label):
@@ -1327,10 +1436,31 @@ def execute_upload_cv(
             detail="Element is a submit button, not a file upload trigger",
         )
 
+    # Структурная защита от повторной привязки: если чип с этим именем файла уже находится рядом
+    # с целевым элементом (scan-time Y) — прикрепление уже состоялось; не перезаписывать его
+    # в соседний виджет (например, cover letter рядом с resume).
+    try:
+        scan_y = target_el.get("y")
+        chip = _chip_rect_for(active_page, os.path.basename(upload_path)) if scan_y is not None else None
+        if isinstance(chip, dict) and abs(int(chip["y"]) - int(scan_y)) <= 300:
+            return ActionResult(
+                status="DOM_CHANGED",
+                action_name="UPLOAD_CV",
+                element_id=eid,
+                field_label=label,
+                intended_value=upload_path,
+                strategy_id="guard",
+                detail=f"Файл уже прикреплён рядом с целевым полем ({os.path.basename(upload_path)})",
+                dom_changed=True,
+            )
+    except Exception:
+        pass
+
     sig = build_element_signature(target_el)
     strategies = resolve_strategy_order(url, "UPLOAD_CV", sig, session_failed_strategies)
     attempts: List[str] = []
     last_res = None
+    soft_seen = False
     for sid in strategies:
         fn = UPLOAD_STRATEGIES.get(sid)
         if fn is None:
@@ -1345,9 +1475,32 @@ def execute_upload_cv(
         if res.ok:
             _record_strategy_outcome(url, "UPLOAD_CV", sid, sig, True, "", session_failed_strategies)
             return res
+        if res.soft_attached:
+            # Файл лёг в input, но чип не подтверждён — виджет мог проигнорировать синтетику;
+            # запоминаем и продолжаем перебор: следующая стратегия (напр. S3 file chooser)
+            # может выгрузить файл по-настоящему.
+            soft_seen = True
         attempts.append(f"{sid}: {res.detail}")
         _record_strategy_outcome(url, "UPLOAD_CV", sid, sig, False, res.detail, session_failed_strategies)
         last_res = res
+
+    if soft_seen and last_res is not None:
+        sid = last_res.strategy_id or "soft"
+        # Фактический исход — успех (файл в input, чип не рендерится на сайтах без чипа):
+        # исправляем телеметрию и ранг стратегий домена.
+        if session_failed_strategies is not None:
+            session_failed_strategies.get((sig, "UPLOAD_CV"), set()).discard(sid)
+        _record_strategy_outcome(url, "UPLOAD_CV", sid, sig, True, "", session_failed_strategies)
+        return ActionResult(
+            status="DOM_CHANGED",
+            action_name="UPLOAD_CV",
+            element_id=eid,
+            field_label=label,
+            intended_value=upload_path,
+            strategy_id=sid,
+            detail=f"Файл установлен в input[type=file], чип подтверждения не отрендерился ({os.path.basename(upload_path)})",
+            dom_changed=True,
+        )
 
     # Инвентарь file-инпутов страницы — структурная подсказка для самокоррекции LLM (id/name полей).
     file_inputs_hint = ""

@@ -5,7 +5,7 @@ import {
   Copy,
   Check,
   RefreshCw,
-  Play,
+  Circle,
   X
 } from 'lucide-react'
 import type { DayStat } from './DailyStatsCarousel'
@@ -104,6 +104,15 @@ function formatShortUrl(url: string): string {
     return url
   }
 }
+
+const DEFERRED_PILL_BTN_CLS =
+  'h-6 px-2.5 text-[11px] leading-none rounded-full transition-colors font-medium flex items-center justify-center gap-1 cursor-pointer select-none disabled:opacity-30 disabled:cursor-not-allowed bg-neutral-800/80 text-neutral-300 hover:text-white hover:bg-neutral-700'
+
+const PlayTriangle = ({ size = 'w-2.5 h-2.5' }: { size?: string }) => (
+  <svg className={`${size} fill-white text-white`} viewBox="0 0 24 24">
+    <polygon points="6 4 20 12 6 20 6 4" />
+  </svg>
+)
 
 export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
   isFlipped,
@@ -411,30 +420,33 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
     }
   }
 
+  const isChannelActive = (stageId: string) =>
+    currentStage === stageId || currentStage === 'deferred'
+
   const totalPending = deferredCount ?? (data.total || 0)
   const totalManual = data.items.filter((i) => i.is_manual).length
 
   return (
-    <div className="w-full h-full flex flex-col bg-white text-neutral-950 border border-neutral-300 rounded-none overflow-hidden select-none">
-      <div className="flex items-center justify-between gap-2 px-3 py-2 bg-neutral-100 border-b border-neutral-200 shrink-0 flex-wrap">
+    <div className="h-full flex flex-col bg-neutral-950 px-0 pt-0.5 pb-0 rounded-none overflow-hidden select-none">
+      <div className="flex items-center justify-between gap-2 pb-3.5 text-xs text-neutral-400 shrink-0 flex-wrap">
         <StagesModeSwitcher
           activeMode="deferred"
-          theme="light"
+          theme="dark"
           deferredCount={totalPending}
           isDeferredRunning={isDeferredRunning}
           onSelectStages={onBack}
           onSelectDeferred={() => {}}
         />
 
-        <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+        <div className="flex items-center gap-2 shrink-0 ml-auto">
           {totalManual > 0 && (
             <button
               type="button"
               onClick={() => setShowManualChecked((v) => !v)}
-              className={`px-2 py-1 text-[10px] font-mono border rounded-none transition-colors cursor-pointer ${
+              className={`h-6 px-2.5 text-[11px] leading-none rounded-full transition-colors font-medium flex items-center cursor-pointer select-none ${
                 showManualChecked
-                  ? 'bg-white border-neutral-300 text-neutral-700 hover:bg-neutral-200'
-                  : 'bg-neutral-900 border-neutral-900 text-white'
+                  ? DEFERRED_PILL_BTN_CLS
+                  : `${DEFERRED_PILL_BTN_CLS} bg-white text-neutral-950 font-bold hover:bg-neutral-200`
               }`}
               title={showManualChecked ? 'Скрыть отмеченные вручную' : 'Показать отмеченные вручную'}
             >
@@ -446,319 +458,418 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
             type="button"
             onClick={fetchDeferredMessages}
             disabled={isLoading}
-            className="p-1.5 bg-neutral-200 hover:bg-neutral-300 text-neutral-800 rounded-none transition-colors cursor-pointer disabled:opacity-40"
+            className={`${DEFERRED_PILL_BTN_CLS} px-2`}
             title="Обновить список"
             aria-label="Обновить список отложенных сообщений"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3 h-3 ${isLoading ? 'animate-spin' : ''}`} />
           </button>
 
           <button
             type="button"
             disabled={isRunning || totalPending === 0}
             onClick={() => onRunSingle('deferred')}
-            className="px-2.5 py-1 text-[11px] font-bold uppercase tracking-wider bg-neutral-950 hover:bg-neutral-800 text-white rounded-none transition-colors cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed flex items-center gap-1.5"
+            className={DEFERRED_PILL_BTN_CLS}
             title="Запустить отправку всех ожидающих откликов с помощью нейросети"
           >
-            <Play className="w-3 h-3 fill-current" />
+            <PlayTriangle />
             <span>Запустить ИИ</span>
           </button>
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto scroll-light p-3.5 space-y-5">
-        {orderedChannels.map((ch) => {
-          const meta = channelMeta[ch]
-          if (!meta) return null
+      <div className="flex-1 min-h-0 overflow-y-auto pr-1.5 transition-all duration-300 scroll-dark">
+        <div className="w-full pl-0.5">
+          {orderedChannels.map((ch, chIdx) => {
+            const meta = channelMeta[ch]
+            if (!meta) return null
 
-          const allChannelItems = data.items.filter((it) => it.channel_type === ch)
-          const visibleItems = showManualChecked
-            ? allChannelItems
-            : allChannelItems.filter((it) => !it.is_manual)
+            const allChannelItems = data.items.filter((it) => it.channel_type === ch)
+            const visibleItems = showManualChecked
+              ? allChannelItems
+              : allChannelItems.filter((it) => !it.is_manual)
 
-          const pendingCount = data.counts[ch] ?? allChannelItems.filter((it) => !it.is_manual).length
-          const isChannelRunning = currentStage === meta.stageId || currentStage === 'deferred'
+            const pendingCount = data.counts[ch] ?? allChannelItems.filter((it) => !it.is_manual).length
+            const isChannelRunning = isChannelActive(meta.stageId)
+            const nextChannelMeta =
+              chIdx < orderedChannels.length - 1 ? channelMeta[orderedChannels[chIdx + 1]] : null
+            const isNextChannelActive = nextChannelMeta ? isChannelActive(nextChannelMeta.stageId) : false
 
-          return (
-            <section
-              key={ch}
-              className="space-y-1.5"
-              aria-label={meta.title}
-            >
-              <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-neutral-950">
-                <div className="flex items-baseline gap-2 min-w-0">
-                  <h2 className="text-[11px] font-extrabold uppercase tracking-wider text-neutral-950 truncate">
-                    {meta.title}
-                  </h2>
-                  <span className="font-mono text-[11px] font-bold text-neutral-500 shrink-0">
-                    {pendingCount}
-                  </span>
-                  {isChannelRunning && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-neutral-950 animate-pulse shrink-0 self-center" />
+            return (
+              <div key={ch} className="flex select-none" aria-label={meta.title}>
+                <div className="flex flex-col items-center shrink-0">
+                  {chIdx > 0 ? (
+                    <div
+                      className={`w-[1.5px] h-3 shrink-0 ${
+                        isChannelRunning ? 'bg-white/70' : 'bg-neutral-700/80'
+                      }`}
+                    />
+                  ) : (
+                    <div className="h-3 shrink-0" />
+                  )}
+
+                  {isChannelRunning ? (
+                    <Circle className="h-5 w-5 shrink-0 text-white fill-white/20 animate-pulse" />
+                  ) : (
+                    <Circle className="h-5 w-5 shrink-0 text-neutral-500" />
+                  )}
+
+                  {chIdx < orderedChannels.length - 1 && (
+                    <div
+                      className={`w-[1.5px] grow ${
+                        isNextChannelActive ? 'bg-white/70' : 'bg-neutral-700/80'
+                      }`}
+                    />
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  disabled={isRunning || pendingCount === 0}
-                  onClick={() => onRunSingle(meta.stageId)}
-                  className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider bg-neutral-950 hover:bg-neutral-800 text-white rounded-none transition-colors cursor-pointer disabled:opacity-25 disabled:cursor-not-allowed flex items-center gap-1 shrink-0"
-                  title={`Запустить только "${meta.title}" через нейросеть`}
+                <div
+                  className={`ml-3.5 flex-1 min-w-0 ${
+                    chIdx < orderedChannels.length - 1 ? 'pb-2.5' : 'pb-1'
+                  }`}
                 >
-                  <Play className="w-2.5 h-2.5 fill-current" />
-                  <span>ИИ</span>
-                </button>
-              </div>
+                  <div
+                    className={`flex items-center gap-3 px-3.5 py-2.5 rounded-lg transition-colors duration-200 ${
+                      isChannelRunning
+                        ? 'bg-neutral-800/90 text-white'
+                        : 'bg-neutral-900/80 hover:bg-neutral-900'
+                    }`}
+                  >
+                    <span className="font-mono text-xs text-neutral-500 shrink-0 w-4 text-center">
+                      {chIdx + 1}
+                    </span>
 
-              {visibleItems.length === 0 ? (
-                <div className="py-2 text-[11px] font-mono text-neutral-400">
-                  {meta.emptyText}
-                </div>
-              ) : (
-                <div className="divide-y divide-neutral-200">
-                  {visibleItems.map((item) => {
-                    const isChecked = item.is_manual
-                    const isBusy = togglingIds.has(item.id) || deletingIds.has(item.id)
-                    const isThisItemRunning = isRunning && runningItemId === item.id
-                    const tgInfo = ch === 'telegram' ? normalizeTelegramTarget(item.target) : null
-                    const hasCoverLetter = Boolean(item.cover_letter && item.cover_letter.trim().length > 0)
-
-                    return (
-                      <div
-                        key={item.id}
-                        className={`py-2 flex items-start justify-between gap-2 transition-colors ${
-                          isChecked ? 'opacity-65' : ''
+                    <div className="flex-1 min-w-0 flex items-center gap-2">
+                      <span
+                        className={`text-[13px] truncate ${
+                          isChannelRunning
+                            ? 'text-white font-semibold'
+                            : 'text-neutral-100 font-medium'
                         }`}
                       >
-                        <div className="flex-1 min-w-0 space-y-0.5">
-                          <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                            {item.vac_url ? (
-                              <button
-                                type="button"
-                                onClick={() => openExternalUrl(item.vac_url)}
-                                className={`text-xs font-semibold text-left truncate max-w-full hover:underline cursor-pointer ${
-                                  isChecked ? 'line-through text-neutral-500' : 'text-neutral-950'
+                        {meta.title}
+                      </span>
+
+                      {isChannelRunning && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse shrink-0" />
+                      )}
+                    </div>
+
+                    <span
+                      className="font-mono text-xs text-neutral-400 font-medium select-none shrink-0"
+                      title={`Ожидает отправки: ${pendingCount}`}
+                    >
+                      {pendingCount}
+                    </span>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isRunning || pendingCount === 0}
+                        onClick={() => onRunSingle(meta.stageId)}
+                        className={DEFERRED_PILL_BTN_CLS}
+                        title={`Запустить только "${meta.title}" через нейросеть`}
+                      >
+                        <PlayTriangle />
+                        <span>ИИ</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {visibleItems.length === 0 ? (
+                    <div className="mt-2 py-2 text-[11px] font-mono text-neutral-500">
+                      {meta.emptyText}
+                    </div>
+                  ) : (
+                    <div className="mt-2.5 pl-1">
+                      {visibleItems.map((item, itemIdx) => {
+                        const isChecked = item.is_manual
+                        const isBusy = togglingIds.has(item.id) || deletingIds.has(item.id)
+                        const isThisItemRunning = isRunning && runningItemId === item.id
+                        const nextItem = itemIdx < visibleItems.length - 1 ? visibleItems[itemIdx + 1] : null
+                        const isNextItemRunning = isRunning && nextItem ? runningItemId === nextItem.id : false
+                        const tgInfo = ch === 'telegram' ? normalizeTelegramTarget(item.target) : null
+                        const hasCoverLetter = Boolean(item.cover_letter && item.cover_letter.trim().length > 0)
+
+                        return (
+                          <div key={item.id} className={`flex select-none ${isChecked ? 'opacity-50' : ''}`}>
+                            <div className="flex flex-col items-center shrink-0">
+                              {itemIdx > 0 ? (
+                                <div
+                                  className={`w-[1.5px] h-2.5 shrink-0 ${
+                                    isThisItemRunning ? 'bg-white/70' : 'bg-neutral-800'
+                                  }`}
+                                />
+                              ) : (
+                                <div className="h-2.5 shrink-0" />
+                              )}
+
+                              {isThisItemRunning ? (
+                                <Circle className="h-3.5 w-3.5 shrink-0 text-white fill-white/20 animate-pulse" />
+                              ) : (
+                                <Circle
+                                  className={`h-3.5 w-3.5 shrink-0 ${
+                                    isChecked ? 'text-neutral-700' : 'text-neutral-500'
+                                  }`}
+                                />
+                              )}
+
+                              {itemIdx < visibleItems.length - 1 && (
+                                <div
+                                  className={`w-[1.5px] grow ${
+                                    isNextItemRunning ? 'bg-white/70' : 'bg-neutral-800'
+                                  }`}
+                                />
+                              )}
+                            </div>
+
+                            <div
+                              className={`ml-2.5 flex-1 min-w-0 ${
+                                itemIdx < visibleItems.length - 1 ? 'pb-2' : 'pb-1'
+                              }`}
+                            >
+                              <div
+                                className={`flex items-start gap-2.5 px-3 py-2 rounded-md transition-colors ${
+                                  isThisItemRunning
+                                    ? 'bg-neutral-800/90 text-white'
+                                    : 'bg-neutral-900/60 hover:bg-neutral-900/90'
                                 }`}
-                                title={`Открыть вакансию: ${item.vac_url}`}
                               >
-                                {item.title || 'Вакансия'}
-                              </button>
-                            ) : (
-                              <span
-                                className={`text-xs font-semibold truncate ${
-                                  isChecked ? 'line-through text-neutral-500' : 'text-neutral-950'
-                                }`}
-                              >
-                                {item.title || 'Вакансия'}
-                              </span>
-                            )}
+                                <div className="flex-1 min-w-0 space-y-0.5">
+                                  <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                                    {item.vac_url ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => openExternalUrl(item.vac_url)}
+                                        className={`text-xs font-semibold text-left truncate max-w-full hover:underline cursor-pointer ${
+                                          isChecked ? 'line-through text-neutral-500' : 'text-neutral-100'
+                                        }`}
+                                        title={`Открыть вакансию: ${item.vac_url}`}
+                                      >
+                                        {item.title || 'Вакансия'}
+                                      </button>
+                                    ) : (
+                                      <span
+                                        className={`text-xs font-semibold truncate ${
+                                          isChecked ? 'line-through text-neutral-500' : 'text-neutral-100'
+                                        }`}
+                                      >
+                                        {item.title || 'Вакансия'}
+                                      </span>
+                                    )}
 
-                            {item.company && item.company !== 'Company hidden' && (
-                              <span className="text-[11px] text-neutral-500 truncate">
-                                · {item.company}
-                              </span>
-                            )}
+                                    {item.company && item.company !== 'Company hidden' && (
+                                      <span className="text-[11px] text-neutral-500 truncate">
+                                        · {item.company}
+                                      </span>
+                                    )}
 
-                            {item.score && Number(item.score) > 0 && (
-                              <span className="text-[10px] font-mono font-bold text-neutral-600 shrink-0">
-                                {item.score}/10
-                              </span>
-                            )}
+                                    {item.score && Number(item.score) > 0 && (
+                                      <span className="text-[10px] font-mono font-bold text-neutral-300 shrink-0">
+                                        {item.score}/10
+                                      </span>
+                                    )}
 
-                            {item.source && (
-                              <span className="text-[9px] font-mono uppercase text-neutral-400 shrink-0">
-                                {item.source}
-                              </span>
-                            )}
-                          </div>
+                                    {item.source && (
+                                      <span className="text-[9px] font-mono uppercase text-neutral-600 shrink-0">
+                                        {item.source}
+                                      </span>
+                                    )}
+                                  </div>
 
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            {ch === 'telegram' && tgInfo && (
-                              <>
-                                {tgInfo.href ? (
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    {ch === 'telegram' && tgInfo && (
+                                      <>
+                                        {tgInfo.href ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => openExternalUrl(tgInfo.href)}
+                                            className="inline-flex items-center gap-1 text-[11px] font-mono font-bold text-neutral-200 hover:text-white hover:underline cursor-pointer truncate"
+                                            title={`Открыть ${tgInfo.href}`}
+                                          >
+                                            <span className="truncate">{tgInfo.display}</span>
+                                            <ExternalLink className="w-2.5 h-2.5 text-neutral-500 shrink-0" />
+                                          </button>
+                                        ) : (
+                                          <span className="text-[11px] font-mono font-bold text-neutral-200 truncate">
+                                            {tgInfo.display}
+                                          </span>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={() => copyText(tgInfo.display, `tg-${item.id}`)}
+                                          className="p-0.5 text-neutral-500 hover:text-neutral-100 cursor-pointer shrink-0"
+                                          title="Скопировать логин"
+                                          aria-label={`Скопировать логин ${tgInfo.display}`}
+                                        >
+                                          {copiedKey === `tg-${item.id}` ? (
+                                            <Check className="w-3 h-3 text-white" />
+                                          ) : (
+                                            <Copy className="w-3 h-3" />
+                                          )}
+                                        </button>
+                                      </>
+                                    )}
+
+                                    {ch === 'email' && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={() => openExternalUrl(buildGmailComposeUrl(item))}
+                                          className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold text-neutral-200 hover:text-white hover:underline cursor-pointer truncate"
+                                          title={`Открыть черновик в Gmail для ${item.target}`}
+                                        >
+                                          <span className="truncate">{item.target}</span>
+                                          <ExternalLink className="w-2.5 h-2.5 text-neutral-500 shrink-0" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => copyText(item.target, `em-${item.id}`)}
+                                          className="p-0.5 text-neutral-500 hover:text-neutral-100 cursor-pointer shrink-0"
+                                          title="Скопировать email"
+                                          aria-label={`Скопировать email ${item.target}`}
+                                        >
+                                          {copiedKey === `em-${item.id}` ? (
+                                            <Check className="w-3 h-3 text-white" />
+                                          ) : (
+                                            <Copy className="w-3 h-3" />
+                                          )}
+                                        </button>
+                                      </>
+                                    )}
+
+                                    {(ch === 'ats' || ch === 'failed') && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={() => openExternalUrl(item.target || item.vac_url)}
+                                          className="inline-flex items-center gap-1 text-[11px] font-mono text-neutral-400 hover:text-neutral-100 hover:underline cursor-pointer truncate max-w-full"
+                                          title={`Перейти на сайт для ручного заполнения: ${item.target || item.vac_url}`}
+                                        >
+                                          <span className="truncate">{formatShortUrl(item.target || item.vac_url)}</span>
+                                          <ExternalLink className="w-2.5 h-2.5 text-neutral-500 shrink-0" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => copyText(item.target || item.vac_url, `ats-${item.id}`)}
+                                          className="p-0.5 text-neutral-500 hover:text-neutral-100 cursor-pointer shrink-0"
+                                          title="Скопировать ссылку"
+                                          aria-label={`Скопировать ссылку ${item.target || item.vac_url}`}
+                                        >
+                                          {copiedKey === `ats-${item.id}` ? (
+                                            <Check className="w-3 h-3 text-white" />
+                                          ) : (
+                                            <Copy className="w-3 h-3" />
+                                          )}
+                                        </button>
+                                      </>
+                                    )}
+                                  </div>
+                                  {ch === 'failed' && item.error_msg && (
+                                    <div className="text-[10px] text-neutral-500 truncate" title={item.error_msg}>
+                                      {item.error_msg}
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center gap-1 shrink-0 pt-0.5">
                                   <button
                                     type="button"
-                                    onClick={() => openExternalUrl(tgInfo.href)}
-                                    className="inline-flex items-center gap-1 text-[11px] font-mono font-bold text-neutral-950 hover:underline cursor-pointer truncate"
-                                    title={`Открыть ${tgInfo.href}`}
+                                    onClick={() => setPreviewItem(item)}
+                                    className={`h-5 px-2 text-[10px] leading-none rounded-full transition-colors cursor-pointer flex items-center gap-1 ${
+                                      hasCoverLetter
+                                        ? 'bg-neutral-800/70 text-neutral-200 hover:bg-neutral-700 hover:text-white'
+                                        : 'bg-neutral-800/40 text-neutral-500 hover:text-neutral-300'
+                                    }`}
+                                    title={
+                                      hasCoverLetter
+                                        ? 'Посмотреть подготовленное сообщение'
+                                        : 'Подготовленное сообщение отсутствует'
+                                    }
                                   >
-                                    <span className="truncate">{tgInfo.display}</span>
-                                    <ExternalLink className="w-2.5 h-2.5 text-neutral-500 shrink-0" />
+                                    <Eye className="w-3 h-3 shrink-0" />
+                                    <span>{ch === 'email' ? 'Письмо' : 'Текст'}</span>
                                   </button>
-                                ) : (
-                                  <span className="text-[11px] font-mono font-bold text-neutral-950 truncate">
-                                    {tgInfo.display}
-                                  </span>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => copyText(tgInfo.display, `tg-${item.id}`)}
-                                  className="p-0.5 text-neutral-400 hover:text-neutral-950 cursor-pointer shrink-0"
-                                  title="Скопировать логин"
-                                  aria-label={`Скопировать логин ${tgInfo.display}`}
-                                >
-                                  {copiedKey === `tg-${item.id}` ? (
-                                    <Check className="w-3 h-3 text-neutral-950" />
-                                  ) : (
-                                    <Copy className="w-3 h-3" />
-                                  )}
-                                </button>
-                              </>
-                            )}
 
-                            {ch === 'email' && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => openExternalUrl(buildGmailComposeUrl(item))}
-                                  className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold text-neutral-950 hover:underline cursor-pointer truncate"
-                                  title={`Открыть черновик в Gmail для ${item.target}`}
-                                >
-                                  <span className="truncate">{item.target}</span>
-                                  <ExternalLink className="w-2.5 h-2.5 text-neutral-500 shrink-0" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => copyText(item.target, `em-${item.id}`)}
-                                  className="p-0.5 text-neutral-400 hover:text-neutral-950 cursor-pointer shrink-0"
-                                  title="Скопировать email"
-                                  aria-label={`Скопировать email ${item.target}`}
-                                >
-                                  {copiedKey === `em-${item.id}` ? (
-                                    <Check className="w-3 h-3 text-neutral-950" />
-                                  ) : (
-                                    <Copy className="w-3 h-3" />
+                                  {(ch === 'ats' || ch === 'failed') && !isChecked && (
+                                    <button
+                                      type="button"
+                                      disabled={isRunning}
+                                      onClick={() => handleRunSingleItem(item)}
+                                      className={`h-5 px-2 rounded-full transition-colors flex items-center justify-center cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed ${
+                                        isThisItemRunning
+                                          ? 'bg-white text-neutral-950 animate-pulse'
+                                          : 'bg-neutral-800 hover:bg-neutral-700 text-white'
+                                      }`}
+                                      title={ch === 'failed' ? 'Повторить отклик на эту вакансию' : 'Запустить отправку резюме на этом сайте нашими инструментами'}
+                                      aria-label={`Запустить автоотклик для ${item.title || item.target}`}
+                                    >
+                                      <svg className={`w-2.5 h-2.5 ${isThisItemRunning ? 'fill-neutral-950 text-neutral-950' : 'fill-white text-white'}`} viewBox="0 0 24 24">
+                                        <polygon points="6 4 20 12 6 20 6 4" />
+                                      </svg>
+                                    </button>
                                   )}
-                                </button>
-                              </>
-                            )}
 
-                            {(ch === 'ats' || ch === 'failed') && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => openExternalUrl(item.target || item.vac_url)}
-                                  className="inline-flex items-center gap-1 text-[11px] font-mono text-neutral-700 hover:text-neutral-950 hover:underline cursor-pointer truncate max-w-full"
-                                  title={`Перейти на сайт для ручного заполнения: ${item.target || item.vac_url}`}
-                                >
-                                  <span className="truncate">{formatShortUrl(item.target || item.vac_url)}</span>
-                                  <ExternalLink className="w-2.5 h-2.5 text-neutral-500 shrink-0" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => copyText(item.target || item.vac_url, `ats-${item.id}`)}
-                                  className="p-0.5 text-neutral-400 hover:text-neutral-950 cursor-pointer shrink-0"
-                                  title="Скопировать ссылку"
-                                  aria-label={`Скопировать ссылку ${item.target || item.vac_url}`}
-                                >
-                                  {copiedKey === `ats-${item.id}` ? (
-                                    <Check className="w-3 h-3 text-neutral-950" />
-                                  ) : (
-                                    <Copy className="w-3 h-3" />
-                                  )}
-                                </button>
-                              </>
-                            )}
-                          </div>
-                          {ch === 'failed' && item.error_msg && (
-                            <div className="text-[10px] text-neutral-500 truncate" title={item.error_msg}>
-                              {item.error_msg}
+                                  <label
+                                    className={`inline-flex items-center gap-1.5 h-5 px-2 text-[10px] leading-none rounded-full transition-colors cursor-pointer select-none ${
+                                      isChecked
+                                        ? 'bg-white text-neutral-950 font-bold'
+                                        : 'bg-neutral-800/70 hover:bg-neutral-700 text-neutral-300 hover:text-white font-medium'
+                                    } ${isBusy ? 'opacity-50 pointer-events-none' : ''}`}
+                                    title={
+                                      isChecked
+                                        ? 'Засчитано как ручной отклик (нажмите, чтобы снять отметку)'
+                                        : 'Отметить как обработанное вручную и засчитать в карточку отзывов'
+                                    }
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={isChecked}
+                                      disabled={isBusy}
+                                      onChange={() => handleToggleManual(item)}
+                                      className="deferred-manual-checkbox"
+                                      aria-label={`Обработано: ${item.title || item.target}`}
+                                    />
+                                    <span>Обработано</span>
+                                  </label>
+
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => handleDeleteItem(item)}
+                                    className="h-5 px-1.5 rounded-full text-neutral-500 hover:text-white hover:bg-neutral-800 transition-colors cursor-pointer disabled:opacity-30 flex items-center justify-center"
+                                    title="Удалить ссылку из очереди (невалидна или устарела)"
+                                    aria-label={`Удалить ${item.title || item.target} из очереди`}
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
                             </div>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-1 shrink-0 pt-0.5">
-                          <button
-                            type="button"
-                            onClick={() => setPreviewItem(item)}
-                            className={`px-1.5 py-1 text-[10px] font-mono border rounded-none transition-colors cursor-pointer flex items-center gap-1 ${
-                              hasCoverLetter
-                                ? 'bg-white border-neutral-300 text-neutral-800 hover:border-neutral-950'
-                                : 'bg-white border-neutral-200 text-neutral-400 hover:text-neutral-700'
-                            }`}
-                            title={
-                              hasCoverLetter
-                                ? 'Посмотреть подготовленное сообщение'
-                                : 'Подготовленное сообщение отсутствует'
-                            }
-                          >
-                            <Eye className="w-3 h-3 shrink-0" />
-                            <span>{ch === 'email' ? 'Письмо' : 'Текст'}</span>
-                          </button>
-
-                          {(ch === 'ats' || ch === 'failed') && !isChecked && (
-                            <button
-                              type="button"
-                              disabled={isRunning}
-                              onClick={() => handleRunSingleItem(item)}
-                              className={`px-2 py-1 text-[10px] font-mono rounded-none transition-colors flex items-center justify-center cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed ${
-                                isThisItemRunning
-                                  ? 'bg-neutral-950 text-white animate-pulse'
-                                  : 'bg-neutral-950 hover:bg-neutral-800 text-white'
-                              }`}
-                              title={ch === 'failed' ? 'Повторить отклик на эту вакансию' : 'Запустить отправку резюме на этом сайте нашими инструментами'}
-                              aria-label={`Запустить автоотклик для ${item.title || item.target}`}
-                            >
-                              <Play className="w-3 h-3 fill-current" />
-                            </button>
-                          )}
-
-                          <label
-                            className={`inline-flex items-center gap-1.5 px-2 py-1 text-[10px] font-mono border rounded-none transition-colors cursor-pointer select-none ${
-                              isChecked
-                                ? 'bg-neutral-950 border-neutral-950 text-white font-bold'
-                                : 'bg-white border-neutral-300 hover:border-neutral-950 text-neutral-900 font-medium'
-                            } ${isBusy ? 'opacity-50 pointer-events-none' : ''}`}
-                            title={
-                              isChecked
-                                ? 'Засчитано как ручной отклик (нажмите, чтобы снять отметку)'
-                                : 'Отметить как обработанное вручную и засчитать в карточку отзывов'
-                            }
-                          >
-                            <input
-                              type="checkbox"
-                              checked={isChecked}
-                              disabled={isBusy}
-                              onChange={() => handleToggleManual(item)}
-                              className="deferred-manual-checkbox"
-                              aria-label={`Обработано: ${item.title || item.target}`}
-                            />
-                            <span>Обработано</span>
-                          </label>
-
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => handleDeleteItem(item)}
-                            className="p-1 text-neutral-400 hover:text-neutral-950 hover:bg-neutral-100 rounded-none transition-colors cursor-pointer disabled:opacity-30"
-                            title="Удалить ссылку из очереди (невалидна или устарела)"
-                            aria-label={`Удалить ${item.title || item.target} из очереди`}
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    )
-                  })}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
                 </div>
-              )}
-            </section>
-          )
-        })}
+              </div>
+            )
+          })}
+        </div>
       </div>
 
       <dialog
         ref={dialogRef}
         {...({ closedby: 'any' } as Record<string, string>)}
         aria-labelledby="deferred-preview-title"
-        className="w-[min(560px,92vw)] max-h-[82vh] p-0 bg-white text-neutral-950 border border-neutral-900 shadow-2xl rounded-none m-auto open:flex flex-col overflow-hidden"
+        className="w-[min(560px,92vw)] max-h-[82vh] p-0 bg-neutral-900 text-neutral-100 border border-neutral-700 shadow-2xl rounded-lg m-auto open:flex flex-col overflow-hidden"
       >
         {previewItem && (
           <>
-            <div className="flex items-start justify-between gap-3 px-4 py-3 bg-neutral-100 border-b border-neutral-200 shrink-0">
+            <div className="flex items-start justify-between gap-3 px-4 py-3 bg-neutral-800/60 border-b border-neutral-700 shrink-0">
               <div className="min-w-0 space-y-0.5">
                 <div className="flex items-center gap-2">
-                  <span className="px-1.5 py-0.5 text-[10px] font-mono font-bold uppercase bg-neutral-950 text-white">
+                  <span className="px-1.5 py-0.5 text-[10px] font-mono font-bold uppercase bg-neutral-800 text-neutral-100">
                     {previewItem.channel_type === 'email'
                       ? 'Gmail'
                       : previewItem.channel_type === 'telegram'
@@ -766,15 +877,15 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
                       : 'ATS'}
                   </span>
                   {previewItem.score && Number(previewItem.score) > 0 && (
-                    <span className="text-[11px] font-mono font-bold text-neutral-600">
+                    <span className="text-[11px] font-mono font-bold text-neutral-400">
                       Оценка: {previewItem.score}/10
                     </span>
                   )}
                 </div>
-                <h1 id="deferred-preview-title" className="text-sm font-bold text-neutral-950 break-words">
+                <h1 id="deferred-preview-title" className="text-sm font-bold text-neutral-100 break-words">
                   {previewItem.title || 'Подготовленное сообщение'}
                 </h1>
-                <div className="text-xs font-mono text-neutral-600 break-all">
+                <div className="text-xs font-mono text-neutral-400 break-all">
                   {previewItem.company && previewItem.company !== 'Company hidden'
                     ? `${previewItem.company} · `
                     : ''}
@@ -785,23 +896,23 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
               <button
                 type="button"
                 onClick={() => dialogRef.current?.close()}
-                className="px-2 py-1 text-xs font-mono font-bold bg-neutral-200 hover:bg-neutral-300 text-neutral-900 rounded-none cursor-pointer shrink-0"
+                className="px-2 py-1 text-xs font-mono font-bold bg-neutral-800 hover:bg-neutral-700 text-neutral-100 rounded-full cursor-pointer shrink-0"
                 aria-label="Закрыть окно просмотра"
               >
                 ✕
               </button>
             </div>
 
-            <div className="flex-1 min-h-0 overflow-y-auto scroll-light p-4 space-y-3">
+            <div className="flex-1 min-h-0 overflow-y-auto scroll-dark p-4 space-y-3">
               {previewItem.channel_type === 'email' && (
-                <div className="text-xs font-mono bg-neutral-50 border border-neutral-200 px-3 py-2 space-y-1">
+                <div className="text-xs font-mono bg-neutral-950 border border-neutral-800 px-3 py-2 space-y-1">
                   <div>
                     <span className="text-neutral-500">Кому: </span>
-                    <span className="font-semibold text-neutral-900 select-all">{previewItem.target}</span>
+                    <span className="font-semibold text-neutral-100 select-all">{previewItem.target}</span>
                   </div>
                   <div>
                     <span className="text-neutral-500">Тема: </span>
-                    <span className="text-neutral-900 select-all">
+                    <span className="text-neutral-100 select-all">
                       {previewItem.title ? `Отклик на вакансию: ${previewItem.title}` : 'Отклик на вакансию'}
                     </span>
                   </div>
@@ -813,18 +924,18 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
                   Подготовленный текст сообщения
                 </div>
                 {previewItem.cover_letter && previewItem.cover_letter.trim().length > 0 ? (
-                  <div className="p-3 bg-neutral-50 border border-neutral-200 text-xs leading-relaxed text-neutral-900 whitespace-pre-wrap select-text font-sans">
+                  <div className="p-3 bg-neutral-950 border border-neutral-800 text-xs leading-relaxed text-neutral-100 whitespace-pre-wrap select-text font-sans">
                     {previewItem.cover_letter}
                   </div>
                 ) : (
-                  <div className="p-3 bg-neutral-50 border border-dashed border-neutral-300 text-xs text-neutral-500 font-mono">
+                  <div className="p-3 bg-neutral-950 border border-dashed border-neutral-700 text-xs text-neutral-500 font-mono">
                     Текст сообщения еще не подготовлен (для коротких анонсов письмо генерируется нейросетью при переходе на страницу вакансии).
                   </div>
                 )}
               </div>
             </div>
 
-            <div className="flex items-center justify-between gap-2 px-4 py-3 bg-neutral-100 border-t border-neutral-200 shrink-0">
+            <div className="flex items-center justify-between gap-2 px-4 py-3 bg-neutral-800/60 border-t border-neutral-700 shrink-0">
               <div className="flex items-center gap-2">
                 {previewItem.cover_letter && previewItem.cover_letter.trim().length > 0 && (
                   <button
@@ -834,7 +945,7 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
                       setCopiedPreview(true)
                       setTimeout(() => setCopiedPreview(false), 1500)
                     }}
-                    className="px-3 py-1.5 text-xs font-bold bg-neutral-950 hover:bg-neutral-800 text-white rounded-none cursor-pointer flex items-center gap-1.5"
+                    className="px-3 py-1.5 text-xs font-bold bg-white hover:bg-neutral-200 text-neutral-950 rounded-full cursor-pointer flex items-center gap-1.5"
                   >
                     {copiedPreview ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                     <span>{copiedPreview ? 'Скопировано' : 'Копировать текст'}</span>
@@ -845,7 +956,7 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
                   <button
                     type="button"
                     onClick={() => openExternalUrl(buildGmailComposeUrl(previewItem))}
-                    className="px-3 py-1.5 text-xs font-semibold bg-white hover:bg-neutral-200 text-neutral-900 border border-neutral-300 rounded-none cursor-pointer flex items-center gap-1.5"
+                    className="px-3 py-1.5 text-xs font-semibold bg-neutral-800 hover:bg-neutral-700 text-neutral-100 rounded-full cursor-pointer flex items-center gap-1.5"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
                     <span>Открыть в Gmail</span>
@@ -859,7 +970,7 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
                       const info = normalizeTelegramTarget(previewItem.target)
                       if (info.href) openExternalUrl(info.href)
                     }}
-                    className="px-3 py-1.5 text-xs font-semibold bg-white hover:bg-neutral-200 text-neutral-900 border border-neutral-300 rounded-none cursor-pointer flex items-center gap-1.5"
+                    className="px-3 py-1.5 text-xs font-semibold bg-neutral-800 hover:bg-neutral-700 text-neutral-100 rounded-full cursor-pointer flex items-center gap-1.5"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
                     <span>Открыть Telegram</span>
@@ -870,7 +981,7 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
                   <button
                     type="button"
                     onClick={() => openExternalUrl(previewItem.target)}
-                    className="px-3 py-1.5 text-xs font-semibold bg-white hover:bg-neutral-200 text-neutral-900 border border-neutral-300 rounded-none cursor-pointer flex items-center gap-1.5"
+                    className="px-3 py-1.5 text-xs font-semibold bg-neutral-800 hover:bg-neutral-700 text-neutral-100 rounded-full cursor-pointer flex items-center gap-1.5"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
                     <span>Открыть сайт</span>
@@ -882,7 +993,7 @@ export const DeferredDetailsPanel: React.FC<DeferredDetailsPanelProps> = ({
                 type="button"
                 autoFocus
                 onClick={() => dialogRef.current?.close()}
-                className="px-3 py-1.5 text-xs font-semibold bg-neutral-200 hover:bg-neutral-300 text-neutral-900 rounded-none cursor-pointer"
+                className="px-3 py-1.5 text-xs font-semibold bg-neutral-800 hover:bg-neutral-700 text-neutral-200 rounded-full cursor-pointer"
               >
                 Закрыть
               </button>

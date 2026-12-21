@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """
-gmail_inbox_agent.py — Автономный агент обработки почты Gmail соискателя:
+gmail_inbox_agent.py — Автономный агент обработки почты Gmail соискателя через Gmail API (чистый REST).
+
 1. ВХОДЯЩИЕ (Inbox):
-   - Анализирует каждое входящее письмо через LLM (qwen/qwen3.5-9b).
-   - Если отказ по вакансии -> перемещает на ярлык "Отказ" и архивирует (удаляет из Входящих).
-   - Если автоподтверждение получения отклика -> перемещает на ярлык "Ожидание" (не оставляя во Входящих).
-   - Если просят резюме / стандартный вопрос -> отвечает с CV (PDF) и перемещает в "Ожидание".
-   - Если нейросеть не уверена / нестандартный вопрос / выбор слотов на интервью ->
-     перемещает на ярлык "Внимание" и отправляет macOS уведомление.
+   - Анализирует каждое входящее письмо через LLM (структура трета берётся из Gmail API, без браузерной DOM-автоматизации).
+   - Если отказ по вакансии -> навешивает ярлык "Отказ" и убирает из Входящих (labels.modify).
+   - Если автоподтверждение получения отклика -> ярлык "Ожидание" (не оставляя во Входящих).
+   - Если просят резюме / стандартный вопрос -> отвечает с CV (PDF-вложение raw MIME) и перемещает в "Ожидание".
+   - Если нейросеть не уверена / нестандартный вопрос -> ярлык "Внимание" + macOS уведомление.
 
 2. ИСХОДЯЩИЕ И НАПОМИНАНИЯ (Follow-up & Silent Rejection):
-   - Проверяет отправленные отклики:
-     * Если прошло 5-7 дней без ответа -> отправляет ровно 1 тактичный Follow-up в ту же ветку и присваивает ярлык "Ожидание".
-     * Если прошло >= 14 дней (или 7 дней после Follow-up) в тишине ->
-       автоматически присваивает ярлык "Отказ" как молчаливый отказ (Ghosting).
+   - Проверяет отправленные отклики (in:sent):
+     * Если прошло >= followup_min_days дней без ответа -> ровно 1 тактичный Follow-up в ту же ветку + ярлык "Ожидание".
+     * Если прошло >= timeout_days (или 7 дней после Follow-up) в тишине -> ярлык "Отказ" (молчаливый отказ / Ghosting).
+
+3. ОТЧЁТ: пишет data-driven HTML-отчёт (reports/gmail_inbox_report.html) в Gmail-стиле
+   с ярлыками Отказ / Ожидание / Внимание и текстами отправленных ответов.
+
+Авторизация: OAuth Desktop-клиент (client_secret.json) + токен gmail_api_token.json;
+одноразовый вход — auth/gmail_api_login.py. Без токена агент печатает инструкцию и завершается с кодом 3.
 """
 
 import os
@@ -24,8 +29,6 @@ import time
 import hashlib
 import argparse
 from datetime import datetime, timedelta
-from playwright.sync_api import sync_playwright
-from playwright_stealth import Stealth
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(PROJECT_DIR)
@@ -34,23 +37,16 @@ if PROJECT_DIR not in sys.path:
 
 from core.llm import get_llm_client, safe_chat_completion, parse_general_json
 from ats.captcha_solver import notify_macos
-from core.browser_streamer import BrowserStreamer, update_stream, get_active_streamer
-from core.browser_resilience import patch_playwright_resilience
-from auth.auth_verifier import (
-    launch_auth_browser,
-    inject_platform_cookies,
-    auto_handle_google_account_chooser,
-    cleanup_stale_singleton_lock as auth_cleanup_lock
-)
 from core import db
-
-patch_playwright_resilience()
+from core import gmail_api
 
 CONFIG_PATH = os.path.abspath("./config.json")
 
 LABEL_REJECTION = "Отказ"
 LABEL_ATTENTION = "Внимание"
 LABEL_WAITING = "Ожидание"
+
+REPORT_PATH = os.path.join(PROJECT_DIR, "reports", "gmail_inbox_report.html")
 
 MONTH_MAP = {
     "янв": 1, "фев": 2, "мар": 3, "апр": 4, "май": 5, "мая": 5, "июн": 6,
@@ -76,6 +72,10 @@ def save_json(path, data):
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e:
         print(f"Ошибка сохранения {path}: {e}")
+
+# ---------------------------------------------------------------------------
+# Кэш обработанных цепочек (SQLite gmail_threads)
+# ---------------------------------------------------------------------------
 
 def load_processed_threads() -> dict:
     """Загружает обработанные цепочки писем из SQLite."""
@@ -124,7 +124,7 @@ def _is_own_sender(sender_str: str, cfg: dict = None) -> bool:
     return s_low in {"я", "me"}
 
 def _build_gmail_cache_index(cache: dict) -> dict:
-    """Строит индекс быстрого поиска по row_thread_id, last_msg_id и row_sig до открытия письма."""
+    """Строит индекс быстрого поиска по row_thread_id, last_msg_id и row_sig."""
     index = {
         "by_row_tid": {},
         "by_last_msg_id": {},
@@ -230,116 +230,22 @@ def _row_metadata_updates(row_info: dict, num_msgs: int = None, last_sender: str
         upd["body_hash"] = body_hash
     return upd
 
-def extract_gmail_row_info(row) -> dict:
-    """Извлекает идентификаторы цепочки и сигналы активности из строки Gmail tr.zA за один evaluate."""
-    info = row.evaluate("""(tr) => {
-        const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
-        const rowThreadIds = [];
-        const seenTid = new Set();
-        const addTid = (v) => {
-            const s = (v || '').trim();
-            if (s && !seenTid.has(s)) {
-                seenTid.add(s);
-                rowThreadIds.push(s);
-            }
-        };
-        const tidAttrs = ['data-legacy-thread-id', 'data-thread-perm-id', 'data-thread-id'];
-        for (const attr of tidAttrs) {
-            addTid(tr.getAttribute(attr));
-            tr.querySelectorAll('[' + attr + ']').forEach(el => addTid(el.getAttribute(attr)));
-        }
-
-        let lastMsgId = '';
-        const msgAttrs = ['data-legacy-last-message-id', 'data-last-message-id', 'data-legacy-message-id', 'data-message-id'];
-        for (const attr of msgAttrs) {
-            const v = (tr.getAttribute(attr) || '').trim();
-            if (v) { lastMsgId = v; break; }
-            const sub = tr.querySelector('[' + attr + ']');
-            if (sub) {
-                const sv = (sub.getAttribute(attr) || '').trim();
-                if (sv) { lastMsgId = sv; break; }
-            }
-        }
-
-        const isUnread = tr.classList.contains('zE');
-
-        const senderParts = [];
-        const seenSender = new Set();
-        tr.querySelectorAll('.yW .zF, .yW .yP, .yW span[email]').forEach(el => {
-            const t = norm(el.innerText || el.textContent);
-            if (t && !seenSender.has(t)) {
-                seenSender.add(t);
-                senderParts.push(t);
-            }
-        });
-        if (!senderParts.length) {
-            tr.querySelectorAll('.zF, .bA4 span').forEach(el => {
-                const t = norm(el.innerText || el.textContent);
-                if (t && !seenSender.has(t)) {
-                    seenSender.add(t);
-                    senderParts.push(t);
-                }
-            });
-        }
-        let senderName = senderParts.join(', ');
-        if (!senderName) {
-            const yw = tr.querySelector('.yW');
-            senderName = yw ? norm(yw.innerText || yw.textContent) : '';
-        }
-        if (!senderName) senderName = 'Unknown';
-
-        const senderEmails = [];
-        const seenEmails = new Set();
-        tr.querySelectorAll('span[email]').forEach(el => {
-            const em = (el.getAttribute('email') || '').trim().toLowerCase();
-            if (em && !seenEmails.has(em)) {
-                seenEmails.add(em);
-                senderEmails.push(em);
-            }
-        });
-
-        let msgCount = 1;
-        const cntEl = tr.querySelector('.bx0');
-        if (cntEl) {
-            const digits = (cntEl.innerText || cntEl.textContent || '').replace(/\\D+/g, '');
-            if (digits) {
-                const parsed = parseInt(digits, 10);
-                if (!Number.isNaN(parsed) && parsed > 0) msgCount = parsed;
-            }
-        }
-
-        const subjEl = tr.querySelector('.bog') || tr.querySelector('.bqe') || tr.querySelector('.y6');
-        const subject = subjEl ? norm(subjEl.innerText || subjEl.textContent) : '';
-
-        const snipEl = tr.querySelector('.y2');
-        const snippet = snipEl ? norm(snipEl.innerText || snipEl.textContent) : '';
-
-        const dateEl = tr.querySelector('.xW.xY') || tr.querySelector('.xW') || tr.querySelector('td.xW span');
-        const dateStr = dateEl ? norm(dateEl.innerText || dateEl.textContent) : '';
-
-        const dateTitleEl = tr.querySelector('td.xW span[title], td.xW [aria-label], .xW[title]');
-        const dateTitle = dateTitleEl ? norm(dateTitleEl.getAttribute('title') || dateTitleEl.getAttribute('aria-label')) : '';
-
-        const isAd = Boolean(
-            tr.querySelector('.ast, .aRv, [data-ad-id]') ||
-            /^(Реклама|Ad)\\s*[·•]/i.test(subject)
-        );
-
-        return {
-            row_thread_ids: rowThreadIds,
-            row_thread_id: rowThreadIds[0] || '',
-            last_msg_id: lastMsgId,
-            is_unread: isUnread,
-            sender_name: senderName,
-            sender_emails: senderEmails,
-            msg_count: msgCount,
-            subject: subject,
-            snippet: snippet,
-            date_str: dateStr,
-            date_title: dateTitle,
-            is_ad: isAd,
-        };
-    }""")
+def thread_to_row_info(parsed: dict) -> dict:
+    """Преобразует полностью разобранный тред Gmail API в row_info-совместимый dict для кэш-логики."""
+    info = {
+        "row_thread_ids": [parsed.get("thread_id", "")],
+        "row_thread_id": parsed.get("thread_id", ""),
+        "last_msg_id": parsed.get("last_msg_id", ""),
+        "is_unread": bool(parsed.get("is_unread")),
+        "sender_name": parsed.get("sender_name") or "Unknown",
+        "sender_emails": [parsed.get("sender_email", "")] if parsed.get("sender_email") else [],
+        "msg_count": int(parsed.get("msg_count") or 1),
+        "subject": parsed.get("subject") or "",
+        "snippet": parsed.get("snippet") or "",
+        "date_str": parsed["date"].strftime("%d %b %Y") if parsed.get("date") else "",
+        "date_title": parsed["date"].isoformat() if parsed.get("date") else "",
+        "is_ad": False,
+    }
     row_sig, content_sig = _compute_row_signatures(
         info.get("sender_name", ""),
         info.get("subject", ""),
@@ -398,7 +304,7 @@ def _has_opened_thread_new_activity(
     cached: dict,
     cfg: dict = None,
 ) -> bool:
-    """Проверяет после открытия письма, появились ли новые сообщения по сравнению с кэшем (в т.ч. для старых записей БД)."""
+    """Проверяет по содержимому трета, появились ли новые сообщения (в т.ч. для старых записей БД без msg-идентификаторов)."""
     if not cached:
         return True
     if cached.get("body_hash"):
@@ -423,321 +329,8 @@ def notify_user_macos(title, message):
     except Exception:
         pass
 
-def cleanup_stale_singleton_lock(data_dir):
-    for fname in ["SingletonLock", "SingletonCookie", "SingletonSocket"]:
-        lock_file = os.path.join(data_dir, fname)
-        if os.path.exists(lock_file) or os.path.islink(lock_file):
-            try:
-                os.remove(lock_file)
-            except Exception:
-                pass
-
-def resolve_gmail_data_dir():
-    """Определяет директорию профиля Chromium с активной сессией Gmail."""
-    gm_dir = os.path.abspath("./gmail_browser_data")
-    os.makedirs(gm_dir, exist_ok=True)
-    return gm_dir
-
-def extract_thread_id(url: str) -> str:
-    """Извлекает уникальный thread ID из URL Gmail (например, FMfcgzQjgqT...)."""
-    if not url:
-        return ""
-    if "#" in url:
-        fragment = url.split("#")[-1]
-        parts = [p for p in fragment.split("/") if p]
-        if parts:
-            last_part = parts[-1].split("?")[0]
-            if (
-                len(parts) >= 2
-                and last_part.lower() not in ["inbox", "sent", "all", "starred", "trash", "spam"]
-                and not re.match(r"^p\d+$", last_part.lower())
-            ):
-                return last_part
-    return ""
-
-def is_context_alive(context) -> bool:
-    """Проверяет реальную доступность контекста Chromium через активный RPC-запрос."""
-    if not context:
-        return False
-    try:
-        context.cookies()
-        return True
-    except Exception:
-        return False
-
-def ensure_active_page(context, current_page=None):
-    """
-    Гарантирует наличие живой активной страницы Gmail,
-    создавая новую при падении или закрытии страницы.
-    """
-    if not is_context_alive(context):
-        return None
-
-    try:
-        if current_page and not current_page.is_closed():
-            curr_u = getattr(current_page, "url", "") or ""
-            if any(d in curr_u for d in ["mail.google.com", "accounts.google.com"]):
-                streamer = get_active_streamer()
-                if streamer and streamer.active_page != current_page:
-                    streamer.attach(current_page, context)
-                return current_page
-            try:
-                current_page.goto("https://mail.google.com/mail/u/0/#inbox", wait_until="domcontentloaded", timeout=25000)
-                streamer = get_active_streamer()
-                if streamer and streamer.active_page != current_page:
-                    streamer.attach(current_page, context)
-                return current_page
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-    try:
-        for tab in context.pages:
-            try:
-                if not tab.is_closed() and any(d in getattr(tab, "url", "") for d in ["mail.google.com", "accounts.google.com"]):
-                    streamer = get_active_streamer()
-                    if streamer and streamer.active_page != tab:
-                        streamer.attach(tab, context)
-                    return tab
-            except Exception:
-                pass
-
-        new_p = context.new_page()
-        try:
-            Stealth().apply_stealth_sync(new_p)
-        except Exception:
-            pass
-        streamer = get_active_streamer()
-        if streamer:
-            streamer.attach(new_p, context)
-        return new_p
-    except Exception as e:
-        print(f"[ensure_active_page] Ошибка восстановления страницы: {e}")
-        return None
-
-def respawn_gmail_session(p, data_dir, headless, streamer, target_hash="#inbox", old_context=None):
-    """
-    Выполняет полный перезапуск новой сессии браузера Gmail при сбое или падении процесса.
-    """
-    print(f"[Gmail Agent] Автовосстановление сессии браузера (цель: {target_hash})...")
-    if old_context is not None:
-        try:
-            old_context.close()
-        except Exception:
-            pass
-        time.sleep(0.8)
-
-    try:
-        auth_cleanup_lock(data_dir)
-        cleanup_stale_singleton_lock(data_dir)
-        new_ctx = launch_auth_browser(
-            p,
-            user_data_dir=data_dir,
-            headless=headless,
-            viewport={"width": 1080, "height": 1920},
-            offscreen_mode=headless,
-            prefer_system_chrome=True,
-        )
-        inject_platform_cookies(new_ctx, "https://mail.google.com")
-        new_p = new_ctx.pages[0] if (new_ctx.pages and not new_ctx.pages[0].is_closed()) else new_ctx.new_page()
-        Stealth().apply_stealth_sync(new_p)
-        if streamer:
-            streamer.attach(new_p, new_ctx)
-        target_url = f"https://mail.google.com/mail/u/0/{target_hash}"
-        new_p.goto(target_url, wait_until="domcontentloaded", timeout=45000)
-        new_p.wait_for_timeout(2500)
-        auto_handle_google_account_chooser(new_p)
-        for _ in range(12):
-            if _query_first_visible(new_p, ["div.D.E.G-atb", "h2.hP", "div.a3s.aiL", "tr.zA"]):
-                break
-            new_p.wait_for_timeout(500)
-        if not is_context_alive(new_ctx) or new_p.is_closed():
-            try:
-                new_ctx.close()
-            except Exception:
-                pass
-            return None, None
-        return new_ctx, new_p
-    except Exception as e_respawn:
-        print(f"[Gmail Agent] Не удалось перезапустить сессию браузера: {e_respawn}")
-        return None, None
-
-def _query_first_visible(page, selectors: list, root=None):
-    """Возвращает первый реально видимый элемент из списка селекторов (защита от скрытых дублей Gmail SPA)."""
-    target = root or page
-    if not target:
-        return None
-    for sel in selectors:
-        try:
-            els = target.query_selector_all(sel)
-            for el in els:
-                try:
-                    if el.is_visible():
-                        return el
-                except Exception:
-                    continue
-        except Exception:
-            continue
-    return None
-
-def _is_folder_list_url(curr_url: str, folder_hash: str) -> bool:
-    """Проверяет, находится ли Gmail в списке писем папки (включая страницы пагинации /p2, /p3)."""
-    if not curr_url or folder_hash not in curr_url:
-        return False
-    tail = curr_url.split(folder_hash, 1)[-1].split("?")[0].strip()
-    return tail == "" or bool(re.match(r"^/p\d+$", tail))
-
-def _ensure_gmail_folder_view(context, page, folder_hash: str, back_selectors: list):
-    """Гарантирует возврат к указанному разделу Gmail (#inbox или #sent) и живую страницу."""
-    page = ensure_active_page(context, page)
-    if not page or page.is_closed() or not is_context_alive(context):
-        return None
-
-    try:
-        curr_url = getattr(page, "url", "") or ""
-        if _is_folder_list_url(curr_url, folder_hash):
-            return page
-
-        back_btn = _query_first_visible(page, back_selectors)
-        if back_btn:
-            try:
-                back_btn.click()
-                for _ in range(12):
-                    page.wait_for_timeout(200)
-                    curr_url = getattr(page, "url", "") or ""
-                    if _is_folder_list_url(curr_url, folder_hash):
-                        return page
-            except Exception:
-                pass
-
-        if not page.is_closed():
-            page.goto(f"https://mail.google.com/mail/u/0/{folder_hash}", wait_until="domcontentloaded", timeout=20000)
-            page.wait_for_timeout(1000)
-    except Exception as e:
-        print(f"[ensure_{folder_hash.lstrip('#')}_view]: {e}")
-
-    if not page or page.is_closed() or not is_context_alive(context):
-        return None
-    return page
-
-def ensure_inbox_view(context, page):
-    """Гарантирует возврат к списку писем во входящих."""
-    return _ensure_gmail_folder_view(
-        context,
-        page,
-        "#inbox",
-        [
-            ".G-atb [act='19']",
-            "div[act='19'][role='button']",
-            "div[title*='Назад к входящим' i]",
-            "div[aria-label*='Назад к входящим' i]",
-            "[data-tooltip*='Назад' i]",
-        ],
-    )
-
-def ensure_sent_view(context, page):
-    """Гарантирует возврат к разделу Отправленные."""
-    return _ensure_gmail_folder_view(
-        context,
-        page,
-        "#sent",
-        [
-            ".G-atb [act='19']",
-            "div[act='19'][role='button']",
-            "div[title*='Назад к' i]",
-        ],
-    )
-
-def ensure_gmail_rows_with_recovery(
-    p,
-    context,
-    page,
-    data_dir: str,
-    headless: bool,
-    streamer,
-    row_selector: str,
-    target_hash: str = "#inbox",
-    wait_polls: int = 8,
-    max_respawns: int = 2,
-):
-    """
-    Гарантирует живую сессию Gmail на целевой вкладке и безопасно получает список строк писем.
-    При падении страницы/контекста (TargetClosedError) автоматически перезапускает сессию.
-    Возвращает (context, page, rows, session_ok).
-    """
-    ensure_view_fn = ensure_sent_view if str(target_hash or "").startswith("#sent") else ensure_inbox_view
-
-    for respawn_try in range(max_respawns + 1):
-        page = ensure_view_fn(context, page)
-        if not page or page.is_closed() or not is_context_alive(context):
-            if respawn_try >= max_respawns or not p or not data_dir:
-                return context, None, [], False
-            print(f"[Gmail Agent] Обнаружен сбой сессии браузера ({target_hash}). Выполняем автовосстановление...")
-            context, page = respawn_gmail_session(
-                p, data_dir, headless, streamer, target_hash=target_hash, old_context=context
-            )
-            if not context or not page:
-                return None, None, [], False
-            continue
-
-        if streamer:
-            try:
-                streamer.process_interactions(page)
-            except Exception:
-                pass
-
-        rows = []
-        session_broken = False
-        try:
-            raw_rows = page.query_selector_all(row_selector)
-            rows = [r for r in raw_rows if r.is_visible()]
-        except Exception as e_q:
-            print(f"[Gmail Agent] Ошибка чтения списка писем ({target_hash}): {e_q}")
-            session_broken = True
-
-        if session_broken or not page or page.is_closed() or not is_context_alive(context):
-            if respawn_try >= max_respawns or not p or not data_dir:
-                return context, None, [], False
-            print(f"[Gmail Agent] Страница/контекст закрыты при чтении {target_hash}. Перезапуск сессии...")
-            context, page = respawn_gmail_session(
-                p, data_dir, headless, streamer, target_hash=target_hash, old_context=context
-            )
-            if not context or not page:
-                return None, None, [], False
-            continue
-
-        if not rows and wait_polls > 0:
-            for _ in range(wait_polls):
-                time.sleep(0.5)
-                if not page or page.is_closed() or not is_context_alive(context):
-                    session_broken = True
-                    break
-                try:
-                    raw_rows = page.query_selector_all(row_selector)
-                    rows = [r for r in raw_rows if r.is_visible()]
-                    if rows:
-                        break
-                except Exception:
-                    session_broken = True
-                    break
-
-            if session_broken:
-                if respawn_try >= max_respawns or not p or not data_dir:
-                    return context, None, [], False
-                context, page = respawn_gmail_session(
-                    p, data_dir, headless, streamer, target_hash=target_hash, old_context=context
-                )
-                if not context or not page:
-                    return None, None, [], False
-                continue
-
-        return context, page, rows, True
-
-    return context, page, [], False
-
 def parse_gmail_date(txt: str, current_year: int = None) -> datetime:
-    """Парсит дату из Gmail интерфейса (русский/английский форматы)."""
+    """Парсит дату из текстовых записей (русский/английский форматы). Оставлен для legacy-кэша."""
     if not txt:
         return None
     if current_year is None:
@@ -812,11 +405,12 @@ def build_followup_message(company: str, vacancy_title: str, is_en: bool = False
             "Email: contact.lindemann@gmail.com"
         )
 
-def find_recipient_email_for_thread(subj: str, company: str, page, applied_history: list) -> str:
+def find_recipient_email_for_thread(subj: str, company: str, applied_history: list, thread: dict = None) -> str:
     """
     Определяет точный email получателя отклика:
-    1. По базе откликов в SQLite (job_agent.db)
-    2. По заголовкам сообщения в интерфейсе Gmail
+    1. По базе откликов в SQLite (job_agent.db).
+    2. По полю To в сообщениях разобранного трета Gmail API (в #sent получатель
+       указан в To-заголовке собственных исходящих сообщений).
     """
     comp_low = company.lower().strip() if company else ""
     subj_low = subj.lower().strip() if subj else ""
@@ -831,17 +425,16 @@ def find_recipient_email_for_thread(subj: str, company: str, page, applied_histo
                 if "contact.lindemann@gmail.com" not in found_em:
                     return found_em
 
-    try:
-        spans = page.query_selector_all("div[role='main'] span[email]")
-        for s in spans:
-            em = (s.get_attribute("email") or "").lower().strip()
-            if not em or "contact.lindemann@gmail.com" in em:
-                continue
-            if any(ign in em for ign in ["sentry", "google", "vercel", "github", "render", "service"]):
-                continue
-            return em
-    except Exception:
-        pass
+    if thread:
+        own_emails = {"contact.lindemann@gmail.com"}
+        for m in thread.get("messages") or []:
+            for addr in re.findall(r'[\w\.-]+@[\w\.-]+\.\w+', m.get("to", "") or ""):
+                em = addr.lower()
+                if em in own_emails:
+                    continue
+                if any(ign in em for ign in ["sentry", "google", "vercel", "github", "render", "service"]):
+                    continue
+                return em
 
     return ""
 
@@ -1006,257 +599,47 @@ def analyze_email_with_llm(client, model_name: str, cfg: dict, email_data: dict,
         }
     }
 
-def get_target_label_variants(name: str) -> list:
-    """Возвращает варианты написания имени ярлыка для надежного поиска в интерфейсе Gmail."""
-    if not name:
-        return []
-    n_str = str(name).strip()
-    n_low = n_str.lower()
-    vars = [n_str, n_str.capitalize(), n_low, n_str.title()]
-    if "отказ" in n_low:
-        vars.extend(["Отказ", "отказ", "Поиск работы (отказ)"])
-    elif "вниман" in n_low:
-        vars.extend(["Внимание", "внимание", "Поиск работы (внимание)"])
-    elif "ожидан" in n_low:
-        vars.extend(["Ожидание", "ожидание", "Поиск работы (ожидание)"])
-    return list(dict.fromkeys(vars))
+# ---------------------------------------------------------------------------
+# Тонкие обёртки над Gmail API (имена сохранены для тестов, мокаются на уровне модуля)
+# ---------------------------------------------------------------------------
 
-def _find_visible_label_menu_item(page, variants: list):
-    """Ищет пункт целевого ярлыка внутри открытого видимого меню Gmail (сначала точное совпадение, затем подстроку)."""
-    visible_menus = [m for m in page.query_selector_all("div[role='menu'], div.J-M") if m.is_visible()]
-    if not visible_menus:
-        return None
-    menu = visible_menus[-1]
-    candidates = menu.query_selector_all("div[role='menuitem'], div[role='menuitemcheckbox'], div.J-N, div.J-LC, div[role='option']")
-    for exact in (True, False):
-        for v in variants:
-            v_low = v.lower().strip()
-            for el in candidates:
-                try:
-                    if not el.is_visible():
-                        continue
-                    txt = (el.inner_text() or el.get_attribute("title") or "").strip().lower()
-                    if not txt:
-                        continue
-                    if (exact and txt == v_low) or (not exact and v_low in txt):
-                        return el
-                except Exception:
-                    continue
-    return None
-
-def apply_label_and_remove_inbox(page, target_label_name: str) -> bool:
-    """
-    Перемещает цепочку писем из Входящих в указанный ярлык через кнопку 'Переместить в' (Move to).
-    """
-    if not page:
-        return False
+def apply_label_and_remove_inbox(service, thread_id: str, target_label_name: str) -> bool:
+    """Навешивает ярлык на тред и убирает его из Входящих (labels.modify через API)."""
     try:
-        if getattr(page, "is_closed", lambda: True)():
-            return False
-    except Exception:
-        return False
-
-    variants = get_target_label_variants(target_label_name)
-
-    try:
-        move_btn = _query_first_visible(page, [
-            "div.D.E.G-atb div[data-tooltip*='Переместить в' i]",
-            "div.D.E.G-atb div[aria-label*='Переместить' i]",
-            "div.D.E.G-atb div[title*='Переместить в' i]",
-            "div.D.E.G-atb div.ns",
-            "div[role='button'][data-tooltip*='Переместить' i]",
-            "div[role='button'][aria-label*='Переместить' i]",
-            "div[role='button'][title*='Переместить' i]",
-            "div[role='button'][data-tooltip*='Move to' i]",
-            "div[role='button'][aria-label*='Move to' i]",
-            "div[role='button'][title*='Move to' i]",
-            "div.ns[role='button']",
-        ])
-        if not move_btn:
-            print(f"[Gmail] Кнопка 'Переместить в' не найдена на странице — письмо '{target_label_name}' не перемещено.")
-            return False
-
-        move_btn.click()
-        page.wait_for_timeout(600)
-
-        item = _find_visible_label_menu_item(page, variants)
-
-        if not item:
-            menu_input = _query_first_visible(page, [
-                "div[role='menu'] input[type='text']",
-                "div.J-M input[type='text']",
-            ])
-            if menu_input:
-                try:
-                    menu_input.fill(target_label_name)
-                    page.wait_for_timeout(500)
-                    item = _find_visible_label_menu_item(page, variants)
-                except Exception:
-                    pass
-
-        if item:
-            item.click()
-            page.wait_for_timeout(1200)
-            print(f"[Gmail] Письмо успешно перемещено в ярлык '{target_label_name}'!")
-            return True
-
-        print(f"[Gmail] Пункт '{target_label_name}' в меню 'Переместить в' не найден")
-        try:
-            page.keyboard.press("Escape")
-            page.wait_for_timeout(300)
-        except Exception:
-            pass
-        return False
+        service.modify_labels(thread_id, add_names=[target_label_name], remove_names=["INBOX"])
+        print(f"[Gmail API] Письмо перемещено в ярлык '{target_label_name}'!")
+        return True
     except Exception as e:
         print(f"Ошибка перемещения письма на ярлык '{target_label_name}': {e}")
-        try:
-            page.keyboard.press("Escape")
-        except Exception:
-            pass
         return False
 
-def apply_label_to_thread(page, target_label_name: str) -> bool:
-    """
-    Присваивает цепочке писем ярлык (работает как в #sent, так и в #inbox).
-    В #sent открывает меню 'Ещё' -> 'Присвоить ярлык' и отмечает чекбокс.
-    """
-    if not page:
-        return False
+def apply_label_to_thread(service, thread_id: str, target_label_name: str) -> bool:
+    """Присваивает треду ярлык (работает и для #sent, и для #inbox)."""
     try:
-        if getattr(page, "is_closed", lambda: True)():
-            return False
-    except Exception:
-        return False
-
-    variants = get_target_label_variants(target_label_name)
-
-    try:
-        move_btn = (
-            page.query_selector("div.D.E.G-atb div[title*='Переместить в' i]") or
-            page.query_selector("div.D.E.G-atb div.ns")
-        )
-        if move_btn and move_btn.is_visible():
-            return apply_label_and_remove_inbox(page, target_label_name)
-
-        more_btn = (
-            page.query_selector("div.G-atb div[title*='Ещё' i]") or
-            page.query_selector("div.G-atb div.nf") or
-            page.query_selector("div[role='button'][title*='Ещё' i]")
-        )
-        if more_btn and more_btn.is_visible():
-            more_btn.click()
-            page.wait_for_timeout(500)
-            label_opt = page.query_selector("div[role='menu'] div:has-text('Присвоить ярлык')")
-            if label_opt and label_opt.is_visible():
-                label_opt.click()
-                page.wait_for_timeout(500)
-                submenus = [m for m in page.query_selector_all("div[role='menu'], div.J-M") if m.is_visible()]
-                if submenus:
-                    sub = submenus[-1]
-                    target_chk = None
-                    for v in variants:
-                        target_chk = (
-                            sub.query_selector(f"div[role='menuitemcheckbox'][title*='{v}' i]") or
-                            sub.query_selector(f"div.J-LC[title*='{v}' i]") or
-                            sub.query_selector(f"div:has-text('{v}')")
-                        )
-                        if target_chk and target_chk.is_visible():
-                            break
-
-                    if target_chk and target_chk.is_visible():
-                        is_checked = target_chk.get_attribute("aria-checked") == "true"
-                        if not is_checked:
-                            target_chk.click()
-                            page.wait_for_timeout(400)
-                            print(f"[Gmail] Присвоен ярлык '{target_label_name}'!")
-                        page.keyboard.press("Escape")
-                        page.wait_for_timeout(300)
-                        page.keyboard.press("Escape")
-                        return True
-                    else:
-                        page.keyboard.press("Escape")
-                        page.wait_for_timeout(300)
-                        page.keyboard.press("Escape")
-
-        return False
+        service.modify_labels(thread_id, add_names=[target_label_name])
+        print(f"[Gmail API] Присвоен ярлык '{target_label_name}'!")
+        return True
     except Exception as e:
         print(f"Ошибка присвоения ярлыка '{target_label_name}': {e}")
-        try:
-            page.keyboard.press("Escape")
-        except Exception:
-            pass
         return False
 
-def reply_to_thread(page, reply_text: str, attach_cv: bool = False, cv_lang: str = "ru", cfg: dict = None) -> bool:
-    """
-    Отвечает на текущее письмо в Gmail и при необходимости прикрепляет файл резюме.
-    """
+def reply_to_thread(service, thread_id: str, reply_text: str, attach_cv: bool = False, cv_lang: str = "ru", cfg: dict = None) -> bool:
+    """Отвечает в тред через API (messages.send с In-Reply-To/References), опционально с CV."""
     try:
-        print("[Gmail] Нажимаем кнопку 'Ответить'...")
-        reply_btn = (
-            page.query_selector("button[aria-label*='Ответить' i]") or
-            page.query_selector("div[role='button']:has-text('Ответить')") or
-            page.query_selector("span[role='link']:has-text('Ответить')") or
-            page.query_selector("div[role='button'][aria-label*='Reply' i]")
-        )
-        if not reply_btn:
-            page.keyboard.press("r")
-            page.wait_for_timeout(1500)
-        else:
-            reply_btn.click()
-            page.wait_for_timeout(1500)
-
-        textbox = (
-            page.query_selector("div[role='textbox'][aria-label*='Текст сообщения' i]") or
-            page.query_selector("div[role='textbox'][contenteditable='true']")
-        )
-        if not textbox:
-            print("[Gmail] Не найдено поле ввода ответа!")
-            return False
-
-        textbox.click()
-        textbox.fill(reply_text.strip())
-        page.wait_for_timeout(1000)
-
+        attach_path = None
         if attach_cv:
-            cv_path = None
             if cfg and "cv_files" in cfg:
-                cv_path = cfg["cv_files"].get(cv_lang) or cfg["cv_files"].get("ru") or cfg["cv_files"].get("en")
-            if not cv_path or not os.path.exists(cv_path):
-                cv_path = "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_ru.pdf"
+                attach_path = cfg["cv_files"].get(cv_lang) or cfg["cv_files"].get("ru") or cfg["cv_files"].get("en")
+            if not attach_path or not os.path.exists(attach_path):
+                attach_path = "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_ru.pdf"
+            if not os.path.exists(attach_path):
+                attach_path = None
 
-            if os.path.exists(cv_path):
-                print(f"[Gmail] Прикрепляем файл резюме ({cv_lang}): {os.path.basename(cv_path)}...")
-                file_input = page.query_selector("input[type='file'][name='Filedata'], input[type='file']")
-                if file_input:
-                    file_input.set_input_files(cv_path)
-                    print("Ожидание загрузки вложения...")
-                    for _ in range(12):
-                        uploading = page.query_selector("div[role='progressbar'], div[aria-label*='Загрузка' i], div[aria-label*='Uploading' i]")
-                        if not uploading or not uploading.is_visible():
-                            break
-                        time.sleep(1)
-                    print("Вложение резюме успешно загружено!")
-                else:
-                    print("Не найден file input для резюме!")
-
-        print("[Gmail] Отправляем ответ...")
-        send_btn = (
-            page.query_selector("div[role='button'][data-tooltip*='Отправить' i]") or
-            page.query_selector("div[role='button']:has-text('Отправить')") or
-            page.query_selector("div[role='button'][data-tooltip*='Send' i]")
-        )
-        if send_btn and send_btn.is_visible():
-            send_btn.click()
-        else:
-            page.keyboard.press("Meta+Enter")
-
-        page.wait_for_timeout(3500)
-        toast = page.query_selector("span:has-text('Письмо отправлено'), span:has-text('Message sent'), div[role='alert']:has-text('отправлено')")
-        if toast or not (textbox and textbox.is_visible()):
-            print("[Gmail] Ответ успешно отправлен работодателю!")
-            return True
-        return False
+        if attach_path:
+            print(f"[Gmail API] Прикрепляем файл резюме ({cv_lang}): {os.path.basename(attach_path)}...")
+        service.reply_to_thread(thread_id, reply_text.strip(), attach_cv_path=attach_path)
+        print("[Gmail API] Ответ успешно отправлен работодателю!")
+        return True
     except Exception as e:
         print(f"Ошибка отправки ответа: {e}")
         return False
@@ -1327,32 +710,319 @@ _SENT_DONE_STATUSES = {
     "waiting",
 }
 
+# ---------------------------------------------------------------------------
+# Основной поток: Входящие
+# ---------------------------------------------------------------------------
+
+def scan_inbox_threads(
+    service,
+    llm_client,
+    model_name: str,
+    cfg: dict,
+    cache: dict,
+    cache_index: dict,
+    results: dict,
+    threads: list,
+    max_emails: int = 0,
+    dry_run: bool = False,
+    period: str = "all",
+    now: datetime = None,
+    report_rows: list = None,
+) -> None:
+    """Проходит по разобранным тредам Входящих, пропуская уже учтённые цепочки без новых ответов."""
+    has_email_limit = bool(max_emails and max_emails > 0)
+    now = now or datetime.now()
+
+    def _limit_reached():
+        return has_email_limit and results["total_scanned"] >= max_emails
+
+    print(f"Найдено цепочек во Входящих (Gmail API): {len(threads)}")
+
+    for parsed in threads:
+        if _limit_reached():
+            break
+        try:
+            row_info = thread_to_row_info(parsed)
+            thread_id = parsed.get("thread_id", "")
+            sender_name = row_info.get("sender_name") or "Unknown"
+            subj_text = row_info.get("subject") or "Без темы"
+            snip_text = row_info.get("snippet") or ""
+
+            infra_bots = ["sentry", "vercel", "render services"]
+            if any(s in sender_name.lower() for s in infra_bots):
+                results["skipped"] += 1
+                continue
+
+            p_str = str(period).lower().strip()
+            if p_str not in ["all", "inf", "infinite", "none"]:
+                try:
+                    max_days = float(p_str)
+                    sent_dt = parsed.get("date")
+                    if sent_dt:
+                        age_days = (now - sent_dt).total_seconds() / 86400.0
+                        if age_days > max_days:
+                            print(f"Письмо от {sender_name} ('{subj_text}') датировано {sent_dt.date()} ({age_days:.1f} дн. > {max_days} дн.). Пропускаем по фильтру периода.")
+                            results["skipped"] += 1
+                            continue
+                except Exception:
+                    pass
+
+            matched_tid, cached_match = _lookup_cached_thread(cache, cache_index, row_info)
+            num_msgs = int(parsed.get("msg_count") or 1)
+            last_sender = parsed.get("last_sender_email") or ""
+            body_hash = hashlib.md5(_normalize_gmail_text(parsed.get("body") or "").encode("utf-8")).hexdigest()[:16]
+
+            if cached_match:
+                has_new_activity, should_sync_own = _has_thread_new_activity(row_info, cached_match)
+                if not has_new_activity and thread_id in cache:
+                    # Legacy-записи БД могут не содержать msg-идентификаторов — проверяем содержимое.
+                    if not _has_opened_thread_new_activity(row_info, num_msgs, last_sender, body_hash, cache[thread_id], cfg):
+                        has_new_activity = False
+                if should_sync_own and not dry_run:
+                    _update_cache_entry(
+                        cache,
+                        cache_index,
+                        matched_tid,
+                        {**_row_metadata_updates(row_info, num_msgs=num_msgs, last_sender=last_sender, body_hash=body_hash, is_unread=False), "awaiting_post_reply_sync": False},
+                    )
+                if not has_new_activity:
+                    prev_status = cached_match.get("status")
+                    print(f"Цепочка от '{sender_name}' ('{subj_text}') уже учтена ({prev_status}), новых ответов нет — пропускаем.")
+                    results["skipped"] += 1
+                    continue
+                print(f"В цепочке от '{sender_name}' ('{subj_text}') обнаружен новый ответ (статус был '{cached_match.get('status')}') — анализируем!")
+
+            counter_label = f"{results['total_scanned'] + 1}/{max_emails}" if has_email_limit else f"#{results['total_scanned'] + 1}"
+            print("\n" + "-" * 60)
+            print(f"[{counter_label}] Входящее от: {sender_name}")
+            print(f"Тема: {subj_text}")
+
+            email_data = {
+                "sender": sender_name,
+                "subject": subj_text,
+                "body": parsed.get("body") or snip_text
+            }
+
+            results["total_scanned"] += 1
+            print("Анализ содержания через нейросеть...")
+            decision = analyze_email_with_llm(llm_client, model_name, cfg, email_data)
+
+            is_job = decision.get("is_job_related", False)
+            classification = decision.get("classification", "other")
+            company = decision.get("company", "")
+            reason = decision.get("reason", "")
+            action_details = decision.get("action_details", {})
+
+            print(f"Вердикт LLM: {classification.upper()} | Компания: {company or 'Н/Д'}")
+            print(f"Причина: {reason}")
+
+            base_meta = _row_metadata_updates(
+                row_info,
+                num_msgs=num_msgs,
+                last_sender=last_sender,
+                body_hash=body_hash,
+                is_unread=False,
+            )
+
+            if not is_job or classification == "other":
+                print("Письмо не связано с вакансиями. Оставляем во входящих и запоминаем.")
+                if not dry_run:
+                    _update_cache_entry(
+                        cache,
+                        cache_index,
+                        thread_id,
+                        {
+                            "status": "not_job_related",
+                            "is_ephemeral_ad": bool(row_info.get("is_ad") or thread_id.startswith("ad_")),
+                            "removed_from_inbox": False,
+                            "processed_at": now.isoformat(),
+                            **base_meta,
+                        },
+                    )
+                if report_rows is not None:
+                    report_rows.append({
+                        "sender": sender_name, "subject": subj_text, "company": company or sender_name,
+                        "label": "", "status": "not_job_related", "reply_text": "",
+                        "date": parsed["date"].strftime("%d.%m.%Y %H:%M") if parsed.get("date") else "",
+                        "snippet": snip_text,
+                    })
+                results["skipped"] += 1
+
+            elif classification == "rejection":
+                print(f"[ОТКАЗ] Перемещаем на ярлык '{LABEL_REJECTION}'...")
+                removed = False
+                if not dry_run:
+                    removed = apply_label_and_remove_inbox(service, thread_id, LABEL_REJECTION)
+                    update_applied_history_with_rejection(company, reason, subj_text)
+                    _update_cache_entry(
+                        cache,
+                        cache_index,
+                        thread_id,
+                        {
+                            "status": "rejection",
+                            "company": company,
+                            "reason": reason,
+                            "removed_from_inbox": bool(removed),
+                            "processed_at": now.isoformat(),
+                            **base_meta,
+                        },
+                    )
+                if not dry_run and not removed:
+                    print(f"Не удалось убрать письмо от '{company or sender_name}' из Входящих (учтено в БД).")
+                if report_rows is not None:
+                    report_rows.append({
+                        "sender": sender_name, "subject": subj_text, "company": company or sender_name,
+                        "label": LABEL_REJECTION, "status": "rejection", "reply_text": "",
+                        "date": parsed["date"].strftime("%d.%m.%Y %H:%M") if parsed.get("date") else "",
+                        "snippet": reason or snip_text,
+                    })
+                results["rejections"] += 1
+
+            elif classification == "confirmation":
+                print(f"[ОЖИДАНИЕ] Подтверждение получения заявки от {company or sender_name}. Перемещаем на ярлык '{LABEL_WAITING}'...")
+                removed = False
+                if not dry_run:
+                    removed = apply_label_and_remove_inbox(service, thread_id, LABEL_WAITING)
+                    _update_cache_entry(
+                        cache,
+                        cache_index,
+                        thread_id,
+                        {
+                            "status": "waiting",
+                            "company": company,
+                            "removed_from_inbox": bool(removed),
+                            "processed_at": now.isoformat(),
+                            **base_meta,
+                        },
+                    )
+                if not dry_run and not removed:
+                    print(f"Не удалось убрать письмо от '{company or sender_name}' из Входящих (учтено в БД).")
+                if report_rows is not None:
+                    report_rows.append({
+                        "sender": sender_name, "subject": subj_text, "company": company or sender_name,
+                        "label": LABEL_WAITING, "status": "waiting", "reply_text": "",
+                        "date": parsed["date"].strftime("%d.%m.%Y %H:%M") if parsed.get("date") else "",
+                        "snippet": snip_text,
+                    })
+                results["waiting"] += 1
+
+            elif classification == "requires_action":
+                action_type = action_details.get("action_type", "")
+                confidence = action_details.get("confidence", "low")
+                suggested_reply = action_details.get("suggested_reply", "").strip()
+                requires_cv = action_details.get("requires_cv", False)
+                cv_lang = action_details.get("cv_lang", "ru")
+
+                can_auto_reply = (confidence == "high" and suggested_reply) or (action_type == "send_cv")
+
+                if can_auto_reply:
+                    if not suggested_reply:
+                        if cv_lang == "en":
+                            suggested_reply = "Hello! Please find attached my updated resume. I would be happy to discuss how my background aligns with your role. Best regards, Aleksandr Lindemann"
+                        else:
+                            suggested_reply = "Добрый день! Во вложении направляю актуальное резюме. Буду рад обсудить подробности и ответить на ваши вопросы. С уважением, Александр Линдеманн"
+
+                    print(f"✉[АВТО-ОТВЕТ] Отвечаем работодателю (резюме: {requires_cv}):\n\"{suggested_reply[:120]}...\"")
+                    removed = False
+                    if not dry_run:
+                        reply_success = reply_to_thread(service, thread_id, suggested_reply, attach_cv=requires_cv, cv_lang=cv_lang, cfg=cfg)
+                        if reply_success:
+                            results["replied"] += 1
+                            removed = apply_label_and_remove_inbox(service, thread_id, LABEL_WAITING)
+                            results["waiting"] += 1
+                            reply_meta = dict(base_meta)
+                            reply_meta["num_msgs"] = num_msgs + 1
+                            reply_meta["msg_count"] = max(int(row_info.get("msg_count") or 1), num_msgs) + 1
+                            reply_meta["last_sender"] = "contact.lindemann@gmail.com"
+                            _update_cache_entry(
+                                cache,
+                                cache_index,
+                                thread_id,
+                                {
+                                    "status": "waiting_reply",
+                                    "company": company,
+                                    "reply_text": suggested_reply,
+                                    "own_reply_text": suggested_reply[:120],
+                                    "awaiting_post_reply_sync": not bool(removed),
+                                    "removed_from_inbox": bool(removed),
+                                    "processed_at": now.isoformat(),
+                                    **reply_meta,
+                                },
+                            )
+                            notify_user_macos("Почта: отправлен ответ", f"Ответ отправлен для {company}: {subj_text}")
+                    if report_rows is not None:
+                        report_rows.append({
+                            "sender": sender_name, "subject": subj_text, "company": company or sender_name,
+                            "label": LABEL_WAITING, "status": "waiting_reply", "reply_text": suggested_reply,
+                            "date": parsed["date"].strftime("%d.%m.%Y %H:%M") if parsed.get("date") else "",
+                            "snippet": snip_text,
+                        })
+                    if dry_run or not removed:
+                        pass  # тред всё равно обработан
+
+                else:
+                    print("[ТРЕБУЕТСЯ ВНИМАНИЕ] Вопрос нестандартный / низкая уверенность.")
+                    print(f"Переносим на ярлык '{LABEL_ATTENTION}' для ручного ответа!")
+                    removed = False
+                    is_llm_offline_fallback = (
+                        action_type == "uncertain_manual_review"
+                        and "нейросеть временно недоступна" in (reason or "").lower()
+                    )
+                    if not dry_run:
+                        removed = apply_label_and_remove_inbox(service, thread_id, LABEL_ATTENTION)
+                        if removed or not is_llm_offline_fallback:
+                            _update_cache_entry(
+                                cache,
+                                cache_index,
+                                thread_id,
+                                {
+                                    "status": "attention_required",
+                                    "company": company,
+                                    "reason": reason,
+                                    "removed_from_inbox": bool(removed),
+                                    "processed_at": now.isoformat(),
+                                    **base_meta,
+                                },
+                            )
+                    if not dry_run and not removed:
+                        print(f"Не удалось убрать письмо от '{company or sender_name}' из Входящих (учтено в БД).")
+                    if report_rows is not None:
+                        report_rows.append({
+                            "sender": sender_name, "subject": subj_text, "company": company or sender_name,
+                            "label": LABEL_ATTENTION, "status": "attention_required", "reply_text": "",
+                            "date": parsed["date"].strftime("%d.%m.%Y %H:%M") if parsed.get("date") else "",
+                            "snippet": reason or snip_text,
+                        })
+                    results["attentions"] += 1
+                    notify_user_macos("Почта: ТРЕБУЕТСЯ ВНИМАНИЕ", f"Новое письмо от {company}: {subj_text}")
+
+        except Exception as e_row:
+            print(f"Ошибка обработки входящего треда: {e_row}")
+            results["errors"] += 1
+
+# ---------------------------------------------------------------------------
+# Основной поток: Отправленные (Follow-up & таймауты)
+# ---------------------------------------------------------------------------
+
 def process_followups_and_stale_applications(
-    context,
-    page,
+    service,
     cfg: dict,
     followup_min_days: float = 7.0,
     timeout_days: float = 14.0,
     max_followups: int = 0,
     dry_run: bool = False,
-    streamer = None,
-    p = None,
-    data_dir: str = None,
-    headless: bool = True,
     cache: dict = None,
     cache_index: dict = None,
     now: datetime = None,
+    report_rows: list = None,
 ):
     """
-    Проверяет все отправленные отклики (с пагинацией по всем страницам #sent и без лимита на количество follow-up):
-    1. Учитывает каждую цепочку при первом прохождении в SQLite (gmail_threads) и не открывает повторно,
-       пока не наступит время напоминания/таймаута или не поступит новый ответ.
-    2. Если прошло >= followup_min_days дней, ответа нет и follow-up еще не отправлялся:
-       - Отправляет вежливое напоминание в ту же ветку письма.
+    Проверяет все отправленные отклики одним проходом по разобранным тредам Gmail API:
+    1. Если прошло >= followup_min_days дней, ответа нет и follow-up еще не отправлялся:
+       - Отправляет вежливое напоминание в ту же ветку письма (messages.send).
        - Фиксирует статус в SQLite (vacancies и gmail_threads).
-    3. Если прошло >= 7 дней после follow-up без ответа:
-       - Считает отклик молчаливым отказом (Ghosting).
-       - Присваивает ярлык 'Отказ' и фиксирует статус в SQLite.
+    2. Если прошло >= timeout_days (или 7 дней после follow-up) без ответа:
+       - Считает отклик молчаливым отказом (Ghosting), ярлык 'Отказ'.
     """
     has_followup_limit = bool(max_followups and max_followups > 0)
     fu_limit_label = str(max_followups) if has_followup_limit else "без ограничений"
@@ -1374,97 +1044,21 @@ def process_followups_and_stale_applications(
         "skipped": 0
     }
 
-    page = ensure_active_page(context, page)
+    sent_threads = service.list_sent_threads()
+    print(f"Найдено цепочек в 'Отправленные' (Gmail API): {len(sent_threads)}")
 
-    print("Переход в раздел 'Отправленные' (Sent)...")
-    if streamer:
-        streamer.update(action="Переход в раздел 'Отправленные'...", url="https://mail.google.com/mail/u/0/#sent")
-    try:
-        page = ensure_sent_view(context, page)
-        if page and streamer:
-            streamer.snap_and_send(page, "Отправленные письма")
-    except Exception as e:
-        print(f"Ошибка перехода в #sent: {e}")
-        try:
-            page = ensure_active_page(context, None)
-            if page:
-                page.goto("https://mail.google.com/mail/u/0/#sent", wait_until="domcontentloaded", timeout=40000)
-                if streamer:
-                    streamer.snap_and_send(page, "Отправленные письма")
-        except Exception as e2:
-            print(f"Критическая ошибка перехода в #sent: {e2}")
-            return context, page, stats
-
-    context, page, rows, ok = ensure_gmail_rows_with_recovery(
-        p=p,
-        context=context,
-        page=page,
-        data_dir=data_dir,
-        headless=headless,
-        streamer=streamer,
-        row_selector="div[role='main'] tr.zA",
-        target_hash="#sent",
-        wait_polls=8,
-    )
-    if not ok or not page:
-        print("Не удалось получить активную страницу в разделе Отправленные.")
-        return context, page, stats
-
-    print(f"Найдено цепочек в 'Отправленные' (стр. 1): {len(rows)}")
-
-    sent_page_num = 1
-    max_sent_pages = 100
-    total_to_scan = len(rows)
-    idx = 0
-    last_crashed_idx = -1
-    needs_rows_refresh = False
-
-    while True:
+    for parsed in sent_threads:
         if has_followup_limit and stats["followups_sent"] >= max_followups:
             print(f"Достигнут лимит отправки напоминаний ({max_followups}) за этот запуск.")
             break
-
-        if needs_rows_refresh:
-            cur_sent_hash = f"#sent/p{sent_page_num}" if sent_page_num > 1 else "#sent"
-            context, page, rows, ok = ensure_gmail_rows_with_recovery(
-                p=p,
-                context=context,
-                page=page,
-                data_dir=data_dir,
-                headless=headless,
-                streamer=streamer,
-                row_selector="div[role='main'] tr.zA",
-                target_hash=cur_sent_hash,
-                wait_polls=6,
-            )
-            if not ok or not page:
-                print("Контекст браузера недоступен, завершаем обработку отправленных.")
-                break
-            needs_rows_refresh = False
-            total_to_scan = len(rows)
-
-        if not rows or idx >= total_to_scan:
-            if sent_page_num < max_sent_pages and _go_to_next_inbox_page(page):
-                sent_page_num += 1
-                idx = 0
-                last_crashed_idx = -1
-                needs_rows_refresh = True
-                print(f"Переход на страницу {sent_page_num} ('Отправленные')...")
-                continue
-            break
-
-        email_opened = False
-        row = rows[idx]
         try:
-            row_info = extract_gmail_row_info(row)
-            subj = row_info.get("subject") or ""
+            subj = parsed.get("subject") or ""
             if not any(k in subj.lower() for k in ["отклик на вакансию", "application for"]):
-                idx += 1
                 continue
 
-            date_str = row_info.get("date_str") or ""
-            date_title = row_info.get("date_title") or ""
-            sent_dt = parse_gmail_date(date_title) or parse_gmail_date(date_str)
+            row_info = thread_to_row_info(parsed)
+            thread_id = parsed.get("thread_id", "")
+            sent_dt = parsed.get("date")
             days_ago = (now - sent_dt).total_seconds() / 86400.0 if sent_dt else 0.0
 
             company = ""
@@ -1479,18 +1073,19 @@ def process_followups_and_stale_applications(
             is_en = any(w in subj.lower() for w in ["software", "developer", "engineer", "verified", "application"]) and not any(w in subj.lower() for w in ["разработчик", "отклик"])
 
             print("\n" + "-" * 55)
-            print(f"[{idx + 1}/{total_to_scan}] Отклик: {subj}")
+            print(f"Отклик: {subj}")
             print(f"Компания: {company or 'Н/Д'} | Вакансия: {vacancy}")
-            print(f"Отправлено: {date_str} (~{days_ago:.1f} дн. назад)")
+            print(f"Отправлено: {sent_dt.date() if sent_dt else '?'} (~{days_ago:.1f} дн. назад)")
 
             if days_ago < followup_min_days:
                 print(f"С момента отклика прошло менее {followup_min_days} дней. Напоминать рано.")
                 stats["skipped"] += 1
-                idx += 1
                 continue
 
+            num_msgs = int(parsed.get("msg_count") or 1)
+            last_sender = parsed.get("last_sender_email") or ""
+
             matched_tid, cached_info = _lookup_cached_thread(cache, cache_index, row_info)
-            has_new_activity = False
             if cached_info:
                 has_new_activity, should_sync_own = _has_thread_new_activity(row_info, cached_info)
                 if should_sync_own and not dry_run:
@@ -1498,74 +1093,31 @@ def process_followups_and_stale_applications(
                         cache,
                         cache_index,
                         matched_tid,
-                        {**_row_metadata_updates(row_info, is_unread=False), "awaiting_post_reply_sync": False},
+                        {**_row_metadata_updates(row_info, num_msgs=num_msgs, last_sender=last_sender, is_unread=False), "awaiting_post_reply_sync": False},
                     )
 
                 prev_status = cached_info.get("status")
                 if prev_status in _SENT_DONE_STATUSES:
-                    print(f"[Отправленные] Цепочка '{company or subj[:30]}' уже учтена ({prev_status}). Пропускаем без открытия.")
+                    print(f"[Отправленные] Цепочка '{company or subj[:30]}' уже учтена ({prev_status}). Пропускаем.")
                     stats["skipped"] += 1
-                    idx += 1
                     continue
 
                 if prev_status == "followed_up" or cached_info.get("follow_up_sent"):
                     timeout_due = _is_sent_timeout_due(cached_info, days_ago, followup_min_days, timeout_days, now)
                     if not timeout_due and not has_new_activity:
-                        print(f"[Follow-up] Напоминание для '{company or subj[:30]}' уже отправлено, таймаут ещё не наступил. Пропускаем без открытия.")
+                        print(f"[Follow-up] Напоминание для '{company or subj[:30]}' уже отправлено, таймаут ещё не наступил. Пропускаем.")
                         stats["skipped"] += 1
-                        idx += 1
                         continue
             else:
                 hist_fu, hist_rej = _match_sent_in_vacancies_history(company, vacancy, hist)
                 if hist_rej:
-                    print(f"[Follow-up] Отклик в '{company}' уже зафиксирован как отказ в SQLite. Пропускаем без открытия.")
+                    print(f"[Follow-up] Отклик в '{company}' уже зафиксирован как отказ в SQLite. Пропускаем.")
                     stats["skipped"] += 1
-                    idx += 1
                     continue
                 if hist_fu and days_ago < timeout_days:
-                    print(f"[Follow-up] Напоминание для '{company or subj[:30]}' уже отправлено ранее по БД ({days_ago:.1f} дн. < {timeout_days}д). Пропускаем без открытия.")
+                    print(f"[Follow-up] Напоминание для '{company or subj[:30]}' уже отправлено ранее по БД ({days_ago:.1f} дн. < {timeout_days}д). Пропускаем.")
                     stats["skipped"] += 1
-                    idx += 1
                     continue
-
-            if streamer:
-                streamer.process_interactions(page)
-                streamer.update(action=f"[{idx + 1}/{total_to_scan}] Проверка отклика: {company or subj[:35]}", url=page.url)
-
-            email_opened = True
-            needs_rows_refresh = True
-            subj_el = row.query_selector(".bog")
-            click_target = subj_el or row.query_selector(".xY") or row
-            try:
-                click_target.click(timeout=6000)
-            except Exception:
-                row.click(timeout=6000, force=True)
-
-            page.wait_for_timeout(1500)
-            if streamer:
-                streamer.snap_and_send(page, f"Отклик: {company or subj[:30]}")
-
-            opened = False
-            for _ in range(8):
-                if (
-                    page.query_selector("h2.hP") or
-                    page.query_selector("div.a3s.aiL") or
-                    page.query_selector(".G-atb [act='19']") or
-                    ("#sent/" in page.url)
-                ):
-                    opened = True
-                    break
-                page.wait_for_timeout(500)
-
-            if not opened:
-                print("Не удалось открыть цепочку сообщения, пропускаем.")
-                idx += 1
-                continue
-
-            thread_id = extract_thread_id(page.url) or row_info.get("row_thread_id")
-            if not thread_id:
-                raw_key = f"{company}:{subj}:{date_str}"
-                thread_id = f"sent_{hashlib.md5(raw_key.encode('utf-8')).hexdigest()[:16]}"
 
             cached_info = cache.get(thread_id) or cached_info or {}
             prev_status = cached_info.get("status")
@@ -1574,31 +1126,13 @@ def process_followups_and_stale_applications(
             if prev_status in _SENT_DONE_STATUSES:
                 print(f"[Отправленные] Цепочка '{company or subj[:30]}' уже учтена ({prev_status}). Пропускаем.")
                 if not dry_run:
-                    _update_cache_entry(cache, cache_index, thread_id, _row_metadata_updates(row_info, is_unread=False))
+                    _update_cache_entry(cache, cache_index, thread_id, _row_metadata_updates(row_info, num_msgs=num_msgs, last_sender=last_sender, is_unread=False))
                 stats["skipped"] += 1
-                idx += 1
                 continue
 
             timeout_due = _is_sent_timeout_due(cached_info, days_ago, followup_min_days, timeout_days, now)
-            has_new_activity_opened = _has_thread_new_activity(row_info, cached_info)[0] if cached_info else False
-            if already_followed_up and not timeout_due and not has_new_activity_opened:
-                print(f"[Follow-up] Напоминание для '{company or subj[:30]}' уже отправлено, таймаут ещё не наступил. Пропускаем.")
-                if not dry_run:
-                    _update_cache_entry(cache, cache_index, thread_id, _row_metadata_updates(row_info, is_unread=False))
-                stats["skipped"] += 1
-                idx += 1
-                continue
 
-            msg_items = page.query_selector_all("div[role='listitem']")
-            num_msgs = len(msg_items) or int(row_info.get("msg_count") or 1)
-
-            last_sender = ""
-            if msg_items:
-                last_el = msg_items[-1].query_selector(".gD, span[email]")
-                if last_el:
-                    last_sender = last_el.get_attribute("email") or last_el.inner_text()
-
-            to_email = find_recipient_email_for_thread(subj, company, page, hist)
+            to_email = find_recipient_email_for_thread(subj, company, hist, parsed)
             print(f"Получатель отклика: {to_email or 'не определен'}")
 
             if num_msgs > 1 and not _is_own_sender(last_sender, cfg):
@@ -1619,7 +1153,6 @@ def process_followups_and_stale_applications(
                         },
                     )
                 stats["skipped"] += 1
-                idx += 1
                 continue
 
             if is_no_reply_email(to_email):
@@ -1640,16 +1173,12 @@ def process_followups_and_stale_applications(
                         },
                     )
                 stats["skipped"] += 1
-                idx += 1
                 continue
 
             if timeout_due:
                 print(f"[ТАЙМАУТ {days_ago:.1f} дн.] Работодатель не ответил на отклик. Фиксируем молчаливый отказ.")
-                if streamer:
-                    streamer.update(action=f"Фиксация молчаливого отказа (>14 дн.): {company or to_email}", url=page.url)
-                    streamer.snap_and_send(page, "Молчаливый отказ")
                 if not dry_run:
-                    apply_label_to_thread(page, LABEL_REJECTION)
+                    apply_label_to_thread(service, thread_id, LABEL_REJECTION)
                     update_applied_history_with_rejection(company or to_email, f"Отказ по таймауту (молчание {days_ago:.1f} дней)", subj)
                     _update_cache_entry(
                         cache,
@@ -1665,23 +1194,26 @@ def process_followups_and_stale_applications(
                             **_row_metadata_updates(row_info, num_msgs=num_msgs, last_sender=last_sender, is_unread=False),
                         },
                     )
+                if report_rows is not None:
+                    report_rows.append({
+                        "sender": company or to_email, "subject": subj, "company": company,
+                        "label": LABEL_REJECTION, "status": "auto_rejected_timeout", "reply_text": "",
+                        "date": sent_dt.strftime("%d.%m.%Y %H:%M") if sent_dt else "",
+                        "snippet": f"Молчаливый отказ: {days_ago:.1f} дней без ответа",
+                    })
                 stats["auto_rejected"] += 1
-                idx += 1
                 continue
 
             if not already_followed_up and days_ago >= followup_min_days:
                 followup_text = build_followup_message(company, vacancy, is_en=is_en)
                 print(f"[FOLLOW-UP] Отправляем вежливое напоминание на {to_email} ({days_ago:.1f} дн. тишины):")
                 print(f"Текст:\n{followup_text[:160]}...\n")
-                if streamer:
-                    streamer.update(action=f"Отправка Follow-up на {to_email} ({company})...", url=page.url)
-                    streamer.snap_and_send(page, "Отправка Follow-up")
 
                 if not dry_run:
-                    sent_ok = reply_to_thread(page, followup_text, attach_cv=False, cv_lang="en" if is_en else "ru", cfg=cfg)
+                    sent_ok = reply_to_thread(service, thread_id, followup_text, attach_cv=False, cv_lang="en" if is_en else "ru", cfg=cfg)
                     if sent_ok:
                         stats["followups_sent"] += 1
-                        apply_label_to_thread(page, LABEL_WAITING)
+                        apply_label_to_thread(service, thread_id, LABEL_WAITING)
                         sent_ts = now.isoformat()
                         meta = _row_metadata_updates(
                             row_info,
@@ -1721,38 +1253,19 @@ def process_followups_and_stale_applications(
                                 break
 
                         notify_user_macos("Почта: отправлен Follow-up", f"Напоминание для {company or to_email} ({vacancy})")
+                        if report_rows is not None:
+                            report_rows.append({
+                                "sender": company or to_email, "subject": subj, "company": company,
+                                "label": LABEL_WAITING, "status": "followed_up", "reply_text": followup_text,
+                                "date": sent_dt.strftime("%d.%m.%Y %H:%M") if sent_dt else "",
+                                "snippet": f"Follow-up отправлен ({days_ago:.1f} дн. тишины)",
+                            })
                 else:
                     print("[Dry-Run] Отправка follow-up сымитирована (без реальной отправки).")
                     stats["followups_sent"] += 1
 
-            idx += 1
-
         except Exception as e_row:
-            err_msg = str(e_row).lower()
-            session_lost = (
-                not page
-                or page.is_closed()
-                or not is_context_alive(context)
-                or "closed" in err_msg
-            )
-            if not session_lost and any(tok in err_msg for tok in ["not attached", "stale", "execution context"]):
-                needs_rows_refresh = True
-                continue
-            print(f"Ошибка обработки строки отправленных #{idx}: {e_row}")
-            if session_lost and last_crashed_idx != idx and p and data_dir:
-                last_crashed_idx = idx
-                needs_rows_refresh = True
-                context, page = respawn_gmail_session(
-                    p, data_dir, headless, streamer, target_hash="#sent", old_context=context
-                )
-                if not context or not page:
-                    break
-                continue
-            idx += 1
-        finally:
-            if email_opened and page and not page.is_closed() and is_context_alive(context):
-                page = ensure_sent_view(context, page)
-                time.sleep(0.4)
+            print(f"Ошибка обработки отправленного треда: {e_row}")
 
     print("\n" + "=" * 75)
     print("[ИТОГИ FOLLOW-UP & ТАЙМАУТОВ]")
@@ -1761,597 +1274,146 @@ def process_followups_and_stale_applications(
     print(f"• Пропущено (свежие / уже учтены / no-reply / есть ответ): {stats['skipped']}")
     print("=" * 75 + "\n")
 
-    return context, page, stats
+    return stats
 
-_INBOX_TAB_DEFS = [
-    ("primary", "Несортированные / Основное", ("несортир", "основн", "главн", "primary")),
-    ("updates", "Оповещения", ("оповещ", "updates")),
-    ("promotions", "Промоакции", ("промоакц", "promotions")),
-]
+# ---------------------------------------------------------------------------
+# HTML-отчёт в Gmail-стиле (data-driven из API/БД-данных)
+# ---------------------------------------------------------------------------
 
-def _tab_text(tab_el) -> str:
-    try:
-        return ((tab_el.get_attribute("aria-label") or "") + " " + (tab_el.inner_text() or "")).strip().lower()
-    except Exception:
-        return ""
+# Цвета точек ярлыков в отчёте (как label-dots в минималистичном mail-стиле)
+LABEL_DOT_COLORS = {
+    LABEL_REJECTION: "#ef4444",
+    LABEL_WAITING: "#14b8a6",
+    LABEL_ATTENTION: "#f59e0b",
+    "": "#a1a1aa",
+}
 
-def _discover_inbox_tabs(page) -> list:
-    """Возвращает упорядоченный список ключей вкладок Входящих (primary, updates, promotions) либо [None]."""
-    try:
-        tabs = [t for t in page.query_selector_all("div[role='main'] div[role='tab']") if t.is_visible()]
-    except Exception:
-        tabs = []
-    if not tabs:
-        return [None]
 
-    found = []
-    for tab_key, _label, keywords in _INBOX_TAB_DEFS:
-        for t in tabs:
-            txt = _tab_text(t)
-            if txt and any(k in txt for k in keywords):
-                found.append(tab_key)
-                break
-    return found if found else [None]
+def _report_initials(name: str) -> str:
+    """Инициалы для аватара письма (статичный аналог AvatarFallback)."""
+    parts = [p for p in (name or "").strip().split() if p]
+    if not parts:
+        return "\u00b7"
+    if len(parts) == 1:
+        return parts[0][:2].upper()
+    return (parts[0][0] + parts[-1][0]).upper()
 
-def _tab_display_name(tab_key: str) -> str:
-    for k, label, _ in _INBOX_TAB_DEFS:
-        if k == tab_key:
-            return label
-    return tab_key or "Входящие"
 
-def _select_inbox_tab(page, tab_key: str) -> bool:
-    """Активирует указанную вкладку категории во Входящих Gmail по её каноническому ключу."""
-    if not tab_key:
-        return True
-    keywords = None
-    for k, _label, kws in _INBOX_TAB_DEFS:
-        if k == tab_key:
-            keywords = kws
-            break
-    if not keywords:
-        return False
-    try:
-        tabs = [t for t in page.query_selector_all("div[role='main'] div[role='tab']") if t.is_visible()]
-        for t in tabs:
-            txt = _tab_text(t)
-            if txt and any(k in txt for k in keywords):
-                if t.get_attribute("aria-selected") == "true":
-                    return True
-                t.click()
-                page.wait_for_timeout(1500)
-                return True
-    except Exception:
-        pass
-    return False
+def write_inbox_report(results: dict, report_rows: list, dry_run: bool = False) -> str:
+    """Генерирует data-driven HTML-отчёт в минималистичном mail-стиле (карточки, аватары-инициалы,
+    цветные точки ярлыков Отказ / Ожидание / Внимание). Полностью статичный: без интерактивных
+    элементов, потому что взаимодействие с почтой происходит через API, а не через отчёт."""
+    import html as html_mod
 
-def _go_to_next_inbox_page(page) -> bool:
-    """Переходит на следующую (более старую) страницу писем во Входящих Gmail."""
-    try:
-        older_btn = _query_first_visible(page, [
-            "div[role='button'][aria-label*='Старые' i]",
-            "div[role='button'][data-tooltip*='Старые' i]",
-            "div[role='button'][aria-label*='Следующие' i]",
-            "div[role='button'][aria-label*='Older' i]",
-            "div[role='button'][data-tooltip*='Older' i]",
-        ])
-        if not older_btn:
-            return False
-        if older_btn.get_attribute("aria-disabled") == "true":
-            return False
-        cls = older_btn.get_attribute("class") or ""
-        if "T-I-JE" in cls:
-            return False
+    buckets = {LABEL_REJECTION: [], LABEL_WAITING: [], LABEL_ATTENTION: [], "": []}
+    for r in report_rows:
+        key = r.get("label") if r.get("label") in buckets else ""
+        buckets[key].append(r)
 
-        old_url = getattr(page, "url", "") or ""
-        older_btn.click()
-        for _ in range(10):
-            page.wait_for_timeout(400)
-            if (getattr(page, "url", "") or "") != old_url:
-                page.wait_for_timeout(800)
-                return True
-        page.wait_for_timeout(800)
-        return True
-    except Exception:
-        return False
-
-def scan_gmail_inbox_pages(
-    context,
-    page,
-    llm_client,
-    model_name: str,
-    cfg: dict,
-    cache: dict,
-    cache_index: dict,
-    results: dict,
-    max_emails: int = 0,
-    unread_only: bool = False,
-    dry_run: bool = False,
-    period: str = "all",
-    streamer=None,
-    p=None,
-    data_dir: str = None,
-    headless: bool = True,
-    now: datetime = None,
-):
-    """Проходит по вкладкам и страницам Входящих Gmail, пропуская уже учтённые цепочки без новых ответов."""
-    has_email_limit = bool(max_emails and max_emails > 0)
-    row_selector = "tr.zA.zE" if unread_only else "tr.zA"
-    now = now or datetime.now()
-
-    context, page, _init_rows, ok_pre = ensure_gmail_rows_with_recovery(
-        p=p,
-        context=context,
-        page=page,
-        data_dir=data_dir,
-        headless=headless,
-        streamer=streamer,
-        row_selector=row_selector,
-        target_hash="#inbox",
-        wait_polls=14,
-    )
-    if not ok_pre or not page:
-        print("[Gmail] Страница недоступна при открытии входящих.")
-        results["errors"] += 1
-        return context, page
-
-    inbox_tabs = _discover_inbox_tabs(page)
-    if any(t is not None for t in inbox_tabs):
-        print(f"Обнаружены вкладки Входящих: {', '.join(_tab_display_name(t) for t in inbox_tabs)}")
-
-    max_rows_per_tab = 5000
-    max_pages_per_tab = 100
-
-    def _limit_reached():
-        return has_email_limit and results["total_scanned"] >= max_emails
-
-    for tab_name in inbox_tabs:
-        if _limit_reached():
-            break
-        tab_label = _tab_display_name(tab_name)
-        if tab_name:
-            print(f"\n [Входящие] Переключение на вкладку: {tab_label}...")
-            if streamer:
-                streamer.update(action=f"Вкладка Входящих: {tab_label}", url=getattr(page, "url", ""))
-            _select_inbox_tab(page, tab_name)
-
-        context, page, rows, ok_init = ensure_gmail_rows_with_recovery(
-            p=p,
-            context=context,
-            page=page,
-            data_dir=data_dir,
-            headless=headless,
-            streamer=streamer,
-            row_selector=row_selector,
-            target_hash="#inbox",
-            wait_polls=14,
-        )
-        if not ok_init or not page:
-            print("[Gmail] Страница недоступна при чтении входящих.")
-            results["errors"] += 1
-            return context, page
-
-        if tab_name:
-            _select_inbox_tab(page, tab_name)
-            for _ in range(10):
-                try:
-                    rows = [r for r in page.query_selector_all(row_selector) if r.is_visible()]
-                    if rows:
-                        break
-                except Exception:
-                    pass
-                page.wait_for_timeout(500)
-
-        print(f"Найдено строк писем на странице ({tab_label}): {len(rows)}")
+    def render_rows(rows):
         if not rows:
-            continue
+            return '<div class="empty">Писем нет</div>'
+        parts = []
+        for r in rows:
+            sender = r.get("sender") or ""
+            reply = r.get("reply_text") or ""
+            reply_html = (
+                '<div class="reply"><div class="reply-head">Отправленный ответ</div>'
+                f'<div class="reply-body">{html_mod.escape(reply)}</div></div>'
+            ) if reply else ""
+            parts.append(f"""
+            <div class="mail">
+              <div class="avatar">{html_mod.escape(_report_initials(sender))}</div>
+              <div class="mail-main">
+                <div class="mail-top">
+                  <span class="sender">{html_mod.escape(sender)}</span>
+                  <span class="date">{html_mod.escape(r.get('date') or '')}</span>
+                </div>
+                <div class="subject">{html_mod.escape(r.get('subject') or '')}</div>
+                <div class="snippet">{html_mod.escape(r.get('snippet') or '')}</div>
+                {reply_html}
+              </div>
+            </div>""")
+        return "".join(parts)
 
-        idx = 0
-        page_num = 1
-        rows_visited_in_tab = 0
-        last_crashed_idx = -1
-        needs_rows_refresh = False
+    def section(key: str, title: str, rows: list) -> str:
+        return f"""
+<div class="section">
+  <div class="section-head"><span class="dot" style="background:{LABEL_DOT_COLORS[key]}"></span>{html_mod.escape(title)}<span class="count">{len(rows)}</span></div>
+  {render_rows(rows)}
+</div>"""
 
-        while not _limit_reached() and rows_visited_in_tab < max_rows_per_tab:
-            if needs_rows_refresh:
-                context, page, rows, ok_rows = ensure_gmail_rows_with_recovery(
-                    p=p,
-                    context=context,
-                    page=page,
-                    data_dir=data_dir,
-                    headless=headless,
-                    streamer=streamer,
-                    row_selector=row_selector,
-                    target_hash="#inbox",
-                    wait_polls=10,
-                )
-                if not ok_rows or not page:
-                    print("Не удалось восстановить сессию браузера, завершаем обработку входящих.")
-                    results["errors"] += 1
-                    break
+    def pill(text: str, color: str = None) -> str:
+        dot = f'<span class="dot" style="background:{color}"></span>' if color else ""
+        return f'<span class="pill">{dot}{html_mod.escape(text)}</span>'
 
-                if tab_name:
-                    _select_inbox_tab(page, tab_name)
-                    for _ in range(8):
-                        try:
-                            rows = [r for r in page.query_selector_all(row_selector) if r.is_visible()]
-                            if rows:
-                                break
-                        except Exception:
-                            rows = []
-                        page.wait_for_timeout(400)
-                needs_rows_refresh = False
+    stats_pills = "".join([
+        pill(f"Проверено: {results.get('total_scanned', 0)}"),
+        pill(f"Отказ: {results.get('rejections', 0)}", LABEL_DOT_COLORS[LABEL_REJECTION]),
+        pill(f"Ожидание: {results.get('waiting', 0)}", LABEL_DOT_COLORS[LABEL_WAITING]),
+        pill(f"Внимание: {results.get('attentions', 0)}", LABEL_DOT_COLORS[LABEL_ATTENTION]),
+        pill(f"Ответов: {results.get('replied', 0)}"),
+        pill(f"Follow-up: {results.get('followups_sent', 0)}"),
+    ])
+    dry_note = " " + pill("Dry-run", "#f59e0b") if dry_run else ""
+    page = f"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Gmail Agent — отчёт</title>
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{ font-family: ui-sans-serif, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; background: #ffffff; color: #0a0a0a; -webkit-font-smoothing: antialiased; }}
+  .page {{ max-width: 960px; margin: 0 auto; padding: 32px 24px 56px; }}
+  header h1 {{ display: flex; align-items: center; gap: 8px; font-size: 18px; font-weight: 600; letter-spacing: -0.01em; }}
+  .subtitle {{ margin-top: 4px; font-size: 13px; color: #737373; }}
+  .stats {{ margin-top: 14px; display: flex; flex-wrap: wrap; gap: 6px; }}
+  .pill {{ display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 10px; border: 1px solid #e5e5e5; border-radius: 9999px; font-size: 12px; color: #52525b; white-space: nowrap; }}
+  .dot {{ display: inline-block; width: 6px; height: 6px; border-radius: 9999px; flex-shrink: 0; }}
+  .section {{ margin-top: 30px; }}
+  .section-head {{ display: flex; align-items: center; gap: 8px; padding-bottom: 8px; border-bottom: 1px solid #f0f0f0; font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: #737373; }}
+  .count {{ margin-left: auto; font-size: 11px; font-weight: 500; color: #a3a3a3; font-variant-numeric: tabular-nums; }}
+  .mail {{ display: flex; gap: 12px; margin-top: 10px; border: 1px solid #ececec; border-radius: 12px; background: #ffffff; padding: 14px 16px; }}
+  .avatar {{ display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; border-radius: 9999px; background: #f4f4f5; color: #52525b; font-size: 12px; font-weight: 600; flex-shrink: 0; user-select: none; }}
+  .mail-main {{ flex: 1; min-width: 0; }}
+  .mail-top {{ display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }}
+  .sender {{ font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+  .date {{ font-size: 11.5px; color: #a3a3a3; white-space: nowrap; font-variant-numeric: tabular-nums; }}
+  .subject {{ margin-top: 2px; font-size: 13.5px; font-weight: 500; }}
+  .snippet {{ margin-top: 4px; font-size: 12.5px; line-height: 1.55; color: #737373; white-space: pre-wrap; }}
+  .reply {{ margin-top: 10px; border: 1px solid #f0f0f0; background: #fafafa; border-radius: 8px; padding: 10px 12px; }}
+  .reply-head {{ font-size: 11px; font-weight: 600; color: #52525b; margin-bottom: 4px; }}
+  .reply-body {{ font-size: 12.5px; line-height: 1.55; color: #404040; white-space: pre-wrap; }}
+  .empty {{ margin-top: 10px; padding: 12px 2px; color: #a3a3a3; font-size: 13px; }}
+</style>
+</head>
+<body>
+<div class="page">
+<header>
+  <h1>Почта Gmail{dry_note}</h1>
+  <p class="subtitle">Обработанные письма за прогон агента</p>
+  <div class="stats">{stats_pills}</div>
+</header>
+{section(LABEL_REJECTION, LABEL_REJECTION, buckets[LABEL_REJECTION])}
+{section(LABEL_WAITING, LABEL_WAITING, buckets[LABEL_WAITING])}
+{section(LABEL_ATTENTION, LABEL_ATTENTION, buckets[LABEL_ATTENTION])}
+{section('', 'Не связаны с вакансией', buckets[''])}
+</div>
+</body>
+</html>"""
 
-            if not rows or idx >= len(rows):
-                if page_num < max_pages_per_tab and not _limit_reached() and _go_to_next_inbox_page(page):
-                    page_num += 1
-                    idx = 0
-                    last_crashed_idx = -1
-                    needs_rows_refresh = True
-                    print(f"Переход на страницу {page_num} ({tab_label})...")
-                    continue
-                break
+    try:
+        os.makedirs(os.path.dirname(REPORT_PATH), exist_ok=True)
+        with open(REPORT_PATH, "w", encoding="utf-8") as f:
+            f.write(page)
+        print(f"[Отчёт] HTML-отчёт сохранён: {REPORT_PATH}")
+    except Exception as e:
+        print(f"[Отчёт] Не удалось сохранить HTML-отчёт: {e}")
+    return REPORT_PATH
 
-            row = rows[idx]
-            rows_visited_in_tab += 1
-            email_opened = False
-            try:
-                row_info = extract_gmail_row_info(row)
-                sender_name = row_info.get("sender_name") or "Unknown"
-                subj_text = row_info.get("subject") or "Без темы"
-                snip_text = row_info.get("snippet") or ""
-
-                infra_bots = ["sentry", "vercel", "render services"]
-                if any(s in sender_name.lower() for s in infra_bots):
-                    idx += 1
-                    results["skipped"] += 1
-                    continue
-
-                p_str = str(period).lower().strip()
-                if p_str not in ["all", "inf", "infinite", "none"]:
-                    try:
-                        max_days = float(p_str)
-                        date_str = row_info.get("date_str") or ""
-                        date_title = row_info.get("date_title") or ""
-                        sent_dt = parse_gmail_date(date_title) or parse_gmail_date(date_str)
-                        if sent_dt:
-                            age_days = (now - sent_dt).total_seconds() / 86400.0
-                            if age_days > max_days:
-                                print(f"Письмо от {sender_name} ('{subj_text}') датировано '{date_str}' ({age_days:.1f} дн. > {max_days} дн.). Пропускаем по фильтру периода.")
-                                idx += 1
-                                results["skipped"] += 1
-                                continue
-                    except Exception:
-                        pass
-
-                matched_tid, cached_match = _lookup_cached_thread(cache, cache_index, row_info)
-                if cached_match:
-                    has_new_activity, should_sync_own = _has_thread_new_activity(row_info, cached_match)
-                    if should_sync_own and not dry_run:
-                        _update_cache_entry(
-                            cache,
-                            cache_index,
-                            matched_tid,
-                            {**_row_metadata_updates(row_info, is_unread=False), "awaiting_post_reply_sync": False},
-                        )
-                    if not has_new_activity:
-                        prev_status = cached_match.get("status")
-                        print(f"Цепочка от '{sender_name}' ('{subj_text}') уже учтена ({prev_status}), новых ответов нет — пропускаем без открытия.")
-                        idx += 1
-                        results["skipped"] += 1
-                        continue
-                    print(f"В цепочке от '{sender_name}' ('{subj_text}') обнаружен новый ответ (статус был '{cached_match.get('status')}') — открываем для анализа!")
-
-                counter_label = f"{results['total_scanned'] + 1}/{max_emails}" if has_email_limit else f"#{results['total_scanned'] + 1}"
-                print("\n" + "-" * 60)
-                print(f"[{counter_label}] Входящее от: {sender_name}")
-                print(f"Тема: {subj_text}")
-                if streamer:
-                    streamer.update(action=f"[{counter_label}] Чтение: {sender_name} - {subj_text[:35]}...", url=page.url)
-
-                email_opened = True
-                needs_rows_refresh = True
-                subj_el = row.query_selector(".bog")
-                click_target = subj_el or row.query_selector("td.yX") or row.query_selector(".y6") or row.query_selector(".xY") or row
-                try:
-                    click_target.click(timeout=6000)
-                except Exception:
-                    row.click(timeout=6000, force=True)
-
-                page.wait_for_timeout(1500)
-                if streamer:
-                    streamer.snap_and_send(page, f"Письмо от {sender_name}")
-
-                opened = False
-                for _ in range(8):
-                    if (
-                        page.query_selector("h2.hP") or
-                        page.query_selector("div.a3s.aiL") or
-                        page.query_selector(".G-atb [act='19']") or
-                        ("#inbox/" in page.url or "#all/" in page.url or "#search/" in page.url)
-                    ):
-                        opened = True
-                        break
-                    page.wait_for_timeout(500)
-
-                if not opened:
-                    print("Не удалось открыть письмо (элементы сообщения не появились), пропускаем.")
-                    idx += 1
-                    results["skipped"] += 1
-                    continue
-
-                thread_id = extract_thread_id(page.url)
-                if not thread_id:
-                    thread_id = row_info.get("row_thread_id") or f"inbox_{hashlib.md5(f'{sender_name}:{subj_text}:{snip_text}'.encode('utf-8')).hexdigest()[:16]}"
-                elif thread_id.isdigit() and not row_info.get("row_thread_ids"):
-                    thread_id = f"ad_{row_info['content_sig'].replace('cnt_', '')}"
-
-                msg_items = page.query_selector_all("div[role='listitem']")
-                num_msgs = len(msg_items) or int(row_info.get("msg_count") or 1)
-                last_sender = ""
-                if msg_items:
-                    last_el = msg_items[-1].query_selector(".gD, span[email]")
-                    if last_el:
-                        last_sender = last_el.get_attribute("email") or last_el.inner_text()
-
-                body_els = page.query_selector_all("div.a3s.aiL")
-                full_body = "\n---\n".join([b.inner_text().strip() for b in body_els if b.inner_text().strip()])
-                body_hash = hashlib.md5(_normalize_gmail_text(full_body).encode("utf-8")).hexdigest()[:16] if full_body else ""
-
-                if thread_id in cache:
-                    cached_opened = cache[thread_id]
-                    if not _has_opened_thread_new_activity(row_info, num_msgs, last_sender, body_hash, cached_opened, cfg):
-                        print(f"Цепочка '{subj_text}' уже была обработана ранее ({cached_opened.get('status')}), новых ответов нет — пропускаем.")
-                        if not dry_run:
-                            _update_cache_entry(
-                                cache,
-                                cache_index,
-                                thread_id,
-                                _row_metadata_updates(
-                                    row_info,
-                                    num_msgs=num_msgs,
-                                    last_sender=last_sender,
-                                    body_hash=body_hash,
-                                    is_unread=False,
-                                ),
-                            )
-                        idx += 1
-                        results["skipped"] += 1
-                        continue
-
-                email_data = {
-                    "sender": sender_name,
-                    "subject": subj_text,
-                    "body": full_body or snip_text
-                }
-
-                results["total_scanned"] += 1
-
-                print("Анализ содержания через нейросеть...")
-                if streamer:
-                    streamer.update(action=f"Анализ письма от {sender_name}...", url=page.url)
-                    streamer.snap_and_send(page, f"Анализ письма от {sender_name}...")
-                page.wait_for_timeout(200)
-                decision = analyze_email_with_llm(llm_client, model_name, cfg, email_data)
-                page = ensure_active_page(context, page)
-                if not page or page.is_closed() or not is_context_alive(context):
-                    print("[Gmail Agent] Восстановление сессии браузера после работы нейросети...")
-                    if p and data_dir:
-                        context, page = respawn_gmail_session(
-                            p, data_dir, headless, streamer,
-                            target_hash=f"#inbox/{thread_id}" if thread_id and not thread_id.startswith(("inbox_", "ad_")) else "#inbox",
-                            old_context=context
-                        )
-                    if not page or page.is_closed() or not is_context_alive(context):
-                        print("Не удалось восстановить сессию браузера после работы нейросети.")
-                        results["errors"] += 1
-                        break
-
-                is_job = decision.get("is_job_related", False)
-                classification = decision.get("classification", "other")
-                company = decision.get("company", "")
-                reason = decision.get("reason", "")
-                action_details = decision.get("action_details", {})
-
-                print(f"Вердикт LLM: {classification.upper()} | Компания: {company or 'Н/Д'}")
-                print(f"Причина: {reason}")
-                if streamer:
-                    streamer.update(action=f"Вердикт: {classification.upper()} ({company or sender_name})", url=getattr(page, "url", ""))
-                    streamer.snap_and_send(page, f"Вердикт: {classification.upper()}")
-
-                base_meta = _row_metadata_updates(
-                    row_info,
-                    num_msgs=num_msgs,
-                    last_sender=last_sender,
-                    body_hash=body_hash,
-                    is_unread=False,
-                )
-
-                if not is_job or classification == "other":
-                    print("Письмо не связано с вакансиями. Оставляем во входящих и запоминаем.")
-                    if not dry_run:
-                        _update_cache_entry(
-                            cache,
-                            cache_index,
-                            thread_id,
-                            {
-                                "status": "not_job_related",
-                                "is_ephemeral_ad": bool(row_info.get("is_ad") or thread_id.startswith("ad_")),
-                                "removed_from_inbox": False,
-                                "processed_at": now.isoformat(),
-                                **base_meta,
-                            },
-                        )
-                    results["skipped"] += 1
-                    idx += 1
-
-                elif classification == "rejection":
-                    print(f"[ОТКАЗ] Перемещаем на ярлык '{LABEL_REJECTION}'...")
-                    if streamer:
-                        streamer.update(action=f"Перемещение в '{LABEL_REJECTION}': {company or sender_name}", url=page.url)
-                        streamer.snap_and_send(page, "Перенос в отказ")
-                    removed = False
-                    if not dry_run:
-                        removed = apply_label_and_remove_inbox(page, LABEL_REJECTION)
-                        update_applied_history_with_rejection(company, reason, subj_text)
-                        _update_cache_entry(
-                            cache,
-                            cache_index,
-                            thread_id,
-                            {
-                                "status": "rejection",
-                                "company": company,
-                                "reason": reason,
-                                "removed_from_inbox": bool(removed),
-                                "processed_at": now.isoformat(),
-                                **base_meta,
-                            },
-                        )
-                    if not dry_run and not removed:
-                        print(f"Не удалось убрать письмо от '{company or sender_name}' из Входящих (учтено в БД).")
-                    results["rejections"] += 1
-                    if dry_run or not removed:
-                        idx += 1
-
-                elif classification == "confirmation":
-                    print(f"[ОЖИДАНИЕ] Подтверждение получения заявки от {company or sender_name}. Перемещаем на ярлык '{LABEL_WAITING}'...")
-                    if streamer:
-                        streamer.update(action=f"Перемещение в '{LABEL_WAITING}': {company or sender_name}", url=page.url)
-                        streamer.snap_and_send(page, "Перенос в ожидание")
-                    removed = False
-                    if not dry_run:
-                        removed = apply_label_and_remove_inbox(page, LABEL_WAITING)
-                        _update_cache_entry(
-                            cache,
-                            cache_index,
-                            thread_id,
-                            {
-                                "status": "waiting",
-                                "company": company,
-                                "removed_from_inbox": bool(removed),
-                                "processed_at": now.isoformat(),
-                                **base_meta,
-                            },
-                        )
-                    if not dry_run and not removed:
-                        print(f"Не удалось убрать письмо от '{company or sender_name}' из Входящих (учтено в БД).")
-                    results["waiting"] += 1
-                    if dry_run or not removed:
-                        idx += 1
-
-                elif classification == "requires_action":
-                    action_type = action_details.get("action_type", "")
-                    confidence = action_details.get("confidence", "low")
-                    suggested_reply = action_details.get("suggested_reply", "").strip()
-                    requires_cv = action_details.get("requires_cv", False)
-                    cv_lang = action_details.get("cv_lang", "ru")
-
-                    can_auto_reply = (confidence == "high" and suggested_reply) or (action_type == "send_cv")
-
-                    if can_auto_reply:
-                        if not suggested_reply:
-                            if cv_lang == "en":
-                                suggested_reply = "Hello! Please find attached my updated resume. I would be happy to discuss how my background aligns with your role. Best regards, Aleksandr Lindemann"
-                            else:
-                                suggested_reply = "Добрый день! Во вложении направляю актуальное резюме. Буду рад обсудить подробности и ответить на ваши вопросы. С уважением, Александр Линдеманн"
-
-                        print(f"✉[АВТО-ОТВЕТ] Отвечаем работодателю (резюме: {requires_cv}):\n\"{suggested_reply[:120]}...\"")
-                        if streamer:
-                            streamer.update(action=f"✉Отправка ответа с резюме: {company or sender_name}", url=page.url)
-                            streamer.snap_and_send(page, "Отправка резюме")
-                        removed = False
-                        if not dry_run:
-                            reply_success = reply_to_thread(page, suggested_reply, attach_cv=requires_cv, cv_lang=cv_lang, cfg=cfg)
-                            if reply_success:
-                                results["replied"] += 1
-                                removed = apply_label_and_remove_inbox(page, LABEL_WAITING)
-                                results["waiting"] += 1
-                                reply_meta = dict(base_meta)
-                                reply_meta["num_msgs"] = num_msgs + 1
-                                reply_meta["msg_count"] = max(int(row_info.get("msg_count") or 1), num_msgs) + 1
-                                reply_meta["last_sender"] = "contact.lindemann@gmail.com"
-                                _update_cache_entry(
-                                    cache,
-                                    cache_index,
-                                    thread_id,
-                                    {
-                                        "status": "waiting_reply",
-                                        "company": company,
-                                        "reply_text": suggested_reply,
-                                        "own_reply_text": suggested_reply[:120],
-                                        "awaiting_post_reply_sync": not bool(removed),
-                                        "removed_from_inbox": bool(removed),
-                                        "processed_at": now.isoformat(),
-                                        **reply_meta,
-                                    },
-                                )
-                                notify_user_macos("Почта: отправлен ответ", f"Ответ отправлен для {company}: {subj_text}")
-                        if dry_run or not removed:
-                            idx += 1
-
-                    else:
-                        print("[ТРЕБУЕТСЯ ВНИМАНИЕ] Вопрос нестандартный / низкая уверенность.")
-                        print(f"Переносим на ярлык '{LABEL_ATTENTION}' для ручного ответа!")
-                        if streamer:
-                            streamer.update(action=f"Перемещение в '{LABEL_ATTENTION}': {company or sender_name}", url=page.url)
-                            streamer.snap_and_send(page, "Требуется внимание")
-                        removed = False
-                        is_llm_offline_fallback = (
-                            action_type == "uncertain_manual_review"
-                            and "нейросеть временно недоступна" in (reason or "").lower()
-                        )
-                        if not dry_run:
-                            removed = apply_label_and_remove_inbox(page, LABEL_ATTENTION)
-                            if removed or not is_llm_offline_fallback:
-                                _update_cache_entry(
-                                    cache,
-                                    cache_index,
-                                    thread_id,
-                                    {
-                                        "status": "attention_required",
-                                        "company": company,
-                                        "reason": reason,
-                                        "removed_from_inbox": bool(removed),
-                                        "processed_at": now.isoformat(),
-                                        **base_meta,
-                                    },
-                                )
-                        if not dry_run and not removed:
-                            print(f"Не удалось убрать письмо от '{company or sender_name}' из Входящих (учтено в БД).")
-                        results["attentions"] += 1
-                        if dry_run or not removed:
-                            idx += 1
-                        notify_user_macos("Почта: ТРЕБУЕТСЯ ВНИМАНИЕ", f"Новое письмо от {company}: {subj_text}")
-
-            except Exception as e_row:
-                err_msg = str(e_row).lower()
-                session_lost = (
-                    not page
-                    or page.is_closed()
-                    or not is_context_alive(context)
-                    or "closed" in err_msg
-                )
-                if not session_lost and any(tok in err_msg for tok in ["not attached", "stale", "execution context"]):
-                    needs_rows_refresh = True
-                    continue
-                print(f"Ошибка обработки входящей строки #{idx}: {e_row}")
-                if session_lost and last_crashed_idx != idx and p and data_dir:
-                    last_crashed_idx = idx
-                    needs_rows_refresh = True
-                    context, page = respawn_gmail_session(
-                        p, data_dir, headless, streamer, target_hash="#inbox", old_context=context
-                    )
-                    if not context or not page:
-                        results["errors"] += 1
-                        break
-                    continue
-                results["errors"] += 1
-                idx += 1
-            finally:
-                if email_opened and page and not page.is_closed() and is_context_alive(context):
-                    page = ensure_inbox_view(context, page)
-                    time.sleep(0.4)
-
-    return context, page
+# ---------------------------------------------------------------------------
+# Полный цикл
+# ---------------------------------------------------------------------------
 
 def process_gmail_inbox(
     max_emails: int = 0,
@@ -2365,19 +1427,13 @@ def process_gmail_inbox(
     period: str = "all"
 ) -> dict:
     """
-    Полный цикл работы с почтой:
+    Полный цикл работы с почтой через Gmail API:
     1. Анализ входящих писем (отказы, ответы с резюме, внимание).
     2. Анализ отправленных откликов (вежливые follow-up и таймауты).
     """
-    if headless is None:
-        headless = os.environ.get("AGENT_HEADLESS", "1") == "1"
-
     cfg = load_json(CONFIG_PATH, {})
     llm_client = get_llm_client(cfg.get("lm_studio_url", "http://127.0.0.1:1235/v1"))
     model_name = cfg.get("model_name", "qwen/qwen3.5-9b")
-
-    data_dir = resolve_gmail_data_dir()
-    cleanup_stale_singleton_lock(data_dir)
 
     cache = load_processed_threads()
     cache_index = _build_gmail_cache_index(cache)
@@ -2392,158 +1448,72 @@ def process_gmail_inbox(
         "auto_rejected": 0,
         "errors": 0
     }
+    report_rows = []
 
     has_email_limit = bool(max_emails and max_emails > 0)
     limit_label = f"макс {max_emails}" if has_email_limit else "все до конца"
 
     print("\n" + "=" * 75)
-    print("[GMAIL AGENT] ПОЛНЫЙ АВТОНОМНЫЙ ЦИКЛ ОБРАБОТКИ ПОЧТЫ")
-    print(f"Профиль: {data_dir}")
+    print("[GMAIL AGENT (API)] ПОЛНЫЙ АВТОНОМНЫЙ ЦИКЛ ОБРАБОТКИ ПОЧТЫ")
     print(f"Модель LLM: {model_name}")
-    print(f"Входящие ({limit_label}) | Follow-up ({followup_min_days}д) | Таймаут ({timeout_days}д) | Dry-run: {dry_run} | Режим: {'Встроенный браузер (headless/stream)' if headless else 'Видимый (окно открыто)'}")
+    print(f"Входящие ({limit_label}) | Follow-up ({followup_min_days}д) | Таймаут ({timeout_days}д) | Dry-run: {dry_run} | Период: {period}")
     print("=" * 75 + "\n")
 
-    with sync_playwright() as p:
-        auth_cleanup_lock(data_dir)
-        try:
-            context = launch_auth_browser(
-                p,
-                user_data_dir=data_dir,
-                headless=headless,
-                viewport={"width": 1080, "height": 1920},
-                offscreen_mode=headless,
-                prefer_system_chrome=True,
-            )
-            inject_platform_cookies(context, "https://mail.google.com")
-        except Exception as e:
-            print(f"Ошибка запуска Chromium: {e}")
-            results["errors"] += 1
-            return results
+    service = gmail_api.build_service()
+    if service is None:
+        print("[AUTH_REQUIRED] gmail_api")
+        print(gmail_api.auth_instructions())
+        results["auth_required"] = True
+        return results
 
-        context.add_init_script("""
-            const _origOpen = window.open;
-            window.open = function(url, target, features) {
-                return _origOpen.call(this, url, target || '_blank');
-            };
-            window.close = function() {
-                console.log('[Autopilot] Intercepted window.close() call');
-            };
-        """)
+    # --- Часть 1: Входящие ---
+    print("[Часть 1] Чтение Входящих через Gmail API...")
+    try:
+        inbox_threads = service.list_inbox_threads(
+            unread_only=unread_only,
+            max_total=(max_emails if has_email_limit else 500),
+        )
+    except Exception as e:
+        print(f"Ошибка чтения Входящих: {e}")
+        results["errors"] += 1
+        inbox_threads = []
 
-        streamer = None
-        try:
-            page = context.pages[0] if (context.pages and not context.pages[0].is_closed()) else context.new_page()
-            Stealth().apply_stealth_sync(page)
+    scan_inbox_threads(
+        service=service,
+        llm_client=llm_client,
+        model_name=model_name,
+        cfg=cfg,
+        cache=cache,
+        cache_index=cache_index,
+        results=results,
+        threads=inbox_threads,
+        max_emails=max_emails,
+        dry_run=dry_run,
+        period=period,
+        report_rows=report_rows,
+    )
 
-            streamer = BrowserStreamer(stage_name="Gmail Web")
-            streamer.attach(page, context)
-            streamer.update(action="Подключение к Gmail Inbox...", url="https://mail.google.com/mail/u/0/#inbox")
+    # --- Часть 2: Отправленные (follow-up и таймауты) ---
+    if check_followups:
+        print("\n" + "=" * 70)
+        print("[Часть 2] Проверка отправленных откликов на необходимость Follow-up...")
+        print("=" * 70)
+        fu_stats = process_followups_and_stale_applications(
+            service=service,
+            cfg=cfg,
+            followup_min_days=followup_min_days,
+            timeout_days=timeout_days,
+            max_followups=max_followups,
+            dry_run=dry_run,
+            cache=cache,
+            cache_index=cache_index,
+            report_rows=report_rows,
+        )
+        results["followups_sent"] = fu_stats.get("followups_sent", 0)
+        results["auto_rejected"] = fu_stats.get("auto_rejected", 0)
 
-            print("[Часть 1] Переход в Gmail Inbox...")
-            page.goto("https://mail.google.com/mail/u/0/#inbox", wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(3500)
-            streamer.snap_and_send(page, "Gmail Inbox загружен")
-
-            if "signin" in page.url.lower() or "accounts.google.com" in page.url.lower():
-                streamer.update(action="Требуется выбор аккаунта или вход Google...", url=page.url)
-                streamer.snap_and_send(page, "Вход в аккаунт Google")
-                auto_handle_google_account_chooser(page)
-                page.wait_for_timeout(2500)
-                curr_u = getattr(page, "url", "") or ""
-                if "mail.google.com" in curr_u and "signin" not in curr_u and "accounts.google.com" not in curr_u:
-                    print("[Gmail] Вход успешно выполнен через сохраненный профиль!")
-                else:
-                    print("[Gmail] Обнаружена страница входа Google. Ожидание авторизации во встроенном браузере Studio (до 60 сек)...")
-                    notify_user_macos("Gmail: требуется авторизация", "Завершите вход во встроенном браузере Studio")
-                    for _ in range(60):
-                        page = ensure_active_page(context, page)
-                        if not page:
-                            break
-                        auto_handle_google_account_chooser(page)
-                        try:
-                            streamer.process_interactions(page)
-                            page.wait_for_timeout(1000)
-                        except Exception:
-                            pass
-                        curr_u = getattr(page, "url", "") or ""
-                        if "mail.google.com/mail" in curr_u.lower() and "signin" not in curr_u.lower() and "accounts.google.com" not in curr_u.lower():
-                            print("[Gmail] Вход успешно выполнен! Продолжаем...")
-                            streamer.update(action="Вход в Gmail успешно выполнен!", url=curr_u)
-                            streamer.snap_and_send(page, "Вход выполнен")
-                            break
-                    else:
-                        print("[AUTH_REQUIRED] gmail")
-                        print("[Gmail] Время ожидания авторизации (60 сек) истекло. Нажмите «Логин» рядом с этапом Gmail.")
-                        results["auth_required"] = True
-                        return results
-
-            page = ensure_active_page(context, page)
-            if not page:
-                print("[Gmail] Страница недоступна.")
-                return results
-
-            context, page = scan_gmail_inbox_pages(
-                context=context,
-                page=page,
-                llm_client=llm_client,
-                model_name=model_name,
-                cfg=cfg,
-                cache=cache,
-                cache_index=cache_index,
-                results=results,
-                max_emails=max_emails,
-                unread_only=unread_only,
-                dry_run=dry_run,
-                period=period,
-                streamer=streamer,
-                p=p,
-                data_dir=data_dir,
-                headless=headless,
-            )
-
-            if check_followups:
-                print("\n" + "=" * 70)
-                print("[Часть 2] Проверка отправленных откликов на необходимость Follow-up...")
-                print("=" * 70)
-                page = ensure_active_page(context, page)
-                if not page or page.is_closed() or not is_context_alive(context):
-                    context, page = respawn_gmail_session(
-                        p, data_dir, headless, streamer, target_hash="#sent", old_context=context
-                    )
-
-                if not page:
-                    print("Не удалось восстановить страницу для раздела 'Отправленные'.")
-                else:
-                    streamer.update(action="Проверка отправленных писем (Follow-up & таймауты)...", url="https://mail.google.com/mail/u/0/#sent")
-                    context, page, fu_stats = process_followups_and_stale_applications(
-                        context=context,
-                        page=page,
-                        cfg=cfg,
-                        followup_min_days=followup_min_days,
-                        timeout_days=timeout_days,
-                        max_followups=max_followups,
-                        dry_run=dry_run,
-                        streamer=streamer,
-                        p=p,
-                        data_dir=data_dir,
-                        headless=headless,
-                        cache=cache,
-                        cache_index=cache_index,
-                    )
-                    results["followups_sent"] = fu_stats.get("followups_sent", 0)
-                    results["auto_rejected"] = fu_stats.get("auto_rejected", 0)
-
-        finally:
-            if streamer:
-                try:
-                    streamer.stop()
-                except Exception:
-                    pass
-            try:
-                if context:
-                    context.close()
-            except Exception:
-                pass
+    # --- HTML-отчёт для правой панели ---
+    write_inbox_report(results, report_rows, dry_run=dry_run)
 
     print("\n" + "=" * 75)
     print("[ИТОГОВЫЙ ОТЧЕТ GMAIL AGENT]")
@@ -2560,24 +1530,18 @@ def process_gmail_inbox(
     return results
 
 def main():
-    parser = argparse.ArgumentParser(description="Gmail Inbox & Follow-up Job Search Agent")
-    parser.add_argument("--max-emails", type=int, default=0, help="Максимальное количество входящих писем для анализа за запуск (0 = без ограничений, до конца Входящих)")
+    parser = argparse.ArgumentParser(description="Gmail Inbox & Follow-up Job Search Agent (Gmail API)")
+    parser.add_argument("--max-emails", type=int, default=0, help="Максимальное количество входящих писем для анализа за запуск (0 = без ограничений)")
     parser.add_argument("--unread-only", action="store_true", help="Проверять только непрочитанные письма")
     parser.add_argument("--no-followups", action="store_true", help="Отключить проверку и отправку Follow-up")
     parser.add_argument("--followup-days", type=float, default=7.0, help="Минимальное количество дней до отправки напоминания (по умолчанию 7.0)")
     parser.add_argument("--timeout-days", type=float, default=14.0, help="Количество дней тишины до авто-отказа (по умолчанию 14.0)")
     parser.add_argument("--max-followups", type=int, default=0, help="Максимальное количество follow-up за один запуск (0 = без ограничений)")
-    parser.add_argument("--headless", action="store_true", default=None, help="Запустить в фоновом режиме (по умолчанию определяется переменной AGENT_HEADLESS=1)")
-    parser.add_argument("--headful", "--no-headless", action="store_true", default=False, help="Запустить с видимым окном браузера")
+    parser.add_argument("--headless", action="store_true", default=None, help="(Сохранён для совместимости CLI; браузер не используется)")
+    parser.add_argument("--headful", "--no-headless", action="store_true", default=False, help="(Сохранён для совместимости CLI; браузер не используется)")
     parser.add_argument("--dry-run", action="store_true", help="Только анализировать без отправки писем и изменения ярлыков")
     parser.add_argument("--period", type=str, default="all", help="Период анализа писем (1, 2, 3, 7, 14, 21, 30 или all/бесконечно)")
     args = parser.parse_args()
-
-    is_headless = os.environ.get("AGENT_HEADLESS", "1") == "1"
-    if args.headful:
-        is_headless = False
-    elif args.headless is not None:
-        is_headless = args.headless
 
     from core.check_llm_status import ensure_llm_ready_or_exit
     ensure_llm_ready_or_exit("Gmail Inbox")
@@ -2589,7 +1553,6 @@ def main():
         followup_min_days=args.followup_days,
         timeout_days=args.timeout_days,
         max_followups=args.max_followups,
-        headless=is_headless,
         dry_run=args.dry_run,
         period=args.period
     )

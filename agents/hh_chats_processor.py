@@ -581,6 +581,25 @@ def _click_hh_unread_filter_control(page, enable: bool, attempt: int = 0) -> str
                 continue
 
     if attempt == 1:
+        # JS-клик по реальной ячейке чекбокса: обходит оверлеи (cookie-баннер, подсказки)
+        # и не зависит от видимости/перехвата клика — эмпирически переключает класс
+        # magritte-checkbox-input-checked надёжнее, чем force-click (прогон 20:30: force
+        # клики по перекрытому элементу били в оверлей, класс не менялся).
+        try:
+            js_act = page.evaluate("""() => {
+                const cb = document.querySelector('input[data-qa="chatik-checkbox-only-unread"]');
+                if (!cb) return 'no_cb';
+                const label = cb.closest('label');
+                const ts = label ? label.querySelector('[data-qa="cell-text-content"]') : null;
+                if (ts) { ts.click(); return 'js_cell_text'; }
+                if (label) { label.click(); return 'js_label'; }
+                cb.click(); return 'js_cb';
+            }""")
+            return f"js_click:{js_act}"
+        except Exception:
+            pass
+
+    if attempt >= 2:
         for sel in (
             'label:has(input[data-qa="chatik-checkbox-only-unread"]):not(:has(label)) [data-qa="checkbox"]',
             'label:has(input[data-qa="chatik-checkbox-only-unread"]):not(:has(label))',

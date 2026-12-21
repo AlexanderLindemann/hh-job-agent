@@ -1310,10 +1310,13 @@ def fill_and_submit_text_captcha(page, captcha_text: str) -> bool:
                 except Exception:
                     pass
 
-        try:
-            inp.press("Enter")
-        except Exception:
-            pass
+        # Двойная отправка (клик кнопки + безусловно Enter) убрана: Enter только если кнопки нет или клик не удался.
+        if not clicked:
+            try:
+                print("[Капча] Кнопка подтверждения недоступна — отправляем Enter...")
+                inp.press("Enter")
+            except Exception:
+                pass
 
         page.wait_for_timeout(1500)
 
@@ -1587,14 +1590,12 @@ def solve_text_captcha_with_vision(page, attempt_num: int = 1, client=None, visi
 
     b64_img = prepare_high_quality_screenshot_b64(img_bytes)
 
-    prompt = """Это изображение защитной текстовой капчи (HeadHunter).
-На картинке изображены слова (обычно два слова на русском или английском языке).
-
-ЗАДАНИЕ:
-1. Внимательно посмотри на изображение и прочитай слова.
-2. Игнорируй шум, линии, точки и искажения.
-3. Напиши ТОЛЬКО распознанные слова через один пробел (например: 'быстрый поиск' или 'apple tree').
-КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО писать кавычки, точки, вступления или пояснения. Только слова через пробел.
+    # Строгий "мгновенный" промпт: reasoning-модели (qwen4) критично важно запретить анализ и
+    # перепроверки — иначе ответ обрезается по max_tokens и модель возвращает пустой content.
+    prompt = """Прочитай два слова на этой капче и сразу напиши их через пробел.
+Не анализируй, не перепроверяй, не сомневайся в написании — капча содержит случайные слова.
+Игнорируй шум, линии, точки и искажения.
+Только слова через пробел, без пояснений, кавычек и знаков препинания.
 Слова:"""
 
     try:
@@ -1603,7 +1604,7 @@ def solve_text_captcha_with_vision(page, attempt_num: int = 1, client=None, visi
             client=client,
             model=vision_model,
             messages=[
-                {"role": "system", "content": "You are an expert OCR vision model reading text captchas. Output strictly the recognized words separated by a space without quotes or punctuation."},
+                {"role": "system", "content": "You are an expert OCR vision model. Answer IMMEDIATELY with only the recognized words: no analysis, no deliberation, no second-guessing. Output strictly the words separated by a space without quotes or punctuation."},
                 {
                     "role": "user",
                     "content": [
@@ -1613,14 +1614,15 @@ def solve_text_captcha_with_vision(page, attempt_num: int = 1, client=None, visi
                 }
             ],
             temperature=0.0,
-            max_tokens=60,
+            max_tokens=300,  # 60 токенов обрезали ответ reasoning-модели -> пустой content
             retries=1,
             task_name="solve_captcha_ocr"
         )
         raw_words = resp.choices[0].message.content or ""
         recognized = clean_recognized_captcha_text(raw_words)
         if not recognized or len(recognized) < 2:
-            return False, f"Vision модель вернула пустой результат ('{raw_words}')"
+            fr = getattr(resp.choices[0], "finish_reason", None)
+            return False, f"Vision модель вернула пустой результат (finish_reason={fr})"
 
         print(f"[Vision AI] Нейросеть распознала слова капчи: \"{recognized}\"")
 

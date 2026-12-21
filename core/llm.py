@@ -221,6 +221,10 @@ def safe_chat_completion(client, **kwargs):
     3. При временной перегрузке Metal/движка (400, 503, changing ownership) делает
        до 3 повторов с паузой (backoff), автоматически очищая несовместимые параметры (extra_body).
     4. Автоматически логирует метрики реального времени через llm_tracker (раздельно Text / Vision).
+    5. Авто-эскалация бюджета: если ответ обрезан лимитом токенов (finish_reason='length'),
+       повторяет запрос с удвоенным max_tokens (до 8192). Это критично для reasoning-моделей
+       (например oq3e-mtp), которые игнорируют reasoning_effort='none' и могут съесть весь
+       бюджет на размышления, оставив пустой content.
     """
     explicit_effort = kwargs.pop("reasoning_effort", None)
     if "extra_body" not in kwargs or not isinstance(kwargs["extra_body"], dict):
@@ -279,6 +283,28 @@ def safe_chat_completion(client, **kwargs):
                         reasoning_tokens = details.get("reasoning_tokens", 0)
                     else:
                         reasoning_tokens = getattr(details, "reasoning_tokens", 0)
+
+            # Авто-эскалация бюджета при обрезке по лимиту токенов (finish=length):
+            # reasoning-модель могла съесть весь max_tokens на размышления и оставить пустой content.
+            choice0 = resp.choices[0] if getattr(resp, "choices", None) else None
+            finish_reason = getattr(choice0, "finish_reason", None) if choice0 else None
+            if finish_reason == "length" and isinstance(kwargs.get("max_tokens"), int) and kwargs["max_tokens"] < 8192 and attempt < max_attempts - 1:
+                old_budget = kwargs["max_tokens"]
+                kwargs["max_tokens"] = min(old_budget * 2, 8192)
+                llm_tracker.end_inference(
+                    model=model,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    reasoning_tokens=reasoning_tokens,
+                    elapsed_sec=elapsed,
+                    task=task_desc,
+                    model_type=call_model_type
+                )
+                print(f"[LLM Auto-Budget] Ответ '{task_desc}' обрезан лимитом {old_budget} токенов (finish=length) — повтор с max_tokens={kwargs['max_tokens']}...")
+                attempt += 1
+                llm_tracker.start_inference(model=model, task=task_desc, model_type=call_model_type)
+                t0 = time.time()
+                continue
 
             llm_tracker.end_inference(
                 model=model,
@@ -741,6 +767,7 @@ URL страницы: {page_url}
             ],
             temperature=0.1,
             max_tokens=600,
+            reasoning_effort="low",
             task_name="ats_page_analysis"
         )
         msg = resp.choices[0].message
@@ -792,6 +819,7 @@ def llm_analyze_modal_action(client, model_name, page_title, dialog_text, intera
             ],
             temperature=0.1,
             max_tokens=2048,
+            reasoning_effort="low",
             task_name="modal_action_analysis"
         )
         msg = resp.choices[0].message
@@ -899,6 +927,7 @@ def llm_analyze_linkedin_external_modal(client, model_name, modal_text: str, int
             ],
             temperature=0.05,
             max_tokens=512,
+            reasoning_effort="low",
             task_name="modal_action_analysis",
         )
         msg = resp.choices[0].message
@@ -971,6 +1000,7 @@ URL страницы: {page_url}
             ],
             temperature=0.1,
             max_tokens=2048,
+            reasoning_effort="low",
             task_name="web_next_step_analysis"
         )
         msg = resp.choices[0].message
@@ -2480,6 +2510,7 @@ Output strictly valid JSON:
             ],
             temperature=0.1,
             max_tokens=750,
+            reasoning_effort="low",
             task_name="answer_screening_question",
         )
         msg = resp.choices[0].message
@@ -4383,7 +4414,7 @@ def analyze_and_reply_telegram_chat(
                 {"role": "user", "content": prompt},
             ],
             temperature=0.15,
-            max_tokens=1000,
+            max_tokens=2048,
         )
         choice = resp.choices[0]
         content = choice.message.content or ""
@@ -4416,7 +4447,7 @@ def analyze_and_reply_telegram_chat(
                 except Exception:
                     pass
             return data
-        print(f"Не удалось распарсить JSON анализа Telegram-чата (raw={content[:150]!r})")
+        print(f"Не удалось распарсить JSON анализа Telegram-чата (finish={choice.finish_reason}, content={content[:150]!r}, reasoning_len={len(reasoning)})")
     except Exception as e:
         print(f"Ошибка LLM при анализе Telegram-чата: {e}")
 

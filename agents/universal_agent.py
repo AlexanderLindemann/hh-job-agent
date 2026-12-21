@@ -3528,7 +3528,11 @@ Respond strictly in valid JSON:
 }}
 """
 
-        use_reasoning = bool(stagnation_streak >= 3)
+        # Universal ReAct Agent вызывается только на незнакомых сторонних сайтах (external/
+        # rescue в platform_router) — все шаги навигации используют размышление ('low'),
+        # чтобы качество выбора кнопки/поля/значения на неизвестной форме было выше.
+        # Скоринг, OCR, чекбоксы и одношаговые классификации остаются без размышления.
+        use_reasoning = True
         decision = None
         raw_text = ""
         try:

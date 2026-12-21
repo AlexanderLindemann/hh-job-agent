@@ -649,6 +649,7 @@ export default function App() {
       }
     } catch (e) {
       console.warn('Ошибка добавления канала Telegram:', e)
+      alert('Не удалось добавить канал: сервер недоступен. Проверьте, что Job Agent Studio запущен.')
     }
   }
 

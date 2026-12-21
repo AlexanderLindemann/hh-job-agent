@@ -10,6 +10,10 @@
 """
 
 import re
+import os
+import signal
+import subprocess
+import sys
 import time
 import functools
 from typing import Any, Callable, Optional, Tuple, Union
@@ -408,6 +412,213 @@ def navigate_and_verify(
             return False, resolve_page(), last_reason
 
     return False, cur_page, last_reason
+
+def _profile_chrome_pids(user_data_dir: str):
+    """PID всех процессов Chrome, запущенных с данным user_data_dir ( zombie-проверка перед реланчем)."""
+    try:
+        out = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return []
+    pids = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        pid_s, _, cmd = line.partition(" ")
+        if user_data_dir in cmd and "--user-data-dir=" in cmd and "grep" not in cmd:
+            try:
+                pids.append(int(pid_s))
+            except ValueError:
+                pass
+    return pids
+
+
+def hard_reset_browser_session(context, user_data_dir: str):
+    """
+    Детерминированный сброс браузерной сессии ПЕРЕД реланчем с тем же user_data_dir.
+
+    Почему: если старый persistent context умер (зомби-соединение или реальная гибель Chrome),
+    на macOS могут остаться живые процессы Chrome этого профиля. Реланч с тем же профилем
+    конфликтует с зомби (SingletonLock/профиль), и новое восстановление тоже падает —
+    замкнутый цикл «смерть → восстановление → снова смерть». Здесь:
+      1) попробуем штатно закрыть старый context (игнорируем ошибки мёртвого соединения);
+      2) убьём все процессы Chrome этого профиля (SIGTERM → ожидание → SIGKILL);
+      3) удалим Singleton-lock файлы (cleanup вызывается агентом отдельно).
+    Логирует диагноз смерти: профиль был жив (зомби-контекст) или реально мёртв.
+    """
+    try:
+        if context is not None:
+            context.close()
+    except Exception:
+        pass
+
+    pids = _profile_chrome_pids(user_data_dir)
+    if pids:
+        print(f"[BROWSER RESET] Зомби-контекст: Chrome-процесс профиля был жив (pid {pids}); убиваю перед реланчем...")
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            alive = _profile_chrome_pids(user_data_dir)
+            if not alive:
+                break
+            time.sleep(0.3)
+        alive = _profile_chrome_pids(user_data_dir)
+        if alive:
+            print(f"[BROWSER RESET] Процессы не вышли за 5с — SIGKILL {alive}")
+            for pid in alive:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except Exception:
+                    pass
+            time.sleep(0.5)
+    else:
+        print("[BROWSER RESET] Chrome профиля реально мёртв (не зомби) — чистый реланч.")
+
+    # Сохраняем доказательства смерти: Chrome обрезает chrome_debug.log при каждом запуске,
+    # поэтому перед реланчем переименуем лог умершего процесса в chrome_debug.last.log.
+    try:
+        dbg = os.path.join(user_data_dir, "chrome_debug.log")
+        if os.path.exists(dbg):
+            os.replace(dbg, os.path.join(user_data_dir, "chrome_debug.last.log"))
+    except Exception:
+        pass
+
+
+def arm_macos_early_hide(user_data_dir, headless: bool) -> None:
+    """Готовит macOS-защиту фокуса ДО headed-лаунча Chrome-агента.
+
+    Вызывается до launch_persistent_context: запускает раннее скрытие окна —
+    alpha=0 гасится сразу после появления браузерного процесса, до первого
+    рендера, чтобы окно не мелькало на рабочем столе и не уводило фокус.
+    Скрытое окно не может стать frontmost (проверено эмпирически), поэтому
+    перехвата фокуса пользователя не происходит.
+    """
+    if sys.platform != "darwin" or headless or not user_data_dir:
+        return
+    from auth.auth_verifier import _schedule_early_hide
+    _schedule_early_hide(user_data_dir)
+
+
+def hide_agent_window(context, logger=print, user_data_dir: Optional[str] = None):
+    """
+    Скрывает окна рабочего Chrome агента на macOS, не давая им дублировать
+    CDP-трансляцию в Studio UI на рабочем столе.
+
+    Механизм (macOS): скрытие по PID Chrome-процесса с данным --user-data-dir
+    (CGS alpha=0 без TCC-прав, fallback System Events) — тот же проверенный
+    механизм, что в auth/auth_verifier.py (режим Gmail): `_hide_macos_chrome_by_pid`
+    + отложенные повторы + повторное скрытие на каждое новое окно контекста.
+
+    Почему не offscreen через CDP на macOS: Chrome на macOS отказывается держать окна
+    полностью за экраном при CDP `Browser.setWindowBounds` — позиция клампится
+    (эмпирически: left:-3200/-9999 -> кламп в -819), minimized через CDP не применяется.
+    Offscreen-CDP оставлен только как fallback для не-macOS платформ.
+    На macOS window подавляется launch-флагами `--window-position=-3200,-3200
+    --start-minimized` (окно не появляется on-screen — проверено эмпирически на
+    macOS 27) плюс CGS alpha=0 как запасной контур.
+
+    На macOS user_data_dir обязателен: по нему находится PID именно агентского
+    Chrome (личный Chrome пользователя с другим профилем не затрагивается).
+    Вызывается после каждого лаунча/реланча агентного браузера (headed режим).
+    """
+    if context is None:
+        return
+    if sys.platform == "darwin" and user_data_dir:
+        from auth.auth_verifier import (
+            _find_chrome_browser_pid,
+            _hide_macos_chrome_by_pid,
+            _start_macos_hide_watchdog,
+        )
+        abs_dir = os.path.abspath(user_data_dir)
+        pid = None
+        for _ in range(12):
+            pid = _find_chrome_browser_pid(abs_dir)
+            if pid:
+                break
+            time.sleep(0.05)
+        hidden = _hide_macos_chrome_by_pid(pid, abs_dir)
+
+        # Постоянный watchdog перескрытия — общий механизм auth_verifier
+        # (Chrome сам может снова активировать окно: новые вкладки, bring_to_front).
+        _start_macos_hide_watchdog(abs_dir, pid)
+        if hidden or pid:
+            logger(f"[BROWSER] Окно агента скрыто (PID {pid}) + watchdog перескрытия — трансляция CDP продолжается.")
+        else:
+            logger("[BROWSER] Не найден Chrome-процесс агента — окно может остаться видимым.")
+        return
+    hidden = 0
+    try:
+        pages = list(context.pages)
+    except Exception:
+        pages = []
+    for page in pages:
+        try:
+            if page.is_closed():
+                continue
+            cdp = context.new_cdp_session(page)
+            try:
+                info = cdp.send("Target.getTargetInfo")
+                tid = info["targetInfo"]["targetId"]
+                win = cdp.send("Browser.getWindowForTarget", {"targetId": tid})
+                cdp.send("Browser.setWindowBounds", {
+                    "windowId": win["windowId"],
+                    "bounds": {"left": -3200, "top": 0, "width": 1080, "height": 900},
+                })
+                hidden += 1
+            finally:
+                try:
+                    cdp.detach()
+                except Exception:
+                    pass
+        except Exception as e:
+            logger(f"[BROWSER] Не удалось скрыть окно агента: {str(e)[:120]}")
+    if hidden:
+        logger(f"[BROWSER] Окна агента скрыты за экраном ({hidden}) — трансляция CDP продолжается.")
+
+
+def launch_persistent_context_prefer_system_chrome(playwright_instance, **kwargs):
+    """
+    Запускает persistent context с приоритетом системного Chrome (channel="chrome").
+    После лаунча скрывает окно агента за экраном (hide_agent_window) — это не ломает
+    CDP Screencast (рендеринг продолжается), но убирает дублирующее видимое окно.
+
+    Почему: бандл- Chromium из Playwright (1.64, Chrome/156) НЕ способен прикреплять файлы
+    на современных ATS-сайтах (проверено эмпирически на Greenhouse job boards):
+    клик по кнопке Attach не порождает filechooser, а set_input_files на скрытый input
+    не вызывает реальной отправки файла на сервер (React игнорирует синтетические события,
+    S3 POST не происходит). Системный Chrome (channel="chrome") работает корректно
+    в обоих режимах — headed и headless. Это критично для Upload CV стратегий S1-S4
+    (ats/ats_action_skills.py) на всех ATS-сайтах.
+    Если системный Chrome недоступен — мягкий fallback на бандл- Chromium.
+    """
+    # На macOS headed-лаунч сначала готовим защиту фокуса: гасим окно агента
+    # до первого рендера (раннее скрытие) — запасной контур поверх launch-флагов.
+    arm_macos_early_hide(kwargs.get("user_data_dir"), kwargs.get("headless", False))
+    # Launch-флаги подавления окна (проверено эмпирически на macOS 27): окно не
+    # появляется на экране вообще — ни вспышки при лаунче, ни перехвата фокуса.
+    # (Ранее ошибочно считалось, что --window-position игнорируется: это верно
+    # только для CDP Browser.setWindowBounds, которое клампит позицию.)
+    if not kwargs.get("headless", False) and sys.platform == "darwin":
+        # Только --start-minimized: проверено эмпирически, окно не появляется on-screen.
+        # --window-position НЕ добавляем: он порождает мелькающие вспомогательные окна
+        # (тайл tab 112x148 + бабл перевода) и transient-смену frontmost на loginwindow.
+        kwargs["args"] = list(kwargs.get("args") or []) + ["--start-minimized"]
+    try:
+        ctx = playwright_instance.chromium.launch_persistent_context(
+            channel="chrome", **kwargs
+        )
+    except Exception as e:
+        print(f"[BROWSER] Системный Chrome недоступен ({e}) — fallback на бандл-Chromium. "
+              f"ВНИМАНИЕ: бандл-Chromium антиботится на hh.ru и не прикрепляет файлы на ATS!")
+        ctx = playwright_instance.chromium.launch_persistent_context(**kwargs)
+    if not kwargs.get("headless", False):
+        hide_agent_window(ctx, user_data_dir=kwargs.get("user_data_dir"))
+    return ctx
+
 
 def patch_playwright_resilience():
     """

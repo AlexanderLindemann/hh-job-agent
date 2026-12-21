@@ -48,7 +48,8 @@ def run_custom_url_apply(target_url: str) -> bool:
     qa_cfg = load_json(QA_PATH, {})
     candidate_cfg = cfg.get("candidate", {})
 
-    is_headless = os.environ.get("AGENT_HEADLESS", "1") == "1"
+    # macOS BTM убивает Chrome без видимого UI (force quit) — по умолчанию headed.
+    is_headless = os.environ.get("AGENT_HEADLESS", "0") == "1"
     streamer = BrowserStreamer(stage_name="Direct Link")
 
     start_time = time.time()

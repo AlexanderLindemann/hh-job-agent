@@ -734,6 +734,127 @@ def test_dropdown_profile_detects_scrollable_long_list_and_searchable_combobox()
     print("✓ test_dropdown_profile_detects_scrollable_long_list_and_searchable_combobox")
 
 
+def test_modal_dropdown_dismiss_never_presses_bare_escape():
+    """Регрессия бага EPAM ApplyWizardModal (модал закрывался на этапе выбора):
+    после выбора опции в дропдауне ВНУТРИ модала bare Escape жаться не должен
+    (он закрывает ВЕСЬ модал — форма теряется). Вместо него синтетические
+    pointer/mouse/click диспатчатся строго внутри панели модала (хендлер
+    «закрытия по клику на фон» срабатывает только на самом бэкдропе).
+    Вне модала прежнее поведение сохранено: keyboard.press("Escape")."""
+    from ats.dropdown_handler import select_dropdown_option
+
+    def _make_html(wrapper_open: str, wrapper_close: str) -> str:
+        return f"""
+        <html><body style="margin:0;padding:0;">
+          {wrapper_open}
+            <div id="panel" style="position:absolute;top:20px;left:20px;width:500px;height:500px;background:#fff;padding:10px;">
+              <h3>Application</h3>
+              <div class="select__container">
+                <label for="cb">Preferred work countries*</label>
+                <div class="select__control">
+                  <div class="select__value-container">
+                    <div class="select__single-value" id="chip" style="display:none;"></div>
+                    <input id="cb" role="combobox" class="select__input" type="text" value="" data-agent-id="101" />
+                  </div>
+                </div>
+                <div class="select__menu" id="menu" role="listbox" style="display:none;height:160px;width:300px;border:1px solid #333;">
+                  <div role="option" style="height:40px;line-height:40px;">Albania</div>
+                  <div role="option" style="height:40px;line-height:40px;">Armenia</div>
+                  <div role="option" style="height:40px;line-height:40px;">Serbia</div>
+                </div>
+              </div>
+            </div>
+          {wrapper_close}
+          <script>
+            window.__escPressed = false;
+            window.__modalClosed = false;
+            window.__listClosedByClick = false;
+            document.addEventListener('keydown', (e) => {{ if (e.key === 'Escape') window.__escPressed = true; }});
+            document.addEventListener('mousedown', (e) => {{
+              const menu = document.getElementById('menu');
+              if (menu && menu.style.display !== 'none' && !menu.contains(e.target)) {{
+                menu.style.display = 'none';
+                window.__listClosedByClick = true;
+              }}
+            }});
+            const overlay = document.getElementById('overlay');
+            if (overlay) {{
+              overlay.addEventListener('click', (e) => {{
+                if (e.target === overlay) {{ window.__modalClosed = true; overlay.style.display = 'none'; }}
+              }});
+            }}
+            document.getElementById('cb').addEventListener('click', () => {{
+              document.getElementById('menu').style.display = 'block';
+            }});
+            document.querySelectorAll('#menu [role="option"]').forEach(opt => {{
+              opt.addEventListener('click', () => {{
+                const chip = document.getElementById('chip');
+                chip.textContent = opt.textContent;
+                chip.style.display = 'block';
+                // gotcha EPAM: список остаётся открытым после выбора опции
+              }});
+            }});
+          </script>
+        </body></html>
+        """
+
+    modal_html = _make_html(
+        '<div id="overlay" role="dialog" aria-modal="true" style="position:fixed;inset:0;background:rgba(0,0,0,.45);">',
+        '</div>',
+    )
+    plain_html = _make_html('', '')
+
+    def _run(page, val):
+        target_el = {"id": 101, "label": "Preferred work countries*", "type": "combobox"}
+        loc = page.locator('[data-agent-id="101"]').first
+        meta_out = {}
+        ok, msg = select_dropdown_option(
+            page, page, loc, 101, target_el, val,
+            find_el_js=universal_agent._FIND_AGENT_EL_JS,
+            meta_out=meta_out,
+        )
+        state = page.evaluate(
+            "({esc: window.__escPressed, modalClosed: window.__modalClosed, "
+            "listClosed: window.__listClosedByClick, "
+            "overlayVisible: !!document.getElementById('overlay') && "
+            "getComputedStyle(document.getElementById('overlay')).display !== 'none', "
+            "menuVisible: getComputedStyle(document.getElementById('menu')).display !== 'none', "
+            "chip: document.getElementById('chip').textContent})"
+        )
+        return ok, msg, meta_out, state
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            # Сценарий 1: дропдаун внутри модала — bare Escape НЕ жмётся, модал выживает,
+            # список закрывается синтетическим кликом внутри панели
+            page = browser.new_page(viewport={"width": 800, "height": 600})
+            page.set_content(modal_html)
+            ok, msg, meta_out, state = _run(page, "Armenia")
+            assert ok, msg
+            assert "Armenia" in msg, msg
+            assert meta_out.get("dismiss_path") == "modal-click", meta_out
+            assert not state["esc"], "bare Escape нажат внутри модала — весь модал закрылся бы"
+            assert not state["modalClosed"] and state["overlayVisible"], "модал закрылся кликом по бэкдропу"
+            assert state["listClosed"] and not state["menuVisible"], "список не закрыт синтетическим кликом внутри модала"
+            assert state["chip"] == "Armenia", state
+            page.close()
+
+            # Сценарий 2: дропдаун вне модала — прежнее поведение сохранено (Escape)
+            page = browser.new_page(viewport={"width": 800, "height": 600})
+            page.set_content(plain_html)
+            ok, msg, meta_out, state = _run(page, "Serbia")
+            assert ok, msg
+            assert "Serbia" in msg, msg
+            assert meta_out.get("dismiss_path") == "escape", meta_out
+            assert state["esc"], "вне модала bare Escape должен нажиматься как прежде"
+            assert state["chip"] == "Serbia", state
+            page.close()
+        finally:
+            browser.close()
+    print("✓ test_modal_dropdown_dismiss_never_presses_bare_escape")
+
+
 def test_react_select_clear_selections_button_is_filtered():
     html = """
     <html><body>
@@ -1571,11 +1692,12 @@ def test_upload_confirmation_rejects_far_chip_from_neighbor_widget():
                 os.path.basename(pdf_path),
             )
 
-            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
+            confirmed, detail, soft = ats_action_skills._await_upload_dom_confirmation(
                 page, resume_loc, pdf_path, timeout_ms=600, poll_ms=100, anchor_rect=anchor
             )
             assert not confirmed, f"Чип соседнего виджета ложно подтвердил resume-upload: {detail}"
             assert "far" in detail or "другой виджет" in detail, detail
+            assert not soft, f"Дальний чип соседнего виджета не должен быть soft-подтверждением: {detail}"
         finally:
             b.close()
     if os.path.exists(pdf_path):
@@ -1609,12 +1731,13 @@ def test_upload_confirmation_chip_at_anchor_confirms_after_react_detach_bounded_
             )
 
             t0 = time.monotonic()
-            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
+            confirmed, detail, soft = ats_action_skills._await_upload_dom_confirmation(
                 page, resume_loc, pdf_path, timeout_ms=800, poll_ms=100, anchor_rect=anchor
             )
             elapsed = time.monotonic() - t0
             assert confirmed, detail
             assert "React" in detail, detail
+            assert not soft, detail
             assert elapsed < 4.0, f"Poll-цикл не ограничен реальным временем: {elapsed:.1f}s"
         finally:
             b.close()
@@ -1623,8 +1746,12 @@ def test_upload_confirmation_chip_at_anchor_confirms_after_react_detach_bounded_
     print("✓ test_upload_confirmation_chip_at_anchor_confirms_after_react_detach_bounded_time")
 
 
-def test_upload_confirmation_real_attach_input_files_and_chip():
-    """Реальный set_input_files: подтверждение по input.files (с чипом и без него) → True."""
+def test_upload_confirmation_soft_when_files_set_without_chip():
+    """
+    Протокол soft-confirm: файл установлен в input (input.files заполнен), но чип не отрендерился —
+    виджет мог проигнорировать синтетическое событие (React/Greenhouse). Вердикт: confirmed=False,
+    soft=True (стратегия не засчитывает успех), после grace-окна чипа.
+    """
     pdf_path = _make_pdf_tmpfile()
     with sync_playwright() as p:
         b, page = _build_upload_confirmation_browser(p)
@@ -1633,13 +1760,14 @@ def test_upload_confirmation_real_attach_input_files_and_chip():
             anchor = ats_action_skills._capture_file_input_rect(resume_loc)
             resume_loc.set_input_files(pdf_path)
 
-            # Сначала без чипа (виджет без имени файла) — всё равно подтверждено по input.files.
-            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
-                page, resume_loc, pdf_path, timeout_ms=1500, poll_ms=100, anchor_rect=anchor
+            confirmed, detail, soft = ats_action_skills._await_upload_dom_confirmation(
+                page, resume_loc, pdf_path, timeout_ms=800, poll_ms=100, anchor_rect=anchor,
+                chip_grace_ms=300,
             )
-            assert confirmed and "input.files подтверждён" in detail, detail
+            assert not confirmed, f"Без чипа прикрепление не должно быть hard-подтверждено: {detail}"
+            assert soft, f"input.files заполнен без чипа — ожидаем soft: {detail}"
 
-            # React дорисовал чип рядом с полем — вердикт уточняется.
+            # React дорисовал чип рядом с полем — вердикт уточняется до hard-подтверждения.
             page.evaluate(
                 """(name) => {
                     const chip = document.createElement('div');
@@ -1648,15 +1776,15 @@ def test_upload_confirmation_real_attach_input_files_and_chip():
                 }""",
                 os.path.basename(pdf_path),
             )
-            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
+            confirmed, detail, soft = ats_action_skills._await_upload_dom_confirmation(
                 page, resume_loc, pdf_path, timeout_ms=1500, poll_ms=100, anchor_rect=anchor
             )
-            assert confirmed and "на месте поля" in detail, detail
+            assert confirmed and "на месте поля" in detail and not soft, detail
         finally:
             b.close()
     if os.path.exists(pdf_path):
         os.remove(pdf_path)
-    print("✓ test_upload_confirmation_real_attach_input_files_and_chip")
+    print("✓ test_upload_confirmation_soft_when_files_set_without_chip")
 
 
 def test_upload_confirmation_negative_when_no_attach_and_no_chip():
@@ -1668,11 +1796,12 @@ def test_upload_confirmation_negative_when_no_attach_and_no_chip():
             resume_loc = page.locator("#resume-input")
             anchor = ats_action_skills._capture_file_input_rect(resume_loc)
             t0 = time.monotonic()
-            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
+            confirmed, detail, soft = ats_action_skills._await_upload_dom_confirmation(
                 page, resume_loc, pdf_path, timeout_ms=600, poll_ms=100, anchor_rect=anchor
             )
             elapsed = time.monotonic() - t0
             assert not confirmed, detail
+            assert not soft, f"Ничего не прикреплено — soft недопустим: {detail}"
             assert elapsed < 6.0, f"Вызов не ограничен по времени: {elapsed:.1f}s"
         finally:
             b.close()
@@ -1851,12 +1980,13 @@ def test_upload_confirmation_progress_indicator_extends_deadline_until_chip():
             anchor = ats_action_skills._capture_file_input_rect(resume_loc)
             resume_loc.set_input_files(pdf_path)
             t0 = time.monotonic()
-            confirmed, detail = ats_action_skills._await_upload_dom_confirmation(
+            confirmed, detail, soft = ats_action_skills._await_upload_dom_confirmation(
                 page, resume_loc, pdf_path, timeout_ms=400, poll_ms=100,
                 anchor_rect=anchor, extend_while_progress_ms=3000,
             )
             elapsed = time.monotonic() - t0
             assert confirmed, detail
+            assert not soft, detail
             assert elapsed >= 1.0, f"Продление не дождало чип: {elapsed:.1f}s"
         finally:
             b.close()
@@ -1876,6 +2006,7 @@ if __name__ == "__main__":
     test_scroll_targets_open_dropdown_container_and_keeps_page_fixed()
     test_scroll_scope_page_ignores_open_dropdown()
     test_dropdown_profile_detects_scrollable_long_list_and_searchable_combobox()
+    test_modal_dropdown_dismiss_never_presses_bare_escape()
     test_react_select_clear_selections_button_is_filtered()
     test_vision_unconfirmed_forces_alternative_strategy_and_rechecks_vision()
     test_single_unconfirmed_toggle_retriggers_vision_in_react_loop()
@@ -1889,7 +2020,7 @@ if __name__ == "__main__":
     test_toggle_check_not_reverted_by_synthetic_change_blur()
     test_upload_confirmation_rejects_far_chip_from_neighbor_widget()
     test_upload_confirmation_chip_at_anchor_confirms_after_react_detach_bounded_time()
-    test_upload_confirmation_real_attach_input_files_and_chip()
+    test_upload_confirmation_soft_when_files_set_without_chip()
     test_upload_confirmation_negative_when_no_attach_and_no_chip()
     test_execute_upload_cv_greenhouse_like_chip_after_input_clear()
     test_execute_upload_cv_s3_file_chooser_widget()

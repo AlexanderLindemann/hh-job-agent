@@ -134,7 +134,7 @@ def run_deferred_email(
         })
 
     from agents.email_sender import batch_send_gmail_applications
-    print(f"\n [Отложенные Email] Запуск пакетной отправки {len(email_tasks)} писем через веб-версию Gmail...")
+    print(f"\n [Отложенные Email] Запуск пакетной отправки {len(email_tasks)} писем через Gmail API...")
     results_emails = batch_send_gmail_applications(
         tasks=email_tasks,
         streamer=streamer,
@@ -172,7 +172,7 @@ def run_deferred_email(
 def run_deferred_ats(
     streamer: Optional[BrowserStreamer] = None,
     playwright_instance=None,
-    is_headless: bool = True,
+    is_headless: bool = False,
     source: Optional[str] = "all",
     period: Optional[str] = "all",
     item_id: Optional[int] = None
@@ -234,7 +234,7 @@ def get_deferred_substages_config():
 def run_deferred_all(
     streamer: Optional[BrowserStreamer] = None,
     playwright_instance=None,
-    is_headless: bool = True,
+    is_headless: bool = False,
     source: Optional[str] = "all",
     period: Optional[str] = "all"
 ) -> int:
@@ -315,8 +315,9 @@ def main():
     parser.add_argument(
         "--headless",
         action="store_true",
-        default=True,
-        help="Запуск браузера в фоновом режиме без GUI"
+        default=False,
+        # macOS BTM убивает Chrome без видимого UI (force quit) — по умолчанию headed.
+        help="Запуск браузера в фоновом режиме без GUI (опасно: BTM убивает такой Chrome)"
     )
     parser.add_argument(
         "--headful",

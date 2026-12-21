@@ -26,11 +26,18 @@ from agents.email_sender import send_email_application
 from core.browser_streamer import BrowserStreamer, update_stream, get_active_streamer
 from ats.vision_inspector import audit_submission_visual_proof
 from core import browser_resilience
+from core.browser_resilience import launch_persistent_context_prefer_system_chrome
 from core import db
 
 CONFIG_PATH = os.path.abspath("./config.json")
 QA_PATH = os.path.abspath("./qa_answers.json")
 HIRIFY_USER_DATA_DIR = os.path.abspath("./hirify_browser_data")
+
+# Hirify (SPA) часто вешает DOMContentLoaded тяжёлыми сторонними скриптами: грузим по commit
+# и ждём готовности по явным селекторам контента (паттерн habr_agent.py).
+HIRIFY_NAV_TIMEOUT_MS = 60000
+HIRIFY_SEARCH_READY_SELECTOR = 'a[href^="/jobs/"]'
+HIRIFY_VACANCY_READY_SELECTOR = 'h1'
 
 def ensure_active_page(context, page=None):
     """Гарантирует наличие живой активной страницы, восстанавливая или создавая новую при закрытии."""
@@ -882,7 +889,7 @@ def run_hirify_agent():
                     "--disable-gpu"
                 ]
             }
-            ctx = p.chromium.launch_persistent_context(**kwargs)
+            ctx = launch_persistent_context_prefer_system_chrome(p, **kwargs)
             if storage_state_arg and os.path.exists(storage_state_arg):
                 try:
                     with open(storage_state_arg, "r", encoding="utf-8") as f:
@@ -977,7 +984,9 @@ def run_hirify_agent():
                 update_stream(action=f"Поиск: {query} (стр. {page_num})", url=search_url, title=f"Hirify - {query}", page=page)
 
                 nav_ok, page, nav_reason = browser_resilience.navigate_and_verify(
-                    get_valid_page, search_url, label="страницы поиска", max_attempts=3
+                    get_valid_page, search_url, label="страницы поиска", max_attempts=3,
+                    timeout_ms=HIRIFY_NAV_TIMEOUT_MS, wait_until="commit",
+                    wait_selector=HIRIFY_SEARCH_READY_SELECTOR, hydration_timeout_sec=25,
                 )
                 if not nav_ok:
                     print(f"Не удалось загрузить страницу поиска {search_url}: {nav_reason}")
@@ -1076,7 +1085,9 @@ def run_hirify_agent():
                     update_stream(action=f"Открытие: {item.get('href', vac_url)[:40]}", url=vac_url, title="Hirify Вакансия", page=page)
 
                     nav_ok_v, page, _ = browser_resilience.navigate_and_verify(
-                        get_valid_page, vac_url, label="страницы вакансии", max_attempts=2
+                        get_valid_page, vac_url, label="страницы вакансии", max_attempts=2,
+                        timeout_ms=HIRIFY_NAV_TIMEOUT_MS, wait_until="commit",
+                        wait_selector=HIRIFY_VACANCY_READY_SELECTOR, hydration_timeout_sec=20,
                     )
                     if not nav_ok_v:
                         continue

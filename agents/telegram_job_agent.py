@@ -1793,7 +1793,8 @@ def run_telegram_job_agent():
             viewport={"width": 1080, "height": 1920},
             offscreen_mode=False,
             prefer_system_chrome=False,
-        )
+            hide_window=True,
+            )
         try:
             context.route("mailto:*", lambda route: route.abort())
         except Exception:

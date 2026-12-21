@@ -1573,7 +1573,8 @@ def run_linkedin_agent():
             prefer_system_chrome=False,
             locale="en-US",
             timezone_id="Europe/Moscow",
-        )
+            hide_window=True,
+            )
 
         context.add_init_script("""
             window.close = function() {

@@ -10,8 +10,8 @@
   "dry_run": false,
   "max_applications_per_run": null,
   "lm_studio_url": "http://127.0.0.1:1235/v1",
-  "model_name": "qwen4-35b-a3b-oq3e-mtp",
-  "vision_model": "qwen4-35b-a3b-oq3e-mtp",
+  "model_name": "qwen4-35b-a3b",
+  "vision_model": "qwen4-35b-a3b",
   "cover_letters": {
     "ru": "",
     "en": ""

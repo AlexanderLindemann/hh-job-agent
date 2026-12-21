@@ -23,6 +23,7 @@ from ats.vision_inspector import audit_submission_visual_proof
 from ats.form_auditor import neural_select_job_apply_button
 from auth.auth_verifier import check_getmatch_structure, AuthState
 from core.browser_streamer import BrowserStreamer, update_stream
+from core.browser_resilience import launch_persistent_context_prefer_system_chrome
 from core import db
 
 CONFIG_PATH = os.path.abspath("./config.json")
@@ -609,7 +610,7 @@ def main():
                 "--start-maximized"
             ]
         }
-        context = p.chromium.launch_persistent_context(**kwargs)
+        context = launch_persistent_context_prefer_system_chrome(p, **kwargs)
         if storage_state_arg and os.path.exists(storage_state_arg):
             try:
                 with open(storage_state_arg, "r", encoding="utf-8") as f:

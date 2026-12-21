@@ -1196,7 +1196,7 @@ Respond ONLY in valid JSON:
 }}"""
 
     try:
-        resp = safe_chat_completion(llm_client, model=model_name, messages=[{'role': 'user', 'content': prompt}], temperature=0.0, task_name="select_modal_button")
+        resp = safe_chat_completion(llm_client, model=model_name, messages=[{'role': 'user', 'content': prompt}], temperature=0.0, reasoning_effort="low", task_name="select_modal_button")
         parsed = parse_general_json(resp.choices[0].message.content)
         sel_idx = parsed.get("button_index", -1)
         if isinstance(sel_idx, int) and 0 <= sel_idx < len(handles):

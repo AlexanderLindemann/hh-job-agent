@@ -23,6 +23,7 @@ from ats.vision_inspector import audit_submission_visual_proof
 from ats.form_auditor import neural_select_job_apply_button
 from core.browser_streamer import BrowserStreamer, update_stream
 from core import browser_resilience
+from core.browser_resilience import launch_persistent_context_prefer_system_chrome, hard_reset_browser_session
 from core import db
 
 CONFIG_PATH = os.path.abspath("./config.json")
@@ -535,24 +536,27 @@ def main():
                 "--start-maximized"
             ]
         }
-        context = p.chromium.launch_persistent_context(**kwargs)
-        install_habr_ad_blocker(context)
-        if storage_state_arg and os.path.exists(storage_state_arg):
-            try:
-                with open(storage_state_arg, "r", encoding="utf-8") as f:
-                    state_data = json.load(f)
-                    if "cookies" in state_data:
-                        context.add_cookies(state_data["cookies"])
-            except Exception:
-                pass
-        context.add_init_script("""
-            // Prevent websites from opening separate popup windows with custom dimensions
-            const _origOpen = window.open;
-            window.open = function(url, target, features) {
-                return _origOpen.call(this, url, target || '_blank');
-            };
-        """)
-        
+        def open_browser_context():
+            ctx = launch_persistent_context_prefer_system_chrome(p, **kwargs)
+            install_habr_ad_blocker(ctx)
+            if storage_state_arg and os.path.exists(storage_state_arg):
+                try:
+                    with open(storage_state_arg, "r", encoding="utf-8") as f:
+                        state_data = json.load(f)
+                        if "cookies" in state_data:
+                            ctx.add_cookies(state_data["cookies"])
+                except Exception:
+                    pass
+            ctx.add_init_script("""
+                // Prevent websites from opening separate popup windows with custom dimensions
+                const _origOpen = window.open;
+                window.open = function(url, target, features) {
+                    return _origOpen.call(this, url, target || '_blank');
+                };
+            """)
+            return ctx
+
+        context = open_browser_context()
         page = context.pages[0] if context.pages else context.new_page()
         Stealth().apply_stealth_sync(page)
 
@@ -560,10 +564,24 @@ def main():
         _attach_streamer_if_needed(streamer, page, context)
 
         def get_valid_page():
-            nonlocal page
+            nonlocal context, page
             page = ensure_active_page(context, page)
-            _attach_streamer_if_needed(streamer, page, context)
-            return page
+            if page:
+                _attach_streamer_if_needed(streamer, page, context)
+                return page
+            # Контекст/браузер мертвы (например, Chrome был убит извне) — полный reset и реланч.
+            print("[BROWSER RESET] Сессия Хабр недоступна — восстанавливаю браузер...")
+            try:
+                cleanup_stale_singleton_lock(HABR_USER_DATA_DIR)
+                hard_reset_browser_session(context, HABR_USER_DATA_DIR)
+                context = open_browser_context()
+                page = context.pages[0] if context.pages else context.new_page()
+                Stealth().apply_stealth_sync(page)
+                _attach_streamer_if_needed(streamer, page, context)
+                return page
+            except Exception as e_rec:
+                print(f"Не удалось восстановить сессию Хабр: {e_rec}")
+                return None
 
         checked_habr_auth = False
 
