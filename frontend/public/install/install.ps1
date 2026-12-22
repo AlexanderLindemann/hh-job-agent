@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
@@ -44,9 +44,18 @@ if ((Test-Path (Join-Path $AppDir "app_server.py")) -and (Test-Path (Join-Path $
 Set-Location $AppDir
 
 if ((Test-Path ".git") -and (Test-Path ".\bridge_launcher.py") -and (Get-Command git -ErrorAction SilentlyContinue)) {
+    Write-Host "==> Обновление кода агента (origin/$Branch)..."
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    git pull --ff-only origin $Branch 2>$null | Out-Null
+    git fetch origin $Branch 2>$null | Out-Null
+    $curBranch = (git rev-parse --abbrev-ref HEAD 2>$null)
+    if ($curBranch -and $curBranch.Trim() -ne $Branch) {
+        git checkout $Branch 2>$null | Out-Null
+    }
+    git pull --ff-only origin $Branch
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Предупреждение: не удалось автоматически обновить репозиторий (возможно, есть локальные правки)." -ForegroundColor Yellow
+    }
     $ErrorActionPreference = $prevPref
 }
 
@@ -113,6 +122,22 @@ if (-not (Test-Path ".venv\Scripts\python.exe")) {
 }
 
 $VenvPy = Join-Path $AppDir ".venv\Scripts\python.exe"
+
+# Останавливаем уже запущенный старый мост до pip install, чтобы Windows не блокировала .pyd-файлы
+try {
+    $bridgePids = Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty OwningProcess -Unique
+    foreach ($bp in $bridgePids) {
+        $cl = (Get-CimInstance Win32_Process -Filter "ProcessId=$bp" -ErrorAction SilentlyContinue).CommandLine
+        if ($cl -and $cl -like "*app_server.py*") {
+            Write-Host "==> Остановка предыдущей версии агента (PID $bp)..."
+            Stop-Process -Id $bp -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 600
+        }
+    }
+} catch {
+}
+
 Write-Host "==> Установка зависимостей Python..."
 Invoke-NativeChecked $VenvPy -m pip install --upgrade pip -q
 Invoke-NativeChecked $VenvPy -m pip install -r requirements.txt -q
@@ -136,8 +161,8 @@ if ((Test-Path ".\frontend\package.json") -and (Get-Command npm -ErrorAction Sil
 Write-Host "==> Регистрация протокола hhagent://..."
 Invoke-NativeChecked $VenvPy bridge_launcher.py --register-protocol
 
-Write-Host "==> Запуск локального моста и открытие $WebUrl..."
+Write-Host "==> Перезапуск локального моста и открытие $WebUrl..."
 $env:JOB_AGENT_WEB_URL = $WebUrl
-Invoke-NativeChecked $VenvPy bridge_launcher.py --open
+Invoke-NativeChecked $VenvPy bridge_launcher.py --restart --open
 
 Write-Host "Готово! Браузер открыт и подключён автоматически." -ForegroundColor Green

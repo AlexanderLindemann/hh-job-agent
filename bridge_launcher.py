@@ -254,8 +254,12 @@ def read_bridge_token() -> str:
     return ""
 
 
-def open_web_ui(web_url: str = DEFAULT_WEB_URL, port: int = DEFAULT_PORT) -> str:
-    ensure_bridge_running(port=port)
+def open_web_ui(
+    web_url: str = DEFAULT_WEB_URL,
+    port: int = DEFAULT_PORT,
+    force_restart: bool = False,
+) -> str:
+    ensure_bridge_running(port=port, force_restart=force_restart)
     token = read_bridge_token()
     target = f"{web_url.rstrip('/')}/"
     if token:
@@ -352,6 +356,7 @@ def main():
     parser = argparse.ArgumentParser(description="HH Job Agent Bridge Launcher")
     parser.add_argument("uri", nargs="?", default="", help="Optional hhagent:// URI")
     parser.add_argument("--open", action="store_true", help="Start bridge and open Web UI with #token=")
+    parser.add_argument("--restart", action="store_true", help="Force restart existing bridge before opening")
     parser.add_argument("--register-protocol", action="store_true", help="Register hhagent:// URI handler")
     parser.add_argument("--web-url", default=DEFAULT_WEB_URL)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -373,10 +378,10 @@ def main():
             ok = ensure_bridge_running(port=args.port)
             print("Bridge running" if ok else f"Failed to start bridge: {_bridge_failure_reason(args.port)}")
     elif args.open:
-        url = open_web_ui(web_url=args.web_url, port=args.port)
+        url = open_web_ui(web_url=args.web_url, port=args.port, force_restart=args.restart)
         print(f"Bridge ready. Opened: {url.split('#')[0]}")
     elif not args.register_protocol:
-        ok = ensure_bridge_running(port=args.port)
+        ok = ensure_bridge_running(port=args.port, force_restart=args.restart)
         print("Bridge running" if ok else f"Failed to start bridge: {_bridge_failure_reason(args.port)}")
 
 

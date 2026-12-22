@@ -3347,9 +3347,16 @@ def _spawn_restarted_server(delay_seconds: float = 2.0) -> None:
         if keep_alive:
             target_cmd.append("--bridge")
         helper = (
-            "import subprocess, sys, time; "
-            "delay = float(sys.argv[1]); log_path = sys.argv[2]; cmd = sys.argv[3:]; "
+            "import socket, subprocess, sys, time; "
+            "delay = float(sys.argv[1]); port = int(sys.argv[2]); log_path = sys.argv[3]; cmd = sys.argv[4:]; "
             "time.sleep(delay); "
+            "deadline = time.time() + 5.0; "
+            "while time.time() < deadline:\n"
+            "    try:\n"
+            "        with socket.create_connection(('127.0.0.1', port), timeout=0.3):\n"
+            "            time.sleep(0.25)\n"
+            "    except OSError:\n"
+            "        break\n"
             "flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | getattr(subprocess, 'CREATE_NO_WINDOW', 0); "
             "lf = open(log_path, 'a', encoding='utf-8'); "
             "subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT, creationflags=flags)"
@@ -3359,7 +3366,15 @@ def _spawn_restarted_server(delay_seconds: float = 2.0) -> None:
             | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         )
         subprocess.Popen(
-            [sys.executable, "-c", helper, str(delay_seconds), str(PROJECT_DIR / "studio_server.log"), *target_cmd],
+            [
+                sys.executable,
+                "-c",
+                helper,
+                str(delay_seconds),
+                str(port),
+                str(PROJECT_DIR / "studio_server.log"),
+                *target_cmd,
+            ],
             cwd=str(PROJECT_DIR),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -3443,8 +3458,9 @@ def _check_and_apply_agent_update_stream(
 
     git_bin = _resolve_git_executable()
     win_flags = _win_no_window_flags()
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 
-    def _git(args: List[str], timeout: float = 10.0):
+    def _git(args: List[str], timeout: float = 15.0):
         return subprocess.run(
             [git_bin, *args],
             cwd=str(project_dir),
@@ -3453,6 +3469,7 @@ def _check_and_apply_agent_update_stream(
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            env=git_env,
             creationflags=win_flags,
         )
 
@@ -3463,7 +3480,10 @@ def _check_and_apply_agent_update_stream(
     commits_pulled = 0
 
     try:
-        st_res = _git(["status", "--porcelain"], timeout=5.0)
+        # Игнорируем неотслеживаемые рантайм-файлы (Thumbs.db, временные файлы и т.п.),
+        # чтобы они никогда не блокировали автообновление у пользователей; локальные правки
+        # отслеживаемых файлов кода по-прежнему защищены.
+        st_res = _git(["status", "--porcelain", "--untracked-files=no"], timeout=5.0)
         is_clean = (st_res.returncode == 0 and not st_res.stdout.strip())
     except Exception:
         is_clean = False
@@ -3474,9 +3494,9 @@ def _check_and_apply_agent_update_stream(
             branch = br_res.stdout.strip() if br_res.returncode == 0 else ""
             if branch and branch != "HEAD":
                 yield {"type": "stage", "stage": "fetch", "progress": 50, "label": "Проверка обновлений..."}
-                fetch_res = _git(["fetch", "origin", branch], timeout=8.0)
+                fetch_res = _git(["fetch", "origin", branch], timeout=20.0)
                 if fetch_res.returncode == 0:
-                    cnt_res = _git(["rev-list", "--count", f"HEAD..origin/{branch}"], timeout=4.0)
+                    cnt_res = _git(["rev-list", "--count", f"HEAD..origin/{branch}"], timeout=5.0)
                     behind = int(cnt_res.stdout.strip()) if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit() else 0
                     if behind > 0:
                         yield {
@@ -3485,7 +3505,7 @@ def _check_and_apply_agent_update_stream(
                             "progress": 68,
                             "label": f"Загрузка обновлений агента ({behind})...",
                         }
-                        pull_res = _git(["pull", "--ff-only", "origin", branch], timeout=25.0)
+                        pull_res = _git(["pull", "--ff-only", "origin", branch], timeout=45.0)
                         if pull_res.returncode == 0:
                             head_after = _get_git_head_sha(project_dir)
                             if head_after and head_after != head_before:
@@ -3507,12 +3527,21 @@ def _check_and_apply_agent_update_stream(
                                             [py_exec, "-m", "pip", "install", "-q", "-r", "requirements.txt"],
                                             cwd=str(project_dir),
                                             capture_output=True,
-                                            timeout=60,
+                                            timeout=180,
                                             creationflags=win_flags,
                                         )
+                                        req_diff = _git(["diff", head_before, head_after, "--", "requirements.txt"], timeout=5.0)
+                                        if req_diff.returncode == 0 and "playwright" in req_diff.stdout.lower():
+                                            subprocess.run(
+                                                [py_exec, "-m", "playwright", "install", "chromium"],
+                                                cwd=str(project_dir),
+                                                capture_output=True,
+                                                timeout=240,
+                                                creationflags=win_flags,
+                                            )
                                     except Exception:
                                         pass
-                                if any(f.startswith("frontend/src/") for f in changed_files) and _frontend_build_needed():
+                                if any(f.startswith("frontend/src/") or f == "frontend/package.json" for f in changed_files) and _frontend_build_needed():
                                     yield {
                                         "type": "stage",
                                         "stage": "build",
@@ -3520,8 +3549,17 @@ def _check_and_apply_agent_update_stream(
                                         "label": "Обновление интерфейса...",
                                     }
                                     try:
+                                        npm_bin = _resolve_npm_executable()
+                                        if "frontend/package.json" in changed_files:
+                                            subprocess.run(
+                                                [npm_bin, "install", "--silent"],
+                                                cwd=str(project_dir / "frontend"),
+                                                capture_output=True,
+                                                timeout=120,
+                                                creationflags=win_flags,
+                                            )
                                         subprocess.run(
-                                            [_resolve_npm_executable(), "run", "build"],
+                                            [npm_bin, "run", "build"],
                                             cwd=str(project_dir / "frontend"),
                                             capture_output=True,
                                             timeout=90,

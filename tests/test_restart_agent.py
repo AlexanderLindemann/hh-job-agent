@@ -224,7 +224,24 @@ class AgentAutoUpdateTests(unittest.TestCase):
                 shutdown_mock.assert_called_once()
             self.assertEqual((work_repo / "app.txt").read_text(encoding="utf-8"), "v2\n")
 
-            # Dirty working tree must NOT pull or clobber local edits
+            # Untracked runtime file (e.g. Thumbs.db on Windows) must NOT block auto-update
+            (work_repo / "Thumbs.db").write_text("windows cache\n", encoding="utf-8")
+            (other_repo / "app.txt").write_text("v3\n", encoding="utf-8")
+            _run(["git", "add", "app.txt"], other_repo)
+            _run(["git", "commit", "-m", "v3"], other_repo)
+            _run(["git", "push", "origin", "develop"], other_repo)
+
+            mid_sha = app_server._get_git_head_sha(work_repo)
+            events_untracked = list(
+                app_server._check_and_apply_agent_update_stream(
+                    project_dir=work_repo, boot_commit=mid_sha, is_busy=False
+                )
+            )
+            self.assertTrue(events_untracked[-1]["updated"])
+            self.assertTrue(events_untracked[-1]["restarting"])
+            self.assertEqual((work_repo / "app.txt").read_text(encoding="utf-8"), "v3\n")
+
+            # Dirty tracked file must NOT pull or clobber local edits
             (work_repo / "app.txt").write_text("local dirty\n", encoding="utf-8")
             new_sha = app_server._get_git_head_sha(work_repo)
             events_dirty = list(

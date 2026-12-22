@@ -218,13 +218,22 @@ class TestRemoteBridgeAndCrossPlatform(unittest.TestCase):
     def test_open_flag_starts_bridge_and_opens_web_ui_with_token(self):
         import bridge_launcher
 
-        with patch.object(bridge_launcher, "ensure_bridge_running", return_value=True), \
+        with patch.object(bridge_launcher, "ensure_bridge_running", return_value=True) as ensure, \
              patch.object(bridge_launcher, "read_bridge_token", return_value="tok123"), \
              patch.object(bridge_launcher.webbrowser, "open") as wb_open, \
              patch.object(sys, "argv", ["bridge_launcher.py", "--open"]):
             bridge_launcher.main()
+        ensure.assert_called_once_with(port=8000, force_restart=False)
         wb_open.assert_called_once()
         self.assertIn("#token=tok123", wb_open.call_args[0][0])
+
+        with patch.object(bridge_launcher, "ensure_bridge_running", return_value=True) as ensure_r, \
+             patch.object(bridge_launcher, "read_bridge_token", return_value="tok123"), \
+             patch.object(bridge_launcher.webbrowser, "open") as wb_open_r, \
+             patch.object(sys, "argv", ["bridge_launcher.py", "--restart", "--open"]):
+            bridge_launcher.main()
+        ensure_r.assert_called_once_with(port=8000, force_restart=True)
+        wb_open_r.assert_called_once()
 
     def test_macos_applescript_passes_url_as_applescript_variable(self):
         import bridge_launcher
