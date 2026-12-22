@@ -6,7 +6,7 @@ Unified Platform Router & Dispatcher for HH Job Agent.
 
 Принцип работы:
 1. Детерминированно определяет платформу по URL (и по финальному URL после редиректов):
-   hh, habr, getmatch, linkedin, hirify, telegram, email, max, external.
+   hh, habr, getmatch, linkedin, hirify, telegram, email, max, external, external_form.
 2. Переключает браузерный контекст на нативный профиль соответствующей платформы
    (Вариант А: browser_data, habr_browser_data, getmatch_browser_data,
    linkedin_browser_data, hirify_browser_data, ats_browser_data).
@@ -67,6 +67,7 @@ PLATFORM_STAGE_NAMES: Dict[str, str] = {
     "telegram": "Telegram Web",
     "email": "Gmail Web",
     "external": "ATS Portal",
+    "external_form": "Внешняя анкета",
 }
 
 PLATFORM_LOGIN_HINTS: Dict[str, str] = {
@@ -155,6 +156,18 @@ def detect_platform(url: Optional[str]) -> str:
     if _host_matches(host, "hirify.me"):
         return "hirify"
 
+    # Внешние анкеты/формы (Google Forms, Яндекс.Формы, Typeform) — отдельный класс:
+    # это не вакансии, fit-скоринг к ним неприменим, страница сразу уходит
+    # в универсальный ReAct-агент для заполнения (см. dispatch_on_open_page).
+    if _host_matches(host, "docs.google.com") and path.startswith("/forms"):
+        return "external_form"
+    if host == "forms.gle":
+        return "external_form"
+    if _host_matches(host, "forms.yandex.ru") or _host_matches(host, "forms.yandex.net"):
+        return "external_form"
+    if _host_matches(host, "typeform.com"):
+        return "external_form"
+
     return "external"
 
 
@@ -166,6 +179,7 @@ def get_platform_sort_priority(platform_key: str) -> int:
     """Группирует очередь по платформам, чтобы минимизировать переключения профилей Chromium."""
     order = {
         "external": 0,
+        "external_form": 0,
         "hh": 1,
         "habr": 2,
         "getmatch": 3,
@@ -1498,7 +1512,8 @@ def _report_failed_outcome(
         try:
             from core import error_reporter
             is_external_dispatch = (
-                outcome.platform_key == "external" and function_name == "dispatch_on_open_page"
+                outcome.platform_key in ("external", "external_form")
+                and function_name == "dispatch_on_open_page"
             )
             src_file = "universal_agent.py" if is_external_dispatch else "platform_router.py"
             fn_name = "run_universal_react_agent" if is_external_dispatch else function_name
@@ -2745,6 +2760,11 @@ def _dispatch_on_open_page_impl(
 
     if platform_key == "external":
         should_score = (effective_score <= 0)
+    elif platform_key == "external_form":
+        # Анкета работодателя — не вакансия: fit-скоринг к ней неприменим
+        # (страница формы без описания вакансии всегда получит низкий балл
+        # и будет отброшена до заполнения). Форма уходит сразу в ReAct.
+        should_score = False
     elif is_li_post and effective_score >= min_score:
         should_score = False
     else:
@@ -3376,7 +3396,7 @@ def _dispatch_on_open_page_impl(
         on_external_site_handoff=(_mid_react_redirect_cb if defer_nested_external else None),
         outcome_meta=react_meta,
         min_fit_score=int(cfg.get("min_fit_score", 7)),
-        enforce_discovered_vacancy_fit=bool(enforce_min_score),
+        enforce_discovered_vacancy_fit=bool(enforce_min_score) and platform_key != "external_form",
     )
     if "outcome" in redirect_holder:
         return redirect_holder["outcome"]
@@ -3395,8 +3415,8 @@ def _dispatch_on_open_page_impl(
     return RouteOutcome(
         success=ok_ext,
         status=ext_status,
-        platform_key="external",
-        platform_label="External ATS",
+        platform_key=platform_key,
+        platform_label="Внешняя анкета" if platform_key == "external_form" else "External ATS",
         reason=reason_ext,
         title=react_meta.get("title") or effective_title,
         company=effective_company,

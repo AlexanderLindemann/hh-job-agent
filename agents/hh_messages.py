@@ -54,7 +54,7 @@ def process_hh_negotiations():
     print("=" * 70)
 
     cleanup_stale_singleton_lock(USER_DATA_DIR)
-    is_headless = os.environ.get("AGENT_HEADLESS", "0") == "1"
+    is_headless = os.environ.get("AGENT_HEADLESS", "1") == "1"
     if "--headless" in sys.argv:
         is_headless = True
     elif "--no-headless" in sys.argv or "--headful" in sys.argv:
@@ -66,14 +66,6 @@ def process_hh_negotiations():
     storage_state_arg = hh_auth_state if os.path.exists(hh_auth_state) else None
 
     with sync_playwright() as p:
-        browser_resilience.arm_macos_early_hide(USER_DATA_DIR, is_headless)
-        # Headed на macOS: launch-флаги подавления окна — окно не появляется на
-        # экране (вспышки/перехват фокуса исключены); CGS-скрытие — запасной контур.
-        window_flags = (
-            ["--start-minimized"]
-            if (not is_headless and sys.platform == "darwin")
-            else ["--start-maximized"]
-        )
         kwargs = {
             "user_data_dir": USER_DATA_DIR,
             "headless": is_headless,
@@ -84,16 +76,13 @@ def process_hh_negotiations():
             "args": [
                 "--test-type",
                 "--disable-blink-features=AutomationControlled",
-                *window_flags,
                 "--no-default-browser-check",
                 "--no-first-run",
                 "--disable-dev-shm-usage",
                 "--disable-gpu"
             ]
         }
-        context = p.chromium.launch_persistent_context(**kwargs)
-        if not is_headless:
-            browser_resilience.hide_agent_window(context, user_data_dir=kwargs.get("user_data_dir"))
+        context = browser_resilience.launch_persistent_context_prefer_system_chrome(p, **kwargs)
         if storage_state_arg and os.path.exists(storage_state_arg):
             try:
                 with open(storage_state_arg, "r", encoding="utf-8") as f:

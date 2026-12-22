@@ -201,7 +201,7 @@ def _find_chrome_browser_pid(user_data_dir: str) -> Optional[int]:
             if len(parts) < 2:
                 continue
             pid_str, cmd = parts
-            if (target_dir in cmd or user_data_dir in cmd) and "Google Chrome" in cmd and "--type=" not in cmd:
+            if (target_dir in cmd or user_data_dir in cmd) and ("Google Chrome" in cmd or "Chromium" in cmd) and "--type=" not in cmd:
                 try:
                     return int(pid_str)
                 except ValueError:
@@ -260,16 +260,15 @@ def _make_chrome_windows_invisible_cgs(pid: Optional[int]) -> bool:
 def _hide_macos_chrome_by_pid(pid: Optional[int], user_data_dir: str = "") -> bool:
     """Скрывает окно конкретного процесса Chrome на macOS без сворачивания других окон браузера.
 
-    Основной механизм — CGS alpha=0 (не требует разрешений). Fallback — System Events
-    через osascript (срабатывает только если пользователю выдано TCC-разрешение Automation).
+    Основной механизм на macOS 27+ — System Events (set visible to false), т.к. WindowServer
+    игнорирует сторонний CGSSetWindowAlpha. CGS alpha=0 оставлен как fallback при отсутствии
+    TCC-разрешения Automation.
     """
     if sys.platform != "darwin":
         return False
     target_pid = pid or _find_chrome_browser_pid(user_data_dir)
     if not target_pid:
         return False
-    if _make_chrome_windows_invisible_cgs(target_pid):
-        return True
     try:
         script = f'tell application "System Events" to set visible of (first process whose unix id is {target_pid}) to false'
         res = subprocess.run(
@@ -278,29 +277,44 @@ def _hide_macos_chrome_by_pid(pid: Optional[int], user_data_dir: str = "") -> bo
             text=True,
             timeout=1.5
         )
-        return res.returncode == 0
+        if res.returncode == 0:
+            return True
     except Exception:
-        return False
+        pass
+    return _make_chrome_windows_invisible_cgs(target_pid)
 
 
 def _schedule_early_hide(user_data_dir: str, timeout: float = 30.0) -> None:
     """Скрывает окно Chrome-агента ДО возврата из блокирующего launch_persistent_context.
 
-    Окно появляется в момент создания браузерного процесса; пока лаунч блочится,
-    оно видно на рабочем столе (~0.5-2с) и перехватывает фокус ОС. Фоновый поток
-    ловит PID сразу после появления процесса и гасит alpha=0 до первого рендера —
-    без вспышки окна на экране.
+    Не завершается после первого успешного вызова: Chrome создаёт главное окно спустя
+    ~0.2-0.8с после старта PID, поэтому после обнаружения PID продолжаем удерживать
+    окно скрытым ещё 2.5с (шаг 50мс), пока не запустится основной watchdog — без вспышки
+    окна на рабочем столе и без перехвата фокуса.
     """
     if sys.platform != "darwin" or not user_data_dir:
         return
 
     def _loop():
         deadline = time.time() + timeout
+        hold_until = None
+        tracked_pid = None
         while time.time() < deadline:
-            pid = _find_chrome_browser_pid(user_data_dir)
-            if pid and _hide_macos_chrome_by_pid(pid, user_data_dir):
-                return
-            time.sleep(0.03)
+            pid = tracked_pid or _find_chrome_browser_pid(user_data_dir)
+            if pid:
+                tracked_pid = pid
+                if hold_until is None:
+                    hold_until = time.time() + 2.5
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    return
+                _hide_macos_chrome_by_pid(pid, user_data_dir)
+                if time.time() >= hold_until:
+                    return
+                time.sleep(0.05)
+            else:
+                time.sleep(0.03)
 
     threading.Thread(target=_loop, daemon=True, name="chrome-early-hide").start()
 
@@ -389,7 +403,9 @@ def launch_auth_browser(
         "--no-first-run"
     ]
     if use_offscreen:
-        launch_args.extend(["--window-position=-3200,-3200", "--start-minimized"])
+        # Только --start-minimized (без --window-position, который порождает вспышки
+        # вспомогательных окон) + раннее непрерывное скрытие System Events = 0 видимых кадров.
+        launch_args.append("--start-minimized")
     elif not actual_headless:
         if hide_window:
             # Рабочая автоматизация (не логин): окно не должно появляться на экране вообще.

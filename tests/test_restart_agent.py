@@ -77,6 +77,68 @@ class RestartSpawnTests(unittest.TestCase):
                 else:
                     os.environ[key] = value
 
+    def test_spawn_restarted_server_on_windows_uses_python_helper_without_bin_sh(self):
+        env_backup = {k: os.environ.get(k) for k in ("PORT", "HOST", "JOB_AGENT_KEEP_ALIVE")}
+        try:
+            os.environ["PORT"] = "8124"
+            os.environ["JOB_AGENT_KEEP_ALIVE"] = "1"
+            with tempfile.TemporaryDirectory() as tmp:
+                fake_project = Path(tmp)
+                with patch.object(app_server, "PROJECT_DIR", fake_project), \
+                     patch.object(app_server, "LAUNCH_LOG_PATH", fake_project / "app_launch.log"), \
+                     patch.object(app_server.sys, "platform", "win32"), \
+                     patch.object(app_server.subprocess, "Popen") as popen_mock:
+                    app_server._spawn_restarted_server(delay_seconds=1.5)
+                    args, kwargs = popen_mock.call_args
+                    argv = args[0]
+                    self.assertEqual(argv[0], sys.executable)
+                    self.assertEqual(argv[1], "-c")
+                    self.assertNotIn("/bin/sh", argv[0])
+                    self.assertIn("--port", argv)
+                    self.assertIn("8124", argv)
+                    self.assertIn("--bridge", argv)
+                    self.assertIn(str(fake_project / "app_server.py"), argv)
+                    self.assertNotIn("start_new_session", kwargs)
+                    self.assertIn("creationflags", kwargs)
+                    self.assertEqual(kwargs["env"].get("PYTHONUTF8"), "1")
+                    self.assertEqual(kwargs["env"].get("PYTHONIOENCODING"), "utf-8")
+        finally:
+            for key, value in env_backup.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_pipeline_stop_on_windows_terminates_without_sigint(self):
+        import asyncio
+
+        mgr = app_server.PipelineManager()
+        fake_proc = Mock()
+        fake_proc.returncode = None
+        fake_proc.pid = 4242
+        fake_proc.stdin = None
+
+        def _term():
+            fake_proc.returncode = 0
+
+        fake_proc.terminate.side_effect = _term
+        mgr.current_process = fake_proc
+        mgr.is_running = True
+
+        with patch.object(app_server.sys, "platform", "win32"), \
+             patch.object(app_server, "cleanup_browser_processes"), \
+             patch.object(mgr, "broadcast_status", new=AsyncMock()), \
+             patch.object(mgr, "broadcast_log", new=AsyncMock()):
+            asyncio.run(mgr.stop())
+
+        fake_proc.send_signal.assert_not_called()
+        fake_proc.terminate.assert_called_once()
+
+    def test_resolve_npm_executable_on_windows_uses_npm_cmd(self):
+        with patch.object(app_server.sys, "platform", "win32"), \
+             patch.object(app_server.shutil, "which", side_effect=[None, r"C:\Program Files\nodejs\npm.cmd"]):
+            self.assertEqual(app_server._resolve_npm_executable(), r"C:\Program Files\nodejs\npm.cmd")
+
 
 class FrontendBuildNeededTests(unittest.TestCase):
     def test_detects_newer_src_and_clean_dist(self):

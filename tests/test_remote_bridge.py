@@ -411,6 +411,45 @@ class TestRemoteBridgeAndCrossPlatform(unittest.TestCase):
         ensure.assert_called_once_with(port=8000, force_restart=True)
         wb_open.assert_not_called()
 
+    def test_bridge_launcher_windows_env_and_protocol_registration(self):
+        import types
+        import bridge_launcher
+
+        with patch.object(bridge_launcher.sys, "platform", "win32"), \
+             patch.object(bridge_launcher, "is_bridge_alive", side_effect=[False, True]), \
+             patch.object(bridge_launcher, "is_port_listening", return_value=False), \
+             patch.object(bridge_launcher.subprocess, "Popen") as popen:
+            ok = bridge_launcher.ensure_bridge_running(port=8000, wait_seconds=2.0)
+        self.assertTrue(ok)
+        kwargs = popen.call_args[1]
+        self.assertEqual(kwargs["env"].get("PYTHONUTF8"), "1")
+        self.assertEqual(kwargs["env"].get("PYTHONIOENCODING"), "utf-8")
+        self.assertNotIn("start_new_session", kwargs)
+        self.assertIn("creationflags", kwargs)
+
+        # Windows URI protocol handler passes "%1" without redundant --open
+        recorded_values = []
+
+        class _FakeKey:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        fake_winreg = types.SimpleNamespace(
+            HKEY_CURRENT_USER=object(),
+            REG_SZ=1,
+            CreateKey=lambda root, path: _FakeKey(),
+            SetValueEx=lambda key, name, reserved, typ, val: recorded_values.append((name, val)),
+        )
+        with patch.object(bridge_launcher.sys, "platform", "win32"), \
+             patch.dict(sys.modules, {"winreg": fake_winreg}):
+            res = bridge_launcher.register_protocol_handler()
+        self.assertEqual(res, r"HKCU\Software\Classes\hhagent")
+        cmd_val = recorded_values[-1][1]
+        self.assertIn('"%1"', cmd_val)
+        self.assertNotIn("--open", cmd_val)
+
 
 if __name__ == "__main__":
     unittest.main()
