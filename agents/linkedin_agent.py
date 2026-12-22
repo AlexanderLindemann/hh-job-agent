@@ -6,6 +6,7 @@ import json
 import re
 import random
 import urllib.parse
+import urllib.request
 import argparse
 from datetime import datetime
 from playwright.sync_api import sync_playwright
@@ -807,15 +808,150 @@ def human_type(input_element, text):
             except Exception:
                 pass
 
-def build_linkedin_search_url(query, location="Worldwide", remote_only=False, easy_apply_only=False, time_filter="r86400", start=0):
+LINKEDIN_GEO_IDS = {
+    "worldwide": "92000000",
+    "global": "92000000",
+    "world": "92000000",
+    "european union": "91000000",
+    "eu": "91000000",
+    "europe": "91000000",
+    "european economic area": "91000002",
+    "eea": "91000002",
+    "emea": "91000007",
+    "cyprus": "106774002",
+    "serbia": "101855366",
+    "georgia": "106315325",
+    "armenia": "103030111",
+    "united arab emirates": "104305776",
+    "uae": "104305776",
+    "germany": "101282230",
+    "poland": "105072130",
+    "netherlands": "102890719",
+    "united kingdom": "101165590",
+    "uk": "101165590",
+    "united states": "103644278",
+    "usa": "103644278",
+    "spain": "105646813",
+    "portugal": "100364837",
+    "france": "105015875",
+    "italy": "103350119",
+    "austria": "103883259",
+    "switzerland": "106693272",
+    "ireland": "104738515",
+    "sweden": "105117694",
+    "finland": "100456013",
+    "norway": "103819153",
+    "denmark": "104514075",
+    "belgium": "100565514",
+    "czechia": "104508036",
+    "czech republic": "104508036",
+    "estonia": "102974008",
+    "lithuania": "101464403",
+    "latvia": "104341318",
+    "bulgaria": "105333783",
+    "romania": "106670623",
+    "croatia": "104688944",
+    "greece": "104677530",
+    "hungary": "100288700",
+    "slovakia": "103119917",
+    "slovenia": "106137034",
+    "montenegro": "100733275",
+    "turkey": "102105699",
+    "turkiye": "102105699",
+    "türkiye": "102105699",
+    "israel": "101620260",
+    "kazakhstan": "106049128",
+    "uzbekistan": "107734735",
+    "azerbaijan": "103226548",
+    "kyrgyzstan": "103490790",
+    "vietnam": "104195383",
+    "singapore": "102454443",
+    "thailand": "105146118",
+    "indonesia": "102478259",
+    "malaysia": "106808692",
+    "canada": "101174742",
+    "australia": "101452733",
+}
+
+_LINKEDIN_GEO_ID_CACHE = {}
+
+
+def resolve_linkedin_geo_id(location: str, allow_network: bool = False) -> str:
     """
-    Формирует корректный URL поисковой выдачи LinkedIn Jobs
+    Возвращает числовой geoId LinkedIn для заданной локации.
+    Без geoId авторизованная выдача LinkedIn часто игнорирует текстовый location=
+    и отдаёт один и тот же регион по умолчанию.
     """
+    key = " ".join((location or "").strip().lower().split())
+    if not key:
+        return ""
+    if key.isdigit():
+        return key
+    if key in LINKEDIN_GEO_IDS:
+        return LINKEDIN_GEO_IDS[key]
+    if key in _LINKEDIN_GEO_ID_CACHE:
+        return _LINKEDIN_GEO_ID_CACHE[key]
+    if not allow_network:
+        return ""
+
+    url = (
+        "https://www.linkedin.com/jobs-guest/api/typeaheadHits"
+        "?typeaheadType=GEO"
+        "&geoTypes=COUNTRY_REGION,COUNTRY_CLUSTER,POPULATED_PLACE,ADMIN_DIVISION_1,MARKET_AREA"
+        f"&query={urllib.parse.quote(location.strip())}"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, list) and data:
+            exact = next(
+                (
+                    str(item.get("id", "")).strip()
+                    for item in data
+                    if str(item.get("displayName", "")).strip().lower() == key
+                    and str(item.get("id", "")).strip().isdigit()
+                ),
+                "",
+            )
+            chosen = exact or next(
+                (
+                    str(item.get("id", "")).strip()
+                    for item in data
+                    if str(item.get("id", "")).strip().isdigit()
+                ),
+                "",
+            )
+            if chosen:
+                _LINKEDIN_GEO_ID_CACHE[key] = chosen
+                return chosen
+        _LINKEDIN_GEO_ID_CACHE[key] = ""
+    except Exception as e:
+        print(f"[LinkedIn Geo] Не удалось определить geoId для '{location}': {e}")
+    return ""
+
+
+def build_linkedin_search_url(
+    query,
+    location="Worldwide",
+    remote_only=False,
+    easy_apply_only=False,
+    time_filter="r86400",
+    start=0,
+    geo_id=None,
+    resolve_geo_id=False,
+):
+    """
+    Формирует корректный URL поисковой выдачи LinkedIn Jobs с числовым geoId.
+    """
+    resolved_geo = str(geo_id).strip() if geo_id else resolve_linkedin_geo_id(location, allow_network=resolve_geo_id)
     params = [
         f"keywords={urllib.parse.quote_plus(query)}",
         f"location={urllib.parse.quote_plus(location)}",
-        "sortBy=DD"
     ]
+    if resolved_geo:
+        params.append(f"geoId={urllib.parse.quote_plus(resolved_geo)}")
+    params.append("sortBy=DD")
     if time_filter:
         params.append(f"f_TPR={time_filter}")
     if remote_only:
@@ -1438,6 +1574,117 @@ def handle_linkedin_easy_apply(page, candidate_cfg, qa_cfg, llm_client, model_na
     step_logs.append(f"Превышено максимальное число шагов ({max_steps}). Форма не перешла к шагу отправки.")
     return False, f"Превышено максимальное число шагов ({max_steps}) в Easy Apply", step_logs
 
+def build_linkedin_history_index(history_rows, queued_vac_urls, recheck_skipped=False):
+    """
+    Строит раздельные индексы истории из БД для этапа LinkedIn:
+    - applied_urls: уже отправленные отклики
+    - queued_urls: ссылки, уже стоящие в очереди отложенных сообщений
+    - db_skipped_meta: пропущенные по скору в прошлых запусках (с датой и скором)
+    """
+    applied_urls = set()
+    queued_urls = set()
+    db_skipped_meta = {}
+
+    for u_q in queued_vac_urls or []:
+        if not u_q:
+            continue
+        queued_urls.add(u_q)
+        jid_q = extract_job_id_from_url(u_q)
+        if jid_q:
+            queued_urls.add(jid_q)
+
+    for h in history_rows or []:
+        status_l = (h.get("status", "") or "").lower()
+        reason_l = (h.get("reason", "") or "").lower()
+        is_legacy_queued_only = "добавлено в очередь сторонних сайтов ats" in reason_l
+        is_success = (
+            ("успешн" in status_l or "отправлен" in status_l)
+            and ("не отправлен" not in status_l)
+            and ("ошибк" not in status_l)
+            and not is_legacy_queued_only
+        )
+        is_skipped = "пропущен" in status_l
+        u = h.get("url", "")
+        if not u:
+            continue
+        j_id = extract_job_id_from_url(u)
+        if is_success:
+            applied_urls.add(u)
+            if j_id:
+                applied_urls.add(j_id)
+        elif is_skipped and not recheck_skipped:
+            raw_ts = str(h.get("updated_at") or h.get("applied_at") or "").strip()
+            meta = {
+                "date": raw_ts[:10] if len(raw_ts) >= 10 else "",
+                "score": h.get("score"),
+            }
+            db_skipped_meta[u] = meta
+            if j_id:
+                db_skipped_meta[j_id] = meta
+
+    return applied_urls, queued_urls, db_skipped_meta
+
+
+def format_linkedin_skip_reason(
+    vac_url,
+    job_id,
+    min_score,
+    applied_urls,
+    queued_urls,
+    db_skipped_meta,
+    session_applied_ids,
+    session_queued_ids,
+    session_skipped_meta,
+    seen_session_job_ids,
+):
+    """
+    Возвращает честное и прозрачное объяснение пропуска карточки:
+    чётко различает повторы внутри текущей сессии и записи из прошлых запусков в БД.
+    """
+    if (vac_url and vac_url in applied_urls) or (job_id and job_id in applied_urls):
+        if (vac_url and vac_url in session_applied_ids) or (job_id and job_id in session_applied_ids):
+            return f"Уже отправлен отклик в этой сессии: {vac_url}"
+        return f"Уже откликались ранее: {vac_url}"
+
+    if (vac_url and vac_url in queued_urls) or (job_id and job_id in queued_urls):
+        if (vac_url and vac_url in session_queued_ids) or (job_id and job_id in session_queued_ids):
+            return f"Уже добавлена в отложенные в этой сессии: {vac_url}"
+        return f"Ссылка уже сохранена в отложенные сообщения: {vac_url}"
+
+    sess_skip = (session_skipped_meta.get(job_id) if job_id else None) or (
+        session_skipped_meta.get(vac_url) if vac_url else None
+    )
+    if sess_skip is not None:
+        sc = sess_skip.get("score")
+        ms = sess_skip.get("min_score", min_score)
+        prev_loc = sess_skip.get("location", "")
+        parts = []
+        if sc is not None:
+            parts.append(f"скор {sc}/{ms}")
+        if prev_loc:
+            parts.append(f"локация '{prev_loc}'")
+        details = f" ({', '.join(parts)})" if parts else ""
+        return f"Уже просмотрена в этой сессии{details}: {vac_url}"
+
+    if job_id and job_id in seen_session_job_ids:
+        return f"Уже просмотрена в этой сессии: {vac_url}"
+
+    db_skip = (db_skipped_meta.get(job_id) if job_id else None) or (
+        db_skipped_meta.get(vac_url) if vac_url else None
+    )
+    if db_skip is not None:
+        parts = []
+        if db_skip.get("date"):
+            parts.append(db_skip["date"])
+        if db_skip.get("score") is not None:
+            parts.append(f"скор {db_skip['score']}/{min_score}")
+        if parts:
+            return f"Пропущена в прошлом запуске ({', '.join(parts)}): {vac_url}"
+        return f"Пропущена в прошлом запуске по скору: {vac_url}"
+
+    return None
+
+
 def run_linkedin_agent():
     parser = argparse.ArgumentParser(description="Автопилот поиска и отклика на вакансии в LinkedIn")
     parser.add_argument("--query", type=str, default=None, help="Поисковый запрос (например: 'Java Developer')")
@@ -1481,35 +1728,15 @@ def run_linkedin_agent():
         return
 
     history = db.get_all_vacancies()
-    applied_urls = set()
-    skipped_urls = set()
-    queued_urls = set()
+    applied_urls, queued_urls, db_skipped_meta = build_linkedin_history_index(
+        history,
+        db.get_queued_vac_urls(source="linkedin"),
+        recheck_skipped=args.recheck_skipped,
+    )
+    session_applied_ids = set()
+    session_queued_ids = set()
+    session_skipped_meta = {}
     seen_session_job_ids = set()
-    for u_q in db.get_queued_vac_urls(source="linkedin"):
-        if not u_q:
-            continue
-        queued_urls.add(u_q)
-        jid_q = extract_job_id_from_url(u_q)
-        if jid_q:
-            queued_urls.add(jid_q)
-    for h in history:
-        status_l = (h.get("status", "") or "").lower()
-        reason_l = (h.get("reason", "") or "").lower()
-        is_legacy_queued_only = "добавлено в очередь сторонних сайтов ats" in reason_l
-        is_success = ("успешн" in status_l or "отправлен" in status_l) and ("не отправлен" not in status_l) and ("ошибк" not in status_l) and not is_legacy_queued_only
-        is_skipped = "пропущен" in status_l
-        u = h.get("url", "")
-        if not u:
-            continue
-        j_id = extract_job_id_from_url(u)
-        if is_success:
-            applied_urls.add(u)
-            if j_id:
-                applied_urls.add(j_id)
-        elif is_skipped and not args.recheck_skipped:
-            skipped_urls.add(u)
-            if j_id:
-                skipped_urls.add(j_id)
 
     linkedin_cfg = cfg.get("linkedin", {})
     search_queries = [args.query] if args.query else linkedin_cfg.get("search_queries", ["Java Developer", "Kotlin Developer"])
@@ -1665,11 +1892,11 @@ def run_linkedin_agent():
             print(f"Точечный режим: отклик на конкретную вакансию: {args.job_url}")
             t_id = extract_job_id_from_url(args.job_url)
             applied_urls.discard(args.job_url)
-            skipped_urls.discard(args.job_url)
+            db_skipped_meta.pop(args.job_url, None)
             queued_urls.discard(args.job_url)
             if t_id:
                 applied_urls.discard(t_id)
-                skipped_urls.discard(t_id)
+                db_skipped_meta.pop(t_id, None)
                 queued_urls.discard(t_id)
             search_targets.append(("Target Vacancy", "Direct", None, [{
                 "idx": 0,
@@ -1682,6 +1909,10 @@ def run_linkedin_agent():
                 "mode": "direct"
             }]))
         else:
+            resolved_geo_by_loc = {}
+            for loc in locations:
+                if loc not in resolved_geo_by_loc:
+                    resolved_geo_by_loc[loc] = resolve_linkedin_geo_id(loc, allow_network=True)
             for query in search_queries:
                 for loc in locations:
                     search_url = build_linkedin_search_url(
@@ -1689,7 +1920,8 @@ def run_linkedin_agent():
                         location=loc,
                         remote_only=remote_only,
                         easy_apply_only=easy_apply_only,
-                        time_filter=time_filter
+                        time_filter=time_filter,
+                        geo_id=resolved_geo_by_loc.get(loc, ""),
                     )
                     search_targets.append((query, loc, search_url, None))
 
@@ -1754,14 +1986,18 @@ def run_linkedin_agent():
 
                 skip_reason_log = None
                 if mode != "direct":
-                    if (vac_url and vac_url in applied_urls) or (job_id and job_id in applied_urls):
-                        skip_reason_log = f"Уже откликались ранее: {vac_url}"
-                    elif (vac_url and vac_url in queued_urls) or (job_id and job_id in queued_urls):
-                        skip_reason_log = f"Ссылка уже сохранена в отложенные сообщения: {vac_url}"
-                    elif (vac_url and vac_url in skipped_urls) or (job_id and job_id in skipped_urls):
-                        skip_reason_log = f"Пропущена ранее по скору: {vac_url}"
-                    elif job_id and job_id in seen_session_job_ids:
-                        skip_reason_log = f"Уже просмотрена в этой сессии: {vac_url}"
+                    skip_reason_log = format_linkedin_skip_reason(
+                        vac_url=vac_url,
+                        job_id=job_id,
+                        min_score=min_score,
+                        applied_urls=applied_urls,
+                        queued_urls=queued_urls,
+                        db_skipped_meta=db_skipped_meta,
+                        session_applied_ids=session_applied_ids,
+                        session_queued_ids=session_queued_ids,
+                        session_skipped_meta=session_skipped_meta,
+                        seen_session_job_ids=seen_session_job_ids,
+                    )
 
                 if skip_reason_log:
                     print(skip_reason_log)
@@ -1865,9 +2101,14 @@ def run_linkedin_agent():
                                 else:
                                     if score < min_score:
                                         print(f"Пропуск ({score}/{min_score}): {verdict}")
-                                        skipped_urls.add(vac_url)
+                                        sess_skip_info = {
+                                            "score": score,
+                                            "min_score": min_score,
+                                            "location": loc,
+                                        }
+                                        session_skipped_meta[vac_url] = sess_skip_info
                                         if job_id:
-                                            skipped_urls.add(job_id)
+                                            session_skipped_meta[job_id] = sess_skip_info
                                         log_application(
                                             platform="LinkedIn",
                                             title=title,
@@ -1956,8 +2197,10 @@ def run_linkedin_agent():
                                                 )
                                                 if ok_def:
                                                     queued_urls.add(vac_url)
+                                                    session_queued_ids.add(vac_url)
                                                     if job_id:
                                                         queued_urls.add(job_id)
+                                                        session_queued_ids.add(job_id)
                                                     is_deferred_external = True
                                                     apply_reason = def_reason
                                                     print(f"[LinkedIn -> Отложенные] Вакансия '{title}' ({company}) — {def_reason}")
@@ -1978,8 +2221,10 @@ def run_linkedin_agent():
                                         else:
                                             if success:
                                                 applied_urls.add(vac_url)
+                                                session_applied_ids.add(vac_url)
                                                 if job_id:
                                                     applied_urls.add(job_id)
+                                                    session_applied_ids.add(job_id)
                                             else:
                                                 discard_easy_apply_modal(page)
 
