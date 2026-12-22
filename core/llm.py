@@ -638,15 +638,18 @@ def llm_json_call_with_recovery(client, model_name, messages, parse_fn, *, tempe
     last_finish_reason = ""
     salvaged_data = None
 
+    use_ollama_json_mode = _is_ollama_client(client)
     for attempt in range(max_repair_attempts + 1):
-        response = safe_chat_completion(
-            client,
-            model=model_name,
-            messages=current_messages,
-            temperature=temperature,
-            max_tokens=current_max_tokens,
-            task_name=task_name,
-        )
+        call_kwargs = {
+            "model": model_name,
+            "messages": current_messages,
+            "temperature": temperature,
+            "max_tokens": current_max_tokens,
+            "task_name": task_name,
+        }
+        if use_ollama_json_mode:
+            call_kwargs["response_format"] = {"type": "json_object"}
+        response = safe_chat_completion(client, **call_kwargs)
         usage = getattr(response, "usage", None)
         if usage:
             total_prompt_tokens += int(getattr(usage, "prompt_tokens", 0) or 0)
@@ -676,11 +679,13 @@ def llm_json_call_with_recovery(client, model_name, messages, parse_fn, *, tempe
             break
 
         print(f"[JSON Recovery] {context_label}: ответ модели не является полным валидным JSON (finish_reason={last_finish_reason or 'stop'}). Восстановительная попытка {attempt + 1}/{max_repair_attempts}...")
+        req_hint = f" Обязательные ключи JSON: {', '.join(required_fields)}." if required_fields else ""
         current_messages = current_messages + [
             {"role": "assistant", "content": last_raw},
             {"role": "user", "content": (
-                "Предыдущий ответ был обрезан или не является валидным JSON. "
-                "Верни ТОЛЬКО полный валидный JSON строго по требуемой структуре — без markdown, пояснений и размышлений. "
+                "Предыдущий ответ был обрезан, содержал неверные ключи или не является валидным JSON."
+                f"{req_hint} "
+                "Верни ТОЛЬКО полный валидный JSON строго по требуемой структуре из исходного промпта — без markdown, пояснений и размышлений. "
                 "Сократи текстовые поля (verdict, cover_letter и др.) до 1-2 коротких предложений, "
                 "чтобы ответ гарантированно поместился в лимит токенов."
             )},
@@ -2815,7 +2820,8 @@ INSTRUCTIONS:
   "selected_index": <int 0..{len(options) - 1} or null>,
   "selected_option": "<exact text of the chosen option or null>"
 }}"""
-                sys_prompt = "You represent candidate Aleksandr Lindemann. Select strictly one option index from the numbered list as valid JSON based on Q&A and resume."
+                cand_en_label = (cand.get("name_en") or cand.get("name") or "the candidate").strip()
+                sys_prompt = f"You represent candidate {cand_en_label}. Select strictly one option index from the numbered list as valid JSON based on Q&A and resume."
             else:
                 opt_prompt = f"""Вопрос работодателя / поле анкеты: "{question_text}"
 {job_context_ru}Доступные варианты ответа (выбирай строго по индексу 0..{len(options) - 1}):
@@ -2837,7 +2843,8 @@ INSTRUCTIONS:
   "selected_index": <целое число 0..{len(options) - 1} или null>,
   "selected_option": "<точный текст выбранного варианта или null>"
 }}"""
-                sys_prompt = "Ты представляешь соискателя Александра Линдеманна. Выбирай строго один индекс и точный вариант из нумерованного списка в формате JSON на основе базы Q&A и резюме."
+                cand_ru_label = (cand.get("name") or cand.get("name_en") or "кандидата").strip()
+                sys_prompt = f"Ты представляешь соискателя {cand_ru_label}. Выбирай строго один индекс и точный вариант из нумерованного списка в формате JSON на основе базы Q&A и резюме."
 
             resp = safe_chat_completion(
                 client,
@@ -2911,7 +2918,8 @@ Output strictly valid JSON:
   "draft_check": "brief verification",
   "answer": "final clean text value for the field"
 }}"""
-        sys_prompt = "You represent candidate Aleksandr Lindemann. Ground your answer strictly in Q&A rules and Structured Resume and output valid JSON only."
+        cand_en_label = (cand.get("name_en") or cand.get("name") or "the candidate").strip()
+        sys_prompt = f"You represent candidate {cand_en_label}. Ground your answer strictly in Q&A rules and Structured Resume and output valid JSON only."
     else:
         prompt = f"""Вопрос работодателя или поле анкеты отклика:
 "{question_text}"
@@ -2938,7 +2946,8 @@ Output strictly valid JSON:
   "draft_check": "короткая проверка соблюдения правил и полноты ответа",
   "answer": "готовый текст ответа для поля ввода"
 }}"""
-        sys_prompt = "Ты представляешь соискателя Александра Линдеманна. Строго опирайся на правила Q&A и резюме. Отвечай только валидным JSON."
+        cand_ru_label = (cand.get("name") or cand.get("name_en") or "кандидата").strip()
+        sys_prompt = f"Ты представляешь соискателя {cand_ru_label}. Строго опирайся на правила Q&A и резюме. Отвечай только валидным JSON."
 
     ans = ""
     try:
@@ -3021,8 +3030,9 @@ def pick_checkbox_options(client, model_name, question_text, options, resume_tex
     dossier = build_candidate_knowledge_context(cand, lang=eff_lang, resume_text=resume_text)
     qa_context = build_qa_knowledge_context(qa_cfg, lang=eff_lang, target_query=question_text, max_items=None)
 
+    cand_ru_label = (cand.get("name") or cand.get("name_en") or "кандидата").strip()
     numbered_options = "\n".join(f"[{idx}] {opt}" for idx, opt in enumerate(options))
-    prompt = f"""Ты представляешь соискателя Александра Линдеманна.
+    prompt = f"""Ты представляешь соискателя {cand_ru_label}.
 В анкете работодателя задан вопрос с вариантами выбора (чекбоксы).
 
 Вопрос:
@@ -3166,7 +3176,10 @@ def fix_single_questionnaire_answer(client, model_name, question_text, current_a
     cand = get_candidate_profile()
     dossier = build_candidate_knowledge_context(cand, lang="ru", resume_text=resume_text)
 
-    prompt = f"""Ты представляешь соискателя Александра Линдеманна (Senior Java / Kotlin Backend & AI/LLM Engineer).
+    cand_ru_label = (cand.get("name") or cand.get("name_en") or "кандидата").strip()
+    cand_role_label = (cand.get("title") or "").strip()
+    cand_desc = f"{cand_ru_label} ({cand_role_label})" if cand_role_label else cand_ru_label
+    prompt = f"""Ты представляешь соискателя {cand_desc}.
 Работодатель задал вопрос в анкете: "{question_text}"
 
 {dossier}
@@ -4004,7 +4017,11 @@ def _score_international_vacancy(
 Должность: {vacancy_title}
 Компания: {company_name}
 Полное описание и требования:
-{str(vacancy_text or "")[:12000]}{title_reminder}
+{str(vacancy_text or "")[:10000]}{title_reminder}
+
+НАПОМИНАНИЕ ПЕРЕД ОТВЕТОМ:
+1. Строго сверь основной язык/стек и грейд вакансии с резюме кандидата выше: если вакансия требует чужой основной стек/язык или это стажировка/Intern при опытном резюме — ставь is_target_stack=false и fit_score<=4.
+2. Верни ТОЛЬКО валидный JSON-объект (без markdown) строго с ключами из схемы выше: is_target_stack, is_primary_stack, has_ai_or_llm_component, stack_verdict, language, english_and_local_lang_ok, work_format, work_format_desc, relocation_status, relocation_desc, has_visa_or_citizenship_barrier, is_russian_friendly, russian_bonus_desc, fit_score, match_level, verdict, cover_letter.
 """
     try:
         data, recovery_stats = llm_json_call_with_recovery(

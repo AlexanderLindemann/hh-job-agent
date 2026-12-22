@@ -93,6 +93,8 @@ class RestartSpawnTests(unittest.TestCase):
                     argv = args[0]
                     self.assertEqual(argv[0], sys.executable)
                     self.assertEqual(argv[1], "-c")
+                    # Проверяем, что инлайн-код хелпера синтаксически валиден (без SyntaxError)
+                    compile(argv[2], "<win_restart_helper>", "exec")
                     self.assertNotIn("/bin/sh", argv[0])
                     self.assertIn("--port", argv)
                     self.assertIn("8124", argv)

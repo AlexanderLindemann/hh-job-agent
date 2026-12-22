@@ -3346,21 +3346,24 @@ def _spawn_restarted_server(delay_seconds: float = 2.0) -> None:
         ]
         if keep_alive:
             target_cmd.append("--bridge")
-        helper = (
-            "import socket, subprocess, sys, time; "
-            "delay = float(sys.argv[1]); port = int(sys.argv[2]); log_path = sys.argv[3]; cmd = sys.argv[4:]; "
-            "time.sleep(delay); "
-            "deadline = time.time() + 5.0; "
-            "while time.time() < deadline:\n"
-            "    try:\n"
-            "        with socket.create_connection(('127.0.0.1', port), timeout=0.3):\n"
-            "            time.sleep(0.25)\n"
-            "    except OSError:\n"
-            "        break\n"
-            "flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | getattr(subprocess, 'CREATE_NO_WINDOW', 0); "
-            "lf = open(log_path, 'a', encoding='utf-8'); "
-            "subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT, creationflags=flags)"
-        )
+        helper = "\n".join([
+            "import socket, subprocess, sys, time",
+            "delay = float(sys.argv[1])",
+            "port = int(sys.argv[2])",
+            "log_path = sys.argv[3]",
+            "cmd = sys.argv[4:]",
+            "time.sleep(delay)",
+            "deadline = time.time() + 5.0",
+            "while time.time() < deadline:",
+            "    try:",
+            "        with socket.create_connection(('127.0.0.1', port), timeout=0.3):",
+            "            time.sleep(0.25)",
+            "    except OSError:",
+            "        break",
+            "flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | getattr(subprocess, 'CREATE_NO_WINDOW', 0)",
+            "lf = open(log_path, 'a', encoding='utf-8')",
+            "subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT, creationflags=flags)",
+        ])
         win_flags = (
             getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             | getattr(subprocess, "CREATE_NO_WINDOW", 0)
