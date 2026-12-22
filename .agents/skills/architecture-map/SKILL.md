@@ -60,12 +60,10 @@ How to update:
   commands, file names.
 - **Removed or renamed:** update or delete the section and its table row, then search the
   whole file for the old name.
-- **Gotcha:** one bullet in the gotchas section: the fact, then what it means or what to do.
+- **Gotcha:** one bullet in the gotchas section: the fact, then what it means or what to do. Subsystem-specific gotchas go into `docs/architecture/<system>.md`, NOT into global §5 of `docs/ARCHITECTURE.md` (which is read on every task).
 - **Exact names:** write class, file, function and setting names exactly as in the code, so
   they can be searched. Don't paste code. Don't explain what clear code already says.
-- **Size:** aim for at most ~40 lines per system section. When a section grows past ~80,
-  trim it, or move the detail into `docs/architecture/<system>.md` and link it from a short
-  section. A long map gets skimmed, which defeats it.
+- **Size (byte budget, not just lines):** keep `docs/ARCHITECTURE.md` a lean index (**≤ 30 KB total**, each `§3.x` card **≤ 3 KB**, global `§5` **≤ 5 KB**, no giant single-line walls of text > 700 bytes). Put detailed specs and subsystem gotchas into `docs/architecture/<system>.md` and link them from the card. Run `.venv/bin/python scripts/check_docs_budget.py` after updating to verify the budget. A long map gets skimmed and wastes tokens, which defeats it.
 - **Check:** every heading has a table row and every row has a heading.
 - **Report** in your final summary: `Architecture map: updated §3.4, §6` or
   `Architecture map: no update needed`.
