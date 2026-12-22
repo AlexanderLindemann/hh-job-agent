@@ -3490,6 +3490,230 @@ class TestLinkedInLaunchAndResilience(unittest.TestCase, _TempDbMixin):
             mock_notify.assert_not_called()
             browser.close()
 
+    def test_linkedin_search_url_includes_verified_geo_id_and_resolves_custom_location(self):
+        from agents import linkedin_agent
+
+        expected_pairs = [
+            ("Worldwide", "92000000"),
+            ("Cyprus", "106774002"),
+            ("Serbia", "101855366"),
+            ("Georgia", "106315325"),
+            ("Armenia", "103030111"),
+            ("United Arab Emirates", "104305776"),
+            ("European Union", "91000000"),
+        ]
+        for loc, expected_geo in expected_pairs:
+            url = linkedin_agent.build_linkedin_search_url("Java Developer", location=loc)
+            self.assertIn(f"geoId={expected_geo}", url, msg=f"Missing geoId for {loc}: {url}")
+            self.assertIn("sortBy=DD", url)
+
+        fake_resp = MagicMock()
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.__exit__.return_value = False
+        fake_resp.read.return_value = json.dumps([
+            {"id": "105848515", "displayName": "Tbilisi, Georgia"},
+            {"id": "119628469", "displayName": "K'alak'i T'bilisi, Georgia"},
+        ]).encode("utf-8")
+
+        linkedin_agent._LINKEDIN_GEO_ID_CACHE.pop("tbilisi, georgia", None)
+        with patch.object(linkedin_agent.urllib.request, "urlopen", return_value=fake_resp) as m_open:
+            url_custom = linkedin_agent.build_linkedin_search_url(
+                "Java Developer",
+                location="Tbilisi, Georgia",
+                resolve_geo_id=True,
+            )
+            url_cached = linkedin_agent.build_linkedin_search_url(
+                "Kotlin Developer",
+                location="Tbilisi, Georgia",
+                resolve_geo_id=True,
+            )
+
+        self.assertIn("geoId=105848515", url_custom)
+        self.assertIn("geoId=105848515", url_cached)
+        self.assertEqual(m_open.call_count, 1)
+
+    def test_linkedin_skip_logs_distinguish_current_session_from_previous_db_run(self):
+        import io
+        import sys
+        import contextlib
+        from core import db
+        from core import llm
+        from agents import linkedin_agent
+        from core import check_llm_status
+        from core import browser_resilience
+
+        # Кладём в реальную SQLite БД одну старую пропущенную вакансию от 2026-12-09
+        db.upsert_vacancy({
+            "url": "https://www.linkedin.com/jobs/view/2001/",
+            "platform": "LinkedIn",
+            "title": "Old Skipped Java Role",
+            "company": "OldCorp",
+            "score": 3,
+            "lang": "en",
+            "status": "Пропущено",
+            "reason": "Низкий скор (3/7): Не подходит стек",
+            "verdict": "Не подходит стек",
+            "applied_at": "2026-12-09T10:00:00",
+        })
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE vacancies SET applied_at = ?, updated_at = ? WHERE url = ?",
+                ("2026-12-09T10:00:00", "2026-12-09T10:00:00", "https://www.linkedin.com/jobs/view/2001/"),
+            )
+
+        search_html = """<!doctype html>
+        <html><body>
+          <nav class="global-nav"><a href="/in/test-user/">Profile</a></nav>
+          <main><div style="display:flex">
+            <div class="left-list">
+              <div role="button" componentkey="job-card-component-ref-2001" onclick="openJob('2001')">
+                <div>Old Skipped Java Role</div><div>OldCorp</div>
+              </div>
+              <div role="button" componentkey="job-card-component-ref-2002" onclick="openJob('2002')">
+                <div>Session Skipped Role</div><div>MidCorp</div>
+              </div>
+              <div role="button" componentkey="job-card-component-ref-2003" onclick="openJob('2003')">
+                <div>Session Queued Role</div><div>GoodCorp</div>
+              </div>
+            </div>
+            <div class="right-pane" style="flex:1;padding:16px">
+              <h1 id="rp-title">Old Skipped Java Role</h1>
+              <a id="rp-company" href="/company/oldcorp/">OldCorp</a>
+              <a id="rp-apply" href="https://ats.example.com/2001" aria-label="Apply on company website">Apply</a>
+              <div id="job-details">
+                <h2>About the job</h2>
+                <p id="rp-desc">Java 21 Spring Boot backend role with microservices and PostgreSQL in detail.</p>
+              </div>
+            </div>
+          </div></main>
+          <script>
+            const JOBS = {
+              '2001': { title: 'Old Skipped Java Role', company: 'OldCorp', href: 'https://ats.example.com/2001', desc: 'Old job 2001 Java backend description with details.' },
+              '2002': { title: 'Session Skipped Role', company: 'MidCorp', href: 'https://ats.example.com/2002', desc: 'Session job 2002 Java Fullstack with Angular requirement.' },
+              '2003': { title: 'Session Queued Role', company: 'GoodCorp', href: 'https://ats.example.com/2003', desc: 'Session job 2003 Senior Java Kotlin AI/LLM remote role.' }
+            };
+            function openJob(id) {
+              const j = JOBS[id];
+              document.getElementById('rp-title').innerText = j.title;
+              document.getElementById('rp-company').innerText = j.company;
+              document.getElementById('rp-apply').setAttribute('href', j.href);
+              document.getElementById('rp-desc').innerText = j.desc;
+            }
+          </script>
+        </body></html>"""
+
+        requested_search_urls = []
+        analyzed_titles = []
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = browser.new_context(viewport={"width": 1080, "height": 1920})
+
+            def _route_linkedin(route):
+                url = route.request.url
+                if url == "https://www.linkedin.com/jobs" or url == "https://www.linkedin.com/jobs/":
+                    route.fulfill(
+                        status=200,
+                        content_type="text/html; charset=utf-8",
+                        body=(
+                            "<html><body>"
+                            "<nav class='global-nav'><a href='/in/test-user/'>Profile</a></nav>"
+                            "<div>LinkedIn Jobs Portal Loaded Successfully - Explore Open Positions</div>"
+                            "</body></html>"
+                        ),
+                    )
+                    return
+                if "linkedin.com/jobs/search" in url:
+                    requested_search_urls.append(url)
+                    route.fulfill(status=200, content_type="text/html; charset=utf-8", body=search_html)
+                    return
+                route.abort()
+
+            ctx.route("**/*linkedin.com/**", _route_linkedin)
+            ctx.new_page()
+
+            fake_pw = MagicMock()
+            fake_pw.__enter__.return_value = MagicMock()
+            fake_pw.__exit__.return_value = False
+
+            cfg_file = Path(self._tmp_dir.name) / "config.json"
+            cfg_file.write_text(
+                json.dumps({
+                    "linkedin": {
+                        "search_queries": ["Java Developer"],
+                        "locations": ["Serbia", "Georgia"],
+                        "time_filter": "r86400",
+                        "max_applications_per_run": 5,
+                    },
+                    "min_fit_score": 7,
+                    "candidate": {"name_en": "Test User"},
+                    "cover_letters": {"en": "Hello team, please find my CV."},
+                }),
+                encoding="utf-8",
+            )
+            qa_file = Path(self._tmp_dir.name) / "qa.json"
+            qa_file.write_text("{}", encoding="utf-8")
+
+            def _fake_analyze(**kwargs):
+                title = kwargs["vacancy_title"]
+                analyzed_titles.append(title)
+                if "Session Skipped" in title or "Old Skipped" in title:
+                    return {"fit_score": 4, "verdict": "Frontend required", "language": "en"}
+                return {
+                    "fit_score": 9,
+                    "verdict": "Strong fit",
+                    "language": "en",
+                    "cover_letter": "Strong Java/Kotlin backend background.",
+                }
+
+            def _fake_expand(client, **kwargs):
+                resp = MagicMock()
+                msg = MagicMock()
+                msg.content = json.dumps({"should_click": False, "target_id": None, "reason": "Full text visible"})
+                msg.reasoning_content = ""
+                resp.choices = [MagicMock(message=msg)]
+                return resp
+
+            import time as _time
+            _real_sleep = _time.sleep
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), \
+                 patch.object(linkedin_agent, "sync_playwright", return_value=fake_pw), \
+                 patch.object(linkedin_agent, "launch_auth_browser", return_value=ctx), \
+                 patch.object(linkedin_agent, "CONFIG_PATH", str(cfg_file)), \
+                 patch.object(linkedin_agent, "QA_PATH", str(qa_file)), \
+                 patch.object(check_llm_status, "ensure_llm_ready_or_exit"), \
+                 patch.object(linkedin_agent, "get_llm_client", return_value=MagicMock()), \
+                 patch.object(llm, "safe_chat_completion", side_effect=_fake_expand), \
+                 patch.object(linkedin_agent, "analyze_linkedin_vacancy", side_effect=_fake_analyze), \
+                 patch.object(linkedin_agent.random, "uniform", return_value=0.05), \
+                 patch.object(browser_resilience.time, "sleep", side_effect=lambda _s: _real_sleep(0.05)), \
+                 patch.object(sys, "argv", ["linkedin_agent.py", "--period", "1"]):
+                linkedin_agent.run_linkedin_agent()
+
+            out = buf.getvalue()
+            self.assertEqual(len(requested_search_urls), 2)
+            self.assertIn("geoId=101855366", requested_search_urls[0])
+            self.assertIn("geoId=106315325", requested_search_urls[1])
+
+            # 2001 — из прошлого запуска в БД (не перепроверялась LLM)
+            self.assertEqual(analyzed_titles, ["Session Skipped Role", "Session Queued Role"])
+            self.assertIn(
+                "Пропущена в прошлом запуске (2026-12-09, скор 3/7): https://www.linkedin.com/jobs/view/2001/",
+                out,
+            )
+            # 2002 — пропущена в этой же сессии на локации Serbia, при повторе на Georgia логируется честно
+            georgia_lines = out.split("Локация: 'Georgia'")[1].splitlines()
+            line_2002 = next((ln for ln in georgia_lines if "/jobs/view/2002/" in ln), "")
+            self.assertIn("Уже просмотрена в этой сессии (скор 4/7, локация 'Serbia')", line_2002)
+            self.assertNotIn("Пропущена в прошлом запуске", line_2002)
+            # 2003 — добавлена в отложенные в этой же сессии
+            self.assertIn(
+                "Уже добавлена в отложенные в этой сессии: https://www.linkedin.com/jobs/view/2003/",
+                out,
+            )
+            browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()
