@@ -1006,10 +1006,15 @@ def _ensure_ollama_running(ollama_bin: str) -> bool:
         return True
     try:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        ollama_env = os.environ.copy()
+        if not ollama_env.get("OLLAMA_CONTEXT_LENGTH"):
+            ram_gb = get_system_ram_gb()
+            ollama_env["OLLAMA_CONTEXT_LENGTH"] = "24576" if ram_gb >= 20.0 else ("16384" if ram_gb >= 10.0 else "8192")
         subprocess.Popen(
             [ollama_bin, "serve"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=ollama_env,
             creationflags=creationflags,
         )
         for _ in range(20):

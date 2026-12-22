@@ -334,6 +334,76 @@ class TestMuseReasoningAndPromptPrefixCache(unittest.TestCase):
         self.assertEqual(c1[:cidx1], c2[:cidx2])
 
 
+class OllamaNativeContextTests(unittest.TestCase):
+    def test_safe_chat_completion_routes_ollama_to_native_api_chat_with_num_ctx(self):
+        import io
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        captured = {}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "message": {"content": '{"ok": true}'},
+                    "done_reason": "stop",
+                    "prompt_eval_count": 5120,
+                    "eval_count": 12,
+                }).encode("utf-8")
+
+        def _fake_urlopen(req, timeout=240.0):
+            captured["url"] = req.full_url
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeResp()
+
+        fake_ollama_client = SimpleNamespace(base_url="http://127.0.0.1:11434/v1/")
+        fake_lmstudio_client = SimpleNamespace(base_url="http://127.0.0.1:1235/v1/")
+        self.assertTrue(llm._is_ollama_client(fake_ollama_client))
+        self.assertFalse(llm._is_ollama_client(fake_lmstudio_client))
+
+        import tempfile
+        with tempfile.TemporaryDirectory() as lock_tmp, \
+             patch("core.llm.tempfile.gettempdir", return_value=lock_tmp), \
+             patch("core.llm.LAST_VISION_TS_FILE", os.path.join(lock_tmp, "last_vision.time")), \
+             patch.object(llm, "_resolve_ollama_num_ctx", return_value=24576), \
+             patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            resp = llm.safe_chat_completion(
+                fake_ollama_client,
+                model="gemma3:12b",
+                messages=[
+                    {"role": "system", "content": "Return JSON"},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Inspect page"},
+                            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUJDRA=="}},
+                        ],
+                    },
+                ],
+                temperature=0.1,
+                max_tokens=1024,
+                response_format={"type": "json_object"},
+                task_name="ollama_ctx_test",
+            )
+
+        self.assertEqual(captured["url"], "http://127.0.0.1:11434/api/chat")
+        self.assertEqual(captured["body"]["options"]["num_ctx"], 24576)
+        self.assertEqual(captured["body"]["options"]["num_predict"], 1024)
+        self.assertEqual(captured["body"]["format"], "json")
+        self.assertFalse(captured["body"]["stream"])
+        self.assertEqual(captured["body"]["messages"][1]["images"], ["QUJDRA=="])
+        self.assertEqual(resp.choices[0].message.content, '{"ok": true}')
+        self.assertEqual(resp.usage.prompt_tokens, 5120)
+        self.assertEqual(resp.usage.completion_tokens, 12)
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main(verbosity=2)

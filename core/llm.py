@@ -226,6 +226,143 @@ def hardware_inference_lock(model_name: str, is_vision_call: bool = None):
 def get_llm_client(base_url="http://127.0.0.1:1235/v1"):
     return OpenAI(base_url=base_url, api_key="lm-studio", timeout=240.0)
 
+
+_OLLAMA_DEFAULT_CTX_CACHE: Optional[int] = None
+
+
+def _get_ollama_root_url(client) -> str:
+    """Возвращает корневой URL Ollama (например http://127.0.0.1:11434), если клиент указывает на Ollama."""
+    raw = str(getattr(client, "base_url", "") or "").strip()
+    if not raw.startswith(("http://", "https://")):
+        return ""
+    low = raw.lower()
+    if ":11434" not in low and "ollama" not in low:
+        return ""
+    root = raw.rstrip("/")
+    if root.endswith("/v1"):
+        root = root[:-3].rstrip("/")
+    return root
+
+
+def _is_ollama_client(client) -> bool:
+    return bool(_get_ollama_root_url(client))
+
+
+def _resolve_ollama_num_ctx() -> int:
+    """Выбирает стабильное окно контекста для Ollama (в /v1/chat/completions по умолчанию лишь 4096).
+    Константа на машину, чтобы Ollama не выгружал/перезагружал модель между запросами."""
+    global _OLLAMA_DEFAULT_CTX_CACHE
+    try:
+        cfg = _load_config()
+        explicit = cfg.get("ollama_num_ctx")
+        if isinstance(explicit, int) and explicit >= 4096:
+            return min(explicit, 131072)
+    except Exception:
+        pass
+    if _OLLAMA_DEFAULT_CTX_CACHE is not None:
+        return _OLLAMA_DEFAULT_CTX_CACHE
+    ram_gb = 16.0
+    try:
+        from core.onboarding import get_system_ram_gb
+        ram_gb = float(get_system_ram_gb())
+    except Exception:
+        ram_gb = 16.0
+    if ram_gb >= 20.0:
+        _OLLAMA_DEFAULT_CTX_CACHE = 24576
+    elif ram_gb >= 10.0:
+        _OLLAMA_DEFAULT_CTX_CACHE = 16384
+    else:
+        _OLLAMA_DEFAULT_CTX_CACHE = 8192
+    return _OLLAMA_DEFAULT_CTX_CACHE
+
+
+def _convert_openai_messages_to_ollama(messages: list) -> list:
+    """Преобразует OpenAI-сообщения (включая Vision image_url data URI) в формат Ollama /api/chat."""
+    converted = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        if isinstance(content, list):
+            text_parts = []
+            images = []
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                if ptype == "text":
+                    text_parts.append(str(part.get("text") or ""))
+                elif ptype == "image_url":
+                    img_obj = part.get("image_url")
+                    img_url = img_obj.get("url", "") if isinstance(img_obj, dict) else str(img_obj or "")
+                    if img_url.startswith("data:") and ";base64," in img_url:
+                        images.append(img_url.split(";base64,", 1)[1])
+                    elif img_url:
+                        images.append(img_url)
+            entry = {"role": role, "content": "\n".join(p for p in text_parts if p)}
+            if images:
+                entry["images"] = images
+            converted.append(entry)
+        else:
+            converted.append({"role": role, "content": str(content or "")})
+    return converted
+
+
+def _call_ollama_native_chat(root_url: str, kwargs: dict, num_ctx: int, timeout: float = 240.0):
+    """Вызывает нативный Ollama /api/chat с явным options.num_ctx и возвращает OpenAI-совместимый объект."""
+    from types import SimpleNamespace
+    from urllib.request import Request, urlopen
+
+    options: dict = {"num_ctx": int(num_ctx)}
+    if kwargs.get("temperature") is not None:
+        options["temperature"] = kwargs["temperature"]
+    if kwargs.get("top_p") is not None:
+        options["top_p"] = kwargs["top_p"]
+    if isinstance(kwargs.get("max_tokens"), int):
+        options["num_predict"] = kwargs["max_tokens"]
+
+    payload: dict = {
+        "model": kwargs.get("model"),
+        "messages": _convert_openai_messages_to_ollama(kwargs.get("messages") or []),
+        "stream": False,
+        "options": options,
+    }
+    resp_fmt = kwargs.get("response_format")
+    if isinstance(resp_fmt, dict) and resp_fmt.get("type") == "json_object":
+        payload["format"] = "json"
+
+    req = Request(
+        f"{root_url.rstrip('/')}/api/chat",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": "JobAgent/1.0"},
+        method="POST",
+    )
+    with urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    msg_obj = data.get("message") or {}
+    content = msg_obj.get("content") or ""
+    thinking = msg_obj.get("thinking") or ""
+    raw_reason = str(data.get("done_reason") or "stop").lower()
+    finish_reason = "length" if raw_reason == "length" else "stop"
+
+    prompt_tokens = int(data.get("prompt_eval_count") or 0)
+    completion_tokens = int(data.get("eval_count") or 0)
+    return SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content=content, reasoning_content=thinking),
+                finish_reason=finish_reason,
+            )
+        ],
+        usage=SimpleNamespace(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            completion_tokens_details=None,
+        ),
+    )
+
 def is_model_unloaded_error(err_str: str) -> bool:
     """Определяет ошибки выгруженной или незагруженной модели на сервере Bionic/LM Studio."""
     low = (err_str or "").lower()
@@ -304,8 +441,22 @@ def safe_chat_completion(client, **kwargs):
             if streamer:
                 streamer.pause_screencast()
             try:
+                ollama_root = _get_ollama_root_url(client)
                 with hardware_inference_lock(model, is_vision_call=has_images):
-                    resp = client.chat.completions.create(**kwargs)
+                    if ollama_root:
+                        try:
+                            resp = _call_ollama_native_chat(
+                                ollama_root,
+                                kwargs,
+                                num_ctx=_resolve_ollama_num_ctx(),
+                            )
+                        except Exception as ollama_err:
+                            if getattr(ollama_err, "code", None) == 404:
+                                resp = client.chat.completions.create(**kwargs)
+                            else:
+                                raise
+                    else:
+                        resp = client.chat.completions.create(**kwargs)
             finally:
                 if streamer:
                     streamer.resume_screencast()
@@ -383,11 +534,19 @@ def safe_chat_completion(client, **kwargs):
 
             if attempt == 0 and ("connection error" in err_str or "connection refused" in err_str or "failed to connect" in err_str):
                 try:
-                    from core.check_llm_status import try_autostart_server
-                    if try_autostart_server(1235):
-                        time.sleep(2.5)
-                        attempt += 1
-                        continue
+                    if _is_ollama_client(client):
+                        from core.onboarding import _find_ollama_binary, _ensure_ollama_running
+                        ollama_bin = _find_ollama_binary()
+                        if ollama_bin and _ensure_ollama_running(ollama_bin):
+                            time.sleep(1.5)
+                            attempt += 1
+                            continue
+                    else:
+                        from core.check_llm_status import try_autostart_server
+                        if try_autostart_server(1235):
+                            time.sleep(2.5)
+                            attempt += 1
+                            continue
                 except Exception:
                     pass
 

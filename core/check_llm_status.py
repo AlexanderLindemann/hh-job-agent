@@ -176,26 +176,52 @@ def get_lmstudio_metadata(base_url="http://127.0.0.1:1235", server_up: bool = Tr
     meta = {}
     lms_ok = False
     if server_up:
-        try:
-            root_url = base_url.replace("/v1", "").rstrip("/") + "/api/v0/models"
-            req = Request(root_url, headers={"User-Agent": "JobAgent/1.0"})
-            with urlopen(req, timeout=1.5) as resp:
-                if resp.status == 200:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    for m in data.get("data", []):
-                        mid = m.get("id")
-                        if mid:
+        root_base = base_url.replace("/v1", "").rstrip("/")
+        if ":11434" in root_base.lower() or "ollama" in root_base.lower():
+            try:
+                req = Request(f"{root_base}/api/ps", headers={"User-Agent": "JobAgent/1.0"})
+                with urlopen(req, timeout=1.5) as resp:
+                    if resp.status == 200:
+                        ps_payload = json.loads(resp.read().decode("utf-8"))
+                        for item in ps_payload.get("models", []) or []:
+                            mid = item.get("name") or item.get("model")
+                            if not mid:
+                                continue
+                            details = item.get("details") if isinstance(item.get("details"), dict) else {}
+                            sb = item.get("size") or 0
                             meta[mid] = {
-                                "arch": m.get("arch"),
-                                "quantization": m.get("quantization"),
-                                "compatibility_type": m.get("compatibility_type"),
-                                "state": m.get("state"),
-                                "max_context_length": m.get("max_context_length"),
-                                "loaded_context_length": m.get("loaded_context_length"),
-                                "type": m.get("type")
+                                "arch": details.get("family"),
+                                "quantization": details.get("quantization_level"),
+                                "compatibility_type": "ollama",
+                                "state": "loaded",
+                                "status": "idle",
+                                "context_length": item.get("context_length"),
+                                "size_bytes": sb,
+                                "size_formatted": f"{round(sb / (1024**3), 2)} GB" if sb else None,
                             }
-        except Exception:
-            pass
+            except Exception:
+                pass
+        else:
+            try:
+                root_url = root_base + "/api/v0/models"
+                req = Request(root_url, headers={"User-Agent": "JobAgent/1.0"})
+                with urlopen(req, timeout=1.5) as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        for m in data.get("data", []):
+                            mid = m.get("id")
+                            if mid:
+                                meta[mid] = {
+                                    "arch": m.get("arch"),
+                                    "quantization": m.get("quantization"),
+                                    "compatibility_type": m.get("compatibility_type"),
+                                    "state": m.get("state"),
+                                    "max_context_length": m.get("max_context_length"),
+                                    "loaded_context_length": m.get("loaded_context_length"),
+                                    "type": m.get("type")
+                                }
+            except Exception:
+                pass
 
     if os.path.exists(LMS_BIN):
         try:
