@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
@@ -48,13 +48,41 @@ if ((Test-Path ".git") -and (Test-Path ".\bridge_launcher.py") -and (Get-Command
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     git fetch origin $Branch 2>$null | Out-Null
+
+    # В старых версиях рантайм-конфиги этапов были в git — сохраняем локальные настройки пользователя,
+    # сбрасываем отслеживаемую копию для чистого fast-forward и возвращаем файл обратно (теперь он в .gitignore).
+    $legacyRuntimeFiles = @("stages_settings.json", "stages_order.json", "custom_stages.json")
+    $savedLegacy = @{}
+    foreach ($rf in $legacyRuntimeFiles) {
+        $tracked = git ls-files $rf 2>$null
+        if ($tracked -and (Test-Path $rf)) {
+            $tmpCopy = Join-Path $env:TEMP ("hh_agent_bak_" + $rf)
+            Copy-Item -Path $rf -Destination $tmpCopy -Force -ErrorAction SilentlyContinue
+            $savedLegacy[$rf] = $tmpCopy
+            git checkout -- $rf 2>$null | Out-Null
+        }
+    }
+
     $curBranch = (git rev-parse --abbrev-ref HEAD 2>$null)
     if ($curBranch -and $curBranch.Trim() -ne $Branch) {
         git checkout $Branch 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            git checkout -B $Branch "origin/$Branch" 2>$null | Out-Null
+        }
     }
     git pull --ff-only origin $Branch
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "Предупреждение: не удалось автоматически обновить репозиторий (возможно, есть локальные правки)." -ForegroundColor Yellow
+        Write-Host "Предупреждение: git pull --ff-only не удался — принудительно синхронизируемся с origin/$Branch..." -ForegroundColor Yellow
+        git reset --hard "origin/$Branch"
+    }
+
+    foreach ($rf in $savedLegacy.Keys) {
+        $tmpCopy = $savedLegacy[$rf]
+        if ((Test-Path $tmpCopy) -and (-not (Test-Path $rf))) {
+            Move-Item -Path $tmpCopy -Destination $rf -Force -ErrorAction SilentlyContinue
+        } elseif (Test-Path $tmpCopy) {
+            Remove-Item -Path $tmpCopy -Force -ErrorAction SilentlyContinue
+        }
     }
     $ErrorActionPreference = $prevPref
 }

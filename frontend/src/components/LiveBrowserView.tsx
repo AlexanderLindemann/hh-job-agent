@@ -3,7 +3,7 @@ import {
   ShieldCheck,
   Eye
 } from 'lucide-react'
-import { apiFetch, authorizedMediaUrl } from '@/lib/api'
+import { apiFetch } from '@/lib/api'
 
 export interface BrowserLiveState {
   url?: string
@@ -35,6 +35,7 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
   const [clickRipple, setClickRipple] = useState<{ x: number; y: number } | null>(null)
 
   const imgRef = useRef<HTMLImageElement>(null)
+  const blobUrlRef = useRef<string | null>(null)
 
   useEffect(() => {
     if (browserState?.frame) return
@@ -44,7 +45,14 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
         const url = `/api/browser/latest_screenshot?t=${Date.now()}`
         const res = await apiFetch(url)
         if (!cancelled && res.ok) {
-          setLatestScreenshotUrl(authorizedMediaUrl(url))
+          const blob = await res.blob()
+          if (cancelled) return
+          const nextObjUrl = URL.createObjectURL(blob)
+          if (blobUrlRef.current) {
+            URL.revokeObjectURL(blobUrlRef.current)
+          }
+          blobUrlRef.current = nextObjUrl
+          setLatestScreenshotUrl(nextObjUrl)
           setImageError(false)
         }
       } catch {
@@ -57,6 +65,15 @@ export const LiveBrowserView: React.FC<LiveBrowserViewProps> = ({
       clearInterval(intervalId)
     }
   }, [isRunning, currentStage, browserState?.frame])
+
+  useEffect(() => {
+    return () => {
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current)
+        blobUrlRef.current = null
+      }
+    }
+  }, [])
 
   useEffect(() => {
     if (!isRunning) return
