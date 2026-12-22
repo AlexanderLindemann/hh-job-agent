@@ -26,12 +26,30 @@ cd "$APP_DIR"
 if [ -d ".git" ] && [ -f "./bridge_launcher.py" ]; then
   echo "==> Обновление кода агента (origin/$BRANCH)..."
   git fetch origin "$BRANCH" >/dev/null 2>&1 || true
+  BAK_DIR=""
+  for rf in stages_settings.json stages_order.json custom_stages.json; do
+    if git ls-files --error-unmatch "$rf" >/dev/null 2>&1 && [ -f "$rf" ]; then
+      BAK_DIR="${BAK_DIR:-$(mktemp -d)}"
+      cp "$rf" "$BAK_DIR/$rf"
+      git checkout -- "$rf" >/dev/null 2>&1 || true
+    fi
+  done
   CUR_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
   if [ -n "$CUR_BRANCH" ] && [ "$CUR_BRANCH" != "$BRANCH" ]; then
-    git checkout "$BRANCH" >/dev/null 2>&1 || true
+    git checkout "$BRANCH" >/dev/null 2>&1 || git checkout -B "$BRANCH" "origin/$BRANCH" >/dev/null 2>&1 || true
   fi
-  git pull --ff-only origin "$BRANCH" || \
-    echo "Предупреждение: не удалось автоматически обновить репозиторий (возможно, есть локальные правки)."
+  if ! git pull --ff-only origin "$BRANCH"; then
+    echo "Предупреждение: git pull --ff-only не удался — синхронизируемся с origin/$BRANCH..."
+    git reset --hard "origin/$BRANCH"
+  fi
+  if [ -n "$BAK_DIR" ]; then
+    for rf in stages_settings.json stages_order.json custom_stages.json; do
+      if [ -f "$BAK_DIR/$rf" ] && [ ! -f "$rf" ]; then
+        mv "$BAK_DIR/$rf" "$rf"
+      fi
+    done
+    rm -rf "$BAK_DIR"
+  fi
 fi
 
 PYTHON_BIN=""

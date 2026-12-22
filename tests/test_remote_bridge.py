@@ -459,6 +459,12 @@ class TestRemoteBridgeAndCrossPlatform(unittest.TestCase):
         self.assertIn('"%1"', cmd_val)
         self.assertNotIn("--open", cmd_val)
 
+    def test_install_ps1_has_no_utf8_bom_for_irm_iex(self):
+        ps1 = Path(__file__).resolve().parent.parent / "frontend" / "public" / "install" / "install.ps1"
+        raw = ps1.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "install.ps1 must not have UTF-8 BOM (breaks irm | iex in PowerShell 5.1)")
+        self.assertTrue(raw.startswith(b"$ErrorActionPreference"))
+
 
 if __name__ == "__main__":
     unittest.main()
