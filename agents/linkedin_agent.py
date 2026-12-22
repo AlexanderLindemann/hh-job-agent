@@ -1772,11 +1772,14 @@ def run_linkedin_agent():
 
     cover_letters = cfg.get("cover_letters", {})
     default_letter_en = cover_letters.get("en", "")
-    pdf_path_en = cfg.get("cv_files", {}).get("en", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_en.pdf")
+    cv_files_cfg = cfg.get("cv_files") if isinstance(cfg.get("cv_files"), dict) else {}
+    pdf_path_en = cv_files_cfg.get("en") or cv_files_cfg.get("ru") or ""
 
+    cand_display = candidate_cfg.get("name_en") or candidate_cfg.get("name") or "Candidate"
+    cand_role = candidate_cfg.get("title") or (cfg.get("resume_titles") or {}).get("en") or (cfg.get("resume_titles") or {}).get("ru") or ""
     print("\n" + "=" * 80)
-    print("ЗАПУСК ИНТЕЛЛЕКТУАЛЬНОГО АГЕНТА LINKEDIN ДЛЯ JAVA / KOTLIN РАЗРАБОТЧИКА")
-    print(f"Кандидат: {candidate_cfg.get('name_en', 'Aleksandr Lindemann')}")
+    print(f"ЗАПУСК ИНТЕЛЛЕКТУАЛЬНОГО АГЕНТА LINKEDIN{f' ({cand_role})' if cand_role else ''}")
+    print(f"Кандидат: {cand_display}")
     print(f"Запросы: {search_queries}")
     print(f"Локации: {locations}")
     print(f"Только удаленка: {'Да' if remote_only else 'Нет (Удаленка + Релокация)'}")
