@@ -377,32 +377,38 @@ export default function App() {
   useEffect(() => {
     if (bridgeState !== 'online' || isConnected) return
     let cancelled = false
+    let logsEndpointMissing = false
 
     const poll = async () => {
-      try {
-        const res = await apiFetch('/api/logs')
-        if (!res.ok || cancelled) return
-        const data = await res.json()
-        if (!cancelled && Array.isArray(data.logs)) {
-          const serverLogs: LogEntry[] = data.logs
-          if (serverLogs.length === 0) {
-            setLogs([])
-            lastLogSeqRef.current = 0
-          } else {
-            const lastSeq = serverLogs[serverLogs.length - 1].seq ?? serverLogs.length
-            if (lastSeq < lastLogSeqRef.current) {
-              setLogs(serverLogs)
-              lastLogSeqRef.current = lastSeq
-            } else {
-              const fresh = serverLogs.filter((l) => (l.seq ?? 0) > lastLogSeqRef.current)
-              if (fresh.length > 0) {
-                setLogs((prev) => [...prev, ...fresh])
-                lastLogSeqRef.current = lastSeq
+      if (!logsEndpointMissing) {
+        try {
+          const res = await apiFetch('/api/logs')
+          if (res.status === 404) {
+            logsEndpointMissing = true
+          } else if (res.ok && !cancelled) {
+            const data = await res.json()
+            if (!cancelled && Array.isArray(data.logs)) {
+              const serverLogs: LogEntry[] = data.logs
+              if (serverLogs.length === 0) {
+                setLogs([])
+                lastLogSeqRef.current = 0
+              } else {
+                const lastSeq = serverLogs[serverLogs.length - 1].seq ?? serverLogs.length
+                if (lastSeq < lastLogSeqRef.current) {
+                  setLogs(serverLogs)
+                  lastLogSeqRef.current = lastSeq
+                } else {
+                  const fresh = serverLogs.filter((l) => (l.seq ?? 0) > lastLogSeqRef.current)
+                  if (fresh.length > 0) {
+                    setLogs((prev) => [...prev, ...fresh])
+                    lastLogSeqRef.current = lastSeq
+                  }
+                }
               }
             }
           }
+        } catch {
         }
-      } catch {
       }
       try {
         const res = await apiFetch('/api/status')

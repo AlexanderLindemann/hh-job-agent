@@ -12,6 +12,7 @@ import {
   type BridgeHealthResult,
   type BridgeProbeState,
   apiFetch,
+  probeBridgeHealth,
   readNdjsonStream
 } from '@/lib/api'
 
@@ -117,12 +118,13 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [copiedCmd, setCopiedCmd] = useState(false)
 
   const [connectStage, setConnectStage] = useState<'wake' | 'probe' | 'online'>('probe')
-  const [agentUpdateState, setAgentUpdateState] = useState<'idle' | 'checking' | 'updating' | 'restarting' | 'done'>('idle')
+  const [agentUpdateState, setAgentUpdateState] = useState<'idle' | 'checking' | 'updating' | 'restarting' | 'outdated' | 'done'>('idle')
   const [agentUpdateLabel, setAgentUpdateLabel] = useState<string>('Проверка версии агента')
   const [agentUpdateProgress, setAgentUpdateProgress] = useState<number>(0)
   const agentUpdateStartedRef = useRef(false)
   const autoPairAttemptedRef = useRef(false)
   const autoAdvanceDoneRef = useRef(false)
+  const llmScanAttemptedRef = useRef(false)
   const connectStartedAtRef = useRef<number | null>(null)
   const [connectElapsedSec, setConnectElapsedSec] = useState(0)
   const [showInstallFallback, setShowInstallFallback] = useState(false)
@@ -190,10 +192,13 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
     let needsRestartWait = false
     let finalLabel = 'Агент актуален'
+    let isOutdatedAgent = false
 
     try {
       const res = await apiFetch('/api/agent/check_update_stream', { method: 'POST' })
-      if (res.ok && res.body) {
+      if (res.status === 404) {
+        isOutdatedAgent = true
+      } else if (res.ok && res.body) {
         await readNdjsonStream<{
           type: string
           stage?: string
@@ -225,20 +230,33 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
         })
       }
     } catch {
-      // Старая версия агента без эндпоинта или обрыв при перезапуске — обрабатывается ниже.
+      // Обрыв при перезапуске или временная сетевая ошибка — обрабатывается ниже.
+    }
+
+    if (isOutdatedAgent) {
+      await onRefreshOnboarding()
+      setAgentUpdateLabel('Требуется однократное обновление агента')
+      setAgentUpdateProgress(100)
+      setAgentUpdateState('outdated')
+      return
     }
 
     if (needsRestartWait) {
       setAgentUpdateState('restarting')
       setAgentUpdateLabel('Перезапуск обновлённого агента...')
       setAgentUpdateProgress(92)
-      await new Promise((r) => window.setTimeout(r, 1800))
-      for (let attempt = 0; attempt < 15; attempt++) {
-        const probe = await onRetryBridge()
+      await new Promise((r) => window.setTimeout(r, 2000))
+      let backOnline = false
+      for (let attempt = 0; attempt < 18; attempt++) {
+        const probe = await probeBridgeHealth()
         if (probe.state === 'online') {
+          backOnline = true
           break
         }
         await new Promise((r) => window.setTimeout(r, 1500))
+      }
+      if (backOnline) {
+        await onRetryBridge()
       }
       finalLabel = 'Агент обновлён'
     }
@@ -254,6 +272,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       setActiveStep(1)
       agentUpdateStartedRef.current = false
       autoAdvanceDoneRef.current = false
+      llmScanAttemptedRef.current = false
       setAgentUpdateState('idle')
       setAgentUpdateProgress(0)
       return
@@ -308,6 +327,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
   const runLlmScan = useCallback(async () => {
     if (bridgeState !== 'online') return
+    llmScanAttemptedRef.current = true
     setIsScanningLlm(true)
     setLlmSetupError(null)
     setScanStageCount(0)
@@ -316,34 +336,45 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     try {
       const res = await apiFetch('/api/onboarding/scan_llm_stream')
       let data: ScanLlmResponse | undefined
-      let seenStages = 0
-      await readNdjsonStream<{
-        type: string
-        progress?: number
-        label?: string
-        message?: string
-        data?: ScanLlmResponse
-      }>(
-        res,
-        (evt) => {
-          if (evt.type === 'stage') {
-            seenStages += 1
-            setScanStageCount(seenStages)
-            if (typeof evt.progress === 'number') {
-              setScanProgressPct(Math.max(5, Math.min(evt.progress, 99)))
-            } else {
-              setScanProgressPct(Math.min((seenStages / (SCAN_STAGE_TOTAL + 1)) * 100, 95))
-            }
-            if (evt.label) setScanStageLabel(evt.label)
-          } else if (evt.type === 'error') {
-            throw new Error(evt.message || 'Поиск нейросетей завершился с ошибкой')
-          } else if (evt.type === 'result' && evt.data) {
-            setScanProgressPct(100)
-            if (evt.label) setScanStageLabel(evt.label)
-            data = evt.data
-          }
+      if (res.status === 404) {
+        // Фолбэк для старой версии локального агента без потокового эндпоинта scan_llm_stream.
+        const fallbackRes = await apiFetch('/api/onboarding/scan_llm')
+        if (!fallbackRes.ok) {
+          throw new Error(`HTTP ${fallbackRes.status}`)
         }
-      )
+        data = (await fallbackRes.json()) as ScanLlmResponse
+        setScanProgressPct(100)
+        setScanStageLabel('Поиск нейросетей завершён')
+      } else {
+        let seenStages = 0
+        await readNdjsonStream<{
+          type: string
+          progress?: number
+          label?: string
+          message?: string
+          data?: ScanLlmResponse
+        }>(
+          res,
+          (evt) => {
+            if (evt.type === 'stage') {
+              seenStages += 1
+              setScanStageCount(seenStages)
+              if (typeof evt.progress === 'number') {
+                setScanProgressPct(Math.max(5, Math.min(evt.progress, 99)))
+              } else {
+                setScanProgressPct(Math.min((seenStages / (SCAN_STAGE_TOTAL + 1)) * 100, 95))
+              }
+              if (evt.label) setScanStageLabel(evt.label)
+            } else if (evt.type === 'error') {
+              throw new Error(evt.message || 'Поиск нейросетей завершился с ошибкой')
+            } else if (evt.type === 'result' && evt.data) {
+              setScanProgressPct(100)
+              if (evt.label) setScanStageLabel(evt.label)
+              data = evt.data
+            }
+          }
+        )
+      }
       if (!data) throw new Error('Поиск завершился без результата')
       const result = data
       setScanData(result)
@@ -373,7 +404,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   }, [bridgeState, onboardingStatus?.step2_config?.lm_studio_url, onboardingStatus?.step2_config?.model_name])
 
   useEffect(() => {
-    if (bridgeState === 'online' && activeStep === 2 && !scanData && !isScanningLlm) {
+    if (bridgeState === 'online' && activeStep === 2 && !scanData && !isScanningLlm && !llmScanAttemptedRef.current) {
       runLlmScan()
     }
   }, [bridgeState, activeStep, scanData, isScanningLlm, runLlmScan])
@@ -564,7 +595,8 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     }
   }
 
-  const step1Done = bridgeState === 'online' && agentUpdateState === 'done'
+  const step1Done = bridgeState === 'online' && (agentUpdateState === 'done' || agentUpdateState === 'outdated')
+  const isAgentOutdated = bridgeState === 'online' && agentUpdateState === 'outdated'
   const step1Working =
     bridgeState === 'online' &&
     (agentUpdateState === 'idle' ||
@@ -775,13 +807,15 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
             <div className="h-full flex flex-col">
               <div className="mb-4 shrink-0">
                 <h1 className="text-xl font-medium tracking-tight text-white">
-                  {step1Done
-                    ? 'Агент готов'
-                    : step1Working
-                      ? agentUpdateState === 'updating' || agentUpdateState === 'restarting'
-                        ? 'Обновление агента'
-                        : 'Проверка агента'
-                      : 'Подключение к агенту'}
+                  {isAgentOutdated
+                    ? 'Нужно обновить агента'
+                    : step1Done
+                      ? 'Агент готов'
+                      : step1Working
+                        ? agentUpdateState === 'updating' || agentUpdateState === 'restarting'
+                          ? 'Обновление агента'
+                          : 'Проверка агента'
+                        : 'Подключение к агенту'}
                 </h1>
               </div>
 
@@ -851,6 +885,39 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                   <p className="text-xs text-neutral-300" role="status">
                     {bridgeFeedback}
                   </p>
+                )}
+
+                {isAgentOutdated && (
+                  <div className="bg-white/[0.04] rounded-xl p-4 space-y-3 border border-white/15">
+                    <p className="text-xs text-neutral-200 leading-relaxed">
+                      На компьютере запущена старая версия агента (до добавления автообновления). Выполните один раз команду обновления — после этого все обновления будут устанавливаться автоматически:
+                    </p>
+                    <div className="bg-black/40 rounded-lg px-3 py-2 flex items-center justify-between gap-3">
+                      <code className="text-xs font-mono text-neutral-100 truncate select-all">
+                        {installCommand}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={handleCopyCommand}
+                        className="text-xs font-medium text-neutral-950 bg-white hover:bg-neutral-200 px-2.5 py-1 rounded-md transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+                      >
+                        {copiedCmd ? 'Скопировано' : 'Копировать'}
+                      </button>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          agentUpdateStartedRef.current = false
+                          setAgentUpdateState('idle')
+                          void runAgentUpdateCheck()
+                        }}
+                        className="text-xs text-neutral-300 hover:text-white underline underline-offset-2 cursor-pointer"
+                      >
+                        Проверить снова после обновления
+                      </button>
+                    </div>
+                  </div>
                 )}
 
                 {bridgeState === 'degraded' && (

@@ -24,7 +24,14 @@ fi
 cd "$APP_DIR"
 
 if [ -d ".git" ] && [ -f "./bridge_launcher.py" ]; then
-  git pull --ff-only origin "$BRANCH" >/dev/null 2>&1 || true
+  echo "==> Обновление кода агента (origin/$BRANCH)..."
+  git fetch origin "$BRANCH" >/dev/null 2>&1 || true
+  CUR_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  if [ -n "$CUR_BRANCH" ] && [ "$CUR_BRANCH" != "$BRANCH" ]; then
+    git checkout "$BRANCH" >/dev/null 2>&1 || true
+  fi
+  git pull --ff-only origin "$BRANCH" || \
+    echo "Предупреждение: не удалось автоматически обновить репозиторий (возможно, есть локальные правки)."
 fi
 
 PYTHON_BIN=""
@@ -62,7 +69,7 @@ fi
 echo "==> Регистрация протокола hhagent://..."
 "$VENV_PY" bridge_launcher.py --register-protocol
 
-echo "==> Запуск локального моста и открытие $WEB_URL..."
-JOB_AGENT_WEB_URL="$WEB_URL" "$VENV_PY" bridge_launcher.py --open
+echo "==> Перезапуск локального моста и открытие $WEB_URL..."
+JOB_AGENT_WEB_URL="$WEB_URL" "$VENV_PY" bridge_launcher.py --restart --open
 
 echo "Готово! Браузер открыт и подключён автоматически."
