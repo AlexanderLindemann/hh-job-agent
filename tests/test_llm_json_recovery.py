@@ -163,26 +163,175 @@ class TestScoreRfDomesticVacancyRecovery(unittest.TestCase):
         calls = []
 
         def fake_chat(client, **kwargs):
+            if kwargs.get("task_name") == "qa_scoring_digest":
+                return _make_llm_response(json.dumps({
+                    "scoring_digest": "- Формат: Full Remote.\n- Стек: Senior Java/Kotlin + AI/LLM; без PHP/1C/чистого фронтенда.",
+                }, ensure_ascii=False), finish_reason="stop", completion_tokens=40)
             calls.append(kwargs)
             if len(calls) == 1:
                 return _make_llm_response(truncated, finish_reason="length", completion_tokens=700)
             return _make_llm_response(full, finish_reason="stop", completion_tokens=150)
 
-        with patch.object(llm, "safe_chat_completion", side_effect=fake_chat):
-            result = llm._score_rf_domestic_vacancy(
-                None, "test-model",
-                "Senior AI Engineer", "Компания",
-                "Требуется опыт разработки LLM-сервисов на Python.",
-                "Senior backend-разработчик, опыт LLM-интеграций.",
-                "ru",
-                {"reason": "тестовый контекст", "llm_stats": None},
-            )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            llm.invalidate_runtime_caches()
+            cache_path = os.path.join(tmpdir, "qa_scoring_digest_cache.json")
+            with patch.object(llm, "_get_qa_scoring_digest_cache_path", return_value=cache_path), \
+                 patch.object(llm, "safe_chat_completion", side_effect=fake_chat):
+                result = llm._score_rf_domestic_vacancy(
+                    None, "test-model",
+                    "Senior AI Engineer", "Компания",
+                    "Требуется опыт разработки LLM-сервисов на Python.",
+                    "Senior backend-разработчик, опыт LLM-интеграций.",
+                    "ru",
+                    {"reason": "тестовый контекст", "llm_stats": None},
+                )
         self.assertFalse(result.get("is_error"))
         self.assertEqual(result["fit_score"], 8)
         self.assertEqual(result["verdict"], "Соответствует целевому профилю.")
         self.assertEqual(result["market_scope"], "rf_domestic")
         self.assertEqual(len(calls), 2)
         self.assertEqual(result["llm_stats"]["completion_tokens"], 850)
+
+
+class TestMuseReasoningAndPromptPrefixCache(unittest.TestCase):
+    def test_safe_chat_completion_maps_none_to_low_for_muse_and_keeps_none_for_qwen(self):
+        captured = []
+
+        class _FakeCompletions:
+            def create(self, **kwargs):
+                captured.append(kwargs)
+                return _make_llm_response('{"ok": true}', finish_reason="stop", completion_tokens=20)
+
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+
+        with patch.object(llm.llm_tracker, "start_inference"), \
+             patch.object(llm.llm_tracker, "end_inference"):
+            llm.safe_chat_completion(
+                fake_client,
+                model="meta/muse-glimmer-1.5",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=40,
+            )
+            llm.safe_chat_completion(
+                fake_client,
+                model="meta/muse-glimmer-1.5",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=900,
+                reasoning_effort="medium",
+            )
+            llm.safe_chat_completion(
+                fake_client,
+                model="qwen4-35b-a3b",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=40,
+            )
+
+        self.assertEqual(captured[0]["extra_body"]["reasoning_effort"], "low")
+        self.assertEqual(captured[0]["max_tokens"], 512)
+
+        self.assertEqual(captured[1]["extra_body"]["reasoning_effort"], "medium")
+        self.assertEqual(captured[1]["max_tokens"], 2048)
+
+        self.assertEqual(captured[2]["extra_body"]["reasoning_effort"], "none")
+        self.assertEqual(captured[2]["max_tokens"], 40)
+
+    def test_rf_scoring_and_hh_chat_prompts_keep_static_prefix_before_dynamic_payload(self):
+        rf_prompts = []
+        digest_calls = 0
+
+        def fake_rf_chat(client, **kwargs):
+            nonlocal digest_calls
+            if kwargs.get("task_name") == "qa_scoring_digest":
+                digest_calls += 1
+                return _make_llm_response(json.dumps({
+                    "scoring_digest": "- Формат: Full Remote.\n- Зарплата: от 200 000 руб / 2400 USD.\n- Запреты: без тестовых, без ИИ-рекрутеров, без MAX.",
+                }, ensure_ascii=False))
+            rf_prompts.append(kwargs["messages"][1]["content"])
+            return _make_llm_response(json.dumps({
+                "is_target_stack": True,
+                "is_primary_stack": True,
+                "has_ai_or_llm_component": False,
+                "role_type": "developer",
+                "language": "ru",
+                "schedule_in_text": "remote",
+                "schedule_conflicts_with_profile": False,
+                "fit_score": 8,
+                "verdict": "Ок",
+                "cover_letter": "Откликаюсь на вакансию.",
+            }, ensure_ascii=False))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            llm.invalidate_runtime_caches()
+            cache_path = os.path.join(tmpdir, "qa_scoring_digest_cache.json")
+            with patch.object(llm, "_get_qa_scoring_digest_cache_path", return_value=cache_path), \
+                 patch.object(llm, "safe_chat_completion", side_effect=fake_rf_chat):
+                llm._score_rf_domestic_vacancy(
+                    None, "meta/muse-glimmer-1.5",
+                    "Java Backend Alpha", "AlphaCorp",
+                    "Описание вакансии Alpha про Spring Boot и Kafka.",
+                    "Резюме Java", "ru", {"reason": "РФ", "llm_stats": None},
+                )
+                llm._score_rf_domestic_vacancy(
+                    None, "meta/muse-glimmer-1.5",
+                    "Kotlin Architect Beta", "BetaBank",
+                    "Описание вакансии Beta про Kotlin и Kubernetes.",
+                    "Резюме Java", "ru", {"reason": "РФ", "llm_stats": None},
+                )
+
+        self.assertEqual(digest_calls, 1)
+        self.assertEqual(len(rf_prompts), 2)
+        p1, p2 = rf_prompts
+        idx1 = p1.index("ВАКАНСИЯ:")
+        idx2 = p2.index("ВАКАНСИЯ:")
+        self.assertGreater(idx1, 1000)
+        self.assertEqual(p1[:idx1], p2[:idx2])
+        self.assertIn("«Java Backend Alpha»", p1[idx1:])
+        self.assertIn("«Kotlin Architect Beta»", p2[idx2:])
+
+        chat_prompts = []
+
+        def fake_hh_chat(client, **kwargs):
+            chat_prompts.append(kwargs["messages"][1]["content"])
+            return _make_llm_response(json.dumps({
+                "is_rejection": False,
+                "is_canned_ack": True,
+                "is_interview_or_meeting": False,
+                "form_url": None,
+                "is_unknown_question": False,
+                "has_question": False,
+                "question_summary": "",
+                "question_dimension": "",
+                "matched_qa_rules": [],
+                "resume_facts_used": "",
+                "draft_check": "",
+                "needs_reply": False,
+                "action_type": "send_text",
+                "selected_option": None,
+                "reply_text": "",
+            }, ensure_ascii=False))
+
+        with patch.object(llm, "safe_chat_completion", side_effect=fake_hh_chat):
+            llm.analyze_and_reply_hh_chat(
+                None, "meta/muse-glimmer-1.5",
+                "Java Engineer 1", "Company One",
+                "Здравствуйте, расскажите про опыт с Kafka?",
+                full_chat_text="История 1",
+                auto_learn=False,
+            )
+            llm.analyze_and_reply_hh_chat(
+                None, "meta/muse-glimmer-1.5",
+                "AI Lead 2", "Company Two",
+                "Какой формат работы вам удобен и какая вилка?",
+                full_chat_text="История 2",
+                auto_learn=False,
+            )
+
+        self.assertEqual(len(chat_prompts), 2)
+        c1, c2 = chat_prompts
+        cidx1 = c1.index("ТЕКУЩИЙ ЧАТ HH.RU:")
+        cidx2 = c2.index("ТЕКУЩИЙ ЧАТ HH.RU:")
+        self.assertGreater(cidx1, 1000)
+        self.assertEqual(c1[:cidx1], c2[:cidx2])
 
 
 if __name__ == "__main__":

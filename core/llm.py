@@ -7,6 +7,7 @@ import tempfile
 import threading
 import contextlib
 from datetime import datetime
+from typing import Optional
 from openai import OpenAI
 from core import llm_tracker
 
@@ -86,7 +87,8 @@ def is_vision_model(model_name: str) -> bool:
         "pixtral", "internvl", "paligemma", "smolvlm", "glm-4v", "deepseek-vl",
         "cogvlm", "phi-3-vision", "phi-4-multimodal", "gemma-3", "gemma-4",
         "gemma 4", "gemma4", "qwen3.5", "qwen3_5", "qwen3.6", "qwen3.8",
-        "qwen4", "qwen4_moe", "inkling", "nemotron-3-nano-omni", "omni", "molmo"
+        "qwen4", "qwen4_moe", "inkling", "nemotron-3-nano-omni", "omni", "molmo",
+        "muse-glimmer", "muse_glimmer", "muse"
     )
     if any(sig in lower for sig in vision_signatures):
         return True
@@ -100,6 +102,29 @@ def is_vision_model(model_name: str) -> bool:
         pass
 
     return False
+
+
+def is_muse_model(model_name: str) -> bool:
+    """Определяет семейство Meta Muse (например meta/muse-glimmer-1.5), у которого нет режима reasoning_effort='none'."""
+    if not model_name:
+        return False
+    lower = str(model_name).lower().strip()
+    return any(sig in lower for sig in ("muse-glimmer", "muse_glimmer", "/muse")) or lower.startswith("muse")
+
+
+def normalize_reasoning_effort(model_name: str, effort: Optional[str]) -> str:
+    """
+    Приводит reasoning_effort к реально поддерживаемому уровню модели.
+    В шаблоне Meta Muse Glimmer 1.5 допустимы только 'low' (8), 'medium' (32), 'high' (256), 'xhigh' (512);
+    передача 'none' не поддерживается и молча откатывает движок в дефолтный 'xhigh' (512).
+    """
+    eff = str(effort or "none").strip().lower()
+    if is_muse_model(model_name):
+        if eff in ("none", "off", "false", "0", ""):
+            return "low"
+        if eff not in ("low", "medium", "high", "xhigh"):
+            return "low"
+    return eff
 
 def _messages_have_images(messages) -> bool:
     """Проверяет, содержит ли запрос изображения (мультимодальный вызов Vision)."""
@@ -144,11 +169,13 @@ def _acquire_file_lock(lock_file) -> None:
     if fcntl is not None:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
     elif msvcrt is not None and sys.platform == "win32":
-        lock_file.seek(0)
-        lock_file.write(" ")
-        lock_file.flush()
-        lock_file.seek(0)
-        msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+        while True:
+            try:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                time.sleep(0.1)
 
 
 def _release_file_lock(lock_file) -> None:
@@ -227,20 +254,32 @@ def safe_chat_completion(client, **kwargs):
        бюджет на размышления, оставив пустой content.
     """
     explicit_effort = kwargs.pop("reasoning_effort", None)
+    model = kwargs.get("model", "qwen/qwen3.5-9b")
     if "extra_body" not in kwargs or not isinstance(kwargs["extra_body"], dict):
-        kwargs["extra_body"] = {"reasoning_effort": explicit_effort or "none"}
+        requested_effort = str(explicit_effort or "none").strip().lower()
+        kwargs["extra_body"] = {"reasoning_effort": normalize_reasoning_effort(model, requested_effort)}
     elif explicit_effort is not None:
-        kwargs["extra_body"]["reasoning_effort"] = explicit_effort
+        requested_effort = str(explicit_effort).strip().lower()
+        kwargs["extra_body"]["reasoning_effort"] = normalize_reasoning_effort(model, requested_effort)
     elif "reasoning_effort" not in kwargs["extra_body"]:
-        kwargs["extra_body"]["reasoning_effort"] = "none"
+        requested_effort = "none"
+        kwargs["extra_body"]["reasoning_effort"] = normalize_reasoning_effort(model, requested_effort)
+    else:
+        requested_effort = str(kwargs["extra_body"].get("reasoning_effort", "none")).strip().lower()
+        kwargs["extra_body"]["reasoning_effort"] = normalize_reasoning_effort(model, requested_effort)
 
     active_effort = str(kwargs["extra_body"].get("reasoning_effort", "none")).lower()
-    if active_effort != "none" and "max_tokens" in kwargs:
-        if isinstance(kwargs["max_tokens"], int) and kwargs["max_tokens"] < 2048:
-            kwargs["max_tokens"] = 2048
+    if "max_tokens" in kwargs and isinstance(kwargs["max_tokens"], int):
+        if requested_effort not in ("none", "off", "false", "0", ""):
+            if kwargs["max_tokens"] < 2048:
+                kwargs["max_tokens"] = 2048
+        elif active_effort != "none":
+            # Модель не поддерживает 'none' (например Muse -> 'low'): гарантируем запас
+            # на короткую цепочку мыслей + JSON, чтобы не триггерить Auto-Budget.
+            if kwargs["max_tokens"] < 512:
+                kwargs["max_tokens"] = 512
 
     max_retries = kwargs.pop("retries", 3)
-    model = kwargs.get("model", "qwen/qwen3.5-9b")
     task_desc = kwargs.pop("task_name", "") or ""
     has_images = _messages_have_images(kwargs.get("messages"))
     call_model_type = "vision" if has_images else "text"
@@ -1389,7 +1428,7 @@ def auto_learn_and_save_qa_answer(
 
     existing_summary = []
     for idx, it in enumerate(existing_items):
-        kws = ", ".join(str(k) for k in (it.get("keywords") or [])[:4])
+        kws = ", ".join(str(k) for k in (it.get("keywords") or [])[:3])
         ans_short = str(it.get("answer", "")).strip().replace("\n", " ")[:180]
         existing_summary.append(f"{idx}. [{kws}] -> {ans_short}")
     existing_block = "\n".join(existing_summary) if existing_summary else "(база пока пуста)"
@@ -1403,17 +1442,23 @@ def auto_learn_and_save_qa_answer(
 {existing_block}
 
 ЗАДАЧА:
-1. Определи, является ли это переиспользуемым вопросом о кандидате (опыт, стек, навыки, зарплата, формат работы, контакты, локация, сроки, отношение к тестовым/ИИ-интервью/оформлению/релокации и т.п.):
-   - `should_save`: `false`, если это технический чекбокс согласия на обработку персональных данных / GDPR / политику конфиденциальности, капча, ввод пароля логина, одноразовая задача с кодом/SQL, ИЛИ ситуативная переписка («Здравствуйте, сейчас напишу...»), которая не несёт нового переиспользуемого факта о кандидате.
-   - `should_save`: `true` для любых вопросов о кандидате как специалисте или человеке (включая ответы «Да»/«Нет» на закрытые вопросы — тогда сформулируй из пары «вопрос + Да/Нет» полноценный понятный факт!).
+1. Определи, является ли это УНИВЕРСАЛЬНЫМ переиспользуемым фактом о кандидате (опыт, стек, навыки, зарплата, формат работы, контакты, локация, сроки, отношение к тестовым/ИИ-интервью/оформлению/релокации и т.п.):
+   - `should_save`: `false`, если это:
+     * технический чекбокс согласия на обработку персональных данных / GDPR / политику конфиденциальности, капча, ввод пароля;
+     * ситуативная реплика вежливости или статуса («Здравствуйте, сейчас напишу», «Вопросов нет, ожидаю обратную связь», «Принял, заполню форму и буду ждать звонка от <имя>», «Ошибок в вакансии не обнаружил»);
+     * разовый контекстный ответ под конкретную вакансию/компанию/рекрутера (имя конкретного рекрутера/бота, разовый бюджет/сроки пилота, согласие на нестандартную сдельную оплату или отсутствие оклада в 1-й месяц конкретной компании, отказ от офиса в одном конкретном городе, если общий отказ от офиса уже есть в базе);
+     * ответ на теоретический экзаменационный/тестовый вопрос или практический кейс (жизненный цикл Spring-бина, SQL/алгоритм, архитектура конкретной задачи парсинга);
+     * громоздкая «простыня»-ответ сразу на большой блок разнородных скрининговых вопросов (если почти все факты уже есть в базе);
+     * прямой дубль факта, который уже полностью покрыт одной из существующих записей без новой информации.
+   - `should_save`: `true` только для новых устойчивых переиспользуемых фактов о кандидате (включая ответы «Да»/«Нет» на закрытые вопросы — тогда сформулируй из пары «вопрос + Да/Нет» полноценный понятный факт!).
 2. Если `should_save` == `true`, СТРОГО проверь СУЩЕСТВУЮЩИЕ ЗАПИСИ БАЗЫ Q&A выше:
    - Устанавливай `"action": "merge"` и `"merge_index": <int>` ТОЛЬКО если существующая запись отвечает на **ТОТ ЖЕ конкретный вопрос и тот же аспект** (её `answer` уже прямо отвечает на ВОПРОС выше)!
    - ЗАПРЕЩЕНО объединять (`merge`) разные аспекты одной широкой темы! Например:
      * Вопрос про СРОК / КОЛИЧЕСТВО ЛЕТ опыта с технологией НЕ объединяй с записью, где указано только количество проектов без срока!
      * Вопрос про конкретный мессенджер/канал связи (например MAX) НЕ объединяй с ФИО или с другим каналом!
    - Если точной совпадающей по аспекту записи в базе нет -> установи `"action": "create"`, `"merge_index": null`.
-3. Поле `"keywords"`: 2-4 конкретные (НЕ общие вроде «связь» или «опыт работы») ключевые формулировки (в нижнем регистре, RU и/или EN), точно отражающие суть и аспект вопроса.
-4. Поле `"concise_answer"`: один лаконичный, самодостаточный ответ-факт от 1-го лица без воды, без длинных тире («—») и без точки в конце (если `action == "create"`, именно он сохранится в базу для последующего просмотра/правки пользователем).
+3. Поле `"keywords"`: 1-3 конкретные (НЕ общие вроде «связь» или «опыт работы») ключевые формулировки (в нижнем регистре, RU и/или EN), точно отражающие суть и аспект вопроса.
+4. Поле `"concise_answer"`: один лаконичный, самодостаточный ответ-факт от 1-го лица (1-2 коротких предложения, до ~220 символов) без воды, без имён конкретных рекрутеров/компаний, без длинных тире («—») и без точки в конце (если `action == "create"`, именно он сохранится в базу для последующего просмотра/правки пользователем).
 
 Ответь СТРОГО валидным JSON:
 {{
@@ -1483,6 +1528,10 @@ QA_DATABASE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 _QA_ANSWERS_CACHE = None
 _QA_ANSWERS_MTIME = 0
 _QA_ANSWERS_PATH_CACHED = None
+_QA_SCORING_DIGEST_CACHE_VERSION = 1
+_QA_SCORING_DIGEST_MIN_SOURCE_CHARS = 1800
+_QA_SCORING_DIGEST_MEM_CACHE = {}
+_QA_SCORING_DIGEST_LOCK = threading.Lock()
 _CONFIG_CACHE = None
 _CONFIG_MTIME = 0
 _CONFIG_PATH_CACHED = None
@@ -1495,6 +1544,7 @@ def invalidate_runtime_caches() -> None:
     _QA_ANSWERS_CACHE = None
     _QA_ANSWERS_MTIME = 0
     _QA_ANSWERS_PATH_CACHED = None
+    _QA_SCORING_DIGEST_MEM_CACHE.clear()
     _CONFIG_CACHE = None
     _CONFIG_MTIME = 0
     _CONFIG_PATH_CACHED = None
@@ -1542,6 +1592,238 @@ def get_qa_answers_hash(file_path=None) -> str:
     data = load_qa_answers(file_path)
     raw = json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.md5(raw).hexdigest()[:16]
+
+
+def _compute_qa_cfg_hash(qa_cfg: dict) -> str:
+    import hashlib
+    raw = json.dumps(qa_cfg or {}, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.md5(raw).hexdigest()[:16]
+
+
+def _get_qa_scoring_digest_cache_path(qa_file_path: Optional[str] = None) -> str:
+    if qa_file_path:
+        base_dir = os.path.dirname(os.path.abspath(qa_file_path))
+        return os.path.join(base_dir, "qa_scoring_digest_cache.json")
+    return _get_data_file("qa_scoring_digest_cache.json")
+
+
+def _format_qa_scoring_digest_block(digest_text: str, lang: str = "ru") -> str:
+    clean = str(digest_text or "").strip()
+    if not clean:
+        return ""
+    if lang == "en":
+        return (
+            "=== COMPACT CANDIDATE RULES, RESTRICTIONS & Q&A FACTS (FOR VACANCY EVALUATION) ===\n"
+            f"{clean}"
+        )
+    return (
+        "=== СВОДКА ПРАВИЛ, ОГРАНИЧЕНИЙ И ФАКТОВ КАНДИДАТА ИЗ БАЗЫ Q&A (ДЛЯ ОЦЕНКИ ВАКАНСИЙ) ===\n"
+        f"{clean}"
+    )
+
+
+def _read_qa_scoring_digest_cache(cache_path: str, qa_hash: str, lang: str) -> Optional[str]:
+    if not cache_path or not os.path.exists(cache_path):
+        return None
+    try:
+        with open(cache_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if not isinstance(payload, dict):
+            return None
+        if payload.get("version") != _QA_SCORING_DIGEST_CACHE_VERSION:
+            return None
+        if payload.get("qa_hash") != qa_hash:
+            return None
+        digests = payload.get("digests")
+        if not isinstance(digests, dict):
+            return None
+        entry = digests.get(lang)
+        if isinstance(entry, dict):
+            text = str(entry.get("text") or "").strip()
+            if len(text) >= 40:
+                return text
+    except Exception:
+        return None
+    return None
+
+
+def _write_qa_scoring_digest_cache(
+    cache_path: str,
+    qa_hash: str,
+    lang: str,
+    digest_text: str,
+    model_name: str,
+    source_entries: int,
+    source_chars: int,
+) -> None:
+    if not cache_path:
+        return
+    try:
+        parent = os.path.dirname(os.path.abspath(cache_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        existing_digests = {}
+        if os.path.exists(cache_path):
+            try:
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    prev = json.load(f)
+                if (
+                    isinstance(prev, dict)
+                    and prev.get("version") == _QA_SCORING_DIGEST_CACHE_VERSION
+                    and prev.get("qa_hash") == qa_hash
+                    and isinstance(prev.get("digests"), dict)
+                ):
+                    existing_digests = dict(prev["digests"])
+            except Exception:
+                existing_digests = {}
+
+        existing_digests[lang] = {
+            "text": digest_text,
+            "model": str(model_name or ""),
+            "source_entries": int(source_entries),
+            "source_chars": int(source_chars),
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        payload = {
+            "version": _QA_SCORING_DIGEST_CACHE_VERSION,
+            "qa_hash": qa_hash,
+            "digests": existing_digests,
+        }
+        tmp_path = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, cache_path)
+    except Exception as e_write:
+        print(f"[QA Digest] Не удалось сохранить кэш {cache_path}: {e_write}")
+
+
+def get_qa_scoring_digest(
+    client,
+    model_name: str,
+    qa_cfg=None,
+    lang: str = "ru",
+    qa_file_path: Optional[str] = None,
+    force_refresh: bool = False,
+) -> str:
+    """
+    Возвращает компактную LLM-выжимку базы qa_answers.json для промптов скоринга вакансий
+    (_score_rf_domestic_vacancy / _score_international_vacancy) с кэшированием по MD5-хэшу базы.
+
+    - Не использует эвристики или фильтрацию по ключевым словам: сжатие выполняет сама LLM.
+    - Если база пуста или уже компактная (<= 1800 симв.), возвращает build_qa_knowledge_context() без вызова LLM.
+    - При сбое LLM или невалидном JSON безопасно откатывается к полному build_qa_knowledge_context().
+    """
+    eff_lang = "en" if str(lang or "").strip().lower() == "en" else "ru"
+    if not isinstance(qa_cfg, dict) or "answers" not in qa_cfg:
+        qa_cfg = load_qa_answers(qa_file_path)
+
+    answers = qa_cfg.get("answers", []) if isinstance(qa_cfg, dict) else []
+    if not isinstance(answers, list) or not answers:
+        return ""
+
+    full_qa_context = build_qa_knowledge_context(qa_cfg, lang=eff_lang, max_items=None)
+    if not full_qa_context or len(full_qa_context) <= _QA_SCORING_DIGEST_MIN_SOURCE_CHARS:
+        return full_qa_context
+
+    qa_hash = _compute_qa_cfg_hash(qa_cfg)
+    cache_path = _get_qa_scoring_digest_cache_path(qa_file_path)
+    mem_key = (cache_path, qa_hash, eff_lang)
+
+    if not force_refresh:
+        cached_mem = _QA_SCORING_DIGEST_MEM_CACHE.get(mem_key)
+        if cached_mem:
+            return cached_mem
+        cached_disk = _read_qa_scoring_digest_cache(cache_path, qa_hash, eff_lang)
+        if cached_disk:
+            formatted = _format_qa_scoring_digest_block(cached_disk, lang=eff_lang)
+            _QA_SCORING_DIGEST_MEM_CACHE[mem_key] = formatted
+            return formatted
+
+    with _QA_SCORING_DIGEST_LOCK:
+        if not force_refresh:
+            cached_mem = _QA_SCORING_DIGEST_MEM_CACHE.get(mem_key)
+            if cached_mem:
+                return cached_mem
+            cached_disk = _read_qa_scoring_digest_cache(cache_path, qa_hash, eff_lang)
+            if cached_disk:
+                formatted = _format_qa_scoring_digest_block(cached_disk, lang=eff_lang)
+                _QA_SCORING_DIGEST_MEM_CACHE[mem_key] = formatted
+                return formatted
+
+        target_lang_hint = "английском" if eff_lang == "en" else "русском (сохраняя англоязычные термины стека и виз как в оригинале)"
+        distill_prompt = f"""Сожми базу ответов соискателя (Q&A) в компактную сводку правил и фактов, нужную ТОЛЬКО для оценки релевантности вакансий (подходит вакансия кандидату или нет).
+
+ОБЯЗАТЕЛЬНО СОХРАНИ (100% точно, без искажений цифр и условий):
+1. Формат работы, локация, гражданство, готовность к релокации, визовые ограничения и work authorization (РФ vs зарубеж).
+2. Ожидания по зарплате (в RUB / USD / EUR), форматы оформления (ТК РФ, ИП, ГПХ, B2B) и сроки выхода.
+3. Все жёсткие запреты, отказы и стоп-факторы кандидата (например, отказ от тестовых заданий, отказ от ИИ-рекрутеров/ботов, запрещённые мессенджеры, нецелевые стеки/роли вроде 1С/ERP/PHP/Ruby/чистого фронтенда).
+4. Уровень языков, ключевые границы и особенности технического опыта (годы по основным технологиям, соотношение backend/frontend, открытость к сферам вроде финтеха/беттинга, явные пробелы опыта).
+
+ОБЯЗАТЕЛЬНО ИСКЛЮЧИ (шум для скоринга вакансий):
+1. Персональные контакты и анкетные реквизиты: ФИО, номера телефонов, коды стран, email, ссылки на Telegram/GitHub/LinkedIn/сайт, адрес, индекс, возраст, пол, военный билет, готовность к background check.
+2. Разовые ситуативные ответы конкретным рекрутерам/компаниям из прошлых переписок (упоминания конкретных имён рекрутеров, отдельных звонков/опросников, разовых пилотных бюджетов, отдельных вакансий/городов, теории с техсобесов).
+3. Дублирующиеся записи и многословные формулировки.
+
+ТРЕБОВАНИЯ К ФОРМАТУ:
+- Язык сводки: {target_lang_hint}.
+- Короткие плотные буллеты, сгруппированные по смыслу (Формат и визы / Зарплата и оформление / Запреты и стоп-факторы / Границы опыта и стека).
+- Объём: 700–1600 символов (максимум ~1800 символов), без воды и вводных фраз.
+
+ВЕРНИ СТРОГО ВАЛИДНЫЙ JSON:
+{{
+  "scoring_digest": "<компактная структурированная сводка>"
+}}
+
+ИСХОДНАЯ БАЗА Q&A:
+{full_qa_context}
+"""
+        try:
+            resp = safe_chat_completion(
+                client=client,
+                model=model_name,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "Ты технический редактор базы знаний кандидата. Возвращай строго валидный JSON с ключом scoring_digest. Не придумывай факты и не теряй ни одного запрета или ограничения кандидата.",
+                    },
+                    {"role": "user", "content": distill_prompt},
+                ],
+                temperature=0.1,
+                max_tokens=1100,
+                reasoning_effort="none",
+                retries=2,
+                task_name="qa_scoring_digest",
+            )
+            msg = resp.choices[0].message if getattr(resp, "choices", None) else None
+            raw_content = (getattr(msg, "content", None) or "") if msg else ""
+            raw_reasoning = (getattr(msg, "reasoning_content", None) or "") if msg else ""
+            parsed = parse_general_json(raw_content) or parse_general_json(raw_reasoning)
+            digest_text = str(parsed.get("scoring_digest") or "").strip() if isinstance(parsed, dict) else ""
+            if len(digest_text) >= 40 and len(digest_text) < len(full_qa_context):
+                formatted = _format_qa_scoring_digest_block(digest_text, lang=eff_lang)
+                _QA_SCORING_DIGEST_MEM_CACHE[mem_key] = formatted
+                _write_qa_scoring_digest_cache(
+                    cache_path=cache_path,
+                    qa_hash=qa_hash,
+                    lang=eff_lang,
+                    digest_text=digest_text,
+                    model_name=model_name,
+                    source_entries=len(answers),
+                    source_chars=len(full_qa_context),
+                )
+                print(
+                    f"[QA Digest] Сформирована выжимка Q&A для скоринга "
+                    f"(lang={eff_lang}, hash={qa_hash}): {len(full_qa_context)} -> {len(formatted)} симв."
+                )
+                return formatted
+            print(
+                f"[QA Digest] Невалидная выжимка Q&A от LLM (hash={qa_hash}, len={len(digest_text)}) — "
+                "использую полный контекст Q&A."
+            )
+        except Exception as e_dig:
+            print(f"[QA Digest] Ошибка сжатия Q&A ({e_dig}) — использую полный контекст Q&A.")
+
+        return full_qa_context
 
 
 def _load_config_cached() -> dict:
@@ -1654,7 +1936,7 @@ def build_qa_knowledge_context(
         )
         for item in manual_items:
             kw_list = [str(k).strip() for k in (item.get("keywords") or []) if str(k).strip()]
-            kw = ", ".join(kw_list[:5]) if kw_list else "general"
+            kw = ", ".join(kw_list[:2]) if kw_list else "general"
             ans = str(item.get("answer", "")).strip()
             lines.append(f"[QA#{idx}] [{kw}] -> \"{ans}\"")
             idx += 1
@@ -1663,7 +1945,7 @@ def build_qa_knowledge_context(
             lines.append("=== ADDITIONAL AUTO-SAVED FACTS (SECONDARY PRIORITY) ===")
             for item in auto_items:
                 kw_list = [str(k).strip() for k in (item.get("keywords") or []) if str(k).strip()]
-                kw = ", ".join(kw_list[:4]) if kw_list else "general"
+                kw = ", ".join(kw_list[:2]) if kw_list else "general"
                 ans = str(item.get("answer", "")).strip()
                 lines.append(f"[QA#{idx}] [{kw}] -> \"{ans}\"")
                 idx += 1
@@ -1680,7 +1962,7 @@ def build_qa_knowledge_context(
         )
         for item in manual_items:
             kw_list = [str(k).strip() for k in (item.get("keywords") or []) if str(k).strip()]
-            kw = ", ".join(kw_list[:5]) if kw_list else "общие вопросы"
+            kw = ", ".join(kw_list[:2]) if kw_list else "общие вопросы"
             ans = str(item.get("answer", "")).strip()
             lines.append(f"[QA#{idx}] [{kw}] -> \"{ans}\"")
             idx += 1
@@ -1689,7 +1971,7 @@ def build_qa_knowledge_context(
             lines.append("=== ДОПОЛНИТЕЛЬНЫЕ АВТОСОХРАНЁННЫЕ ФАКТЫ (ВТОРИЧНЫЙ ПРИОРИТЕТ) ===")
             for item in auto_items:
                 kw_list = [str(k).strip() for k in (item.get("keywords") or []) if str(k).strip()]
-                kw = ", ".join(kw_list[:4]) if kw_list else "общие вопросы"
+                kw = ", ".join(kw_list[:2]) if kw_list else "общие вопросы"
                 ans = str(item.get("answer", "")).strip()
                 lines.append(f"[QA#{idx}] [{kw}] -> \"{ans}\"")
                 idx += 1
@@ -3348,12 +3630,20 @@ def _score_rf_domestic_vacancy(
     """Шаг 2A (Подход А): валидация российской вакансии по готовому РФ-промпту; график, явно указанный в тексте вакансии, отбраковывается LLM по предпочтениям кандидата."""
     raw_text = f"{vacancy_title or ''} {vacancy_text or ''}".strip()
     eff_resume = get_structured_resume_context(lang=vac_lang, resume_text=resume_text)
-    qa_context = build_qa_knowledge_context(load_qa_answers(), lang=vac_lang, max_items=None)
+    qa_context = get_qa_scoring_digest(client, model_name, qa_cfg=load_qa_answers(), lang="ru")
     validation_rules = get_vacancy_validation_prompt("ru")
     cand = get_candidate_profile()
     cand_name = str(cand.get("name") or cand.get("name_en") or "Соискатель").strip()
     cand_title = str(cand.get("title") or "").strip()
-    cover_rules = _build_cover_letter_rules_block(is_international=False, vacancy_title=vacancy_title)
+    # Держим статический блок правил cover_letter без названия конкретной вакансии
+    # в префиксе (для попадания в KV Prefix Cache), а точное название передаём в блоке ВАКАНСИЯ.
+    cover_rules = _build_cover_letter_rules_block(is_international=False, vacancy_title="")
+    clean_title = _normalize_vacancy_title_for_letter(vacancy_title)
+    title_reminder = (
+        f"\nДля поля cover_letter обязательно укажи точное название этой вакансии («{clean_title}»)."
+        if clean_title
+        else ""
+    )
     only_remote = bool(_load_config_cached().get("only_remote", False))
     format_pref = (
         "кандидат рассматривает ТОЛЬКО удалённый формат работы (Full Remote)"
@@ -3375,12 +3665,6 @@ def _score_rf_domestic_vacancy(
 
 {cover_rules}
 
-ВАКАНСИЯ:
-Должность: {vacancy_title}
-Компания: {company_name}
-Полное описание и требования:
-{vacancy_text}
-
 ГРАФИК И ФОРМАТ РАБОТЫ (только по ЯВНО указанному в тексте вакансии):
 - Предпочтение кандидата: {format_pref}. Сверь также с блоком «Вопросы и ответы».
 - Определи график, который ЯВНО указан в тексте вакансии (поле schedule_in_text): "remote" / "office" / "hybrid" / "shift" / "not_specified". Значение "not_specified" — если в тексте вакансии прямо не упомянут конкретный график работы.
@@ -3399,6 +3683,12 @@ def _score_rf_domestic_vacancy(
   "verdict": "<логический аргументированный вывод на русском языке>",
   "cover_letter": "<1-2 коротких живых предложения по делу на языке вакансии>"
 }}
+
+ВАКАНСИЯ:
+Должность: {vacancy_title}
+Компания: {company_name}
+Полное описание и требования:
+{vacancy_text}{title_reminder}
 """
     try:
         data, recovery_stats = llm_json_call_with_recovery(
@@ -3501,9 +3791,16 @@ def _score_international_vacancy(
     cand_salary_eur = cand.get("salary_expectation_eur", "")
 
     resume_block = get_structured_resume_context(lang=vac_lang, resume_text=resume_text)
-    qa_context = build_qa_knowledge_context(load_qa_answers(), lang=vac_lang, max_items=None)
+    qa_context = get_qa_scoring_digest(client, model_name, qa_cfg=load_qa_answers(), lang="ru")
     validation_rules = get_vacancy_validation_prompt("en")
-    cover_rules = _build_cover_letter_rules_block(is_international=True, vacancy_title=vacancy_title)
+    # Статический блок правил в префиксе для KV Prefix Cache; название вакансии — в конце промпта.
+    cover_rules = _build_cover_letter_rules_block(is_international=True, vacancy_title="")
+    clean_title = _normalize_vacancy_title_for_letter(vacancy_title)
+    title_reminder = (
+        f"\nДля поля cover_letter обязательно укажи точное название этой вакансии («{clean_title}»)."
+        if clean_title
+        else ""
+    )
     salary_line = f"- Ожидания по доходу: {' / '.join(p for p in [cand_salary_usd, cand_salary_eur] if p)}\n" if (cand_salary_usd or cand_salary_eur) else ""
 
     prompt = f"""Проведи строгий многофакторный анализ международной вакансии (или русскоязычной команды за пределами РФ) для кандидата.
@@ -3522,12 +3819,6 @@ def _score_international_vacancy(
 {validation_rules}
 
 {cover_rules}
-
-ВАКАНСИЯ:
-Должность: {vacancy_title}
-Компания: {company_name}
-Полное описание и требования:
-{str(vacancy_text or "")[:12000]}
 
 ВЕРНИ ТОЛЬКО JSON СТРОГО ПО СТРУКТУРЕ:
 {{
@@ -3549,6 +3840,12 @@ def _score_international_vacancy(
   "verdict": "<аргументированный вывод на русском: стек, формат/гео-ограничения, виза/релокация, языковой барьер и шансы>",
   "cover_letter": "<1-2 коротких предложения по делу на языке вакансии или пустая строка>"
 }}
+
+ВАКАНСИЯ:
+Должность: {vacancy_title}
+Компания: {company_name}
+Полное описание и требования:
+{str(vacancy_text or "")[:12000]}{title_reminder}
 """
     try:
         data, recovery_stats = llm_json_call_with_recovery(
@@ -3838,7 +4135,9 @@ def analyze_recruiter_chat_history(client, model_name, chat_history_text, vacanc
 
     if not qa_cfg or not isinstance(qa_cfg, dict) or not qa_cfg.get("answers"):
         qa_cfg = load_qa_answers()
-    qa_context = build_qa_knowledge_context(qa_cfg, lang="ru", target_query=chat_history_text, max_items=None)
+    # max_items=None отдаёт всю базу Q&A целиком; без динамической пересортировки
+    # префикс остаётся побайтово стабильным и попадает в KV Prefix Cache.
+    qa_context = build_qa_knowledge_context(qa_cfg, lang="ru", target_query=None, max_items=None)
     cand = candidate_cfg or get_candidate_profile()
     dossier = build_candidate_knowledge_context(cand, lang="ru")
 
@@ -3850,18 +4149,12 @@ def analyze_recruiter_chat_history(client, model_name, chat_history_text, vacanc
     prompt = f"""Ты — интеллектуальный ассистент соискателя работы (Александр Линдеманн, Senior Java Developer).
 Текущая дата: {today_str}.
 Порог давности (ровно 365 дней назад): {cutoff_str}.
-Мы нашли вакансию: "{vacancy_title}" в компании "{company}" и открыли диалог с рекрутером в Telegram.
 
 ПРОФИЛЬ СОИСКАТЕЛЯ:
 {dossier}
 
 БАЗА ПРОВЕРЕННЫХ ОТВЕТОВ СОИСКАТЕЛЯ:
 {qa_context}
-
-Ниже приведена история существующих сообщений из этого чата (с датами):
---- НАЧАЛО ИСТОРИИ ЧАТА ---
-{chat_history_text}
---- КОНЕЦ ИСТОРИИ ЧАТА ---
 
 Выполни строгую пошаговую проверку истории относительно порога {cutoff_str}:
 1. Найди дату самого последнего сообщения в истории (`last_message_date` в формате `YYYY-MM-DD`).
@@ -3887,6 +4180,13 @@ def analyze_recruiter_chat_history(client, model_name, chat_history_text, vacanc
   "reply_text": "ответ на недавний вопрос рекрутера или пустая строка",
   "should_skip": true/false
 }}
+
+ДАННЫЕ ДИАЛОГА:
+Мы нашли вакансию: "{vacancy_title}" в компании "{company}" и открыли диалог с рекрутером в Telegram.
+Ниже приведена история существующих сообщений из этого чата (с датами):
+--- НАЧАЛО ИСТОРИИ ЧАТА ---
+{chat_history_text}
+--- КОНЕЦ ИСТОРИИ ЧАТА ---
 """
     try:
         response = safe_chat_completion(client, 
@@ -3943,7 +4243,9 @@ def _build_chat_language_and_location_context(
 
     if not qa_cfg or not isinstance(qa_cfg, dict) or not qa_cfg.get("answers"):
         qa_cfg = load_qa_answers()
-    qa_context = build_qa_knowledge_context(qa_cfg, lang=lang, target_query=incoming_text, max_items=None)
+    # max_items=None включает всю базу Q&A целиком — стабильный порядок (target_query=None)
+    # сохраняет побайтовую идентичность префикса для KV Prefix Cache.
+    qa_context = build_qa_knowledge_context(qa_cfg, lang=lang, target_query=None, max_items=None)
 
     if is_non_ru:
         loc_instructions = (
@@ -4059,13 +4361,6 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
 """
 
     prompt = f"""Ты — интеллектуальный ассистент соискателя работы (Александр Линдеманн, Senior Java/Kotlin Backend & AI/LLM Engineer).
-Мы общаемся с работодателем в чате hh.ru по вакансии: "{vacancy_title}" в компании "{company}".
-
-{history_section}
-Новые (непрочитанные / последние) входящие сообщения от работодателя / рекрутера / бота компании:
-\"\"\"
-{incoming_messages_text.strip()}
-\"\"\"
 
 {dossier}
 
@@ -4073,9 +4368,9 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
 {loc_instructions}
 
 {qa_context}
-{options_instruction}
+
 Задача:
-Проанализируй входящее сообщение работодателя и ответь СТРОГО валидным JSON, выполняя шаги заземления ДО написания `reply_text`:
+Проанализируй входящее сообщение работодателя ниже и ответь СТРОГО валидным JSON, выполняя шаги заземления ДО написания `reply_text`:
 1. is_rejection (bool): Это отказ работодателя? (например: "к сожалению, не готовы пригласить", "выбрали другого кандидата", "отказ", "отклонен", позиция закрыта).
 2. is_canned_ack (bool): Это просто дежурная отписка, автоответ или статусное уведомление БЕЗ вопросов и без предложений действий соискателю? (например: "мы получили ваш отклик", "резюме на рассмотрении, если подойдете — свяжемся").
 3. is_interview_or_meeting (bool): Содержит ли сообщение предложение ЖИВОГО созвона/интервью с человеком с согласованием конкретной даты/времени (слоты календаря, Zoom/Meet/Телемост) ИЛИ внешнюю ссылку на обычную форму Google Forms / Typeform?
@@ -4120,6 +4415,16 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
   "selected_option": "точный текст варианта или null",
   "reply_text": "текст ответа или пустая строка"
 }}
+
+ТЕКУЩИЙ ЧАТ HH.RU:
+Мы общаемся с работодателем в чате hh.ru по вакансии: "{vacancy_title}" в компании "{company}".
+
+{history_section}
+Новые (непрочитанные / последние) входящие сообщения от работодателя / рекрутера / бота компании:
+\"\"\"
+{incoming_messages_text.strip()}
+\"\"\"
+{options_instruction}
 """
     try:
         resp = safe_chat_completion(client,
@@ -4346,15 +4651,6 @@ def analyze_and_reply_telegram_chat(
 - Поскольку это переписка 1-на-1, входящее сообщение от собеседника направлено соискателю ("is_addressed_to_me": true), если только это не явная массовая рассылка/реклама/пересланный пост канала без обращения."""
 
     prompt = f"""Ты — интеллектуальный ассистент соискателя работы ({cand_name_ru}, {cand.get("title") or "Senior Java/Kotlin Backend & AI/LLM Engineer"}).
-Ниже данные переписки в Telegram.
-
-{address_rules}
-
-{history_section}
-НОВЫЕ ВХОДЯЩИЕ СООБЩЕНИЯ (пришли после последнего ответа [Вы] или ожидают оценки):
-\"\"\"
-{incoming_messages_text.strip()}
-\"\"\"
 
 {dossier}
 
@@ -4363,9 +4659,9 @@ def analyze_and_reply_telegram_chat(
 
 {qa_context}
 
-ЗАДАЧА — ПРОАНАЛИЗИРУЙ И ВЕРНИ СТРОГО JSON (ВЫПОЛНЯЯ ШАГИ ЗАЗЕМЛЕНИЯ ДО `reply_text`):
+ЗАДАЧА — ПРОАНАЛИЗИРУЙ ПЕРЕПИСКУ TELEGRAM НИЖЕ И ВЕРНИ СТРОГО JSON (ВЫПОЛНЯЯ ШАГИ ЗАЗЕМЛЕНИЯ ДО `reply_text`):
 1. "is_work_related" (bool): Относится ли чат и новое сообщение к рабочим вопросам (вакансии, найм, собеседование, условия труда, стек, опыт, проекты, зарплата, сотрудничество)? Если это бытовой/личный разговор, спам, реклама или посторонняя тема — `false`.
-2. "is_addressed_to_me" (bool): Есть ли прямое личное обращение к соискателю (с учётом типа чата выше)?
+2. "is_addressed_to_me" (bool): Есть ли прямое личное обращение к соискателю (с учётом типа чата ниже)?
 3. "is_rejection" (bool): Это явный отказ работодателя/рекрутера (позиция закрыта, не готовы продолжить)?
 4. "is_canned_ack" (bool): Это просто подтверждение/реакция без вопроса и без ожидания ответа (например: «Спасибо, получил», «Хорошо, передам коллегам»)?
 5. "is_interview_or_meeting" (bool): Предлагается ли согласовать конкретный слот/ссылку календаря для живого созвона (Calendly, выбор точного времени встречи), на который соискатель должен сам выбрать время в расписании? (Если просто спрашивают удобный способ связи, просят перейти в другой мессенджер или уточняют формат/условия — это обычный вопрос, ставь `false` и отвечай строго по Q&A!).
@@ -4404,6 +4700,15 @@ def analyze_and_reply_telegram_chat(
   "needs_reply": true/false,
   "reply_text": "текст ответа или пустая строка"
 }}
+
+ДАННЫЕ ПЕРЕПИСКИ В TELEGRAM:
+{address_rules}
+
+{history_section}
+НОВЫЕ ВХОДЯЩИЕ СООБЩЕНИЯ (пришли после последнего ответа [Вы] или ожидают оценки):
+\"\"\"
+{incoming_messages_text.strip()}
+\"\"\"
 """
     try:
         resp = safe_chat_completion(

@@ -18,11 +18,32 @@ if PROJECT_DIR not in sys.path:
 CONFIG_PATH = os.path.join(PROJECT_DIR, "config.json")
 
 
+def _win_no_window_flags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
+
+def _run_lms(args: list, timeout: float = 10.0, check: bool = False):
+    """Запускает CLI `lms` с UTF-8 декодированием и без всплывающего окна консоли на Windows."""
+    return subprocess.run(
+        [LMS_BIN, *args],
+        check=check,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        creationflags=_win_no_window_flags(),
+    )
+
+
 def _resolve_lms_bin() -> str:
-    """Путь к CLI `lms` с учётом платформы (Windows: `lms.exe`) и PATH-фолбэка."""
+    """Путь к CLI `lms` с учётом платформы (Windows: `lms.exe`/`lms.cmd`) и PATH-фолбэка."""
     home = os.path.expanduser("~")
     if sys.platform == "win32":
-        candidates = [os.path.join(home, ".lmstudio", "bin", "lms.exe")]
+        candidates = [
+            os.path.join(home, ".lmstudio", "bin", "lms.exe"),
+            os.path.join(home, ".lmstudio", "bin", "lms.cmd"),
+        ]
     else:
         candidates = [os.path.join(home, ".lmstudio", "bin", "lms")]
     for c in candidates:
@@ -48,8 +69,11 @@ def find_lmstudio_app() -> Optional[str]:
         program_files = os.environ.get("PROGRAMFILES", "")
         if local_appdata:
             candidates.append(os.path.join(local_appdata, "Programs", "LM Studio", "LM Studio.exe"))
+            candidates.append(os.path.join(local_appdata, "LM-Studio", "LM Studio.exe"))
+            candidates.append(os.path.join(local_appdata, "Programs", "Bionic", "Bionic.exe"))
         if program_files:
             candidates.append(os.path.join(program_files, "LM Studio", "LM Studio.exe"))
+            candidates.append(os.path.join(program_files, "Bionic", "Bionic.exe"))
     else:
         candidates = ["/usr/bin/lm-studio", "/opt/LMStudio/lm-studio"]
     for c in candidates:
@@ -175,7 +199,7 @@ def get_lmstudio_metadata(base_url="http://127.0.0.1:1235", server_up: bool = Tr
 
     if os.path.exists(LMS_BIN):
         try:
-            res = subprocess.run([LMS_BIN, "ps", "--json"], capture_output=True, text=True, timeout=1.5)
+            res = _run_lms(["ps", "--json"], timeout=1.5)
             if res.returncode == 0:
                 lms_ok = True
                 ps_data = json.loads(res.stdout)
@@ -212,8 +236,7 @@ def try_autostart_server(port=1235):
         return False
     print(f"[LM Studio] Попытка автозапуска сервера на порту {port} через lms CLI...")
     try:
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
-        subprocess.run([LMS_BIN, "server", "start", "--port", str(port), "--cors"], check=True, capture_output=True, text=True, timeout=15, creationflags=creationflags)
+        _run_lms(["server", "start", "--port", str(port), "--cors"], timeout=15, check=True)
         time.sleep(2)
         _hide_macos_llm_app()
         return True
@@ -246,7 +269,7 @@ def _get_loaded_llm_instances() -> list:
     if not os.path.exists(LMS_BIN):
         return []
     try:
-        ps_res = subprocess.run([LMS_BIN, "ps", "--json"], capture_output=True, text=True, timeout=5)
+        ps_res = _run_lms(["ps", "--json"], timeout=5)
         if ps_res.returncode == 0:
             data = json.loads(ps_res.stdout)
             if isinstance(data, list):
@@ -281,7 +304,7 @@ def _unload_other_llms(keep_model_key: Optional[str] = None) -> int:
         if keep_low and (mk.lower() == keep_low or ident.lower() == keep_low):
             continue
         try:
-            subprocess.run([LMS_BIN, "unload", ident], capture_output=True, text=True, timeout=30)
+            _run_lms(["unload", ident], timeout=30)
             unloaded += 1
         except Exception:
             pass
@@ -322,10 +345,10 @@ def try_autoload_model_with_reason(model_name: str, unload_others: bool = True) 
     if _verify_model_loaded_in_lms(model_name):
         return True, ""
 
-    print(f"[LM Studio] Модель '{model_name}' не загружена в память. Загружаем через Metal/Apple Silicon...")
+    backend_label = "Metal/Apple Silicon" if sys.platform == "darwin" else "локальный бэкенд"
+    print(f"[LM Studio] Модель '{model_name}' не загружена в память. Загружаем ({backend_label})...")
     try:
-        cmd = [LMS_BIN, "load", model_name, "--identifier", model_name, "-y"]
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+        p = _run_lms(["load", model_name, "--identifier", model_name, "-y"], timeout=240)
         time.sleep(1.5)
         raw_err = "\n".join(part for part in (p.stderr, p.stdout) if part)
         clean_err = _clean_lms_error(raw_err)
@@ -362,7 +385,7 @@ def list_available_models():
     if not os.path.exists(LMS_BIN):
         return models
     try:
-        res = subprocess.run([LMS_BIN, "ls", "--json"], capture_output=True, text=True, timeout=10)
+        res = _run_lms(["ls", "--json"], timeout=10)
         if res.returncode != 0:
             return models
         ls_data = json.loads(res.stdout)
@@ -371,7 +394,7 @@ def list_available_models():
 
     loaded_keys = set()
     try:
-        ps_res = subprocess.run([LMS_BIN, "ps", "--json"], capture_output=True, text=True, timeout=5)
+        ps_res = _run_lms(["ps", "--json"], timeout=5)
         if ps_res.returncode == 0:
             for item in json.loads(ps_res.stdout):
                 if item.get("type") == "llm":
@@ -424,10 +447,7 @@ def switch_active_model(target_key: str, progress_cb: Optional[Callable[[str, st
 
     emit("loading", f"Загружаем {target['display_name']}...")
     try:
-        p = subprocess.run(
-            [LMS_BIN, "load", target_key, "--identifier", target_key, "-y"],
-            capture_output=True, text=True, timeout=240
-        )
+        p = _run_lms(["load", target_key, "--identifier", target_key, "-y"], timeout=240)
         raw_out = "\n".join(part for part in (p.stderr, p.stdout) if part)
         clean_out = _clean_lms_error(raw_out)
         if p.returncode != 0:
@@ -468,7 +488,10 @@ def run_test_inference(base_url, model_name, model_type: Optional[str] = None):
     t0 = time.time()
     try:
         from openai import OpenAI
+        from core.llm import is_muse_model, normalize_reasoning_effort
         client = OpenAI(base_url=base_url, api_key="lm-studio", timeout=45.0)
+        eff = normalize_reasoning_effort(model_name, "none")
+        test_max_tokens = 256 if is_muse_model(model_name) else 60
         try:
             resp = client.chat.completions.create(
                 model=model_name,
@@ -477,8 +500,8 @@ def run_test_inference(base_url, model_name, model_type: Optional[str] = None):
                     {"role": "user", "content": "Скажи одно слово: РАБОТАЕТ"}
                 ],
                 temperature=0.1,
-                max_tokens=60,
-                extra_body={"reasoning_effort": "none"}
+                max_tokens=test_max_tokens,
+                extra_body={"reasoning_effort": eff}
             )
         except Exception:
             resp = client.chat.completions.create(
@@ -488,7 +511,7 @@ def run_test_inference(base_url, model_name, model_type: Optional[str] = None):
                     {"role": "user", "content": "Скажи одно слово: РАБОТАЕТ"}
                 ],
                 temperature=0.1,
-                max_tokens=60
+                max_tokens=test_max_tokens
             )
         elapsed = time.time() - t0
         msg = resp.choices[0].message
@@ -549,6 +572,8 @@ def get_model_short_name(model_name: str) -> str:
     if not model_name:
         return "Unknown"
     lower = model_name.lower()
+    if "muse-glimmer" in lower or "muse_glimmer" in lower:
+        return "Muse Glimmer 1.5"
     if "qwen4" in lower or "qwen-4" in lower:
         return "Qwen 4"
     if "qwen3.8" in lower or "qwen-3.8" in lower:
@@ -601,7 +626,7 @@ def _format_context(ctx: Optional[int]) -> str:
 
 def _format_runtime(compat: Optional[str]) -> str:
     if not compat:
-        return "Apple Silicon"
+        return "Apple Silicon" if sys.platform == "darwin" else "Local GPU/CPU"
     c_lower = compat.lower()
     if "omlx" in c_lower or "mlx" in c_lower:
         return "Apple MLX (Metal)"

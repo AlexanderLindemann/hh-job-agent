@@ -123,6 +123,7 @@ function formatTaskName(task: string): string {
   if (task === 'ats_playbook_distill') return 'Сохранение опыта сайта'
   if (task === 'pick_checkbox_options') return 'Выбор опций анкеты'
   if (task === 'auto_learn_qa') return 'Обучение базы Q&A'
+  if (task === 'qa_scoring_digest') return 'Сжатие базы Q&A для скоринга'
   if (task === 'auth_state_verification') return 'Проверка авторизации'
   if (task === 'verify_page_blocked_vision' || task === 'solve_captcha_ocr') return 'Проверка/решение капчи'
   if (task === 'telegram_batch_triage') return 'Фильтрация постов Telegram'

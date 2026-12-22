@@ -134,7 +134,7 @@ def run_deferred_email(
         })
 
     from agents.email_sender import batch_send_gmail_applications
-    print(f"\n [Отложенные Email] Запуск пакетной отправки {len(email_tasks)} писем через Gmail API...")
+    print(f"\n [Отложенные Email] Запуск пакетной отправки {len(email_tasks)} писем через веб-версию Gmail...")
     results_emails = batch_send_gmail_applications(
         tasks=email_tasks,
         streamer=streamer,
@@ -172,7 +172,7 @@ def run_deferred_email(
 def run_deferred_ats(
     streamer: Optional[BrowserStreamer] = None,
     playwright_instance=None,
-    is_headless: bool = False,
+    is_headless: bool = True,
     source: Optional[str] = "all",
     period: Optional[str] = "all",
     item_id: Optional[int] = None
@@ -234,7 +234,7 @@ def get_deferred_substages_config():
 def run_deferred_all(
     streamer: Optional[BrowserStreamer] = None,
     playwright_instance=None,
-    is_headless: bool = False,
+    is_headless: bool = True,
     source: Optional[str] = "all",
     period: Optional[str] = "all"
 ) -> int:
@@ -315,9 +315,8 @@ def main():
     parser.add_argument(
         "--headless",
         action="store_true",
-        default=False,
-        # macOS BTM убивает Chrome без видимого UI (force quit) — по умолчанию headed.
-        help="Запуск браузера в фоновом режиме без GUI (опасно: BTM убивает такой Chrome)"
+        default=None,
+        help="Запуск браузера в фоновом режиме без GUI (по умолчанию определяется AGENT_HEADLESS=1)"
     )
     parser.add_argument(
         "--headful",
@@ -326,6 +325,7 @@ def main():
         help="Запуск браузера с отображением окна"
     )
     args, _ = parser.parse_known_args()
+    is_headless = (os.environ.get("AGENT_HEADLESS", "1") == "1") if args.headless is None else bool(args.headless)
 
     from core.check_llm_status import ensure_llm_ready_or_exit
     ensure_llm_ready_or_exit(f"Отложенные ({args.channel})")
@@ -352,9 +352,9 @@ def main():
                 elif args.channel == "email":
                     run_deferred_email(streamer=streamer, playwright_instance=p, source=args.source, period=args.period, item_id=args.item_id)
                 elif args.channel == "ats":
-                    run_deferred_ats(streamer=streamer, playwright_instance=p, is_headless=args.headless, source=args.source, period=args.period, item_id=args.item_id)
+                    run_deferred_ats(streamer=streamer, playwright_instance=p, is_headless=is_headless, source=args.source, period=args.period, item_id=args.item_id)
                 else:
-                    run_deferred_all(streamer=streamer, playwright_instance=p, is_headless=args.headless, source=args.source, period=args.period)
+                    run_deferred_all(streamer=streamer, playwright_instance=p, is_headless=is_headless, source=args.source, period=args.period)
             if args.channel == "all":
                 order, sub_cfg = get_deferred_substages_config()
                 if "failed" in [s.lower().strip() for s in order] and sub_cfg.get("failed", True):

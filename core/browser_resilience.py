@@ -414,7 +414,39 @@ def navigate_and_verify(
     return False, cur_page, last_reason
 
 def _profile_chrome_pids(user_data_dir: str):
-    """PID всех процессов Chrome, запущенных с данным user_data_dir ( zombie-проверка перед реланчем)."""
+    """PID всех процессов Chrome, запущенных с данным user_data_dir (zombie-проверка перед реланчем)."""
+    if not user_data_dir:
+        return []
+    if sys.platform == "win32":
+        pids = []
+        try:
+            target = os.path.abspath(user_data_dir).lower()
+            ps_cmd = (
+                "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='chromium.exe'\" "
+                "-ErrorAction SilentlyContinue | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"
+            )
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+                creationflags=creationflags,
+            ).stdout
+            for line in out.splitlines():
+                pid_s, _, cmd = line.partition("\t")
+                cmd_low = cmd.lower()
+                if (target in cmd_low or user_data_dir.lower() in cmd_low) and "--user-data-dir=" in cmd_low:
+                    try:
+                        pids.append(int(pid_s.strip()))
+                    except ValueError:
+                        pass
+        except Exception:
+            return []
+        return pids
+
     try:
         out = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True, timeout=5).stdout
     except Exception:
@@ -438,11 +470,11 @@ def hard_reset_browser_session(context, user_data_dir: str):
     Детерминированный сброс браузерной сессии ПЕРЕД реланчем с тем же user_data_dir.
 
     Почему: если старый persistent context умер (зомби-соединение или реальная гибель Chrome),
-    на macOS могут остаться живые процессы Chrome этого профиля. Реланч с тем же профилем
+    могут остаться живые процессы Chrome этого профиля. Реланч с тем же профилем
     конфликтует с зомби (SingletonLock/профиль), и новое восстановление тоже падает —
     замкнутый цикл «смерть → восстановление → снова смерть». Здесь:
       1) попробуем штатно закрыть старый context (игнорируем ошибки мёртвого соединения);
-      2) убьём все процессы Chrome этого профиля (SIGTERM → ожидание → SIGKILL);
+      2) убьём все процессы Chrome этого профиля (taskkill на Windows; SIGTERM → ожидание → SIGKILL на POSIX);
       3) удалим Singleton-lock файлы (cleanup вызывается агентом отдельно).
     Логирует диагноз смерти: профиль был жив (зомби-контекст) или реально мёртв.
     """
@@ -455,26 +487,42 @@ def hard_reset_browser_session(context, user_data_dir: str):
     pids = _profile_chrome_pids(user_data_dir)
     if pids:
         print(f"[BROWSER RESET] Зомби-контекст: Chrome-процесс профиля был жив (pid {pids}); убиваю перед реланчем...")
-        for pid in pids:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except Exception:
-                pass
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            alive = _profile_chrome_pids(user_data_dir)
-            if not alive:
-                break
-            time.sleep(0.3)
-        alive = _profile_chrome_pids(user_data_dir)
-        if alive:
-            print(f"[BROWSER RESET] Процессы не вышли за 5с — SIGKILL {alive}")
-            for pid in alive:
+        if sys.platform == "win32":
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            for pid in pids:
                 try:
-                    os.kill(pid, signal.SIGKILL)
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        creationflags=creationflags,
+                    )
                 except Exception:
                     pass
             time.sleep(0.5)
+        else:
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except Exception:
+                    pass
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                alive = _profile_chrome_pids(user_data_dir)
+                if not alive:
+                    break
+                time.sleep(0.3)
+            alive = _profile_chrome_pids(user_data_dir)
+            if alive:
+                print(f"[BROWSER RESET] Процессы не вышли за 5с — SIGKILL {alive}")
+                sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+                for pid in alive:
+                    try:
+                        os.kill(pid, sigkill)
+                    except Exception:
+                        pass
+                time.sleep(0.5)
     else:
         print("[BROWSER RESET] Chrome профиля реально мёртв (не зомби) — чистый реланч.")
 
@@ -582,41 +630,46 @@ def hide_agent_window(context, logger=print, user_data_dir: Optional[str] = None
 
 def launch_persistent_context_prefer_system_chrome(playwright_instance, **kwargs):
     """
-    Запускает persistent context с приоритетом системного Chrome (channel="chrome").
-    После лаунча скрывает окно агента за экраном (hide_agent_window) — это не ломает
-    CDP Screencast (рендеринг продолжается), но убирает дублирующее видимое окно.
+    Запускает persistent context Playwright без появления всплывающих окон и перехвата фокуса.
 
-    Почему: бандл- Chromium из Playwright (1.64, Chrome/156) НЕ способен прикреплять файлы
-    на современных ATS-сайтах (проверено эмпирически на Greenhouse job boards):
-    клик по кнопке Attach не порождает filechooser, а set_input_files на скрытый input
-    не вызывает реальной отправки файла на сервер (React игнорирует синтетические события,
-    S3 POST не происходит). Системный Chrome (channel="chrome") работает корректно
-    в обоих режимах — headed и headless. Это критично для Upload CV стратегий S1-S4
-    (ats/ats_action_skills.py) на всех ATS-сайтах.
-    Если системный Chrome недоступен — мягкий fallback на бандл- Chromium.
+    - В headless-режиме (по умолчанию для всех рабочих этапов кроме Gmail) используется
+      Playwright Chromium (`channel="chromium"`, `--headless=new`, актуальный движок 159+):
+      0 окон, 0 иконок в Dock, 0 перехватов фокуса, НЕ убивается macOS BTM (в отличие от
+      headless системного `Google Chrome.app`, который loginwindow/BTM force-quit'ит через ~36с),
+      при этом CDP Screencast и загрузка CV (включая Greenhouse S1/S3) работают штатно.
+    - В явном headed-режиме (`headless=False`) запускается системный Chrome (`channel="chrome"`)
+      с подавлением окна (`--start-minimized`, без конфликтующего `--start-maximized`) и скрытием
+      через `arm_macos_early_hide` + `hide_agent_window`.
     """
-    # На macOS headed-лаунч сначала готовим защиту фокуса: гасим окно агента
-    # до первого рендера (раннее скрытие) — запасной контур поверх launch-флагов.
-    arm_macos_early_hide(kwargs.get("user_data_dir"), kwargs.get("headless", False))
-    # Launch-флаги подавления окна (проверено эмпирически на macOS 27): окно не
-    # появляется на экране вообще — ни вспышки при лаунче, ни перехвата фокуса.
-    # (Ранее ошибочно считалось, что --window-position игнорируется: это верно
-    # только для CDP Browser.setWindowBounds, которое клампит позицию.)
-    if not kwargs.get("headless", False) and sys.platform == "darwin":
-        # Только --start-minimized: проверено эмпирически, окно не появляется on-screen.
-        # --window-position НЕ добавляем: он порождает мелькающие вспомогательные окна
-        # (тайл tab 112x148 + бабл перевода) и transient-смену frontmost на loginwindow.
-        kwargs["args"] = list(kwargs.get("args") or []) + ["--start-minimized"]
+    is_headless = bool(kwargs.get("headless", False))
+    raw_args = list(kwargs.get("args") or [])
+
+    if is_headless:
+        clean_args = [a for a in raw_args if a not in ("--start-maximized", "--start-minimized")]
+        kwargs["args"] = clean_args
+        try:
+            return playwright_instance.chromium.launch_persistent_context(
+                channel="chromium", **kwargs
+            )
+        except Exception as e:
+            print(f"[BROWSER] Playwright channel='chromium' недоступен ({e}) — fallback на стандартный Chromium.")
+            return playwright_instance.chromium.launch_persistent_context(**kwargs)
+
+    # Headed-режим (отладка / явный AGENT_HEADLESS=0): на macOS готовим раннее скрытие
+    # и убираем конфликтующий --start-maximized, оставляя только --start-minimized.
+    arm_macos_early_hide(kwargs.get("user_data_dir"), False)
+    if sys.platform == "darwin":
+        clean_args = [a for a in raw_args if a not in ("--start-maximized", "--start-minimized")]
+        clean_args.append("--start-minimized")
+        kwargs["args"] = clean_args
     try:
         ctx = playwright_instance.chromium.launch_persistent_context(
             channel="chrome", **kwargs
         )
     except Exception as e:
-        print(f"[BROWSER] Системный Chrome недоступен ({e}) — fallback на бандл-Chromium. "
-              f"ВНИМАНИЕ: бандл-Chromium антиботится на hh.ru и не прикрепляет файлы на ATS!")
+        print(f"[BROWSER] Системный Chrome недоступен ({e}) — fallback на Playwright Chromium.")
         ctx = playwright_instance.chromium.launch_persistent_context(**kwargs)
-    if not kwargs.get("headless", False):
-        hide_agent_window(ctx, user_data_dir=kwargs.get("user_data_dir"))
+    hide_agent_window(ctx, user_data_dir=kwargs.get("user_data_dir"))
     return ctx
 
 

@@ -11,14 +11,19 @@ stop_requested (app_server.PipelineManager.stop()).
 
 import os
 import sys
+from contextlib import contextmanager
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(PROJECT_DIR)
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
-import sys
-from contextlib import contextmanager
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 STOP_MESSAGE = "Этап остановлен пользователем (SIGINT)."
 

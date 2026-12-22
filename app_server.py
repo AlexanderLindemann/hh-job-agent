@@ -44,6 +44,41 @@ os.chdir(PROJECT_DIR)
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _win_no_window_flags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
+
+def _resolve_git_executable() -> str:
+    found = shutil.which("git")
+    if found:
+        return found
+    if sys.platform == "win32":
+        for cand in (
+            r"C:\Program Files\Git\cmd\git.exe",
+            r"C:\Program Files\Git\bin\git.exe",
+            r"C:\Program Files (x86)\Git\cmd\git.exe",
+        ):
+            if os.path.exists(cand):
+                return cand
+    return "git"
+
+
+def _resolve_npm_executable() -> str:
+    found = shutil.which("npm")
+    if found:
+        return found
+    if sys.platform == "win32":
+        return shutil.which("npm.cmd") or "npm.cmd"
+    return "npm"
+
 def _resolve_python_executable(project_dir: Path) -> str:
     """Возвращает путь к Python из .venv для текущей ОС или sys.executable."""
     candidates = (
@@ -67,11 +102,14 @@ def _get_git_head_sha(project_dir: Path = PROJECT_DIR) -> str:
         return ""
     try:
         res = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
+            [_resolve_git_executable(), "rev-parse", "HEAD"],
             cwd=str(project_dir),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=3,
+            creationflags=_win_no_window_flags(),
         )
         return res.stdout.strip() if res.returncode == 0 else ""
     except Exception:
@@ -550,24 +588,61 @@ def release_all_system_resources():
                 except Exception:
                     pass
 
-    lms_bin = os.path.expanduser("~/.lmstudio/bin/lms")
-    if os.path.exists(lms_bin):
+    try:
+        from core import check_llm_status
+        lms_bin = check_llm_status.LMS_BIN
+    except Exception:
+        lms_bin = os.path.expanduser("~/.lmstudio/bin/lms.exe" if sys.platform == "win32" else "~/.lmstudio/bin/lms")
+    if lms_bin and os.path.exists(lms_bin):
+        win_flags = _win_no_window_flags()
         try:
-            subprocess.run([lms_bin, "unload", "--all"], capture_output=True, text=True, timeout=15)
+            subprocess.run(
+                [lms_bin, "unload", "--all"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                creationflags=win_flags,
+            )
         except Exception:
             pass
         try:
-            res = subprocess.run([lms_bin, "ps", "--json"], capture_output=True, text=True, timeout=5)
+            res = subprocess.run(
+                [lms_bin, "ps", "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                creationflags=win_flags,
+            )
             if res.returncode == 0 and res.stdout.strip():
                 items = json.loads(res.stdout)
                 for item in items:
                     mid = item.get("identifier") or item.get("modelKey")
                     if mid:
-                        subprocess.run([lms_bin, "unload", str(mid)], capture_output=True, text=True, timeout=10)
+                        subprocess.run(
+                            [lms_bin, "unload", str(mid)],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=10,
+                            creationflags=win_flags,
+                        )
         except Exception:
             pass
         try:
-            subprocess.run([lms_bin, "server", "stop"], capture_output=True, text=True, timeout=10)
+            subprocess.run(
+                [lms_bin, "server", "stop"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                creationflags=win_flags,
+            )
         except Exception:
             pass
 
@@ -1038,8 +1113,11 @@ class PipelineManager:
             env = dict(
                 os.environ,
                 PYTHONUNBUFFERED="1",
-                # macOS BTM убивает Chrome без видимого UI (force quit) — агенты по умолчанию headed.
-                AGENT_HEADLESS="0",
+                PYTHONUTF8="1",
+                PYTHONIOENCODING="utf-8",
+                # Рабочие этапы идут в headless Chromium (channel="chromium"): 0 окон, 0 перехвата фокуса,
+                # не убивается macOS BTM (BTM убивает только headless Google Chrome.app).
+                AGENT_HEADLESS="0" if is_login else os.environ.get("AGENT_HEADLESS", "1"),
                 BROWSER_STREAM="1",
                 LLM_PREFLIGHT_VERIFIED="0" if is_login else "1",
                 JOB_AGENT_DATA_DIR=str(_data_dir()),
@@ -1052,13 +1130,19 @@ class PipelineManager:
                 if "--period" not in cmd_to_run:
                     cmd_to_run.extend(["--period", str(stage_period)])
 
+            subproc_kwargs: Dict[str, Any] = {
+                "stdin": asyncio.subprocess.PIPE,
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.STDOUT,
+                "cwd": str(PROJECT_DIR),
+                "env": env,
+            }
+            if sys.platform == "win32":
+                subproc_kwargs["creationflags"] = _win_no_window_flags()
+
             self.current_process = await asyncio.create_subprocess_exec(
                 *cmd_to_run,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                cwd=str(PROJECT_DIR),
-                env=env
+                **subproc_kwargs,
             )
 
             last_stats_broadcast = time.time()
@@ -1358,10 +1442,25 @@ class PipelineManager:
                 pass
         if self.current_process and self.current_process.returncode is None:
             try:
-                self.current_process.send_signal(signal.SIGINT)
-                await asyncio.sleep(1)
-                if self.current_process.returncode is None:
+                if sys.platform == "win32":
                     self.current_process.terminate()
+                    await asyncio.sleep(1)
+                    if self.current_process.returncode is None:
+                        try:
+                            subprocess.run(
+                                ["taskkill", "/PID", str(self.current_process.pid), "/T", "/F"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=3,
+                                creationflags=_win_no_window_flags(),
+                            )
+                        except Exception:
+                            self.current_process.kill()
+                else:
+                    self.current_process.send_signal(signal.SIGINT)
+                    await asyncio.sleep(1)
+                    if self.current_process.returncode is None:
+                        self.current_process.terminate()
             except Exception:
                 pass
         if self.run_task and not self.run_task.done():
@@ -3195,11 +3294,16 @@ async def _run_frontend_build() -> tuple:
     """npm run build в frontend/; возвращает (успех, вывод)."""
     frontend_dir = PROJECT_DIR / "frontend"
     try:
+        build_kwargs: Dict[str, Any] = {
+            "cwd": str(frontend_dir),
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.STDOUT,
+        }
+        if sys.platform == "win32":
+            build_kwargs["creationflags"] = _win_no_window_flags()
         proc = await asyncio.create_subprocess_exec(
-            "npm", "run", "build",
-            cwd=str(frontend_dir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT
+            _resolve_npm_executable(), "run", "build",
+            **build_kwargs,
         )
         stdout, _ = await proc.communicate()
         return proc.returncode == 0, stdout.decode("utf-8", errors="replace")
@@ -3224,23 +3328,61 @@ def _spawn_restarted_server(delay_seconds: float = 2.0) -> None:
     """Поднимает отсроченный detached-процесс нового сервера с тем же портом/режимом (после остановки текущего)."""
     port = int(os.environ.get("PORT", 8000))
     host = os.environ.get("HOST", "0.0.0.0")
-    cmd = (
-        f"sleep {delay_seconds} && exec {shlex.quote(sys.executable)} "
-        f"{shlex.quote(str(PROJECT_DIR / 'app_server.py'))} --port {port} --host {shlex.quote(host)}"
-    )
-    if os.environ.get("JOB_AGENT_KEEP_ALIVE"):
-        cmd += " --bridge"
+    keep_alive = bool(os.environ.get("JOB_AGENT_KEEP_ALIVE"))
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
-    with open(PROJECT_DIR / "studio_server.log", "a", encoding="utf-8") as log_file:
-        subprocess.Popen(
-            ["/bin/sh", "-c", cmd],
-            cwd=str(PROJECT_DIR),
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            env=env,
-            start_new_session=True,
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    if sys.platform == "win32":
+        target_cmd = [
+            sys.executable,
+            "-u",
+            str(PROJECT_DIR / "app_server.py"),
+            "--port",
+            str(port),
+            "--host",
+            host,
+        ]
+        if keep_alive:
+            target_cmd.append("--bridge")
+        helper = (
+            "import subprocess, sys, time; "
+            "delay = float(sys.argv[1]); log_path = sys.argv[2]; cmd = sys.argv[3:]; "
+            "time.sleep(delay); "
+            "flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | getattr(subprocess, 'CREATE_NO_WINDOW', 0); "
+            "lf = open(log_path, 'a', encoding='utf-8'); "
+            "subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT, creationflags=flags)"
         )
+        win_flags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+        subprocess.Popen(
+            [sys.executable, "-c", helper, str(delay_seconds), str(PROJECT_DIR / "studio_server.log"), *target_cmd],
+            cwd=str(PROJECT_DIR),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            creationflags=win_flags,
+        )
+    else:
+        cmd = (
+            f"sleep {delay_seconds} && exec {shlex.quote(sys.executable)} "
+            f"{shlex.quote(str(PROJECT_DIR / 'app_server.py'))} --port {port} --host {shlex.quote(host)}"
+        )
+        if keep_alive:
+            cmd += " --bridge"
+        with open(PROJECT_DIR / "studio_server.log", "a", encoding="utf-8") as log_file:
+            subprocess.Popen(
+                ["/bin/sh", "-c", cmd],
+                cwd=str(PROJECT_DIR),
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
     with open(LAUNCH_LOG_PATH, "a", encoding="utf-8") as f:
         f.write(f"=== Перезапуск агента из интерфейса ({time.strftime('%Y-%m-%d %H:%M:%S')}) ===\n")
 
@@ -3299,13 +3441,19 @@ def _check_and_apply_agent_update_stream(
         }
         return
 
+    git_bin = _resolve_git_executable()
+    win_flags = _win_no_window_flags()
+
     def _git(args: List[str], timeout: float = 10.0):
         return subprocess.run(
-            ["git", *args],
+            [git_bin, *args],
             cwd=str(project_dir),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
+            creationflags=win_flags,
         )
 
     eff_boot = SERVER_BOOT_COMMIT if boot_commit is None else boot_commit
@@ -3360,6 +3508,7 @@ def _check_and_apply_agent_update_stream(
                                             cwd=str(project_dir),
                                             capture_output=True,
                                             timeout=60,
+                                            creationflags=win_flags,
                                         )
                                     except Exception:
                                         pass
@@ -3372,10 +3521,11 @@ def _check_and_apply_agent_update_stream(
                                     }
                                     try:
                                         subprocess.run(
-                                            ["npm", "run", "build"],
+                                            [_resolve_npm_executable(), "run", "build"],
                                             cwd=str(project_dir / "frontend"),
                                             capture_output=True,
                                             timeout=90,
+                                            creationflags=win_flags,
                                         )
                                     except Exception:
                                         pass

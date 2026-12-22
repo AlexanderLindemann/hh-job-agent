@@ -206,7 +206,7 @@ function getLlmModuleName(rawText: string, _stageNum: number | null, stageStr?: 
   if (task === 'generate_followup_reminder') {
     return '[Модуль напоминаний]'
   }
-  if (task === 'auto_learn_qa') {
+  if (task === 'auto_learn_qa' || task === 'qa_scoring_digest') {
     return '[База знаний Q&A]'
   }
   if (task.startsWith('answer_screening') || task === 'pick_checkbox_options') {

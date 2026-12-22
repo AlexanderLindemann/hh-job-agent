@@ -2590,10 +2590,8 @@ def main():
             print(f"Пропуск этапа повторной проверки HH: {e_retry}")
 
     cleanup_stale_singleton_lock(USER_DATA_DIR)
-    # macOS BTM (Background Task Management) убивает Chrome без видимого UI:
-    # «not allowed to run non-foreground and has never been user-visible → force quit».
-    # Поэтому по умолчанию headed; headless — только явный opt-in через AGENT_HEADLESS=1.
-    is_headless = os.environ.get("AGENT_HEADLESS", "0") == "1"
+    # По умолчанию headless Chromium (channel="chromium"): 0 окон, не убивается macOS BTM.
+    is_headless = os.environ.get("AGENT_HEADLESS", "1") == "1"
     with sync_playwright() as p:
         def open_browser_context():
             cleanup_stale_singleton_lock(USER_DATA_DIR)

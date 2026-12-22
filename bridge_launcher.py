@@ -22,6 +22,17 @@ PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_WEB_URL = os.environ.get("JOB_AGENT_WEB_URL", "https://hh-job-agent.vercel.app").rstrip("/")
 DEFAULT_PORT = int(os.environ.get("PORT", 8000))
 
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _win_no_window_flags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
 
 def _resolve_python() -> str:
     candidates = (
@@ -76,33 +87,27 @@ def _find_bridge_pids_on_port(port: int) -> list[int]:
     try:
         if sys.platform == "win32":
             ps_cmd = (
-                f"Get-NetTCPConnection -LocalPort {int(port)} -State Listen -ErrorAction SilentlyContinue "
-                "| Select-Object -ExpandProperty OwningProcess -Unique"
+                f"$pids = Get-NetTCPConnection -LocalPort {int(port)} -State Listen -ErrorAction SilentlyContinue "
+                "| Select-Object -ExpandProperty OwningProcess -Unique; "
+                "foreach ($p in $pids) { "
+                "$cl = (Get-CimInstance Win32_Process -Filter \"ProcessId=$p\" -ErrorAction SilentlyContinue).CommandLine; "
+                "if ($cl -and $cl -like '*app_server.py*') { Write-Output $p } }"
             )
             out = subprocess.check_output(
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 stderr=subprocess.DEVNULL,
-                timeout=3,
+                timeout=10,
+                creationflags=_win_no_window_flags(),
             )
             for line in out.splitlines():
                 line = line.strip()
-                if not line.isdigit():
-                    continue
-                pid = int(line)
-                cmd_out = subprocess.check_output(
-                    [
-                        "powershell",
-                        "-NoProfile",
-                        "-Command",
-                        f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine",
-                    ],
-                    text=True,
-                    stderr=subprocess.DEVNULL,
-                    timeout=3,
-                )
-                if "app_server.py" in cmd_out:
-                    pids.append(pid)
+                if line.isdigit():
+                    pid = int(line)
+                    if pid != os.getpid():
+                        pids.append(pid)
         else:
             out = subprocess.check_output(
                 ["lsof", f"-tiTCP:{int(port)}", "-sTCP:LISTEN"],
@@ -143,7 +148,8 @@ def _terminate_bridge_on_port(port: int, wait_seconds: float = 3.5) -> bool:
                     ["taskkill", "/PID", str(pid), "/T", "/F"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=3,
+                    timeout=5,
+                    creationflags=_win_no_window_flags(),
                 )
             else:
                 os.kill(pid, signal.SIGTERM)
@@ -181,17 +187,21 @@ def ensure_bridge_running(
 
     py_exec = _resolve_cli_python()
     log_path = PROJECT_DIR / "studio_bridge.log"
+    bridge_env = os.environ.copy()
+    bridge_env["PYTHONUNBUFFERED"] = "1"
+    bridge_env["PYTHONUTF8"] = "1"
+    bridge_env["PYTHONIOENCODING"] = "utf-8"
     with open(log_path, "a", encoding="utf-8") as log_f:
         popen_kwargs = {
             "cwd": str(PROJECT_DIR),
             "stdin": subprocess.DEVNULL,
             "stdout": log_f,
             "stderr": subprocess.STDOUT,
+            "env": bridge_env,
         }
         if sys.platform == "win32":
             popen_kwargs["creationflags"] = (
                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                | getattr(subprocess, "DETACHED_PROCESS", 0)
                 | getattr(subprocess, "CREATE_NO_WINDOW", 0)
             )
         else:
@@ -327,7 +337,7 @@ def register_protocol_handler() -> str:
 
     if sys.platform == "win32":
         import winreg
-        cmd = f'"{gui_py}" "{script_path}" --open "%1"'
+        cmd = f'"{gui_py}" "{script_path}" "%1"'
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\hhagent") as k:
             winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "URL:HH Job Agent Bridge")
             winreg.SetValueEx(k, "URL Protocol", 0, winreg.REG_SZ, "")

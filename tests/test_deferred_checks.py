@@ -4,7 +4,7 @@
 Unit-тесты для проверки отложенных отправок:
 1. Удаление упоминаний сайта-источника из сопроводительных писем.
 2. SQLite-проверки переписки/откликов за последний год (Email + Telegram, включая кириллический статус).
-3. Проверка цепочек писем через Gmail API (list_thread_ids/get_thread_parsed, parse_general_json, безопасный фолбэк при сбое LLM).
+3. Проверка цепочек писем в Gmail Web (открытие треда, parse_general_json, безопасный фолбэк при сбое LLM).
 4. Проверка истории диалогов Telegram Web (даты, вложения, пропуск при переписке за последний год).
 5. Правило очереди «Отложенные сообщения»: первый сбой открытия страницы оставляет элемент
    в очереди (pending), статус failed ставится только при повторном сбое.
@@ -138,79 +138,70 @@ class TestDbOneYearHistoryChecks(unittest.TestCase):
         self.assertTrue(ok_exact)
 
 
-def _make_api_thread(thread_id="t_1", subject="Отклик на вакансию: Java",
-                     sender_email="ic-hr@iteco-inno.ru", sender_name="HR",
-                     date=None, body="Добрый день! Прошу рассмотреть резюме.",
-                     to="contact.lindemann@gmail.com"):
-    """Фейк разобранного треда Gmail API (формат core/gmail_api.get_thread_parsed)."""
-    date = date or datetime(2026, 11, 24, 19, 40)
-    return {
-        "thread_id": thread_id,
-        "subject": subject,
-        "body": body,
-        "snippet": body,
-        "date": date,
-        "date_ms": int(date.timestamp() * 1000),
-        "msg_count": 1,
-        "last_msg_id": "m_1",
-        "labels": [],
-        "headers": {"to": to, "message_id": "<m_1@example.com>", "in_reply_to": "", "references": ""},
-        "messages": [{
-            "msg_id": "m_1",
-            "sender_name": sender_name,
-            "sender_email": sender_email.lower(),
-            "to": to,
-            "subject": subject,
-            "body": body,
-            "snippet": body,
-            "date": date,
-            "internal_ms": int(date.timestamp() * 1000),
-            "is_unread": False,
-        }],
-    }
+class _FakeEl:
+    def __init__(self, text="", visible=True):
+        self._text = text
+        self._visible = visible
+        self.clicked = False
 
+    def is_visible(self):
+        return self._visible
 
-class FakeGmailApiService:
-    """Мок внешней границы Gmail API: треды для проверки истории и журнал отправки."""
+    def inner_text(self):
+        return self._text
 
-    def __init__(self, threads=None, send_error=None):
-        self.threads = threads or []
-        self.send_error = send_error
-        self.list_queries = []
-        self.sent_messages = []
+    def query_selector(self, _sel):
+        return None
 
-    def list_thread_ids(self, query, max_total=3):
-        self.list_queries.append(query)
-        return [t["thread_id"] for t in self.threads][:max_total]
-
-    def get_thread_parsed(self, thread_id):
-        for t in self.threads:
-            if t["thread_id"] == thread_id:
-                return t
-        raise RuntimeError(f"Thread {thread_id} not found")
-
-    def send_message(self, to, subject, text, html=None, attach_cv_path=None):
-        if self.send_error:
-            raise self.send_error
-        self.sent_messages.append({
-            "to": to, "subject": subject, "text": text,
-            "html": html, "attach_cv_path": attach_cv_path,
-        })
-        return {"id": "sent_1"}
+    def click(self, **_kwargs):
+        self.clicked = True
 
 
 class TestGmailThreadHistoryCheck(unittest.TestCase):
-    def test_gmail_api_threads_parsed_and_llm_skip_decision(self):
-        service = FakeGmailApiService(threads=[
-            _make_api_thread(
-                subject="Отклик на вакансию: Java-разработчик в ИЦ АЙ-ТЕКО",
-                date=datetime(2026, 11, 24, 19, 40),
-                body="Добрый день! Прошу рассмотреть резюме.",
-            )
-        ])
+    def test_gmail_opens_thread_and_parses_non_fit_score_json(self):
+        fake_row = _FakeEl("Кому: ИЦ АЙ-ТЕКО  Отклик на вакансию: Java  24 нояб.")
+        fake_thread_marker = _FakeEl("Отклик на вакансию: Java")
+
+        class FakePage:
+            def __init__(self):
+                self.opened = False
+
+            def is_closed(self):
+                return False
+
+            def goto(self, _url, **_kw):
+                self.opened = False
+
+            def wait_for_timeout(self, _ms):
+                pass
+
+            def query_selector_all(self, sel):
+                if "tr.zA" in sel and not self.opened:
+                    return [fake_row]
+                if "h2.hP" in sel and fake_row.clicked:
+                    self.opened = True
+                    return [fake_thread_marker]
+                return []
+
+            def evaluate(self, _js):
+                return {
+                    "subject": "Отклик на вакансию: Java-разработчик в ИЦ АЙ-ТЕКО",
+                    "emails": ["contact.lindemann@gmail.com", "ic-hr@iteco-inno.ru"],
+                    "messages": [
+                        {
+                            "senderName": "Я",
+                            "senderEmail": "contact.lindemann@gmail.com",
+                            "participants": ["contact.lindemann@gmail.com", "ic-hr@iteco-inno.ru"],
+                            "date": "24 нояб. 2026 г., 19:40",
+                            "body": "Добрый день! Прошу рассмотреть резюме."
+                        }
+                    ],
+                    "fullText": "Отклик на вакансию ic-hr@iteco-inno.ru"
+                }
+
         fake_resp = SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(
-                content='```json\n{"last_message_date": "2026-11-24", "is_within_last_year": true, "is_hiring_related": true, "reason": "Отправлено письмо 24.11.2026", "should_skip": true}\n```',
+                content='```json\n{"should_skip": true, "reason": "Отправлено письмо 24.11.2026"}\n```',
                 reasoning_content=""
             ))]
         )
@@ -218,23 +209,46 @@ class TestGmailThreadHistoryCheck(unittest.TestCase):
         with patch("core.db.check_applied_by_email", return_value=False), \
              patch("agents.email_sender.safe_chat_completion", return_value=fake_resp):
             has_hist, reason = email_sender.check_gmail_history_for_contact(
+                page=FakePage(),
                 to_email="ic-hr@iteco-inno.ru",
                 company="ИЦ АЙ-ТЕКО",
-                service=service,
                 llm_client=MagicMock(),
-                model_name="test-model",
+                model_name="test-model"
             )
 
+        self.assertTrue(fake_row.clicked)
         self.assertTrue(has_hist)
         self.assertIn("24.11.2026", reason)
-        self.assertEqual(len(service.list_queries), 1)
-        self.assertIn("ic-hr@iteco-inno.ru", service.list_queries[0])
-        self.assertIn("newer_than:365d", service.list_queries[0])
 
     def test_gmail_llm_parse_failure_on_existing_threads_blocks_send(self):
-        service = FakeGmailApiService(threads=[
-            _make_api_thread(subject="Java", sender_email="ic-hr@iteco-inno.ru", body="CV")
-        ])
+        fake_row = _FakeEl("Кому: ic-hr@iteco-inno.ru  Java")
+        fake_thread_marker = _FakeEl("Java")
+
+        class FakePage:
+            def is_closed(self):
+                return False
+
+            def goto(self, _url, **_kw):
+                pass
+
+            def wait_for_timeout(self, _ms):
+                pass
+
+            def query_selector_all(self, sel):
+                if "tr.zA" in sel and not fake_row.clicked:
+                    return [fake_row]
+                if "h2.hP" in sel and fake_row.clicked:
+                    return [fake_thread_marker]
+                return []
+
+            def evaluate(self, _js):
+                return {
+                    "subject": "Java",
+                    "emails": ["ic-hr@iteco-inno.ru"],
+                    "messages": [{"senderEmail": "contact.lindemann@gmail.com", "participants": ["ic-hr@iteco-inno.ru"], "date": "24 нояб. 2026", "body": "CV"}],
+                    "fullText": "ic-hr@iteco-inno.ru"
+                }
+
         bad_resp = SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content="not json", reasoning_content=""))]
         )
@@ -242,20 +256,45 @@ class TestGmailThreadHistoryCheck(unittest.TestCase):
         with patch("core.db.check_applied_by_email", return_value=False), \
              patch("agents.email_sender.safe_chat_completion", return_value=bad_resp):
             has_hist, reason = email_sender.check_gmail_history_for_contact(
+                page=FakePage(),
                 to_email="ic-hr@iteco-inno.ru",
                 company="ИЦ АЙ-ТЕКО",
-                service=service,
                 llm_client=MagicMock(),
-                model_name="test-model",
+                model_name="test-model"
             )
 
         self.assertFalse(has_hist)
         self.assertTrue(reason.startswith("Ошибка"))
 
     def test_gmail_allows_send_when_llm_marks_history_older_than_one_year(self):
-        service = FakeGmailApiService(threads=[
-            _make_api_thread(subject="Java", sender_email="hr@oldcompany.ru", date=datetime(2025, 7, 18), body="CV")
-        ])
+        fake_row = _FakeEl("Кому: hr@oldcompany.ru  Java")
+        fake_thread_marker = _FakeEl("Java")
+
+        class FakePage:
+            def is_closed(self):
+                return False
+
+            def goto(self, _url, **_kw):
+                pass
+
+            def wait_for_timeout(self, _ms):
+                pass
+
+            def query_selector_all(self, sel):
+                if "tr.zA" in sel and not fake_row.clicked:
+                    return [fake_row]
+                if "h2.hP" in sel and fake_row.clicked:
+                    return [fake_thread_marker]
+                return []
+
+            def evaluate(self, _js):
+                return {
+                    "subject": "Java",
+                    "emails": ["hr@oldcompany.ru"],
+                    "messages": [{"senderEmail": "contact.lindemann@gmail.com", "participants": ["hr@oldcompany.ru"], "date": "18 июл. 2025", "body": "CV"}],
+                    "fullText": "hr@oldcompany.ru"
+                }
+
         resp_old = SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(
                 content='{"last_message_date": "2025-07-18", "is_within_last_year": false, "is_hiring_related": true, "reason": "Письмо от 2025-07-18 старше 365 дней", "should_skip": true}',
@@ -266,11 +305,11 @@ class TestGmailThreadHistoryCheck(unittest.TestCase):
         with patch("core.db.check_applied_by_email", return_value=False), \
              patch("agents.email_sender.safe_chat_completion", return_value=resp_old):
             has_hist, reason = email_sender.check_gmail_history_for_contact(
+                page=FakePage(),
                 to_email="hr@oldcompany.ru",
                 company="OldCompany",
-                service=service,
                 llm_client=MagicMock(),
-                model_name="test-model",
+                model_name="test-model"
             )
 
         self.assertFalse(has_hist)
@@ -280,22 +319,29 @@ class TestGmailThreadHistoryCheck(unittest.TestCase):
         from agents import deferred_agent
 
         outcome_meta = {}
-        service = FakeGmailApiService()
+        fake_page_alive = MagicMock()
+        fake_page_alive.is_closed.return_value = False
         with patch("agents.email_sender.load_config", return_value={"lm_studio_url": "http://localhost:1234/v1", "model_name": "test"}), \
              patch("agents.email_sender.get_llm_client", return_value=MagicMock()), \
              patch("core.db.check_applied_by_email", return_value=True):
-            ok, reason = email_sender.send_application_email(
+            ok, reason = email_sender._execute_gmail_flow_on_page(
+                page=fake_page_alive,
                 to_email="hr@oldcompany.ru",
                 vacancy_title="Senior Java Developer",
                 company="OldCompany",
                 cover_letter="Добрый день!",
-                service=service,
                 outcome_meta=outcome_meta,
             )
         self.assertFalse(ok)
         self.assertTrue(outcome_meta.get("skipped"))
         self.assertIn("Пропущено:", reason)
-        self.assertEqual(service.sent_messages, [])
+
+        fake_page = MagicMock()
+        fake_page.is_closed.return_value = False
+        fake_ctx = MagicMock()
+        fake_ctx.pages = [fake_page]
+        fake_p = MagicMock()
+        fake_p.chromium.launch_persistent_context.return_value = fake_ctx
 
         tasks = [{
             "queue_id": 301,
@@ -310,7 +356,12 @@ class TestGmailThreadHistoryCheck(unittest.TestCase):
             "platform": "Example (Email)",
         }]
 
-        with patch("core.gmail_api.build_service", return_value=service), \
+        with patch("agents.email_sender.auth_cleanup_lock"), \
+             patch("agents.email_sender.launch_auth_browser", return_value=fake_ctx), \
+             patch("agents.email_sender.inject_platform_cookies"), \
+             patch("agents.email_sender.Stealth", return_value=MagicMock()), \
+             patch("agents.email_sender.is_context_alive", return_value=True), \
+             patch("agents.email_sender.ensure_gmail_page", return_value=fake_page), \
              patch("agents.email_sender.load_config", return_value={"lm_studio_url": "http://localhost:1234/v1", "model_name": "test"}), \
              patch("agents.email_sender.get_llm_client", return_value=MagicMock()), \
              patch("core.db.check_applied_by_email", return_value=True), \
@@ -319,7 +370,7 @@ class TestGmailThreadHistoryCheck(unittest.TestCase):
             res_tasks = email_sender.batch_send_gmail_applications(
                 tasks=tasks,
                 streamer=MagicMock(),
-                playwright_instance=MagicMock(),
+                playwright_instance=fake_p,
             )
 
         self.assertEqual(len(res_tasks), 1)
@@ -609,88 +660,201 @@ class TestTelegramHistoryCheck(unittest.TestCase):
         self.assertIn("restricted", reason)
 
 
-class TestGmailApiSendLifecycle(unittest.TestCase):
-    """Отправка откликов через Gmail API: реальная цепочка email_sender,
-    мок только REST-границы (FakeGmailApiService)."""
+class TestGmailComposeLifecycle(unittest.TestCase):
+    def _make_compose_page(
+        self,
+        *,
+        initial_overlay=False,
+        fields_delay_ticks=0,
+        missing_body=False,
+        intercept_first_click=False,
+    ):
+        state = {
+            "compose_open": initial_overlay,
+            "ticks_since_open": 10 if initial_overlay else 0,
+            "sent": False,
+            "to_value": "",
+            "subj_value": "",
+            "body_html": "",
+            "discard_clicks": 0,
+            "compose_clicks": 0,
+            "send_clicks": 0,
+            "adv_search_clicks": 0,
+        }
 
-    def setUp(self):
-        self.tmp_cv = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
-        self.tmp_cv.write(b"%PDF-1.4 fake cv")
-        self.tmp_cv.close()
+        class FakeEl:
+            def __init__(self, kind):
+                self.kind = kind
 
-    def tearDown(self):
-        try:
-            os.unlink(self.tmp_cv.name)
-        except Exception:
-            pass
+            def is_visible(self):
+                if self.kind in ("compose_dlg", "discard_btn", "send_btn", "to_field", "subj_field", "body_field"):
+                    if not state["compose_open"]:
+                        return False
+                    if self.kind in ("to_field", "subj_field", "body_field", "send_btn"):
+                        if self.kind == "body_field" and missing_body:
+                            return False
+                        return state["ticks_since_open"] >= fields_delay_ticks
+                    return True
+                return True
 
-    def _run_send(self, service, to_email, title, company, letter):
+            def click(self, **_kw):
+                if self.kind == "compose_btn":
+                    state["compose_clicks"] += 1
+                    if (intercept_first_click and state["compose_clicks"] == 1) or state["compose_open"]:
+                        state["compose_open"] = True
+                        raise Exception(
+                            'ElementHandle.click: Timeout 30000ms exceeded.\n'
+                            '- <div id=":py" class="aoI" role="region" aria-label="Новое сообщение">…</div> '
+                            'from <div class="aSs">…</div> subtree intercepts pointer events'
+                        )
+                    state["compose_open"] = True
+                    state["ticks_since_open"] = 0
+                elif self.kind == "discard_btn":
+                    state["discard_clicks"] += 1
+                    state["compose_open"] = False
+                    state["ticks_since_open"] = 0
+                elif self.kind == "send_btn":
+                    state["send_clicks"] += 1
+                    state["sent"] = True
+                    state["compose_open"] = False
+                elif self.kind == "adv_search":
+                    state["adv_search_clicks"] += 1
+
+            def fill(self, val):
+                if self.kind == "to_field":
+                    state["to_value"] = val
+                elif self.kind == "subj_field":
+                    state["subj_value"] = val
+
+            def press(self, _key):
+                pass
+
+            def query_selector_all(self, sel):
+                return self_page.query_selector_all(sel)
+
+            def query_selector(self, sel):
+                return self_page.query_selector(sel)
+
+        class FakeComposePage:
+            def __init__(self):
+                self.url = "https://mail.google.com/mail/u/0/#inbox"
+                self.keyboard = MagicMock()
+
+            def is_closed(self):
+                return False
+
+            def wait_for_timeout(self, _ms):
+                if state["compose_open"]:
+                    state["ticks_since_open"] += 1
+
+            def evaluate(self, js, arg=None):
+                if isinstance(arg, list) and len(arg) == 2:
+                    state["body_html"] = arg[1]
+                return None
+
+            def query_selector_all(self, sel):
+                if 'div.aoI[role="region"]' in sel or 'div[data-compose-id]' in sel:
+                    return [FakeEl("compose_dlg")] if state["compose_open"] else []
+                if 'Удалить черновик' in sel or 'Discard draft' in sel:
+                    return [FakeEl("discard_btn")] if state["compose_open"] else []
+                if 'div[role="button"]:has-text("Написать")' in sel:
+                    return [FakeEl("compose_btn")]
+                if 'Кому' in sel or 'peoplekit-id' in sel:
+                    return [FakeEl("to_field")] if state["compose_open"] and state["ticks_since_open"] >= fields_delay_ticks else []
+                if 'subjectbox' in sel:
+                    return [FakeEl("subj_field")] if state["compose_open"] and state["ticks_since_open"] >= fields_delay_ticks else []
+                if 'Текст письма' in sel or 'contenteditable="true"' in sel:
+                    if missing_body:
+                        return []
+                    return [FakeEl("body_field")] if state["compose_open"] and state["ticks_since_open"] >= fields_delay_ticks else []
+                if 'Отправить' in sel:
+                    return [FakeEl("send_btn")] if state["compose_open"] and state["ticks_since_open"] >= fields_delay_ticks else []
+                return []
+
+            def query_selector(self, sel):
+                if '[gh="sda"]' in sel:
+                    return FakeEl("adv_search")
+                if 'Письмо отправлено' in sel:
+                    return FakeEl("toast") if state["sent"] else None
+                els = self.query_selector_all(sel)
+                return els[0] if els else None
+
+        self_page = FakeComposePage()
+        return self_page, state
+
+    def test_dismisses_stale_compose_overlay_before_clicking_compose(self):
+        page, state = self._make_compose_page(initial_overlay=True, fields_delay_ticks=2)
         with patch("agents.email_sender.load_config", return_value={"lm_studio_url": "http://localhost:1234/v1", "model_name": "test"}), \
              patch("agents.email_sender.get_llm_client", return_value=MagicMock()), \
-             patch("core.db.check_applied_by_email", return_value=False):
-            return email_sender.send_application_email(
-                to_email=to_email,
-                vacancy_title=title,
-                company=company,
-                cover_letter=letter,
-                service=service,
-                cv_pdf_path=self.tmp_cv.name,
+             patch("agents.email_sender.check_gmail_history_for_contact", return_value=(False, "Предыдущих писем не найдено")):
+            ok, reason = email_sender._execute_gmail_flow_on_page(
+                page=page,
+                to_email="rabota@otpbank.ru",
+                vacancy_title="Senior Java developer",
+                company="ОТП Банк",
+                cover_letter="Добрый день!",
+                cv_pdf_path="/nonexistent/cv.pdf",
             )
-
-    def test_api_send_composes_subject_text_html_and_attachment(self):
-        service = FakeGmailApiService()
-        # Письмо со ссылкой на резюме — тогда build_rich_cover_letter_html добавляет карточку CV в HTML.
-        letter = "Добрый день!\nПрошу рассмотреть мое резюме: https://aleksandrs.store/cv"
-        ok, reason = self._run_send(service, "rabota@otpbank.ru", "Senior Java developer", "ОТП Банк", letter)
         self.assertTrue(ok, reason)
-        self.assertEqual(len(service.sent_messages), 1)
-        sent = service.sent_messages[0]
-        self.assertEqual(sent["to"], "rabota@otpbank.ru")
-        self.assertIn("Отклик на вакансию", sent["subject"])
-        self.assertIn("Senior Java developer", sent["subject"])
-        self.assertIn("ОТП Банк", sent["subject"])
-        self.assertIn("Добрый день!", sent["text"])
-        self.assertIn("Откликаюсь на вакансию", sent["text"])
-        self.assertIn("aleksandrs.store/cv", sent["html"])
-        self.assertEqual(sent["attach_cv_path"], self.tmp_cv.name)
+        self.assertEqual(state["discard_clicks"], 1)
+        self.assertEqual(state["to_value"], "rabota@otpbank.ru")
+        self.assertIn("ОТП Банк", state["subj_value"])
+        self.assertIn("Добрый день!", state["body_html"])
+        self.assertEqual(state["send_clicks"], 1)
+        self.assertEqual(state["adv_search_clicks"], 0)
 
-    def test_api_send_failure_returns_error_reason(self):
-        service = FakeGmailApiService(send_error=RuntimeError("HTTP 403: Not Authorized"))
-        ok, reason = self._run_send(service, "yulia.hodenko@yandex.ru", "Senior Developer / Architect (Java / Go)", "Х5", "Здравствуйте!")
-        self.assertFalse(ok)
-        self.assertIn("Ошибка отправки письма", reason)
-        self.assertIn("HTTP 403", reason)
-        self.assertEqual(service.sent_messages, [])
-
-    def test_batch_without_auth_marks_all_tasks_auth_required(self):
-        tasks = [
-            {"to_email": "a@corp.ru", "vacancy_title": "Java", "company": "A", "cover_letter": "Привет"},
-            {"to_email": "b@corp.ru", "vacancy_title": "Java", "company": "B", "cover_letter": "Привет"},
-        ]
-        with patch("core.gmail_api.build_service", return_value=None):
-            res_tasks = email_sender.batch_send_gmail_applications(tasks=tasks, streamer=MagicMock())
-        self.assertEqual(len(res_tasks), 2)
-        for task in res_tasks:
-            self.assertFalse(task["success"])
-            self.assertFalse(task["skipped"])
-            self.assertTrue(task["reason"].startswith("[AUTH_REQUIRED]"))
-
-    def test_batch_deduplicates_duplicate_email_within_batch(self):
-        service = FakeGmailApiService()
-        tasks = [
-            {"to_email": "hr@company.ru", "vacancy_title": "Java", "company": "Company", "cover_letter": "Добрый день!", "cv_pdf_path": self.tmp_cv.name},
-            {"to_email": "HR@company.ru", "vacancy_title": "Java", "company": "Company", "cover_letter": "Добрый день!", "cv_pdf_path": self.tmp_cv.name},
-        ]
+    def test_waits_for_delayed_compose_fields_beyond_2s(self):
+        page, state = self._make_compose_page(initial_overlay=False, fields_delay_ticks=8)
         with patch("agents.email_sender.load_config", return_value={"lm_studio_url": "http://localhost:1234/v1", "model_name": "test"}), \
              patch("agents.email_sender.get_llm_client", return_value=MagicMock()), \
-             patch("core.db.check_applied_by_email", return_value=False), \
-             patch("core.logger.log_application"):
-            res_tasks = email_sender.batch_send_gmail_applications(tasks=tasks, streamer=MagicMock(), service=service)
-        self.assertTrue(res_tasks[0]["success"], res_tasks[0]["reason"])
-        self.assertFalse(res_tasks[1]["success"])
-        self.assertTrue(res_tasks[1]["skipped"])
-        self.assertIn("дубликат", res_tasks[1]["reason"])
-        self.assertEqual(len(service.sent_messages), 1)
+             patch("agents.email_sender.check_gmail_history_for_contact", return_value=(False, "Предыдущих писем не найдено")):
+            ok, reason = email_sender._execute_gmail_flow_on_page(
+                page=page,
+                to_email="yulia.hodenko@yandex.ru",
+                vacancy_title="Senior Developer / Architect (Java / Go)",
+                company="Х5",
+                cover_letter="Здравствуйте!",
+                cv_pdf_path="/nonexistent/cv.pdf",
+            )
+        self.assertTrue(ok, reason)
+        self.assertEqual(state["to_value"], "yulia.hodenko@yandex.ru")
+        self.assertEqual(state["send_clicks"], 1)
+
+    def test_failed_compose_cleans_up_overlay_for_next_email_in_batch(self):
+        page_bad, state_bad = self._make_compose_page(initial_overlay=False, fields_delay_ticks=0, missing_body=True)
+        with patch("agents.email_sender.load_config", return_value={"lm_studio_url": "http://localhost:1234/v1", "model_name": "test"}), \
+             patch("agents.email_sender.get_llm_client", return_value=MagicMock()), \
+             patch("agents.email_sender.check_gmail_history_for_contact", return_value=(False, "Предыдущих писем не найдено")):
+            ok1, reason1 = email_sender._execute_gmail_flow_on_page(
+                page=page_bad,
+                to_email="yulia.hodenko@yandex.ru",
+                vacancy_title="Java",
+                company="Х5",
+                cover_letter="Привет",
+                cv_pdf_path="/nonexistent/cv.pdf",
+            )
+        self.assertFalse(ok1)
+        self.assertIn("Поле ввода текста письма Gmail не найдено", reason1)
+        self.assertFalse(state_bad["compose_open"])
+        self.assertGreaterEqual(state_bad["discard_clicks"], 1)
+
+    def test_recovers_if_unexpected_overlay_intercepts_compose_click(self):
+        page, state = self._make_compose_page(initial_overlay=False, fields_delay_ticks=1, intercept_first_click=True)
+        with patch("agents.email_sender.load_config", return_value={"lm_studio_url": "http://localhost:1234/v1", "model_name": "test"}), \
+             patch("agents.email_sender.get_llm_client", return_value=MagicMock()), \
+             patch("agents.email_sender.check_gmail_history_for_contact", return_value=(False, "Предыдущих писем не найдено")):
+            ok, reason = email_sender._execute_gmail_flow_on_page(
+                page=page,
+                to_email="hr@company.ru",
+                vacancy_title="Java",
+                company="Company",
+                cover_letter="Добрый день!",
+                cv_pdf_path="/nonexistent/cv.pdf",
+            )
+        self.assertTrue(ok, reason)
+        self.assertEqual(state["compose_clicks"], 2)
+        self.assertGreaterEqual(state["discard_clicks"], 1)
+        self.assertEqual(state["send_clicks"], 1)
 
 
 class TestAtsQueueFirstFailureStaysPending(unittest.TestCase):

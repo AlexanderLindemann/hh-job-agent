@@ -1181,7 +1181,16 @@ def _send_via_subprocess(
         if cv_file and os.path.exists(cv_file):
             cmd.extend(["--cv-file", cv_file])
 
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        run_kwargs = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 120,
+        }
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(cmd, **run_kwargs)
         try:
             os.unlink(letter_path)
         except Exception:

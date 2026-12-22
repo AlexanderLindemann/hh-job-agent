@@ -488,6 +488,216 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
             self.assertEqual(saved["answers"][0]["source_questions"], [])
             self.assertIn("мессенджер max", saved["answers"][1]["keywords"])
 
+    def _make_large_qa_cfg(self, extra_rule: str = ""):
+        items = [
+            {
+                "keywords": ["формат работы", "remote"],
+                "answer": "Рассматриваю только удаленный формат работы (Full Remote).",
+                "auto_learned": False,
+            },
+            {
+                "keywords": ["зарплата", "salary"],
+                "answer": "От 200 000 руб на руки или от 2400 USD net в месяц.",
+                "auto_learned": False,
+            },
+            {
+                "keywords": ["мессенджер max"],
+                "answer": "Не использую мессенджер MAX, готов общаться в Telegram.",
+                "auto_learned": False,
+            },
+        ]
+        for i in range(25):
+            items.append({
+                "keywords": [f"анкетный_вопрос_{i}", f"extra_kw_{i}"],
+                "answer": f"Подробный ситуативный ответ номер {i} для заполнения длинной анкеты работодателя по проекту #{i}.",
+                "auto_learned": True,
+            })
+        if extra_rule:
+            items.append({
+                "keywords": ["новое правило"],
+                "answer": extra_rule,
+                "auto_learned": False,
+            })
+        return {"answers": items, "default_fallback": "Senior Java / Kotlin"}
+
+    def test_qa_scoring_digest_generates_caches_and_reuses_in_scoring_prompts(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            qa_path = os.path.join(tmpdir, "qa_answers.json")
+            cache_path = os.path.join(tmpdir, "qa_scoring_digest_cache.json")
+            qa_cfg = self._make_large_qa_cfg()
+            with open(qa_path, "w", encoding="utf-8") as f:
+                json.dump(qa_cfg, f, ensure_ascii=False, indent=2)
+
+            digest_text = (
+                "- Формат: только Full Remote (для РФ) или релокация с визой.\n"
+                "- Зарплата: от 200 000 руб / 2400 USD net.\n"
+                "- Запреты: без мессенджера MAX, без неоплачиваемых тестовых."
+            )
+            digest_calls = []
+            scoring_prompts = []
+
+            def fake_chat(client, **kwargs):
+                if kwargs.get("task_name") == "qa_scoring_digest":
+                    digest_calls.append(kwargs["messages"][1]["content"])
+                    return _make_resp(json.dumps({"scoring_digest": digest_text}, ensure_ascii=False))
+                scoring_prompts.append(kwargs["messages"][1]["content"])
+                return _make_resp(json.dumps({
+                    "is_target_stack": True,
+                    "is_primary_stack": True,
+                    "has_ai_or_llm_component": True,
+                    "role_type": "developer",
+                    "language": "ru",
+                    "schedule_in_text": "remote",
+                    "schedule_conflicts_with_profile": False,
+                    "fit_score": 8,
+                    "verdict": "Отличное совпадение по стеку и формату.",
+                    "cover_letter": "Добрый день! Откликаюсь на Senior Java Developer.",
+                }, ensure_ascii=False))
+
+            llm.invalidate_runtime_caches()
+            with patch.object(llm, "_get_data_file", side_effect=lambda name: os.path.join(tmpdir, name)), \
+                 patch.object(llm, "safe_chat_completion", side_effect=fake_chat):
+                # 1) Первая РФ-вакансия: генерирует и кэширует дайджест
+                res_rf = llm._score_rf_domestic_vacancy(
+                    MagicMock(), "test-model",
+                    "Senior Java Developer", "Acme",
+                    "Ищем Senior Java разработчика (remote).",
+                    "Senior Java/Kotlin", "ru", {"reason": "РФ", "llm_stats": None},
+                )
+                # 2) Международная вакансия: переиспользует кэш в памяти
+                res_intl = llm._score_international_vacancy(
+                    MagicMock(), "test-model",
+                    "Senior Java Engineer", "GlobalCorp",
+                    "Remote Java backend role with Kafka.",
+                    "Senior Java/Kotlin", vac_lang="en",
+                )
+                # 3) После сброса RAM-кэша переиспользует дисковый кэш без вызова LLM
+                llm.invalidate_runtime_caches()
+                digest_from_disk = llm.get_qa_scoring_digest(
+                    MagicMock(), "test-model", lang="ru",
+                )
+
+            self.assertFalse(res_rf.get("is_error"))
+            self.assertFalse(res_intl.get("is_error"))
+            self.assertEqual(len(digest_calls), 1)
+            self.assertTrue(os.path.exists(cache_path))
+            self.assertEqual(len(scoring_prompts), 2)
+            for sp in scoring_prompts:
+                self.assertIn("СВОДКА ПРАВИЛ, ОГРАНИЧЕНИЙ И ФАКТОВ КАНДИДАТА ИЗ БАЗЫ Q&A", sp)
+                self.assertIn("без мессенджера MAX", sp)
+                self.assertNotIn("Подробный ситуативный ответ номер 15", sp)
+            self.assertIn("без мессенджера MAX", digest_from_disk)
+
+    def test_qa_scoring_digest_invalidates_on_qa_hash_change(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            qa_path = os.path.join(tmpdir, "qa_answers.json")
+            with open(qa_path, "w", encoding="utf-8") as f:
+                json.dump(self._make_large_qa_cfg(), f, ensure_ascii=False, indent=2)
+
+            call_count = 0
+
+            def fake_chat(client, **kwargs):
+                nonlocal call_count
+                call_count += 1
+                return _make_resp(json.dumps({
+                    "scoring_digest": f"- Версия выжимки #{call_count}: Full Remote, от 200 000 руб, без MAX.",
+                }, ensure_ascii=False))
+
+            llm.invalidate_runtime_caches()
+            with patch.object(llm, "safe_chat_completion", side_effect=fake_chat):
+                d1 = llm.get_qa_scoring_digest(MagicMock(), "test-model", lang="ru", qa_file_path=qa_path)
+                d2 = llm.get_qa_scoring_digest(MagicMock(), "test-model", lang="ru", qa_file_path=qa_path)
+                self.assertEqual(call_count, 1)
+                self.assertEqual(d1, d2)
+
+                # Меняем qa_answers.json -> MD5-хэш меняется -> пересборка выжимки
+                with open(qa_path, "w", encoding="utf-8") as f:
+                    json.dump(self._make_large_qa_cfg(extra_rule="Не рассматриваю криптопроекты."), f, ensure_ascii=False, indent=2)
+                d3 = llm.get_qa_scoring_digest(MagicMock(), "test-model", lang="ru", qa_file_path=qa_path)
+
+            self.assertEqual(call_count, 2)
+            self.assertIn("Версия выжимки #2", d3)
+
+    def test_qa_scoring_digest_falls_back_safely_on_error_and_skips_compact_qa(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) Компактная база (<= 1800 симв.) вообще не вызывает LLM
+            small_path = os.path.join(tmpdir, "small_qa.json")
+            small_cfg = {
+                "answers": [{"keywords": ["формат"], "answer": "Только удаленка.", "auto_learned": False}],
+                "default_fallback": "Senior Java",
+            }
+            with open(small_path, "w", encoding="utf-8") as f:
+                json.dump(small_cfg, f, ensure_ascii=False)
+
+            with patch.object(llm, "safe_chat_completion", side_effect=AssertionError("LLM must not be called for compact Q&A")):
+                res_small = llm.get_qa_scoring_digest(MagicMock(), "test-model", lang="ru", qa_file_path=small_path)
+            self.assertIn("Только удаленка.", res_small)
+
+            # 2) Ошибка LLM -> безопасный откат к полному build_qa_knowledge_context без записи битого кэша
+            large_path = os.path.join(tmpdir, "qa_answers.json")
+            cache_path = os.path.join(tmpdir, "qa_scoring_digest_cache.json")
+            with open(large_path, "w", encoding="utf-8") as f:
+                json.dump(self._make_large_qa_cfg(), f, ensure_ascii=False)
+
+            llm.invalidate_runtime_caches()
+            with patch.object(llm, "safe_chat_completion", side_effect=RuntimeError("LM Studio offline")):
+                res_fallback = llm.get_qa_scoring_digest(MagicMock(), "test-model", lang="ru", qa_file_path=large_path)
+            self.assertIn("Подробный ситуативный ответ номер 15", res_fallback)
+            self.assertFalse(os.path.exists(cache_path))
+
+    def test_build_qa_knowledge_context_compacts_rendered_keywords_but_ranks_by_all(self):
+        qa_cfg = {
+            "answers": [
+                {
+                    "keywords": ["тема_первая", "вторая", "третья", "четвертая_метка"],
+                    "answer": "Ответ А",
+                    "auto_learned": False,
+                },
+                {
+                    "keywords": ["другая_тема", "вторая_б", "третья_б", "уникальный_ключ_поиска"],
+                    "answer": "Ответ Б",
+                    "auto_learned": False,
+                },
+            ],
+            "default_fallback": "Senior Java",
+        }
+        ctx = llm.build_qa_knowledge_context(qa_cfg, lang="ru", target_query="уникальный_ключ_поиска")
+        self.assertIn("[другая_тема, вторая_б] -> \"Ответ Б\"", ctx)
+        self.assertNotIn("уникальный_ключ_поиска", ctx)
+        self.assertNotIn("четвертая_метка", ctx)
+        self.assertLess(ctx.index("Ответ Б"), ctx.index("Ответ А"))
+
+    def test_auto_learn_prompt_forbids_one_off_situational_and_quiz_answers(self):
+        captured_prompt = []
+
+        def fake_chat(client, **kwargs):
+            captured_prompt.append(kwargs["messages"][1]["content"])
+            return _make_resp(json.dumps({
+                "should_save": False,
+                "action": "create",
+                "merge_index": None,
+                "keywords": [],
+                "concise_answer": "",
+            }))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            qa_path = os.path.join(tmpdir, "qa_answers.json")
+            with open(qa_path, "w", encoding="utf-8") as f:
+                json.dump({"answers": [], "default_fallback": "Senior Java"}, f, ensure_ascii=False)
+
+            with patch("core.llm.safe_chat_completion", side_effect=fake_chat):
+                saved = llm.auto_learn_and_save_qa_answer(
+                    client=MagicMock(),
+                    model_name="test-model",
+                    question_text="Приглашение заполнить форму для звонка от Регины",
+                    answer_text="Принял, заполню форму и буду ждать звонка от Регины",
+                    file_path=qa_path,
+                )
+        self.assertFalse(saved)
+        self.assertEqual(len(captured_prompt), 1)
+        self.assertIn("разовый контекстный ответ", captured_prompt[0])
+        self.assertIn("теоретический экзаменационный", captured_prompt[0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

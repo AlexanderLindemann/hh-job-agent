@@ -725,12 +725,13 @@ def scan_local_llm_providers_stream(project_dir: Path) -> Generator[Dict[str, An
             "progress": 18,
             "label": "Запуск фонового сервиса Bionic / LM Studio...",
         }
+        started_via_cli = False
         if lms_installed:
             try:
-                check_llm_status.try_autostart_server(port=1235)
+                started_via_cli = bool(check_llm_status.try_autostart_server(port=1235))
             except Exception:
-                pass
-        elif lm_app_path:
+                started_via_cli = False
+        if not started_via_cli and lm_app_path:
             try:
                 check_llm_status.launch_lmstudio_app()
             except Exception:
@@ -1099,11 +1100,15 @@ def setup_llm_provider_stream(
                         timeout=300,
                     )
                 elif sys.platform == "win32":
+                    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                     proc = subprocess.run(
                         ["winget", "install", "-e", "--id", "Ollama.Ollama", "--accept-package-agreements", "--accept-source-agreements"],
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=300,
+                        creationflags=creationflags,
                     )
                 else:
                     yield {"type": "error", "message": f"Автоустановка не поддерживается на платформе {sys.platform}."}
@@ -1129,12 +1134,18 @@ def setup_llm_provider_stream(
 
         yield {"type": "stage", "stage": "pull", "label": f"Скачивание мультимодальной модели {target_model}..."}
         try:
+            pull_kwargs: Dict[str, Any] = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+            }
+            if sys.platform == "win32":
+                pull_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = subprocess.Popen(
                 [ollama_bin, "pull", target_model],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
+                **pull_kwargs,
             )
             last_emit = 0.0
             if proc.stdout:
