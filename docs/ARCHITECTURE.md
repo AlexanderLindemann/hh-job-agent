@@ -94,7 +94,7 @@ Read this before adding a system. If something below already does what you need,
 - **Подробности и gotchas:** [`docs/architecture/platform_agents.md`](architecture/platform_agents.md).
 
 ### 3.7 External ATS & Platform Router (`ats/platform_router.py`, `ats/ats_handler.py`, `agents/universal_agent.py`, `ats/ats_action_skills.py`, `ats/form_auditor.py`, `agents/custom_url_agent.py`)
-Маршрутизация ссылок (`detect_platform()`, `route_and_apply()`), переключение профилей (`BrowserContextManager`), rescue-фолбэк при падении быстрых адаптеров (`rescue_with_universal_react()`) и универсальный ReAct-заполнитель внешних форм с микро-пакетами Action-модулей (`MAX_MICROBATCH_ACTIONS = 5`), Vision Checkpoint и семантическими плейбуками (`ats_playbooks`).
+Маршрутизация ссылок (`detect_platform()`, `route_and_apply()`), переключение профилей (`BrowserContextManager`), rescue-фолбэк при падении быстрых адаптеров (`rescue_with_universal_react()`) и универсальный ReAct-заполнитель внешних форм с KV-кэшируемым разделением фаз (навигация vs форма), микро-пакетами Action-модулей (`MAX_MICROBATCH_ACTIONS = 8` с Viewport Span Guard под кадр Vision), Vision Checkpoint и семантическими плейбуками (`ats_playbooks`).
 - **Ключевые инварианты:** `external_form` (Google/Yandex Forms, Typeform) не проходит fit-скоринг; на сайтах с обязательной регистрацией возвращается `skipped_auth` без сбоя; внешние переходы откладываются в `multichannel_queue`; отклик подтверждается нейро-пруфом.
 - **Тесты:** `tests/test_ats_playbook.py`, `tests/test_action_skills_and_microbatch.py`.
 - **Подробности и gotchas:** [`docs/architecture/external_ats.md`](architecture/external_ats.md).

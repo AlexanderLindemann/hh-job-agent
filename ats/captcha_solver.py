@@ -795,6 +795,56 @@ def has_unfilled_form_fields_near_captcha(page) -> bool:
         pass
     return False
 
+def _human_mouse_click(page, x: float, y: float) -> None:
+    """Человекоподобный клик: подъезд с небольшим смещением, пауза, down/up."""
+    page.mouse.move(max(0.0, x - 120.0), max(0.0, y + 40.0), steps=15)
+    page.wait_for_timeout(350)
+    page.mouse.move(x, y, steps=12)
+    page.wait_for_timeout(250)
+    page.mouse.down()
+    page.wait_for_timeout(140)
+    page.mouse.up()
+
+
+def _find_turnstile_checkbox_rect(frame):
+    """Пробивает Shadow DOM фрейма Turnstile и возвращает rect чекбокса в координатах фрейма.
+    Light-DOM селекторы Turnstile не видят: виджет рендерится в shadowRoot."""
+    try:
+        return frame.evaluate("""() => {
+            const seen = new Set();
+            function walk(root) {
+                if (!root || seen.has(root)) return null; seen.add(root);
+                let kids = []; try { kids = root.querySelectorAll('*'); } catch (e) {}
+                for (const el of kids) {
+                    const r = el.getBoundingClientRect();
+                    const tag = el.tagName.toLowerCase();
+                    const role = el.getAttribute('role') || '';
+                    const cls = (el.className || '').toString();
+                    const isCb = tag === 'input' && el.type === 'checkbox' || role === 'checkbox'
+                        || /checkbox|ctp-checkbox|challenge-stage/i.test(cls);
+                    if (isCb && r.width > 0 && r.height > 0 && r.width <= 60 && r.height <= 60) {
+                        return {x: r.x, y: r.y, w: r.width, h: r.height};
+                    }
+                    if (el.shadowRoot) { const hit = walk(el.shadowRoot); if (hit) return hit; }
+                }
+                return null;
+            }
+            return walk(document);
+        }""")
+    except Exception:
+        return None
+
+
+def _turnstile_token_present(page) -> bool:
+    try:
+        return bool(page.evaluate("""() => {
+            const resp = document.querySelector('[name="cf-turnstile-response"]');
+            return Boolean(resp && resp.value && resp.value.length > 10);
+        }"""))
+    except Exception:
+        return False
+
+
 def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple[bool, str]:
     """
     Универсальный детектор и авто-решатель проверок 'Я не робот' / капчи:
@@ -825,70 +875,62 @@ def solve_robot_verification_or_captcha(page, timeout_sec: float = 4.0) -> tuple
                     except Exception:
                         pass
 
-                    ts_selectors = [
-                        'input[type="checkbox"]',
-                        '[role="checkbox"]',
-                        '.ctp-checkbox-label',
-                        'label.ctp-checkbox-label',
-                        'span.mark',
-                        '#challenge-stage label',
-                        '#challenge-stage input',
-                        '#challenge-stage'
-                    ]
                     clicked = False
-                    for sel in ts_selectors:
+                    # 1) Точный чекбокс через Shadow DOM: light-DOM селекторы его не видят.
+                    rect = _find_turnstile_checkbox_rect(frame)
+                    if rect:
                         try:
-                            el = frame.query_selector(sel)
-                            if el and el.is_visible():
-                                print(f"[Turnstile] Найден чекбокс Turnstile ('{sel}'). Кликаем...")
-                                try:
-                                    el.scroll_into_view_if_needed(timeout=1500)
-                                except Exception:
-                                    pass
-                                try:
-                                    el.click(timeout=2500)
-                                except Exception:
-                                    el.evaluate("e => e.click()")
+                            fe = frame.frame_element()
+                            box = fe.bounding_box() if fe else None
+                            if box:
+                                cx = box['x'] + rect['x'] + rect['w'] / 2.0
+                                cy = box['y'] + rect['y'] + rect['h'] / 2.0
+                                print(f"[Turnstile] Shadow-DOM чекбокс найден, человекоподобный клик ({cx:.1f}, {cy:.1f})...")
+                                _human_mouse_click(page, cx, cy)
                                 clicked = True
-                                break
-                        except Exception:
-                            pass
-
+                        except Exception as e_ts:
+                            print(f"[Turnstile] Ошибка shadow-DOM клика: {e_ts}")
+                    # 2) Fallback: light-DOM селекторы.
+                    if not clicked:
+                        for sel in ('input[type="checkbox"]', '[role="checkbox"]', '.ctp-checkbox-label',
+                                    'label.ctp-checkbox-label', 'span.mark', '#challenge-stage label',
+                                    '#challenge-stage input', '#challenge-stage'):
+                            try:
+                                el = frame.query_selector(sel)
+                                if el and el.is_visible():
+                                    print(f"[Turnstile] Найден чекбокс Turnstile ('{sel}'). Кликаем...")
+                                    el.click(timeout=2500)
+                                    clicked = True
+                                    break
+                            except Exception:
+                                pass
+                    # 3) Fallback: клик по левому краю фрейма (классическая позиция галочки).
                     if not clicked:
                         try:
                             fe = frame.frame_element()
                             if fe and fe.is_visible():
-                                fe.scroll_into_view_if_needed(timeout=2500)
-                                page.wait_for_timeout(400)
-                                try:
-                                    fe.click(position={"x": 35, "y": 32}, timeout=2500)
-                                    print("[Turnstile] Нажат чекбокс Turnstile через fe.click(position={x:35, y:32})...")
+                                box = fe.bounding_box()
+                                if box and box.get('width', 0) > 0:
+                                    cx = box['x'] + min(box['width'] * 0.12, 35.0)
+                                    cy = box['y'] + (box.get('height', 65.0) / 2.0)
+                                    print(f"[Turnstile] Fallback: клик по вьюпорт-координатам фрейма ({cx:.1f}, {cy:.1f})...")
+                                    _human_mouse_click(page, cx, cy)
                                     clicked = True
-                                except Exception:
-                                    pass
-
-                                if not clicked:
-                                    rect = fe.evaluate("el => el.getBoundingClientRect().toJSON()")
-                                    if rect and rect.get('width', 0) > 0 and rect.get('height', 0) > 0:
-                                        click_x = rect['x'] + min(rect['width'] * 0.12, 35.0)
-                                        click_y = rect['y'] + (rect['height'] / 2.0)
-                                        print(f"[Turnstile] Кликаем по вьюпорт-координатам фрейма ({click_x:.1f}, {click_y:.1f})...")
-                                        page.mouse.click(click_x, click_y)
-                                        clicked = True
                         except Exception as e_ts:
                             print(f"[Turnstile] Ошибка взаимодействия с фреймом: {e_ts}")
 
                     if clicked:
-                        for _ in range(8):
-                            page.wait_for_timeout(500)
-                            cf_solved = page.evaluate("""() => {
-                                const resp = document.querySelector('[name="cf-turnstile-response"]');
-                                return Boolean(resp && resp.value && resp.value.length > 10);
-                            }""")
-                            if cf_solved:
+                        # Managed Turnstile проверяет репутацию десятки секунд и может
+                        # перезагрузить фрейм: опрашиваем токен 15 сек. Исчезновение фрейма
+                        # НЕ признак успеха — фрейм отцепляется и при обычной перезагрузке
+                        # челленджа (наблюдалось вживую на Snowflake).
+                        for _ in range(15):
+                            page.wait_for_timeout(1000)
+                            if _turnstile_token_present(page):
                                 print("[Turnstile] Токен подтверждения человека 'I am human' успешно получен!")
                                 return True, "Cloudflare Turnstile (токен получен)"
-                        return True, "Cloudflare Turnstile (клик выполнен)"
+                        print("[Turnstile] Клик выполнен, но токен не получен за 15 сек")
+                        return False, "Cloudflare Turnstile (клик без токена)"
 
                 if "recaptcha" in furl and any(k in furl for k in ["anchor", "api2", "enterprise"]):
                     rc_selectors = [

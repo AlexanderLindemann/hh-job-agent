@@ -1388,6 +1388,7 @@ def compute_focus_clip_for_eids(
                         if (!box) continue;
                         r = box;
                     }
+                    if (r.right <= 0 || r.left >= vw) continue;
                     found++;
                     const elFixed = isInsideFixed(el);
                     if (!elFixed) allFixed = false;
@@ -1533,7 +1534,7 @@ def _build_zoomed_comparison_png_b64(
         from PIL import Image, ImageDraw
 
         img_a = Image.open(io.BytesIO(after_crop_bytes)).convert("RGB")
-        eff_scale = min(scale, 1150.0 / max(1, img_a.width))
+        eff_scale = min(scale, 900.0 / max(1, img_a.width))
         eff_scale = max(1.0, eff_scale)
         aw, ah = int(img_a.width * eff_scale), int(img_a.height * eff_scale)
         img_a_z = img_a.resize((aw, ah), Image.Resampling.LANCZOS)
@@ -1673,9 +1674,57 @@ def verify_microbatch_visually(
             return None
         import hashlib
         screenshot_sha256 = hashlib.sha256(screenshot_bytes).hexdigest()
-        b64_img = prepare_high_quality_screenshot_b64(screenshot_bytes)
 
-        if focus_clip:
+        # Безопасно подрезаем пустой белый фон в нижней части экрана ниже всех видимых элементов
+        # контента/формы (актуально для коротких форм на высоких viewport 1080x1920):
+        # сокращает пустые image-токены без потери читаемости любых элементов.
+        crop_bottom_px: Optional[int] = None
+        try:
+            content_metrics = page.evaluate(
+                """() => {
+                    const vw = window.innerWidth || 1280;
+                    const vh = window.innerHeight || 800;
+                    const dpr = window.devicePixelRatio || 1;
+                    const nodes = document.querySelectorAll(
+                        'form, input, textarea, select, button, a, label, [role="textbox"], [role="button"], ' +
+                        '[role="alert"], [role="checkbox"], [role="radio"], [role="combobox"], h1, h2, h3, p, footer, [data-agent-id]'
+                    );
+                    let maxBottom = 0;
+                    for (const n of nodes) {
+                        const r = n.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) continue;
+                        if (r.right <= 0 || r.left >= vw) continue;
+                        const cs = window.getComputedStyle(n);
+                        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+                        if (r.bottom > maxBottom) maxBottom = r.bottom;
+                    }
+                    return { maxBottom: Math.ceil(maxBottom), vh, dpr };
+                }"""
+            )
+            if isinstance(content_metrics, dict):
+                max_b = int(content_metrics.get("maxBottom") or 0)
+                vh_m = int(content_metrics.get("vh") or 0)
+                dpr_m = float(content_metrics.get("dpr") or 1.0)
+                if max_b > 0 and vh_m > 0 and (max_b + 160) < (vh_m - 180):
+                    crop_bottom_px = max(620, int(round((max_b + 160) * dpr_m)))
+        except Exception:
+            crop_bottom_px = None
+
+        b64_img = prepare_high_quality_screenshot_b64(
+            screenshot_bytes,
+            max_height=1440,
+            crop_bottom_px=crop_bottom_px,
+        )
+
+        # 2.5x PNG-склейка BEFORE/AFTER нужна там, где детали мелкие или хрупкие:
+        # чекбоксы/радио, выпадающие списки (флажки/чипы) или неуспешные/ретрайные действия.
+        # Для чисто успешных текстовых полей и загрузки файла обзорного кадра достаточно.
+        needs_zoom_comparison = bool(unchecked_ref_bytes) or any(
+            (a.get("action_name") or "").upper() in ("TOGGLE_CHECK", "OPTION_CLICK", "DROPDOWN_PICK", "AUTOCOMPLETE_PICK")
+            or (a.get("dom_status") or "").upper() not in ("DONE", "DOM_CHANGED")
+            for a in executed_actions
+        )
+        if focus_clip and needs_zoom_comparison:
             try:
                 after_crop_bytes = capture_page_screenshot(page, type="png", clip=focus_clip)
             except Exception:

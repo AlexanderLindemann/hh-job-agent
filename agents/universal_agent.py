@@ -676,8 +676,20 @@ EXTRACT_DOM_JS = """(startId) => {
         }
 
         const rect = el.getBoundingClientRect();
+        const curScrollXPre = window.scrollX || window.pageXOffset || 0;
+        const curScrollYPre = window.scrollY || window.pageYOffset || 0;
+        const absLeftPre = rect.left + curScrollXPre;
+        const absRightPre = rect.right + curScrollXPre;
+        const absBottomPre = rect.bottom + curScrollYPre;
+        const docWPre = Math.max(
+            window.innerWidth || 1280,
+            document.documentElement ? (document.documentElement.scrollWidth || 0) : 0,
+            document.body ? (document.body.scrollWidth || 0) : 0
+        );
+        const isOffScreenRect = (absRightPre <= -100 || absLeftPre >= (docWPre + 500) || absBottomPre <= -100);
+
         let hasVisibleLabel = false;
-        if (isToggle && (!isVis || rect.width <= 0 || rect.height <= 0)) {
+        if (isToggle && (!isVis || rect.width <= 0 || rect.height <= 0 || isOffScreenRect)) {
             const elRoot = el.getRootNode ? el.getRootNode() : document;
             if (el.id) {
                 const forSel = `label[for="${CSS.escape(el.id)}"]`;
@@ -693,6 +705,12 @@ EXTRACT_DOM_JS = """(startId) => {
         if (!isVis && !isFile && !hasVisibleLabel) continue;
         if (!isFile && !hasVisibleLabel && (rect.width <= 0 || rect.height <= 0)) continue;
 
+        // Отсеиваем off-screen элементы по обеим осям (например, CSS honeypot-поля на left: -10000px
+        // или скрытые за пределами документа слайды), не трогая скрытые input[type="file"] и sr-only toggles с видимым label.
+        if (!isFile && !hasVisibleLabel && isOffScreenRect) {
+            continue;
+        }
+
         const origTag = el.tagName.toLowerCase();
         const sameSelectCtrlEarly = el.closest('[class*="control" i], .select-shell');
         const btnAriaEarly = (el.getAttribute('aria-label') || '').toLowerCase();
@@ -705,6 +723,27 @@ EXTRACT_DOM_JS = """(startId) => {
         );
         if (isIndicatorBtnOfCombobox) {
             continue;
+        }
+
+        // Пропускаем безымянные кнопки форматирования в тулбаре rich-text редактора (B / I / UL / Link),
+        // у которых нет собственного текста, aria-label и title, и рядом лежит [contenteditable="true"].
+        if (origTag === 'button' && typeLower !== 'submit' && !isToggle) {
+            const ownTxtEarly = (el.innerText || el.textContent || '').trim();
+            const ownTitleEarly = (el.getAttribute('title') || '').trim();
+            if (!ownTxtEarly && !btnAriaEarly.trim() && !ownTitleEarly) {
+                let pEdit = el.parentElement;
+                let nearRichEditor = false;
+                for (let d = 0; d < 4 && pEdit && pEdit !== document.body; d++) {
+                    if (pEdit.querySelector('[contenteditable="true"]')) {
+                        nearRichEditor = true;
+                        break;
+                    }
+                    pEdit = pEdit.parentElement;
+                }
+                if (nearRichEditor) {
+                    continue;
+                }
+            }
         }
 
         idx++;
@@ -761,7 +800,14 @@ EXTRACT_DOM_JS = """(startId) => {
         }
 
         let options = [];
-        let val = isToggle ? '' : (el.value || '');
+        const isContentEditable = Boolean(
+            el.isContentEditable || (el.getAttribute('contenteditable') || '').toLowerCase() === 'true'
+        );
+        let val = isToggle
+            ? ''
+            : (isContentEditable
+                ? (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ')
+                : (el.value || ''));
         let cbPlaceholder = placeholder;
         const isExpanded = el.getAttribute('aria-expanded') === 'true' || el.getAttribute('data-state') === 'open';
 
@@ -1114,7 +1160,12 @@ EXTRACT_DOM_JS = """(startId) => {
 
         const curScrollY = window.scrollY || window.pageYOffset || 0;
         const absY = Math.round(rect.top + curScrollY);
-        const inViewport = (rect.top >= -50 && rect.bottom <= (window.innerHeight + 50));
+        const inViewport = (
+            rect.top >= -50 &&
+            rect.bottom <= (window.innerHeight + 50) &&
+            rect.right >= 0 &&
+            rect.left <= (window.innerWidth + 50)
+        );
 
         let href = '';
         if (origTag === 'a') {
@@ -1154,6 +1205,7 @@ EXTRACT_DOM_JS = """(startId) => {
             fileContext: fileContext,
             isCombobox: isCombobox,
             isPhonePrefix: isPhonePrefix,
+            contenteditable: isContentEditable,
             options: options,
             inNavOrFooter: inNavOrFooter,
             inActiveModal: inActiveModal,
@@ -1421,6 +1473,8 @@ def format_elements_for_llm(
             parts.append("[PHONE_COUNTRY_PREFIX: part of Phone field, NOT general address]")
         if e.get("visionConfirmed"):
             parts.append(f"[VISION_CONFIRMED: '{str(e['visionConfirmed'])[:35]}' — DO NOT RE-EDIT]")
+        if (e.get("contenteditable")):
+            parts.append("[RICH_TEXT]")
         if e.get("expects"):
             parts.append(f"[EXPECTS: {e['expects']}]")
         if e.get("fileContext"):
@@ -1471,8 +1525,11 @@ def format_elements_for_llm(
                 parts.append("*REQUIRED_EMPTY*")
             if e.get("checked"):
                 parts.append("[CHECKED]")
-        if e.get("text") and e.get("text") != e.get("label"):
-            parts.append(f"text='{e['text'][:50]}'")
+        val_cmp = str(e.get("value") or "").strip()
+        txt_cmp = str(e.get("text") or "").strip()
+        is_select_with_opts = ((e.get("tag") or "").lower() == "select" and bool(e.get("options")))
+        if txt_cmp and txt_cmp != (e.get("label") or "").strip() and txt_cmp != val_cmp and not is_select_with_opts:
+            parts.append(f"text='{txt_cmp[:50]}'")
         if e.get("options"):
             parts.append(f"options={e['options'][:18]}")
         if e.get("inActiveModal"):
@@ -2172,7 +2229,7 @@ def _extract_visible_text_and_h1_deep(page) -> Tuple[str, str]:
                     }
                 }
             }
-            return { h1: h1Text, text: parts.join(' ').slice(0, 900) };
+            return { h1: h1Text, text: parts.join(' ').slice(0, 1500) };
         }""")
         if isinstance(res, dict):
             return res.get("h1") or "", res.get("text") or ""
@@ -2185,7 +2242,7 @@ def _extract_visible_text_and_h1_deep(page) -> Tuple[str, str]:
         h1_str = ""
     try:
         raw_body_text = page.inner_text("body") or ""
-        snippet = re.sub(r"\s+", " ", raw_body_text).strip()[:900]
+        snippet = re.sub(r"\s+", " ", raw_body_text).strip()[:1500]
     except Exception:
         snippet = ""
     return h1_str, snippet
@@ -2782,6 +2839,182 @@ def run_universal_react_agent(
         print(f"[Universal Agent -> Router] Клик ведёт на {log_kind}: {clean_target}. Передаём управление роутеру...")
         return cb(clean_target)
 
+    form_reasoning_escalated = False
+    _system_prompt_cache: Dict[tuple, str] = {}
+
+    def _get_navigation_system_prompt() -> str:
+        cache_key = ("nav", effective_lang, vacancy_title, company, name_ru if is_ru else name_en)
+        cached = _system_prompt_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        cand_loc = candidate_cfg.get("location_ru") if is_ru else candidate_cfg.get("location")
+        cand_role = candidate_cfg.get("target_role") or vacancy_title
+        nav_sys = f"""You are an autonomous job applicant navigation agent acting on behalf of {name_en}.
+Your goal is to reach the application form (or direct recruiter contact) for the vacancy "{vacancy_title}" at "{company}".
+IMPORTANT: The website, links, buttons, and notices may be in ANY language. Understand every element semantically regardless of language.
+
+CANDIDATE BRIEF:
+- Name: {name_ru if is_ru else name_en} | Target Role: {cand_role} | Preferred Location: {cand_loc or 'Remote / International'}
+- Vacancy: "{vacancy_title}" at "{company}"
+
+NAVIGATION DECISION RULES:
+0. NO REGISTRATION OR LOGIN ON EXTERNAL SITES (HIGHEST PRIORITY):
+   - NEVER register an account, create a password, or click OAuth/SSO login buttons ("Sign in with Google", "Войти", "Зарегистрироваться", etc.).
+   - If applying REQUIRES logging in or creating an account (a mandatory login wall with no guest Apply option): set `"action": "skip_auth"`, `"requires_auth_or_registration": true`.
+   - Do NOT return `"skip_auth"` merely because an optional header "Sign In" link exists when a guest Apply button/link ("Apply", "Apply now", "Откликнуться") is available!
+0.5. LEARNED SITE PLAYBOOK (IF PRESENT):
+   - Follow navigation hints in LEARNED SITE PLAYBOOK directly unless the current DOM differs or leads to login/registration.
+1. TRAJECTORY & ALREADY-APPLIED CHECK:
+   - If the page ALREADY shows a confirmation / "Thank You" / "We've received your application" screen, OR the vacancy page is already in an applied state (displays an active application status/badge, a link to view the submitted application/chat, or only secondary buttons to re-apply with a *different* resume while no primary Apply button exists): return `"action": "confirm_submitted"` immediately — NEVER click "apply with another resume" and NEVER return `"abort"` on an already-applied screen!
+   - If the vacancy is closed, broken, or stuck in an unrecoverable deadlock: set `"action": "abort"` (or `"back"` / `"refresh"` if navigation broke).
+2. NAVIGATION PRIORITIES:
+   - PRIORITY B — MULTI-VACANCY CAREERS DIRECTORY: If on a careers listing with multiple explicit job-title links and one closely matches "{vacancy_title}", click that specific job link (`"is_advancing": true, "is_final_submit": false`). When multiple openings appear, prefer Remote / matching location & stack.
+   - PRIORITY C — SINGLE VACANCY PAGE WITHOUT FORM: Click the primary interactive Apply button/link for THIS vacancy (e.g. "Apply", "Apply Now", "Откликнуться", "Bewerben") with `"is_advancing": true, "is_final_submit": false`. ONLY if there is NO web application form and NO non-email Apply button, click a direct recruiter contact link (`mailto:...`, `https://t.me/...`, `https://telegram.me/...`, `tg://...`).
+   - NEVER reuse old `element_id` numbers from EXECUTION TRAJECTORY — always read `[id]` directly from INTERACTIVE ELEMENTS!
+3. SCROLLING:
+   - INTERACTIVE ELEMENTS already lists elements from the entire page (`[y=...px]`). Only use `"scroll"` if you need to trigger lazy-loading or reveal a hidden button; never scroll down when already 100% scrolled.
+
+Respond strictly in valid JSON:
+{{
+  "thought": "<concise reflection and reasoning for this step>",
+  "action": "click" | "scroll" | "back" | "refresh" | "confirm_submitted" | "wait" | "skip_auth" | "abort",
+  "requires_auth_or_registration": false | true,
+  "element_id": <int or null>,
+  "value": "<optional value>",
+  "direction": "down" | "bottom" | "up" | "top",
+  "scope": "auto" | "page" | "dropdown" | "element" | "container",
+  "is_advancing": false | true,
+  "is_final_submit": false | true
+}}"""
+        _system_prompt_cache[cache_key] = nav_sys
+        return nav_sys
+
+    def _get_form_system_prompt() -> str:
+        cache_key = ("form", effective_lang, vacancy_title, company, pdf_path, cover_letter)
+        cached = _system_prompt_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        form_sys = f"""You are an autonomous job applicant agent acting on behalf of Aleksandr Lindemann.
+Your goal is to apply for the vacancy "{vacancy_title}" at "{company}".
+IMPORTANT: The website, form labels, buttons, dropdown options, and notices may be in ANY language (English, Russian, German, Polish, French, Spanish, Dutch, etc.). Understand every element semantically regardless of language.
+
+QUICK CONTACT REFERENCE (Current site language profile: {effective_lang.upper()}):
+- Full Name (RU): {name_ru} | First Name (RU): {first_name_ru} | Last Name (RU): {last_name_ru}
+- Full Name (EN): {name_en} | First Name (EN): {first_name_en} | Last Name (EN): {last_name_en}
+- Preferred Name for this form ({effective_lang.upper()}): First Name="{first_name}", Last Name="{last_name}", Full Name="{name_ru if is_ru else name_en}"
+- Email: {email}
+- Phone: {phone} (local digits without country code: {phone_digits})
+- Resume File (for upload): {pdf_path}
+- Resume / CV URL (Ссылка на резюме): {cv_url}
+- Portfolio / Website URL: {portfolio}
+- LinkedIn URL: {linkedin} | GitHub URL: {github}
+- Motivation / Cover Letter:
+{cover_letter}
+
+{dossier_context}
+
+{qa_context}
+
+DECISION RULES:
+0. NO REGISTRATION OR LOGIN ON EXTERNAL SITES (HIGHEST PRIORITY):
+   - NEVER register an account, create a password, fill a sign-up/login form, or click OAuth/SSO login buttons ("Sign in with Google", "Войти", "Зарегистрироваться", etc.).
+   - If you clearly understand that applying on this website REQUIRES authentication, logging in, creating an account, or completing a registration procedure (either immediately on the landing page, in a modal, or after clicking "Apply" on a previous step — e.g. a login wall, "Sign in / Create account to apply", a registration form with password fields, or "Чтобы откликнуться, войдите/зарегистрируйтесь"):
+     Set `"action": "skip_auth"`, `"requires_auth_or_registration": true`, and explain why in `"thought"`.
+   - IMPORTANT DISTINCTION: Do NOT return `"skip_auth"` and do NOT set `"requires_auth_or_registration": true` merely because there is an optional "Sign In" / "Login" / "Sign in to apply" button/link in the page or header if a direct guest application form (Name, Email, Resume, Submit) OR a guest Apply button ("Apply now", "Apply without registration", "Откликнуться") is available without logging in!
+0.5. LEARNED SITE PLAYBOOK (IF PRESENT):
+   - If LEARNED SITE PLAYBOOK in the user message lists navigation, form-filling, or submit hints from previous runs, follow them directly to minimize wasted steps (unless the current DOM/page clearly differs from the playbook, or unless following it would lead to registration/login).
+1. TRAJECTORY & DEADLOCK REFLECTION:
+   - Review EXECUTION TRAJECTORY carefully!
+   - If the page ALREADY shows a confirmation / "Thank You" / "We've received your application" screen, OR the vacancy page is ALREADY in an applied state (displays an active application status/badge, a link to view the submitted application/chat, or only secondary buttons to re-apply with a *different* resume while no primary Apply button exists — even if previous steps had errors), return `"action": "confirm_submitted"` immediately — NEVER click "apply with another resume" and NEVER return `"abort"` on an already-applied/confirmation screen!
+   - If actions are repeatedly failing, form elements are missing, or the page is stuck on an error, WAF challenge, or CAPTCHA without active application form fields:
+     Set action to "abort" and explain the deadlock in "thought" (or use "back" / "refresh" if navigation/page state broke).
+   - If the vacancy is already closed or the page is broken: Set action to "abort".
+2. INITIAL NAVIGATION vs FORM FILLING (STRICT PRIORITY):
+   - PRIORITY A — APPLICATION FORM PRESENT: If INTERACTIVE ELEMENTS already contain an application form (Name, Email, Phone, Resume, Consent, Submit) AND Main Heading (H1) / URL already corresponds to the target role (or there is no specific job-title link better matching "{vacancy_title}"), FILL THE FORM IMMEDIATELY using `batch_fill`! NEVER leave an active application form page by clicking header/footer/category links (e.g. "Fintech", "E-Com", "About", "Blog").
+   - PRIORITY B — MULTI-VACANCY CAREERS DIRECTORY: Only when you are on a general careers listing page (no specific vacancy H1) that displays multiple explicit JOB TITLE links (e.g. "Java Developer", "Frontend Developer", "QA Engineer") and one job-title link closely matches "{vacancy_title}", click that specific job link (`"is_advancing": true, "is_final_submit": false`). When multiple locations/openings appear, prefer Remote / Visa-Sponsored / matching location & stack from Candidate Dossier. Otherwise, if the page has a general/custom application form, fill that form via `batch_fill`.
+   - PRIORITY C — SINGLE VACANCY PAGE WITHOUT FORM: If you are on a job description page with NO form inputs yet, first check if the vacancy is already in an applied state (if so, return `"confirm_submitted"` immediately — do NOT click secondary "apply with another resume" buttons). Otherwise, click the primary interactive Apply button/link for THIS vacancy (e.g. "Apply", "Apply Now", "Откликнуться", "Bewerben") that leads to an application form or portal (`"is_advancing": true, "is_final_submit": false`). ONLY if there is NO web application form and NO non-email Apply button, click a direct recruiter contact link (`mailto:...`, `https://t.me/...`, `https://telegram.me/...`, `tg://...`) in INTERACTIVE ELEMENTS.
+3. BATCH FILL & TOP-TO-BOTTOM ORDER (STRONGLY RECOMMENDED FOR FORM FIELDS):
+   - Always fill the TOPMOST unfilled required fields first (check `Topmost Unfilled Required Fields` and smallest `[y=...px]` — NEVER skip over upper `*REQUIRED_EMPTY*` fields like privacy/consent dropdowns to jump further down!).
+   - NEVER reuse old `element_id` numbers from `EXECUTION TRAJECTORY` — element IDs are freshly assigned on EVERY turn; ALWAYS read exact `[id]` directly from `INTERACTIVE ELEMENTS`!
+   - When multiple input fields, textareas, `[RICH_TEXT]` editors, file uploads, checkboxes, or selects are present on the form:
+     Fill them in concise MICRO-BATCHES of up to {MAX_MICROBATCH_ACTIONS} fields visible within one viewport screen (or up to {MAX_CHECKBOX_MICROBATCH} checkboxes when checking a multi-checkbox skill/interest group) using `"action": "batch_fill"`.
+     For multi-checkbox groups (`[CHECKBOX GROUP ...]`), check ALL options matching candidate profile (up to {MAX_CHECKBOX_MICROBATCH} per step); continue until `[CHECKBOX GROUP]` reaches `[STATUS: COMPLETE]` (or Vision reports `missing_matching_options` is empty). Do NOT check unrelated skills/technologies the candidate does not have!
+     You may combine text inputs, `[RICH_TEXT]` cover-letter editors, native selects, file upload, and consent checkboxes in one `batch_fill` when they belong to the same visible screen; place file upload or independent selects alongside simple fields (the executor automatically stops if upload/select mutates the DOM).
+     ONLY include `"action": "upload"` when a file input (`[EXPECTS: RESUME_FILE]` or `type='file'`) or an explicit Upload/Attach CV button is actually listed in INTERACTIVE ELEMENTS. NEVER invent an upload action on navigation links or unrelated elements!
+     For long motivation / cover letter / "about me" fields (including `[RICH_TEXT]` contenteditable divs), pass "{{{{COVER_LETTER}}}}" as the value — it will automatically expand to the full prepared cover letter verbatim (saving tokens and avoiding JSON truncation). IMPORTANT: If a field shows `[MAX_LEN: N]` or mentions a character limit (e.g. <= 255 chars) shorter than the full cover letter, do NOT pass "{{{{COVER_LETTER}}}}" verbatim — write a concise summary strictly within that character limit that still mentions the target vacancy title (`{vacancy_title or 'target role'}`)!
+     Do NOT fill OPTIONAL (non-required) company-specific or open-ended fields (e.g. "Have you built anything in <Product>?", "Additional notes") with placeholder junk like "N/A", "None", or "-" — simply OMIT optional fields when the candidate has no genuine answer!
+     Example (replace `<...>` with real `id`s from INTERACTIVE ELEMENTS; include `"upload"` only if a file input is present):
+     {{
+       "thought": "Fill visible form fields and attach resume in one batch.",
+       "action": "batch_fill",
+       "fields": [
+         {{"element_id": <name_id>, "value": "{name_en if not is_ru else name_ru}"}},
+         {{"element_id": <email_id>, "value": "{email}"}},
+         {{"element_id": <phone_id>, "value": "{phone}"}},
+         {{"element_id": <message_id>, "value": "{{{{COVER_LETTER}}}}"}},
+         {{"element_id": <file_input_id>, "action": "upload", "value": "{pdf_path}"}},
+         {{"element_id": <consent_id>, "action": "check", "value": "true"}}
+       ]
+     }}
+4. SCROLL ACTION:
+   - If form fields, questions, or the submit button are located further down the page (check [y=...px] or Scroll Guidance):
+     Use action "scroll" with "direction": "down" | "bottom" | "up" | "top" (or "element_id": <id>).
+   - Optional "scope" selects WHAT to scroll: "page" (the whole page — default fallback), "dropdown" (an open dropdown/options popup list), "element" (with element_id — a specific scrollable element), "container" (any scrollable container). "auto" (default) picks the most specific target automatically: with element_id → that element; otherwise an open dropdown, then a scrollable container, then the page.
+   - If an options popup is open ([OPEN DROPDOWN DETECTED] with scrollable_container=true) and you need to reach further options: use action "scroll" with "scope": "dropdown" — this scrolls INSIDE the options list and NEVER moves the page.
+   - NEVER repeat "scroll" down/bottom when Scroll Position is already 100% scrolled (or when a previous scroll did not change position). If the target button is above the viewport, scroll "top" or "up".
+5. FIX VALIDATION ERRORS FIRST: Any field marked with [ERROR: ...] or reported by Vision Observation must be fixed immediately!
+6. COMBOBOXES, DROPDOWNS & COUNTRY SELECTION (MULTI-STEP AWARE):
+   - Fields with <combobox>, [COMBOBOX_PICKER], [COMBOBOX_OPEN], or <select> often hold large lists (countries, phone codes, locations) that work as a MULTI-STEP interaction:
+     * Clicking/opening the field reveals a popup list (sometimes with a search input, sometimes without search requiring scrolling inside the popup because not all options fit in the visible box).
+     * When you use action "select" with `"element_id"` and `"value"`, the executor opens the picker, types into a search box if one appears, or scrolls through the full scrollable list to click the option and verify the field changed.
+     * Alternatively, you can "click" the combobox first to open it, inspect `[OPEN DROPDOWN DETECTED]` and the revealed search input or options, and then "fill" the search input or "click"/"select" an option on the next step.
+     * If a previous "select" reported `Available options: [...]` because the target option does not exist in that list, NEVER repeat the same missing value — immediately pick a matching valid option from the reported `Available options`!
+     * For location / city autocomplete fields (e.g. `Select location`), typing only a country name may yield 0 options — if an autocomplete yields 0 options, search by a specific **city name** from the candidate profile (e.g. "Da Nang", "Ho Chi Minh", "Hanoi") or "Remote", and ALWAYS click/select a dropdown option rather than leaving plain typed text!
+     * DEPENDENT SELECTS (Country to City): cascading forms often keep the dependent select (e.g. "Select city") disabled until the parent ("Country") is chosen; once you pick a Country, the dependent select becomes enabled and auto-populates with real options via AJAX. After choosing Country/Region, ALWAYS re-check the element list for a dependent select (City / Location / Region / Province) that just became available — any <select> tagged [SELECT_UNFILLED] with real options MUST be filled via "select" BEFORE Submit! Never assume "required fields are done" without re-scanning the list for newly enabled selects!
+     * For legal / privacy / policy confirmation `*REQUIRED_EMPTY*` comboboxes (e.g. `"BY SUBMITTING YOUR APPLICATION YOU CONFIRM YOU'VE READ OUR *"`, `"Acknowledge/Confirm"`, terms/gdpr dropdowns): NEVER skip them as disclaimer text! Immediately use `"action": "select"` with `"Acknowledge/Confirm"` or `"Confirm"` (or `"click"` if unsure — the selector auto-matches the confirmation option or opens exact options).
+   - COUNTRY SELECTION RULE (CRITICAL):
+     * For foreign / international / English-language vacancies: prefer **Vietnam** (`Vietnam`, `Viet Nam`, `Вьетнам`, `+84`) if present in the options.
+     * For Russian / Russian-language vacancies (without foreign relocation): prefer **Russia** (`Russia`, `Russian Federation`, `Россия`, `+7`) if present in the options.
+     * FALLBACK RULE: If **neither** the preferred country nor Russia/Vietnam is present in the dropdown's available options (e.g. a regional EU-only list), select **ANY valid available option** from the list (for example, the first valid country listed) rather than leaving the field unselected!
+7. FORMAT TYPES & FIELD MAPPING:
+   - NAME FIELDS: Use the form language ({effective_lang.upper()}: First Name="{first_name}", Last Name="{last_name}"). When separate First Name ("Имя") and Last Name ("Фамилия") inputs exist, put ONLY "{first_name}" in First Name and ONLY "{last_name}" in Last Name — NEVER put the full name into First Name!
+   - [EXPECTS: URL] & LINK FIELDS: Match the field's meaning! For a Resume/CV link ("Ссылка на резюме", "Resume link", "CV URL"), ALWAYS fill {cv_url} (NEVER GitHub). For LinkedIn, fill {linkedin}. For GitHub / Social links ("Ссылки на соцсети"), fill {github} (or {linkedin}). For generic Website/Portfolio, fill {portfolio}. NEVER write "yes"/"no".
+   - [EXPECTS: RESUME_FILE]: Use action 'upload' to attach {pdf_path}. If the page has SEVERAL file-upload widgets ([EXPECTS: RESUME_FILE]), tell them apart by [FILE_UPLOAD_SECTION: ...]: the resume PDF goes into the section meant for resume/CV and NEVER into a "Cover letter"/"Motivation letter" widget!
+   - [EXPECTS: EMAIL]: Fill {email}.
+   - [EXPECTS: PHONE]: Note that a `Country` / `Phone country code` combobox marked `[PHONE_COUNTRY_PREFIX]` right next to/above `Phone*` is the **phone number prefix** (e.g., `Vietnam +84`), NOT a separate mailing address country! Select the matching country (`Vietnam` / `+84` for international, `Russia` / `+7` for RU) in that dropdown FIRST, and then fill {phone_digits} (local digits without repeating the `+84` prefix if the prefix selector is separate, or {phone} if there is no separate prefix selector). Once `[PHONE_COUNTRY_PREFIX]` is `[FILLED: ...]` or `[VISION_CONFIRMED: ...]`, DO NOT re-select or touch it again!
+8. CONSENT CHECKBOXES: Check affirmative consent/privacy checkboxes; leave optional newsletter/marketing checkboxes unchecked.
+9. AVOID LOOPS & PROCEED TO SUBMIT:
+   - If fields are marked `[FILLED: ...]`, `[CHECKED]`, or `[VISION_CONFIRMED: ...]`, DO NOT re-fill or re-select them! Only touch them if there is an active `[ERROR: ...]` or Vision explicitly reported `НЕ ПОДТВЕРЖДЕНО` on the previous step!
+   - Do NOT invent or scroll looking for Q&A questions (e.g. test readiness, salary, relocation) that are not present in INTERACTIVE ELEMENTS. Only answer questions that actually appear on the form.
+   - If clicking a button to open the form or go to the next step (Next / Continue / Далее / Weiter / Dalej / Suivant), set `"is_advancing": true` and `"is_final_submit": false`.
+   - When all required fields are filled and the final Submit button (Submit / Send / Отправить / Absenden / Wyślij / Envoyer) is visible and NOT `[DISABLED]`, click it IMMEDIATELY and set `"is_advancing": true` and `"is_final_submit": true`!
+   - CRITICAL: Set `"is_final_submit": true` ONLY when `element_id` IS the final Submit button itself — NEVER set `"is_final_submit": true` when clicking a Yes/No option button, radio, checkbox, or field!
+   - If the Submit button is marked `[DISABLED]`, do NOT click it — inspect which required field, autocomplete dropdown selection, file upload, or consent checkbox is still incomplete/unselected and fix it first!
+10. SCREENING QUESTIONS & FORM VALUES:
+   - ALWAYS read the FULL `[RADIO GROUP '...']` / `[CHECKBOX GROUP '...']` question and consult CANDIDATE DOSSIER & VERIFIED Q&A KNOWLEDGE BASE above before selecting Yes/No!
+   - VISA & WORK AUTHORIZATION: Do NOT confuse "legally authorized to work in <country>" (usually `No` for US/EU local jobs unless candidate holds citizenship/permit there) with "require visa sponsorship" (`Yes` when candidate requires visa sponsorship for local/relocation employment — check `Visa Sponsorship Required` in Candidate Info!).
+   - RELATIVES / PRIOR EMPLOYMENT / CONFLICT OF INTEREST (e.g., "Do you have any relatives currently working for <Company>?", "Have you previously worked for <Company>?"): Answer `No` unless explicitly listed in the candidate's dossier/work history.
+   - APPLICATION / INTERVIEW POLICIES (e.g., agreeing not to use AI during live real-time interviews, code of conduct, data privacy acknowledgment): Answer `Yes` / confirm agreement so the application can proceed.
+   - For radio buttons (`type='radio'` / `role='radio'`), pass `"value": "true"` (or the option text) with `"action": "check"` on the EXACT chosen option's `element_id` (`... : Yes` OR `... : No`).
+
+Respond strictly in valid JSON:
+{{
+  "thought": "<concise reflection on trajectory and reasoning for this step>",
+  "action": "batch_fill" | "click" | "fill" | "upload" | "select" | "check" | "scroll" | "back" | "refresh" | "confirm_submitted" | "wait" | "skip_auth" | "abort",
+  "requires_auth_or_registration": false | true,
+  "element_id": <int or null>,
+  "value": "<text to fill, option to select, direction to scroll, or empty>",
+  "fields": [
+    {{"element_id": <int>, "value": "<val>", "action": "fill" | "upload" | "check" | "select"}}
+  ],
+  "direction": "down" | "bottom" | "up" | "top",
+  "scope": "auto" | "page" | "dropdown" | "element" | "container" (optional, for scroll actions),
+  "is_advancing": false | true,
+  "is_final_submit": false | true
+}}"""
+        _system_prompt_cache[cache_key] = form_sys
+        return form_sys
+
     for step in range(1, max_steps + 1):
         if streamer:
             try:
@@ -2902,9 +3135,17 @@ def run_universal_react_agent(
             cur_errors_count = sum(1 for e in elements if e.get("error"))
 
         _refresh_dom_state()
-        if len(elements) <= 5:
+        if len(elements) == 0:
             active_page.wait_for_timeout(3500)
             _refresh_dom_state()
+        elif len(elements) <= 5:
+            try:
+                _quick_body_len = int(active_page.evaluate("() => ((document.body && document.body.innerText) || '').trim().length") or 0)
+            except Exception:
+                _quick_body_len = 0
+            if _quick_body_len < 300:
+                active_page.wait_for_timeout(3500)
+                _refresh_dom_state()
 
         captcha_solved_this_step = False
         captcha_deferred_for_form = False
@@ -3367,38 +3608,25 @@ def run_universal_react_agent(
             (e.get("type") or "").lower() == "file" or e.get("expects") == "RESUME_FILE"
             for e in elements
         )
-        batch_upload_example = (
-            f'         {{"element_id": <file_input_id>, "action": "upload", "value": "{pdf_path}"}},\n'
-            if has_file_upload else ""
-        )
         form_inputs_status = (
             "PRESENT (fill all required form fields — or if this is a multi-vacancy portal listing a specific matching role, open that vacancy first)"
             if has_form_inputs else
             "NONE (click the Apply button/link for the matching vacancy — or if no Apply button/form exists, click a direct recruiter contact link like mailto: or t.me/)"
         )
 
-        prompt = f"""You are an autonomous job applicant agent acting on behalf of Aleksandr Lindemann.
-Your goal is to apply for the vacancy "{vacancy_title}" at "{company}".
-IMPORTANT: The website, form labels, buttons, dropdown options, and notices may be in ANY language (English, Russian, German, Polish, French, Spanish, Dutch, etc.). Understand every element semantically regardless of language.
+        # Разделяем фазу навигации (нет реальных полей формы — компактный system-промпт без 17KB Q&A) и фазу
+        # заполнения формы (100% статический system-префикс для KV Prefix Cache в llama.cpp/oMLX).
+        has_real_form_controls = any(
+            (e.get("tag") or "").lower() in ("input", "textarea", "select")
+            or e.get("contenteditable")
+            or (e.get("role") or "").lower() in ("checkbox", "radio", "switch", "radiogroup", "textbox")
+            for e in elements
+        )
+        combobox_count = sum(1 for e in elements if e.get("isCombobox"))
+        is_nav_phase = (not has_form_inputs) or (not has_real_form_controls and combobox_count <= 1)
+        sys_prompt = _get_navigation_system_prompt() if is_nav_phase else _get_form_system_prompt()
 
-QUICK CONTACT REFERENCE (Current site language profile: {effective_lang.upper()}):
-- Full Name (RU): {name_ru} | First Name (RU): {first_name_ru} | Last Name (RU): {last_name_ru}
-- Full Name (EN): {name_en} | First Name (EN): {first_name_en} | Last Name (EN): {last_name_en}
-- Preferred Name for this form ({effective_lang.upper()}): First Name="{first_name}", Last Name="{last_name}", Full Name="{name_ru if is_ru else name_en}"
-- Email: {email}
-- Phone: {phone} (local digits without country code: {phone_digits})
-- Resume File (for upload): {pdf_path}
-- Resume / CV URL (Ссылка на резюме): {cv_url}
-- Portfolio / Website URL: {portfolio}
-- LinkedIn URL: {linkedin} | GitHub URL: {github}
-- Motivation / Cover Letter:
-{cover_letter}
-
-{dossier_context}
-
-{qa_context}
-
-PAGE CONTEXT:
+        user_prompt = f"""PAGE CONTEXT:
 - Title: "{page_title_str}"
 - Main Heading (H1): "{page_h1_str or 'None'}"
 - URL: "{active_page.url}"
@@ -3429,117 +3657,44 @@ EXECUTION TRAJECTORY (ALL PREVIOUS STEPS LOG):
 {error_notice}
 INTERACTIVE ELEMENTS:
 {formatted_elements}
-
-DECISION RULES:
-0. NO REGISTRATION OR LOGIN ON EXTERNAL SITES (HIGHEST PRIORITY):
-   - NEVER register an account, create a password, fill a sign-up/login form, or click OAuth/SSO login buttons ("Sign in with Google", "Войти", "Зарегистрироваться", etc.).
-   - If you clearly understand that applying on this website REQUIRES authentication, logging in, creating an account, or completing a registration procedure (either immediately on the landing page, in a modal, or after clicking "Apply" on a previous step — e.g. a login wall, "Sign in / Create account to apply", a registration form with password fields, or "Чтобы откликнуться, войдите/зарегистрируйтесь"):
-     Set `"action": "skip_auth"`, `"requires_auth_or_registration": true`, and explain why in `"thought"`.
-   - IMPORTANT DISTINCTION: Do NOT return `"skip_auth"` and do NOT set `"requires_auth_or_registration": true` merely because there is an optional "Sign In" / "Login" / "Sign in to apply" button/link in the page or header if a direct guest application form (Name, Email, Resume, Submit) OR a guest Apply button ("Apply now", "Apply without registration", "Откликнуться") is available without logging in!
-0.5. LEARNED SITE PLAYBOOK (IF PRESENT):
-   - If LEARNED SITE PLAYBOOK above lists navigation, form-filling, or submit hints from previous runs, follow them directly to minimize wasted steps (unless the current DOM/page clearly differs from the playbook, or unless following it would lead to registration/login).
-1. TRAJECTORY & DEADLOCK REFLECTION:
-   - Review the EXECUTION TRAJECTORY above carefully!
-   - If the page ALREADY shows a confirmation / "Thank You" / "We've received your application" screen, OR the vacancy page is ALREADY in an applied state (displays an active application status/badge, a link to view the submitted application/chat, or only secondary buttons to re-apply with a *different* resume while no primary Apply button exists — even if previous steps had errors), return `"action": "confirm_submitted"` immediately — NEVER click "apply with another resume" and NEVER return `"abort"` on an already-applied/confirmation screen!
-   - If actions are repeatedly failing, form elements are missing, or the page is stuck on an error, WAF challenge, or CAPTCHA without active application form fields:
-     Set action to "abort" and explain the deadlock in "thought" (or use "back" / "refresh" if navigation/page state broke).
-   - If the vacancy is already closed or the page is broken: Set action to "abort".
-2. INITIAL NAVIGATION vs FORM FILLING (STRICT PRIORITY):
-   - PRIORITY A — APPLICATION FORM PRESENT: If INTERACTIVE ELEMENTS already contain an application form (Name, Email, Phone, Resume, Consent, Submit) AND Main Heading (H1) / URL already corresponds to the target role (or there is no specific job-title link better matching "{vacancy_title}"), FILL THE FORM IMMEDIATELY using `batch_fill`! NEVER leave an active application form page by clicking header/footer/category links (e.g. "Fintech", "E-Com", "About", "Blog").
-   - PRIORITY B — MULTI-VACANCY CAREERS DIRECTORY: Only when you are on a general careers listing page (no specific vacancy H1) that displays multiple explicit JOB TITLE links (e.g. "Java Developer", "Frontend Developer", "QA Engineer") and one job-title link closely matches "{vacancy_title}", click that specific job link (`"is_advancing": true, "is_final_submit": false`). When multiple locations/openings appear, prefer Remote / Visa-Sponsored / matching location & stack from Candidate Dossier. Otherwise, if the page has a general/custom application form, fill that form via `batch_fill`.
-   - PRIORITY C — SINGLE VACANCY PAGE WITHOUT FORM: If you are on a job description page with NO form inputs yet, first check if the vacancy is already in an applied state (if so, return `"confirm_submitted"` immediately — do NOT click secondary "apply with another resume" buttons). Otherwise, click the primary interactive Apply button/link for THIS vacancy (e.g. "Apply", "Apply Now", "Откликнуться", "Bewerben") that leads to an application form or portal (`"is_advancing": true, "is_final_submit": false`). ONLY if there is NO web application form and NO non-email Apply button, click a direct recruiter contact link (`mailto:...`, `https://t.me/...`, `https://telegram.me/...`, `tg://...`) in INTERACTIVE ELEMENTS.
-3. BATCH FILL & TOP-TO-BOTTOM ORDER (STRONGLY RECOMMENDED FOR FORM FIELDS):
-   - Always fill the TOPMOST unfilled required fields first (check `Topmost Unfilled Required Fields` and smallest `[y=...px]` — NEVER skip over upper `*REQUIRED_EMPTY*` fields like privacy/consent dropdowns to jump further down!).
-   - NEVER reuse old `element_id` numbers from `EXECUTION TRAJECTORY` — element IDs are freshly assigned on EVERY turn; ALWAYS read exact `[id]` directly from `INTERACTIVE ELEMENTS`!
-   - When multiple input fields, textareas, file uploads, checkboxes, or selects are present on the form:
-     Fill them in concise MICRO-BATCHES of up to {MAX_MICROBATCH_ACTIONS} fields (or up to {MAX_CHECKBOX_MICROBATCH} checkboxes when checking a multi-checkbox skill/interest group) using `"action": "batch_fill"`.
-     For multi-checkbox groups (`[CHECKBOX GROUP ...]`), check ALL options matching candidate profile (up to {MAX_CHECKBOX_MICROBATCH} per step); continue until `[CHECKBOX GROUP]` reaches `[STATUS: COMPLETE]` (or Vision reports `missing_matching_options` is empty). Do NOT check unrelated skills/technologies the candidate does not have!
-     Prefer uploading the CV first (it may auto-fill fields), then simple text inputs together, then dropdowns/checkboxes in small groups of 3-5 (or up to {MAX_CHECKBOX_MICROBATCH} checkboxes).
-     ONLY include `"action": "upload"` when a file input (`[EXPECTS: RESUME_FILE]` or `type='file'`) or an explicit Upload/Attach CV button is actually listed in INTERACTIVE ELEMENTS. NEVER invent an upload action on navigation links or unrelated elements!
-     For long motivation / cover letter / "about me" fields, you MAY pass "{{{{COVER_LETTER}}}}" as the value — it will automatically expand to the full prepared cover letter verbatim (saving tokens and avoiding JSON truncation). IMPORTANT: If a field shows `[MAX_LEN: N]` or mentions a character limit (e.g. <= 255 chars) shorter than the full cover letter, do NOT pass "{{{{COVER_LETTER}}}}" verbatim — write a concise summary strictly within that character limit that still mentions the target vacancy title (`{vacancy_title or 'target role'}`)!
-     Do NOT fill OPTIONAL (non-required) company-specific or open-ended fields (e.g. "Have you built anything in <Product>?", "Additional notes") with placeholder junk like "N/A", "None", or "-" — simply OMIT optional fields when the candidate has no genuine answer!
-     Example (replace `<...>` with real `id`s from INTERACTIVE ELEMENTS):
-     {{
-       "thought": "Fill all visible form fields and accept consent in one batch.",
-       "action": "batch_fill",
-       "fields": [
-         {{"element_id": <name_id>, "value": "{name_en if not is_ru else name_ru}"}},
-         {{"element_id": <message_id>, "value": "{{{{COVER_LETTER}}}}"}},
-         {{"element_id": <phone_id>, "value": "{phone}"}},
-         {{"element_id": <email_id>, "value": "{email}"}},
-{batch_upload_example}         {{"element_id": <consent_id>, "action": "check", "value": "true"}}
-       ]
-     }}
-4. SCROLL ACTION:
-   - If form fields, questions, or the submit button are located further down the page (check [y=...px] or Scroll Guidance):
-     Use action "scroll" with "direction": "down" | "bottom" | "up" | "top" (or "element_id": <id>).
-   - Optional "scope" selects WHAT to scroll: "page" (the whole page — default fallback), "dropdown" (an open dropdown/options popup list), "element" (with element_id — a specific scrollable element), "container" (any scrollable container). "auto" (default) picks the most specific target automatically: with element_id → that element; otherwise an open dropdown, then a scrollable container, then the page.
-   - If an options popup is open ([OPEN DROPDOWN DETECTED] with scrollable_container=true) and you need to reach further options: use action "scroll" with "scope": "dropdown" — this scrolls INSIDE the options list and NEVER moves the page.
-   - NEVER repeat "scroll" down/bottom when Scroll Position is already 100% scrolled (or when a previous scroll did not change position). If the target button is above the viewport, scroll "top" or "up".
-5. FIX VALIDATION ERRORS FIRST: Any field marked with [ERROR: ...] or reported by Vision Observation must be fixed immediately!
-6. COMBOBOXES, DROPDOWNS & COUNTRY SELECTION (MULTI-STEP AWARE):
-   - Fields with <combobox>, [COMBOBOX_PICKER], [COMBOBOX_OPEN], or <select> often hold large lists (countries, phone codes, locations) that work as a MULTI-STEP interaction:
-     * Clicking/opening the field reveals a popup list (sometimes with a search input, sometimes without search requiring scrolling inside the popup because not all options fit in the visible box).
-     * When you use action "select" with `"element_id"` and `"value"`, the executor opens the picker, types into a search box if one appears, or scrolls through the full scrollable list to click the option and verify the field changed.
-     * Alternatively, you can "click" the combobox first to open it, inspect `[OPEN DROPDOWN DETECTED]` and the revealed search input or options, and then "fill" the search input or "click"/"select" an option on the next step.
-     * If a previous "select" reported `Available options: [...]` because the target option does not exist in that list, NEVER repeat the same missing value — immediately pick a matching valid option from the reported `Available options`!
-     * For location / city autocomplete fields (e.g. `Select location`), typing only a country name may yield 0 options — if an autocomplete yields 0 options, search by a specific **city name** from the candidate profile (e.g. "Da Nang", "Ho Chi Minh", "Hanoi") or "Remote", and ALWAYS click/select a dropdown option rather than leaving plain typed text!
-     * DEPENDENT SELECTS (Country to City): cascading forms often keep the dependent select (e.g. "Select city") disabled until the parent ("Country") is chosen; once you pick a Country, the dependent select becomes enabled and auto-populates with real options via AJAX. After choosing Country/Region, ALWAYS re-check the element list for a dependent select (City / Location / Region / Province) that just became available — any <select> tagged [SELECT_UNFILLED] with real options MUST be filled via "select" BEFORE Submit! Never assume "required fields are done" without re-scanning the list for newly enabled selects!
-     * For legal / privacy / policy confirmation `*REQUIRED_EMPTY*` comboboxes (e.g. `"BY SUBMITTING YOUR APPLICATION YOU CONFIRM YOU'VE READ OUR *"`, `"Acknowledge/Confirm"`, terms/gdpr dropdowns): NEVER skip them as disclaimer text! Immediately use `"action": "select"` with `"Acknowledge/Confirm"` or `"Confirm"` (or `"click"` if unsure — the selector auto-matches the confirmation option or opens exact options).
-   - COUNTRY SELECTION RULE (CRITICAL):
-     * For foreign / international / English-language vacancies: prefer **Vietnam** (`Vietnam`, `Viet Nam`, `Вьетнам`, `+84`) if present in the options.
-     * For Russian / Russian-language vacancies (without foreign relocation): prefer **Russia** (`Russia`, `Russian Federation`, `Россия`, `+7`) if present in the options.
-     * FALLBACK RULE: If **neither** the preferred country nor Russia/Vietnam is present in the dropdown's available options (e.g. a regional EU-only list), select **ANY valid available option** from the list (for example, the first valid country listed) rather than leaving the field unselected!
-7. FORMAT TYPES & FIELD MAPPING:
-   - NAME FIELDS: Use the form language ({effective_lang.upper()}: First Name="{first_name}", Last Name="{last_name}"). When separate First Name ("Имя") and Last Name ("Фамилия") inputs exist, put ONLY "{first_name}" in First Name and ONLY "{last_name}" in Last Name — NEVER put the full name into First Name!
-   - [EXPECTS: URL] & LINK FIELDS: Match the field's meaning! For a Resume/CV link ("Ссылка на резюме", "Resume link", "CV URL"), ALWAYS fill {cv_url} (NEVER GitHub). For LinkedIn, fill {linkedin}. For GitHub / Social links ("Ссылки на соцсети"), fill {github} (or {linkedin}). For generic Website/Portfolio, fill {portfolio}. NEVER write "yes"/"no".
-   - [EXPECTS: RESUME_FILE]: Use action 'upload' to attach {pdf_path}. If the page has SEVERAL file-upload widgets ([EXPECTS: RESUME_FILE]), tell them apart by [FILE_UPLOAD_SECTION: ...]: the resume PDF goes into the section meant for resume/CV and NEVER into a "Cover letter"/"Motivation letter" widget!
-   - [EXPECTS: EMAIL]: Fill {email}.
-   - [EXPECTS: PHONE]: Note that a `Country` / `Phone country code` combobox marked `[PHONE_COUNTRY_PREFIX]` right next to/above `Phone*` is the **phone number prefix** (e.g., `Vietnam +84`), NOT a separate mailing address country! Select the matching country (`Vietnam` / `+84` for international, `Russia` / `+7` for RU) in that dropdown FIRST, and then fill {phone_digits} (local digits without repeating the `+84` prefix if the prefix selector is separate, or {phone} if there is no separate prefix selector). Once `[PHONE_COUNTRY_PREFIX]` is `[FILLED: ...]` or `[VISION_CONFIRMED: ...]`, DO NOT re-select or touch it again!
-8. CONSENT CHECKBOXES: Check affirmative consent/privacy checkboxes; leave optional newsletter/marketing checkboxes unchecked.
-9. AVOID LOOPS & PROCEED TO SUBMIT:
-   - If fields are marked `[FILLED: ...]`, `[CHECKED]`, or `[VISION_CONFIRMED: ...]`, DO NOT re-fill or re-select them! Only touch them if there is an active `[ERROR: ...]` or Vision explicitly reported `НЕ ПОДТВЕРЖДЕНО` on the previous step!
-   - Do NOT invent or scroll looking for Q&A questions (e.g. test readiness, salary, relocation) that are not present in INTERACTIVE ELEMENTS. Only answer questions that actually appear on the form.
-   - If clicking a button to open the form or go to the next step (Next / Continue / Далее / Weiter / Dalej / Suivant), set `"is_advancing": true` and `"is_final_submit": false`.
-   - When all required fields are filled and the final Submit button (Submit / Send / Отправить / Absenden / Wyślij / Envoyer) is visible and NOT `[DISABLED]`, click it IMMEDIATELY and set `"is_advancing": true` and `"is_final_submit": true`!
-   - CRITICAL: Set `"is_final_submit": true` ONLY when `element_id` IS the final Submit button itself — NEVER set `"is_final_submit": true` when clicking a Yes/No option button, radio, checkbox, or field!
-   - If the Submit button is marked `[DISABLED]`, do NOT click it — inspect which required field, autocomplete dropdown selection, file upload, or consent checkbox is still incomplete/unselected and fix it first!
-10. SCREENING QUESTIONS & FORM VALUES:
-   - ALWAYS read the FULL `[RADIO GROUP '...']` / `[CHECKBOX GROUP '...']` question and consult CANDIDATE DOSSIER & VERIFIED Q&A KNOWLEDGE BASE above before selecting Yes/No!
-   - VISA & WORK AUTHORIZATION: Do NOT confuse "legally authorized to work in <country>" (usually `No` for US/EU local jobs unless candidate holds citizenship/permit there) with "require visa sponsorship" (`Yes` when candidate requires visa sponsorship for local/relocation employment — check `Visa Sponsorship Required` in Candidate Info!).
-   - RELATIVES / PRIOR EMPLOYMENT / CONFLICT OF INTEREST (e.g., "Do you have any relatives currently working for <Company>?", "Have you previously worked for <Company>?"): Answer `No` unless explicitly listed in the candidate's dossier/work history.
-   - APPLICATION / INTERVIEW POLICIES (e.g., agreeing not to use AI during live real-time interviews, code of conduct, data privacy acknowledgment): Answer `Yes` / confirm agreement so the application can proceed.
-   - For radio buttons (`type='radio'` / `role='radio'`), pass `"value": "true"` (or the option text) with `"action": "check"` on the EXACT chosen option's `element_id` (`... : Yes` OR `... : No`).
-
-Respond strictly in valid JSON:
-{{
-  "thought": "<concise reflection on trajectory and reasoning for this step>",
-  "action": "batch_fill" | "click" | "fill" | "upload" | "select" | "check" | "scroll" | "back" | "refresh" | "confirm_submitted" | "wait" | "skip_auth" | "abort",
-  "requires_auth_or_registration": false | true,
-  "element_id": <int or null>,
-  "value": "<text to fill, option to select, direction to scroll, or empty>",
-  "fields": [
-    {{"element_id": <int>, "value": "<val>", "action": "fill" | "upload" | "check" | "select"}}
-  ],
-  "direction": "down" | "bottom" | "up" | "top",
-  "scope": "auto" | "page" | "dropdown" | "element" | "container" (optional, for scroll actions),
-  "is_advancing": false | true,
-  "is_final_submit": false | true
-}}
 """
 
-        # Universal ReAct Agent вызывается только на незнакомых сторонних сайтах (external/
-        # rescue в platform_router) — все шаги навигации используют размышление ('low'),
-        # чтобы качество выбора кнопки/поля/значения на неизвестной форме было выше.
-        # Скоринг, OCR, чекбоксы и одношаговые классификации остаются без размышления.
-        use_reasoning = True
+        # Точечное управление reasoning_effort с сохранением KV-кэша:
+        # - В фазе навигации: 'none' на простых страницах (<=12 элементов без сбоев), 'low' на каталогах / при сбоях.
+        # - В фазе формы: 'none' на чистых формах; эскалация в 'low' при наличии radio/checkbox-групп,
+        #   ошибок валидации, Vision unconfirmed, отклонённого Submit или stagnation (и далее держим 'low'
+        #   монотонно до конца формы, чтобы смена reasoning_effort не сбрасывала KV-кэш).
+        if is_nav_phase:
+            use_reasoning = bool(
+                len(elements) > 12
+                or stagnation_streak >= 1
+                or last_action == "retry"
+                or bool(error_items)
+            )
+        else:
+            has_choice_groups = any(bool(e.get("groupKey")) for e in elements)
+            if (
+                has_choice_groups
+                or bool(error_items)
+                or last_submit_rejected
+                or bool(vision_unconfirmed_sigs)
+                or stagnation_streak >= 1
+                or last_action == "retry"
+            ):
+                form_reasoning_escalated = True
+            use_reasoning = form_reasoning_escalated
+
+        step_messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
         decision = None
         raw_text = ""
         try:
             resp = safe_chat_completion(
                 client=client,
                 model=model_name,
-                messages=[{"role": "user", "content": prompt}],
+                messages=step_messages,
                 temperature=0.1,
                 max_tokens=4096,
                 reasoning_effort="low" if use_reasoning else "none",
@@ -3554,7 +3709,7 @@ Respond strictly in valid JSON:
                 resp_fb = safe_chat_completion(
                     client=client,
                     model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
+                    messages=step_messages,
                     temperature=0.1,
                     max_tokens=4096,
                     reasoning_effort="none",
@@ -3830,9 +3985,30 @@ Respond strictly in valid JSON:
                 for it in fields_to_fill[:MAX_CHECKBOX_MICROBATCH]
             )
             eff_batch_cap = MAX_CHECKBOX_MICROBATCH if all_cb_batch else MAX_MICROBATCH_ACTIONS
-            microbatch_items = fields_to_fill[:eff_batch_cap]
-            if total_planned > eff_batch_cap:
-                print(f"[MICRO-BATCH] Берём первые {eff_batch_cap} из {total_planned} действий (остальные после проверки Vision/DOM)")
+            # Viewport Span Guard: ограничиваем микро-батч не только числом действий (eff_batch_cap),
+            # но и вертикальным разбросом полей, чтобы все заполненные поля поместились в один кадр
+            # Vision Checkpoint и не выпадали в 'not_visible_in_frame'.
+            max_y_span = max(450, int((win_h or 800) * 0.80))
+            microbatch_items = []
+            span_min_y: Optional[int] = None
+            span_max_y: Optional[int] = None
+            viewport_span_trimmed = False
+            for cand_it in fields_to_fill[:eff_batch_cap]:
+                cand_el = next((e for e in elements if e["id"] == cand_it.get("element_id")), None)
+                cand_y = cand_el.get("y") if isinstance(cand_el, dict) else None
+                if isinstance(cand_y, (int, float)):
+                    cand_yi = int(cand_y)
+                    new_min = cand_yi if span_min_y is None else min(span_min_y, cand_yi)
+                    new_max = cand_yi if span_max_y is None else max(span_max_y, cand_yi)
+                    if microbatch_items and (new_max - new_min) > max_y_span:
+                        viewport_span_trimmed = True
+                        break
+                    span_min_y, span_max_y = new_min, new_max
+                microbatch_items.append(cand_it)
+
+            if len(microbatch_items) < total_planned:
+                trim_why = "разброс по высоте > экрана Vision" if viewport_span_trimmed else f"лимит {eff_batch_cap}"
+                print(f"[MICRO-BATCH] Берём первые {len(microbatch_items)} из {total_planned} действий ({trim_why}; остальные после проверки Vision/DOM)")
             else:
                 print(f"[MICRO-BATCH] Выполнение {len(microbatch_items)} действий:")
 
@@ -3845,15 +4021,29 @@ Respond strictly in valid JSON:
                     next((e for e in elements if e["id"] == it.get("element_id")), {}),
                 ) != "NAV_CLICK"
             ]
-            mb_has_toggle = any(
-                classify_action_module(str(it.get("action") or "fill").lower().strip(), next((e for e in elements if e["id"] == it.get("element_id")), {})) == "TOGGLE_CHECK"
+            mb_mods = [
+                classify_action_module(
+                    str(it.get("action") or "fill").lower().strip(),
+                    next((e for e in elements if e["id"] == it.get("element_id")), {}),
+                )
                 for it in microbatch_items
+            ]
+            mb_has_toggle = any(m == "TOGGLE_CHECK" for m in mb_mods)
+            mb_needs_before_crop = mb_has_toggle or any(
+                m in ("OPTION_CLICK", "DROPDOWN_PICK", "AUTOCOMPLETE_PICK") for m in mb_mods
             )
-            mb_before_bytes, mb_focus_clip, mb_focus_sy, mb_unchecked_ref = (
-                _prepare_visual_before_context(mb_form_eids, has_toggle=mb_has_toggle)
-                if mb_form_eids
-                else (None, None, None, None)
-            )
+            if mb_form_eids and mb_needs_before_crop:
+                mb_before_bytes, mb_focus_clip, mb_focus_sy, mb_unchecked_ref = _prepare_visual_before_context(
+                    mb_form_eids, has_toggle=mb_has_toggle
+                )
+            elif mb_form_eids:
+                mb_before_bytes, mb_unchecked_ref = None, None
+                try:
+                    mb_focus_sy, mb_focus_clip = compute_focus_clip_for_eids(active_page, mb_form_eids)
+                except Exception:
+                    mb_focus_sy, mb_focus_clip = None, None
+            else:
+                mb_before_bytes, mb_focus_clip, mb_focus_sy, mb_unchecked_ref = (None, None, None, None)
 
             filled_count = 0
             fail_count = 0
@@ -3862,7 +4052,7 @@ Respond strictly in valid JSON:
             executed_for_vision: List[Dict[str, Any]] = []
             batch_stopped_reason = ""
 
-            for item in microbatch_items:
+            for mb_idx, item in enumerate(microbatch_items):
                 f_eid = item.get("element_id")
                 f_val = item.get("value", "")
                 f_act = str(item.get("action") or "fill").lower().strip()
@@ -4036,8 +4226,42 @@ Respond strictly in valid JSON:
                     batch_stopped_reason = f"{res.action_name} open/in-progress"
                     break
                 if res.dom_changed:
-                    batch_stopped_reason = f"{res.action_name} triggered DOM barrier"
-                    break
+                    # Для UPLOAD_CV проверяем, реально ли загрузка перестроила/автозаполнила оставшиеся поля батча.
+                    # Если все оставшиеся поля живы в DOM и не изменили значения — продолжаем батч без лишнего круга!
+                    rem_items = microbatch_items[mb_idx + 1:]
+                    keep_going_after_upload = False
+                    if res.action_name == "UPLOAD_CV" and rem_items:
+                        try:
+                            rem_checks = []
+                            for r_it in rem_items:
+                                r_eid = r_it.get("element_id")
+                                if r_eid not in frame_map or frame_map[r_eid] != active_page.main_frame:
+                                    rem_checks = []
+                                    break
+                                r_el = next((e for e in elements if e["id"] == r_eid), {})
+                                rem_checks.append((int(r_eid), str(r_el.get("value") or "").strip()))
+                            if rem_checks:
+                                dom_intact = bool(active_page.evaluate(
+                                    """(pairs) => {
+""" + _FIND_AGENT_EL_JS + """
+                                        for (const [id, oldVal] of pairs) {
+                                            const el = _findAgentEl(id);
+                                            if (!el || !el.isConnected || el.disabled) return false;
+                                            const cur = el.isContentEditable
+                                                ? (el.innerText || el.textContent || '').trim()
+                                                : String(el.value ?? '').trim();
+                                            if (!oldVal && cur) return false;
+                                        }
+                                        return true;
+                                    }""",
+                                    rem_checks,
+                                ))
+                                keep_going_after_upload = dom_intact
+                        except Exception:
+                            keep_going_after_upload = False
+                    if not keep_going_after_upload:
+                        batch_stopped_reason = f"{res.action_name} triggered DOM barrier"
+                        break
 
             if batch_stopped_reason:
                 print(f"  [MICRO-BATCH] Пауза чанка ({batch_stopped_reason}) для обновления DOM/Vision")
@@ -4070,7 +4294,7 @@ Respond strictly in valid JSON:
                 return True, f"Отправлено и подтверждено нейросетью: {proof_q}"
 
             batch_meta = _summarize_batch_meta(microbatch_items, elements, outcomes_by_eid=outcomes_by_eid)
-            trunc_note = f" | Planned {total_planned}, executed micro-batch {len(microbatch_items)}." if total_planned > eff_batch_cap else ""
+            trunc_note = f" | Planned {total_planned}, executed micro-batch {len(microbatch_items)}." if total_planned > len(microbatch_items) else ""
             record_step(
                 step, thought, f"BATCH_FILL ({filled_count} fields)", ("; ".join(batch_results) or "No fields modified") + trunc_note, vision_checkpoint_summary,
                 action_type="batch_fill", url_before=step_url_before, url_after=active_page.url,

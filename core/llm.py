@@ -668,7 +668,10 @@ def llm_json_call_with_recovery(client, model_name, messages, parse_fn, *, tempe
         elif isinstance(data, dict):
             if str(data.get("verdict") or "") == "Извлечено из ответа модели":
                 incomplete = True
-            elif any(not data.get(f) for f in required_fields):
+            elif any(
+                (f not in data) or (not isinstance(data.get(f), bool) and not data.get(f))
+                for f in required_fields
+            ):
                 incomplete = True
         if data is not None and not incomplete:
             return data, _build_llm_recovery_stats(model_name, t_start, total_prompt_tokens, total_completion_tokens)
@@ -919,6 +922,141 @@ def parse_general_json(raw_text):
     - Опечатки с висячими запятыми перед } и ]
     """
     return _parse_json_value(raw_text, expected_types=(dict,))
+
+
+def classify_http_error_page_content(
+    *,
+    url: str,
+    http_status: int,
+    page_title: str = "",
+    headings: Optional[list] = None,
+    forms_count: int = 0,
+    inputs_count: int = 0,
+    buttons: Optional[list] = None,
+    body_text: str = "",
+    body_len: int = 0,
+    client=None,
+    model_name: str = "",
+) -> dict:
+    """
+    Семантически проверяет страницу, вернувшую HTTP >= 400 (например, HTTP 404 у SPA/Next.js
+    с некорректным статусом ответа): действительно ли это страница ошибки/недоступности,
+    или браузер отрендерил полноценный рабочий контент (открытую вакансию, форму отклика,
+    карьерный портал и т.п.).
+
+    Возвращает dict:
+      {
+        "has_live_content": bool,
+        "page_type": "live_vacancy_or_form" | "live_content" | "error_not_found"
+                     | "closed_or_archived" | "access_denied_or_bot_wall"
+                     | "empty_or_broken" | "llm_unavailable",
+        "reason": str,
+      }
+    При недоступности LLM безопасно возвращает has_live_content=False (без эвристик).
+    """
+    try:
+        resolved_model = (model_name or os.environ.get("LLM_MODEL", "")).strip()
+        base_url = "http://127.0.0.1:1235/v1"
+        if client is None or not resolved_model:
+            from pathlib import Path
+            cfg_path = Path(_get_data_file("config.json"))
+            if not cfg_path.exists():
+                cfg_path = Path("./config.json").resolve()
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+            base_url = (cfg.get("lm_studio_url") or base_url).strip()
+            if not resolved_model:
+                resolved_model = (cfg.get("model_name") or "").strip()
+        if not resolved_model:
+            return {
+                "has_live_content": False,
+                "page_type": "llm_unavailable",
+                "reason": "Не настроена модель LLM для проверки страницы",
+            }
+        if client is None:
+            client = get_llm_client(base_url)
+
+        headings_list = [str(h).strip()[:160] for h in (headings or []) if str(h).strip()][:8]
+        buttons_list = [str(b).strip()[:80] for b in (buttons or []) if str(b).strip()][:15]
+        snippet = (body_text or "").strip()[:2200]
+        total_len = int(body_len or len(snippet))
+
+        prompt = (
+            "Ты семантический валидатор загрузки веб-страниц для браузерного агента поиска работы.\n"
+            f"Сервер вернул HTTP {http_status} при переходе на URL, но иногда SPA/SSR-сайты (Next.js, Nuxt и др.) "
+            "отдают HTTP 404/4xx по ошибке роутинга, одновременно рендеря в браузере полноценную рабочую страницу.\n"
+            "Определи по фактическому содержимому DOM, загрузилась ли реальная рабочая страница или это настоящая страница ошибки.\n\n"
+            f"URL: {url}\n"
+            f"HTTP status: {http_status}\n"
+            f"Title: {page_title[:200]}\n"
+            f"Headings (h1-h3): {json.dumps(headings_list, ensure_ascii=False)}\n"
+            f"Forms count: {int(forms_count)}, visible inputs/selects/textareas: {int(inputs_count)}, body text length: {total_len}\n"
+            f"Visible buttons/CTA: {json.dumps(buttons_list, ensure_ascii=False)}\n"
+            f"Visible page text excerpt:\n{snippet}\n\n"
+            "КРИТЕРИИ:\n"
+            "- has_live_content = true ТОЛЬКО если ОСНОВНОЙ контент страницы — это реальная рабочая страница "
+            "(открытая вакансия с описанием и/или формой отклика, рабочий карьерный портал, список вакансий или целевой контент, с которым можно работать).\n"
+            "- has_live_content = false если ОСНОВНОЕ сообщение страницы — это ошибка/недоступность: "
+            "страница не найдена (404), вакансия удалена/закрыта/в архиве, доступ запрещён (403), антибот/Cloudflare/WAF-заглушка, "
+            "ошибка сервера (5xx) или пустой/сломанный экран — ДАЖЕ ЕСЛИ вокруг сообщения об ошибке есть шапка сайта, меню навигации, поиск, футер или ссылка «Перейти на главную / другие вакансии».\n\n"
+            "Верни строго JSON:\n"
+            '{"has_live_content": true/false, '
+            '"page_type": "live_vacancy_or_form" | "live_content" | "error_not_found" | "closed_or_archived" | "access_denied_or_bot_wall" | "empty_or_broken", '
+            '"reason": "1 короткое предложение на русском"}'
+        )
+
+        parsed, _stats = llm_json_call_with_recovery(
+            client,
+            resolved_model,
+            [
+                {"role": "system", "content": "Анализируй содержимое страницы по смыслу и отвечай строго валидным JSON."},
+                {"role": "user", "content": prompt},
+            ],
+            parse_general_json,
+            temperature=0.0,
+            max_tokens=500,
+            task_name="http_error_page_check",
+            context_label=f"HTTP {http_status} {url[:80]}",
+            max_repair_attempts=1,
+            required_fields=("has_live_content",),
+        )
+        if not isinstance(parsed, dict) or "has_live_content" not in parsed:
+            return {
+                "has_live_content": False,
+                "page_type": "llm_unavailable",
+                "reason": "LLM не вернула валидный JSON при проверке HTTP-ошибки",
+            }
+
+        page_type = str(parsed.get("page_type") or "").strip().lower()
+        error_types = {
+            "error_not_found",
+            "closed_or_archived",
+            "access_denied_or_bot_wall",
+            "empty_or_broken",
+        }
+        raw_flag = parsed.get("has_live_content")
+        if isinstance(raw_flag, str):
+            has_live = raw_flag.strip().lower() == "true"
+        else:
+            has_live = bool(raw_flag)
+        if page_type in error_types:
+            has_live = False
+        if not page_type:
+            page_type = "live_content" if has_live else "error_not_found"
+
+        reason = str(parsed.get("reason") or "").strip()[:240]
+        return {
+            "has_live_content": has_live,
+            "page_type": page_type,
+            "reason": reason,
+        }
+    except Exception as e:
+        print(f"[Navigation] Ошибка LLM при проверке содержимого HTTP {http_status} ({url}): {e}")
+        return {
+            "has_live_content": False,
+            "page_type": "llm_unavailable",
+            "reason": str(e),
+        }
+
 
 def llm_analyze_ats_page(client, model_name, page_url, page_title, page_snippet, interactive_elements):
     """
@@ -1613,7 +1751,8 @@ def auto_learn_and_save_qa_answer(
      * разовый контекстный ответ под конкретную вакансию/компанию/рекрутера (имя конкретного рекрутера/бота, разовый бюджет/сроки пилота, согласие на нестандартную сдельную оплату или отсутствие оклада в 1-й месяц конкретной компании, отказ от офиса в одном конкретном городе, если общий отказ от офиса уже есть в базе);
      * ответ на теоретический экзаменационный/тестовый вопрос или практический кейс (жизненный цикл Spring-бина, SQL/алгоритм, архитектура конкретной задачи парсинга);
      * громоздкая «простыня»-ответ сразу на большой блок разнородных скрининговых вопросов (если почти все факты уже есть в базе);
-     * прямой дубль факта, который уже полностью покрыт одной из существующих записей без новой информации.
+     * прямой дубль факта, который уже полностью покрыт одной из существующих записей без новой информации;
+     * ответ по локации/стране/городу/контактам, если в базе уже есть правило с разделением для РФ и зарубежных вакансий (не создавай противоречащих дублей).
    - `should_save`: `true` только для новых устойчивых переиспользуемых фактов о кандидате (включая ответы «Да»/«Нет» на закрытые вопросы — тогда сформулируй из пары «вопрос + Да/Нет» полноценный понятный факт!).
 2. Если `should_save` == `true`, СТРОГО проверь СУЩЕСТВУЮЩИЕ ЗАПИСИ БАЗЫ Q&A выше:
    - Устанавливай `"action": "merge"` и `"merge_index": <int>` ТОЛЬКО если существующая запись отвечает на **ТОТ ЖЕ конкретный вопрос и тот же аспект** (её `answer` уже прямо отвечает на ВОПРОС выше)!
@@ -1622,7 +1761,7 @@ def auto_learn_and_save_qa_answer(
      * Вопрос про конкретный мессенджер/канал связи (например MAX) НЕ объединяй с ФИО или с другим каналом!
    - Если точной совпадающей по аспекту записи в базе нет -> установи `"action": "create"`, `"merge_index": null`.
 3. Поле `"keywords"`: 1-3 конкретные (НЕ общие вроде «связь» или «опыт работы») ключевые формулировки (в нижнем регистре, RU и/или EN), точно отражающие суть и аспект вопроса.
-4. Поле `"concise_answer"`: один лаконичный, самодостаточный ответ-факт от 1-го лица (1-2 коротких предложения, до ~220 символов) без воды, без имён конкретных рекрутеров/компаний, без длинных тире («—») и без точки в конце (если `action == "create"`, именно он сохранится в базу для последующего просмотра/правки пользователем).
+4. Поле `"concise_answer"`: один лаконичный, самодостаточный ответ-факт от 1-го лица (1-2 коротких предложения, до ~220 символов) без воды, без имён конкретных рекрутеров/компаний, без длинных тире («—») и без точки в конце; НЕ додумывай и не добавляй в `concise_answer` факты (например, страну или город), которых не было в `ДАННЫЙ ОТВЕТ` (если `action == "create"`, именно он сохранится в базу для последующего просмотра/правки пользователем).
 
 Ответь СТРОГО валидным JSON:
 {{
@@ -2391,7 +2530,12 @@ def build_candidate_knowledge_context(cand=None, lang="ru", resume_text: str = "
             ("linkedin", "LinkedIn"),
             ("portfolio", "Portfolio" if is_en else "Портфолио"),
             ("city_en" if is_en else "city_ru", "City" if is_en else "Город"),
-            ("location", "Location" if is_en else "Локация"),
+            (
+                ("location" if cand.get("location") else "location_foreign")
+                if is_en
+                else ("location_ru" if cand.get("location_ru") else ("city_ru" if cand.get("city_ru") else "location")),
+                "Location" if is_en else "Локация",
+            ),
             ("citizenship" if is_en else "citizenship_ru", "Citizenship" if is_en else "Гражданство"),
             ("work_authorization", "Work Authorization" if is_en else "Разрешение на работу"),
             ("english_level", "English" if is_en else "Английский"),
@@ -2450,10 +2594,15 @@ def build_candidate_knowledge_context(cand=None, lang="ru", resume_text: str = "
         ]
         if general_block:
             parts.append(f"ОБЩИЕ ДАННЫЕ СОИСКАТЕЛЯ:\n{general_block}")
+        ru_loc_hint = str(cand.get("location_ru") or cand.get("city_ru") or "").strip() if isinstance(cand, dict) else ""
+        ru_loc_suffix = f" ({ru_loc_hint})" if ru_loc_hint else ""
         parts.append(
             "КОНТЕКСТНЫЕ ПРАВИЛА (ТЕЛЕФОН И ПРИВАТНОСТЬ ЛОКАЦИИ):\n"
             "- Если в Q&A или общих данных указаны раздельные контакты/города для РФ и зарубежных вакансий, выбирай вариант под язык и регион компании.\n"
-            "- Локация: НЕ упоминать город и страну проживания, если работодатель прямо об этом не спросил! Для российских компаний никогда не упоминать нахождение за границей."
+            f"- Локация для российских / русскоязычных компаний (РФ / СНГ): кандидат находится в РОССИИ{ru_loc_suffix} и работает с территории РФ. "
+            "На любые вопросы о проживании или готовности работать с территории РФ / только из РФ / из РФ, РБ, Армении, Казахстана (в т.ч. кнопки «Да»/«Нет») — подтверждай работу с территории РФ (выбирай «Да»)!\n"
+            "- КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать нахождение за границей (Вьетнам, Дананг и др.) в русскоязычных чатах, письмах и анкетах, даже если в других пунктах базы для EN-вакансий указана другая страна!\n"
+            "- Если работодатель прямо НЕ спрашивал про город и страну проживания — НЕ упоминай их вообще."
         )
         return "\n\n".join(parts)
 
@@ -4430,11 +4579,12 @@ def _build_chat_language_and_location_context(
             "- ЕСЛИ ПРЯМОГО ВОПРОСА О ЛОКАЦИИ НЕ БЫЛО: НЕ упоминай город и страну вообще!"
         )
     else:
+        ru_loc_hint = str(cand.get("location_ru") or cand.get("city_ru") or "г. Ленинск-Кузнецкий, Кемеровская область").strip()
         loc_instructions = (
             "КОНТЕКСТ: Русскоязычная компания (Россия / СНГ).\n"
-            "- ЛОКАЦИЯ: Находится в РОССИИ (г. Ленинск-Кузнецкий, Кемеровская область), гражданство РФ, полная удалёнка по МСК.\n"
-            "- ЕСЛИ задан вопрос о проживании в РФ/РБ (в т.ч. ['Да', 'Нет']) -> выбирай 'Да' / Ленинск-Кузнецкий.\n"
-            "- КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать Вьетнам, Дананг или нахождение за границей в русскоязычных чатах (даже если это написано в других пунктах базы для EN-вакансий)!\n"
+            f"- ЛОКАЦИЯ: Находится в РОССИИ ({ru_loc_hint}), гражданство РФ, работает с территории РФ, полная удалёнка по МСК.\n"
+            "- ЕСЛИ задан вопрос о проживании ИЛИ готовности работать с территории РФ / только из РФ / из РФ, РБ, Армении, Казахстана (в т.ч. кнопки ['Да', 'Нет']) -> ОБЯЗАТЕЛЬНО выбирай 'Да' (подтверждай работу с территории РФ)!\n"
+            "- КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать Вьетнам, Дананг или нахождение за границей в русскоязычных чатах (даже если в других пунктах базы для EN-вакансий указана другая страна — это правило имеет высший приоритет для РФ/СНГ)!\n"
             "- ЕСЛИ ПРЯМОГО ВОПРОСА О ЛОКАЦИИ НЕ БЫЛО: НЕ упоминай город и страну вообще!"
         )
     return lang, dossier, qa_context, loc_instructions

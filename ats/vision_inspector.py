@@ -40,11 +40,17 @@ def reset_post_submit_diff_context(token) -> None:
     except Exception:
         pass
 
-def prepare_high_quality_screenshot_b64(raw_bytes: bytes, max_width: int = 1600, quality: int = 95) -> str:
+def prepare_high_quality_screenshot_b64(
+    raw_bytes: bytes,
+    max_width: int = 1600,
+    quality: int = 95,
+    max_height: Optional[int] = None,
+    crop_bottom_px: Optional[int] = None,
+) -> str:
     """
-    Подготавливает скриншот высокого разрешения для Vision-модели (Qwen2.5-VL):
-    - Не делает 'кашу' из текста: сохраняет 100% оригинальный масштаб 1:1 для обычных экранов (<= 1600px).
-    - Для экранов сверхвысокого разрешения (Retina 2x / 4K) мягко масштабирует через Lanczos до 1600px.
+    Подготавливает скриншот высокого разрешения для Vision-модели:
+    - Сохраняет масштаб 1:1 для обычных экранов (<= max_width), при необходимости обрезает пустой
+      нижний хвост страницы (crop_bottom_px) и мягко ограничивает высоту (max_height) через Lanczos.
     - Использует quality=95 и subsampling=0 (4:4:4 full chroma), чтобы не было артефактов размытия
       вокруг мелкого текста (10-12px) и красных рамок ошибок валидации.
     """
@@ -52,12 +58,22 @@ def prepare_high_quality_screenshot_b64(raw_bytes: bytes, max_width: int = 1600,
         img = Image.open(io.BytesIO(raw_bytes))
         if img.mode in ("RGBA", "P"):
             img = img.convert("RGB")
-            
+
+        if crop_bottom_px is not None:
+            crop_h = int(crop_bottom_px)
+            if 500 <= crop_h < (img.height - 120):
+                img = img.crop((0, 0, img.width, crop_h))
+
+        scale = 1.0
         if img.width > max_width:
-            ratio = max_width / float(img.width)
-            new_height = int(float(img.height) * ratio)
-            img = img.resize((max_width, new_height), Image.Resampling.LANCZOS)
-            
+            scale = min(scale, max_width / float(img.width))
+        if max_height is not None and img.height > max_height:
+            scale = min(scale, max_height / float(img.height))
+        if scale < 0.999:
+            new_w = max(1, int(round(img.width * scale)))
+            new_h = max(1, int(round(img.height * scale)))
+            img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=quality, subsampling=0, optimize=True)
         return base64.b64encode(buf.getvalue()).decode("utf-8")

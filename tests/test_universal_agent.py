@@ -27,6 +27,13 @@ from playwright.sync_api import sync_playwright
 from agents import universal_agent
 
 
+def _join_messages(messages) -> str:
+    return "\n".join(
+        m.get("content", "") if isinstance(m.get("content"), str) else str(m.get("content", ""))
+        for m in (messages or [])
+    )
+
+
 def _make_llm_response(payload: dict):
     return SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload, ensure_ascii=False)))]
@@ -456,7 +463,7 @@ def test_sr_only_checkbox_portal_listbox_and_stagnation_vision():
             captured_prompts = []
 
             def fake_llm(client, model, messages, **kwargs):
-                captured_prompts.append(messages[0]["content"])
+                captured_prompts.append(_join_messages(messages))
                 idx = len(captured_prompts)
                 if idx in (1, 2):
                     return _make_llm_response({"thought": "bad batch", "action": "batch_fill", "fields": []})
@@ -711,7 +718,7 @@ def test_skips_auth_or_registration_wall_without_password_in_prompt():
     captured_prompts = []
 
     def fake_llm(*args, **kwargs):
-        captured_prompts.append(kwargs["messages"][0]["content"])
+        captured_prompts.append(_join_messages(kwargs.get("messages")))
         return _make_llm_response({
             "thought": "Page requires creating an account / logging in with password before applying.",
             "action": "skip_auth",
@@ -1261,7 +1268,7 @@ def test_dropdown_handler_llm_semantic_match_react_chip_and_phone_code():
     llm_calls = []
 
     def fake_dropdown_llm(client, model, messages, **kwargs):
-        prompt = messages[0]["content"]
+        prompt = _join_messages(messages)
         llm_calls.append(prompt)
         assert "PDF Aleksandr_Lindemann_CV_en.pdf" not in prompt, f"Leak from unrelated widget: {prompt}"
         if 'Requested Value: "B2"' in prompt:
@@ -1522,7 +1529,7 @@ def test_shadow_dom_disabled_submit_guard_and_async_autocomplete_dropdown():
                 step_counter = {"n": 0}
 
                 def fake_agent_llm(client, model, messages, **kwargs):
-                    prompt = messages[0]["content"]
+                    prompt = _join_messages(messages)
                     task_name = kwargs.get("task_name", "")
                     if task_name == "dropdown_option_match":
                         if "returned 0 dropdown options" in prompt:
@@ -1746,7 +1753,7 @@ def test_ashby_yes_no_button_groups_cover_letter_and_na_skip():
                 prompts_seen = []
 
                 def fake_llm(client, model, messages, **kwargs):
-                    prompts_seen.append(messages[0]["content"])
+                    prompts_seen.append(_join_messages(messages))
                     step_n["n"] += 1
                     cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
                     el_opt = next(e for e in cur_els if "built anything" in (e.get("label") or "").lower())
@@ -1913,7 +1920,7 @@ def test_submit_bypasses_preflight_vision_and_resets_cache_on_site_validation_er
                 prompts_seen = []
 
                 def fake_llm(client, model, messages, **kwargs):
-                    prompts_seen.append(messages[0]["content"])
+                    prompts_seen.append(_join_messages(messages))
                     step_n["n"] += 1
                     cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
                     el_email = next(e for e in cur_els if "email" in (e.get("label") or "").lower())
@@ -2253,7 +2260,7 @@ def test_rejected_submit_blocks_redundant_resubmit_and_surfaces_vision_feedback(
                 prompts_seen = []
 
                 def fake_llm(client, model, messages, **kwargs):
-                    prompts_seen.append(messages[0]["content"])
+                    prompts_seen.append(_join_messages(messages))
                     step_n["n"] += 1
                     cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
                     sub = next(e for e in cur_els if e.get("tag") == "button")
@@ -2404,7 +2411,7 @@ def test_vision_confirmed_allows_updating_text_and_captcha_enables_submit():
                 prompts_seen = []
 
                 def fake_llm(client, model, messages, **kwargs):
-                    prompts_seen.append(messages[0]["content"])
+                    prompts_seen.append(_join_messages(messages))
                     step_n["n"] += 1
                     cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
                     el_n = next(e for e in cur_els if "имя" in (e.get("label") or "").lower())
@@ -2557,7 +2564,7 @@ def test_submit_click_rotates_strategies_when_first_click_does_not_advance():
                 prompts_seen = []
 
                 def fake_llm(client, model, messages, **kwargs):
-                    prompts_seen.append(messages[0]["content"])
+                    prompts_seen.append(_join_messages(messages))
                     cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
                     sub = next(e for e in cur_els if e.get("tag") == "button")
                     return _make_llm_response({
@@ -2814,7 +2821,7 @@ def test_post_submit_diff_surfaces_newly_appeared_error_to_next_react_step():
                 prompts_seen = []
 
                 def fake_llm(client, model, messages, **kwargs):
-                    prompts_seen.append(messages[0]["content"])
+                    prompts_seen.append(_join_messages(messages))
                     step_n["n"] += 1
                     cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
                     el_tg = next(e for e in cur_els if "telegram" in (e.get("label") or "").lower())
@@ -2972,7 +2979,7 @@ def test_codingjobboard_delayed_new_tab_and_non_form_apply_button_not_closed():
                 urls_seen = []
 
                 def fake_llm(client, model, messages, **kwargs):
-                    prompt_txt = messages[0]["content"]
+                    prompt_txt = _join_messages(messages)
                     for line in prompt_txt.splitlines():
                         if line.startswith("- URL: "):
                             urls_seen.append(line)
@@ -3197,7 +3204,7 @@ def test_confirm_submitted_accepts_already_applied_state_and_prompt_warns_agains
                 page.set_content(html)
 
                 def fake_react_llm(client, model, messages, **kwargs):
-                    captured_prompts.append(messages[-1]["content"])
+                    captured_prompts.append(_join_messages(messages))
                     return _make_llm_response({
                         "thought": "Page is already in applied state, confirm instead of clicking second resume.",
                         "action": "confirm_submitted",
@@ -3400,7 +3407,7 @@ def test_ashby_radio_questions_unique_signatures_and_portal_vacancy_relevance():
                     })
 
                 def fake_fit_llm(client, model, messages, **kwargs):
-                    prompt_txt = messages[-1]["content"]
+                    prompt_txt = _join_messages(messages)
                     if "page_kind" in prompt_txt:
                         return _make_llm_response({
                             "page_kind": "vacancy_with_description",
@@ -3564,7 +3571,7 @@ def test_active_modal_isolates_background_apply_buttons_and_prioritizes_form():
     captured_prompts = []
 
     def fake_react(client, model, messages, **kwargs):
-        prompt = messages[-1]["content"]
+        prompt = _join_messages(messages)
         captured_prompts.append(prompt)
         step_num = len(captured_prompts)
         if step_num == 1:
@@ -3580,7 +3587,7 @@ def test_active_modal_isolates_background_apply_buttons_and_prioritizes_form():
             })
         if step_num == 2:
             assert "Active Modal Dialog: OPEN" in prompt, prompt[:600]
-            inter_sec = prompt.split("INTERACTIVE ELEMENTS:")[1].split("DECISION RULES:")[0]
+            inter_sec = prompt.split("INTERACTIVE ELEMENTS:")[1].split("DECISION RULES:")[0] if "DECISION RULES:" in prompt.split("INTERACTIVE ELEMENTS:")[1] else prompt.split("INTERACTIVE ELEMENTS:")[1]
             assert "Откликнуться (низ)" not in inter_sec, f"Background apply button must be hidden: {inter_sec}"
             assert "Nav item 0" not in inter_sec, f"Background nav links must be hidden: {inter_sec}"
             assert "Отправить отклик" in inter_sec and "Сопроводительное письмо" in inter_sec, inter_sec
@@ -3783,7 +3790,7 @@ def test_captcha_deferred_until_form_filled_then_solved_before_submit():
                     return real_solve(pg, ctx, **kwargs)
 
                 def fake_llm(client, model, messages, **kwargs):
-                    prompts_seen.append(messages[0]["content"])
+                    prompts_seen.append(_join_messages(messages))
                     step_n["n"] += 1
                     cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
                     if step_n["n"] == 1:
@@ -3948,7 +3955,7 @@ def test_captcha_deferred_on_site_without_required_attrs():
                     return real_solve(pg, ctx, **kwargs)
 
                 def fake_llm(client, model, messages, **kwargs):
-                    prompts_seen.append(messages[0]["content"])
+                    prompts_seen.append(_join_messages(messages))
                     step_n["n"] += 1
                     cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
                     if step_n["n"] == 1:
@@ -4118,7 +4125,7 @@ def test_captcha_deferred_when_submit_disabled_until_form_filled():
                     return real_solve(pg, ctx, **kwargs)
 
                 def fake_llm(client, model, messages, **kwargs):
-                    prompts_seen.append(messages[0]["content"])
+                    prompts_seen.append(_join_messages(messages))
                     step_n["n"] += 1
                     cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
                     if step_n["n"] == 1:
@@ -4319,7 +4326,7 @@ def test_vision_checkpoint_feedback_structured_in_next_step_prompt():
                 prompts_seen = []
 
                 def fake_llm(client, model, messages, **kwargs):
-                    prompts_seen.append(messages[0]["content"])
+                    prompts_seen.append(_join_messages(messages))
                     step_n["n"] += 1
                     cur_els, _, _, _ = universal_agent.extract_semantic_state(page)
                     el_name = next(e for e in cur_els if "name" in (e.get("label") or "").lower())

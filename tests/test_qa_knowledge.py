@@ -697,6 +697,42 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
         self.assertEqual(len(captured_prompt), 1)
         self.assertIn("разовый контекстный ответ", captured_prompt[0])
         self.assertIn("теоретический экзаменационный", captured_prompt[0])
+        self.assertIn("противоречащих дублей", captured_prompt[0])
+
+    def test_build_candidate_knowledge_context_isolates_ru_and_foreign_location(self):
+        cand = {
+            "name": "Александр Линдеманн",
+            "name_en": "Aleksandr Lindemann",
+            "city_ru": "Ленинск-Кузнецкий",
+            "location_ru": "Ленинск-Кузнецкий (Россия) / Удаленно",
+            "location": "Da Nang, Vietnam",
+            "location_foreign": "Дананг, Вьетнам / Remote",
+        }
+        ctx_ru = llm.build_candidate_knowledge_context(cand=cand, lang="ru")
+        self.assertIn("Ленинск-Кузнецкий (Россия) / Удаленно", ctx_ru)
+        self.assertNotIn("Da Nang, Vietnam", ctx_ru)
+        self.assertIn("с территории РФ", ctx_ru)
+
+        ctx_en = llm.build_candidate_knowledge_context(cand=cand, lang="en")
+        self.assertIn("Da Nang, Vietnam", ctx_en)
+
+    def test_chat_language_and_location_context_confirms_rf_territory_work(self):
+        cand = {
+            "name": "Александр Линдеманн",
+            "city_ru": "Ленинск-Кузнецкий",
+            "location_ru": "Ленинск-Кузнецкий (Россия) / Удаленно",
+            "location": "Da Nang, Vietnam",
+        }
+        lang, dossier, _qa_ctx, loc_instructions = llm._build_chat_language_and_location_context(
+            incoming_text="Здравствуйте! Готовы ли вы работать только с территории РФ?",
+            meta_text="Java developer senior EGAR",
+            cand=cand,
+            qa_cfg={"answers": []},
+        )
+        self.assertEqual(lang, "ru")
+        self.assertNotIn("Da Nang, Vietnam", dossier)
+        self.assertIn("с территории РФ", loc_instructions)
+        self.assertIn("выбирай 'Да'", loc_instructions)
 
 
 if __name__ == "__main__":

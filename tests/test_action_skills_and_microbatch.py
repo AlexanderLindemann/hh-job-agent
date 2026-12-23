@@ -167,16 +167,19 @@ def test_microbatch_limit_vision_checkpoint_and_form_disappearance_confirmation(
         <label for="f3">Email*</label><input id="f3" type="email" required />
         <label for="f4">Phone*</label><input id="f4" type="tel" required />
         <label for="f5">LinkedIn</label><input id="f5" type="url" />
-        <label for="f6">City*</label><input id="f6" type="text" required />
+        <label for="f6">GitHub</label><input id="f6" type="url" />
+        <label for="f7">Portfolio</label><input id="f7" type="url" />
+        <label for="f8">Country</label><input id="f8" type="text" />
+        <label for="f9">City*</label><input id="f9" type="text" required />
       </form>
       <div id="thanks" style="display:none;">
         <h1>Thank You</h1>
         <p>We've received your application for Staff Software Engineer.</p>
       </div>
       <script>
-        const f6 = document.getElementById('f6');
-        f6.addEventListener('input', () => {
-          if (f6.value.trim().length > 0 && document.getElementById('f5').value.includes('linkedin')) {
+        const f9 = document.getElementById('f9');
+        f9.addEventListener('input', () => {
+          if (f9.value.trim().length > 0 && document.getElementById('f5').value.includes('linkedin')) {
             document.getElementById('app-form').style.display = 'none';
             document.getElementById('thanks').style.display = 'block';
           }
@@ -200,10 +203,10 @@ def test_microbatch_limit_vision_checkpoint_and_form_disappearance_confirmation(
                 step_calls = []
 
                 def fake_react_llm(client, model, messages, **kwargs):
-                    step_calls.append(messages[0]["content"])
+                    step_calls.append("\n".join(m.get("content", "") for m in messages))
                     if len(step_calls) == 1:
                         return _make_llm_response({
-                            "thought": "Fill 6 fields (micro-batch should cap at 5)",
+                            "thought": "Fill 9 fields (micro-batch should cap at 8)",
                             "action": "batch_fill",
                             "fields": [
                                 {"element_id": by_id["First Name*"], "value": "Aleksandr", "action": "fill"},
@@ -211,18 +214,21 @@ def test_microbatch_limit_vision_checkpoint_and_form_disappearance_confirmation(
                                 {"element_id": by_id["Email*"], "value": "a@b.c", "action": "fill"},
                                 {"element_id": by_id["Phone*"], "value": "+84123456", "action": "fill"},
                                 {"element_id": by_id["LinkedIn"], "value": "https://linkedin.com/in/test", "action": "fill"},
+                                {"element_id": by_id["GitHub"], "value": "https://github.com/test", "action": "fill"},
+                                {"element_id": by_id["Portfolio"], "value": "https://aleksandrs.store", "action": "fill"},
+                                {"element_id": by_id["Country"], "value": "Vietnam", "action": "fill"},
                                 {"element_id": by_id["City*"], "value": "Da Nang", "action": "fill"},
                             ],
                         })
                     elems_now, _, _, _ = universal_agent.extract_semantic_state(page)
                     f5_now = next(e for e in elems_now if (e.get("label") or "") == "LinkedIn")
-                    f6_now = next(e for e in elems_now if (e.get("label") or "").startswith("City"))
+                    f9_now = next(e for e in elems_now if (e.get("label") or "").startswith("City"))
                     return _make_llm_response({
                         "thought": "Retry LinkedIn with another strategy and fill remaining City* field",
                         "action": "batch_fill",
                         "fields": [
                             {"element_id": f5_now["id"], "value": "https://linkedin.com/in/updated", "action": "fill"},
-                            {"element_id": f6_now["id"], "value": "Da Nang", "action": "fill"},
+                            {"element_id": f9_now["id"], "value": "Da Nang", "action": "fill"},
                         ],
                     })
 
@@ -270,7 +276,7 @@ def test_microbatch_limit_vision_checkpoint_and_form_disappearance_confirmation(
                 assert ok is True, reason
                 assert "We've received your application" in reason, reason
                 assert len(vision_calls) >= 1 and vision_calls[0] == "microbatch_vision_check", vision_calls
-                assert "Planned 6, executed micro-batch 5." in step_calls[1], step_calls[1]
+                assert "Planned 9, executed micro-batch 8." in step_calls[1], step_calls[1]
                 assert "[VISION CHECK]" in step_calls[1], step_calls[1]
                 assert mock_proof.call_count == 1, mock_proof.call_count
                 assert page.locator("#f5").input_value() == "https://linkedin.com/in/updated"
@@ -466,7 +472,7 @@ def test_vision_confirmed_lock_prevents_phone_country_loop():
 
                 prompts = []
                 def fake_react(client, model, messages, **kwargs):
-                    prompts.append(messages[0]["content"])
+                    prompts.append("\n".join(m.get("content", "") for m in messages))
                     n = len(prompts)
                     if n == 1:
                         return _make_llm_response({
@@ -1995,6 +2001,261 @@ def test_upload_confirmation_progress_indicator_extends_deadline_until_chip():
     print("✓ test_upload_confirmation_progress_indicator_extends_deadline_until_chip")
 
 
+def test_offscreen_honeypot_filtered_and_contenteditable_rich_text_filled():
+    """
+    Проверяет:
+    1) off-screen honeypot <input name="website" style="left:-10000px"> отсеивается EXTRACT_DOM_JS;
+    2) sr-only чекбокс на left:-9999px с видимым <label> СОХРАНЯЕТСЯ;
+    3) безымянные кнопки тулбара рядом с contenteditable отсеиваются;
+    4) <div role="textbox" contenteditable="true"> экспортируется с contenteditable=True,
+       помечается [RICH_TEXT] и заполняется длинным текстом через execute_text_fill() со статусом DONE.
+    """
+    html = """
+    <html><body>
+      <form id="f">
+        <label for="fn">Full name *</label>
+        <input id="fn" type="text" required />
+        <div class="editor-wrap">
+          <label for="cl">Cover letter</label>
+          <div class="toolbar">
+            <button type="button"><svg width="12" height="12"></svg></button>
+            <button type="button"><svg width="12" height="12"></svg></button>
+          </div>
+          <div id="cl" role="textbox" contenteditable="true" style="width:400px;height:120px;border:1px solid #ccc;"></div>
+        </div>
+        <div style="position:absolute; left:-10000px; top:325px;">
+          <label for="hp">Website</label>
+          <input id="hp" type="text" name="website" />
+        </div>
+        <div>
+          <input id="agree" type="checkbox" style="position:absolute;left:-9999px;width:1px;height:1px;" required />
+          <label for="agree">I accept the privacy policy</label>
+        </div>
+        <button type="submit">Apply</button>
+      </form>
+    </body></html>
+    """
+    long_letter = (
+        "Hello! I am applying for the Senior Software Engineer position.\n\n"
+        "I have 6+ years of experience with Java, Kotlin, Spring Boot, distributed systems, "
+        "PostgreSQL, Kafka, and production AI/LLM agents."
+    )
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1080, "height": 1200})
+            page.set_content(html)
+            elements, frame_map, _, _ = universal_agent.extract_semantic_state(page)
+
+            # 1. Honeypot Website не попал в DOM
+            assert not any("website" in (e.get("label") or "").lower() or (e.get("domKey") or "") == "website" for e in elements), elements
+            # 2. sr-only checkbox с видимым label сохранился
+            assert any(e.get("type") == "checkbox" and e.get("domKey") == "agree" for e in elements), elements
+            # 3. Пустые кнопки тулбара отсеяны
+            assert not any(e.get("tag") == "button" and e.get("type") == "button" for e in elements), elements
+            # 4. contenteditable экспортирован и заполняется через execute_text_fill
+            cl_el = next(e for e in elements if e.get("domKey") == "cl")
+            assert cl_el.get("contenteditable") is True, cl_el
+            formatted = universal_agent.format_elements_for_llm(elements)
+            assert "[RICH_TEXT]" in formatted, formatted
+
+            cl_loc = frame_map[cl_el["id"]].locator(f'[data-agent-id="{cl_el["id"]}"]').first
+            res = ats_action_skills.execute_text_fill(
+                page, frame_map[cl_el["id"]], cl_loc, cl_el["id"], cl_el, long_letter,
+                find_el_js=universal_agent._FIND_AGENT_EL_JS,
+                url="https://example.test/apply",
+            )
+            assert res.ok and res.status == "DONE", res
+            # Проверяем, что повторный DOM-скан видит заполненное значение contenteditable
+            elements2, _, _, _ = universal_agent.extract_semantic_state(page)
+            cl_el2 = next(e for e in elements2 if e.get("domKey") == "cl")
+            assert "Senior Software Engineer" in (cl_el2.get("value") or ""), cl_el2
+        finally:
+            browser.close()
+    print("✓ test_offscreen_honeypot_filtered_and_contenteditable_rich_text_filled")
+
+
+def test_kv_cache_split_nav_vs_form_and_viewport_span_guard():
+    """
+    Проверяет:
+    1) На странице навигации (без полей формы) отправляется компактный system-промпт без Q&A и reasoning_effort='none';
+    2) На форме system-промпт байт-в-байт идентичен между шагами (для KV Prefix Cache);
+    3) Viewport Span Guard режет батч по высоте, когда поля разнесены дальше 80% viewport.
+    """
+    nav_html = """
+    <html><body>
+      <h1>Senior Software Engineer</h1>
+      <p>""" + ("Great distributed systems role. " * 20) + """</p>
+      <a id="go" href="#form" onclick="document.getElementById('nav').style.display='none'; document.getElementById('frm').style.display='block';">Apply now</a>
+      <div id="nav"></div>
+      <form id="frm" style="display:none;">
+        <div><label for="a">Full name *</label><input id="a" type="text" required /></div>
+        <div><label for="b">Email *</label><input id="b" type="email" required /></div>
+        <div style="margin-top:950px;"><label for="c">Salary *</label><input id="c" type="number" required /></div>
+        <button type="submit" onclick="event.preventDefault(); document.getElementById('frm').style.display='none'; document.getElementById('ok').style.display='block';">Submit</button>
+      </form>
+      <div id="ok" style="display:none;">Thank you!</div>
+    </body></html>
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    calls_meta = []
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1000, "height": 700})
+                page.set_content(nav_html)
+
+                def fake_llm(client, model, messages, **kwargs):
+                    assert len(messages) == 2 and messages[0]["role"] == "system" and messages[1]["role"] == "user", messages
+                    calls_meta.append({
+                        "sys": messages[0]["content"],
+                        "user": messages[1]["content"],
+                        "effort": kwargs.get("reasoning_effort"),
+                    })
+                    n = len(calls_meta)
+                    els, _, _, _ = universal_agent.extract_semantic_state(page)
+                    if n == 1:
+                        go_el = next(e for e in els if "apply now" in (e.get("label") or "").lower())
+                        return _make_llm_response({"thought": "Open form", "action": "click", "element_id": go_el["id"], "is_advancing": True, "is_final_submit": False})
+                    if n == 2:
+                        a = next(e for e in els if "full name" in (e.get("label") or "").lower())
+                        b = next(e for e in els if "email" in (e.get("label") or "").lower())
+                        c = next(e for e in els if "salary" in (e.get("label") or "").lower())
+                        return _make_llm_response({
+                            "thought": "Fill all 3 fields across tall form",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": a["id"], "value": "Aleksandr", "action": "fill"},
+                                {"element_id": b["id"], "value": "a@b.c", "action": "fill"},
+                                {"element_id": c["id"], "value": "2200", "action": "fill"},
+                            ],
+                        })
+                    if n == 3:
+                        c = next(e for e in els if "salary" in (e.get("label") or "").lower())
+                        return _make_llm_response({
+                            "thought": "Fill remaining lower field",
+                            "action": "batch_fill",
+                            "fields": [{"element_id": c["id"], "value": "2200", "action": "fill"}],
+                        })
+                    sub = next(e for e in els if e.get("type") == "submit")
+                    return _make_llm_response({"thought": "Submit", "action": "click", "element_id": sub["id"], "is_advancing": True, "is_final_submit": True})
+
+                dummy_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **k: None)))
+                with patch("agents.universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("agents.universal_agent.get_llm_client", return_value=dummy_client), \
+                     patch("agents.universal_agent.safe_chat_completion", side_effect=fake_llm), \
+                     patch("agents.universal_agent.verify_microbatch_visually", return_value=None), \
+                     patch("agents.universal_agent.wait_for_page_hydration"), \
+                     patch("agents.universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("agents.universal_agent.verify_submission_with_neural_proof", return_value=(True, "Thank you!", "OK")), \
+                     patch("agents.universal_agent._finalize_playbook_learning"), \
+                     patch("core.db.get_ats_playbook", return_value=None):
+                    ok, _ = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "a@b.c", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        vacancy_title="Senior Software Engineer",
+                        company="Acme",
+                        max_steps=6,
+                        lang="en",
+                    )
+                assert ok is True
+                assert len(calls_meta) >= 4, len(calls_meta)
+                # Фаза 1 (навигация): компактный system без полного Q&A и effort='none'
+                assert "NAVIGATION DECISION RULES" in calls_meta[0]["sys"]
+                assert len(calls_meta[0]["sys"]) < len(calls_meta[1]["sys"])
+                assert calls_meta[0]["effort"] == "none"
+                # Фаза 2 (форма): system-префикс БАЙТ-В-БАЙТ идентичен между шагами 2, 3, 4!
+                assert calls_meta[1]["sys"] == calls_meta[2]["sys"] == calls_meta[3]["sys"]
+                # Viewport Span Guard отсек 3-е поле (y +950px > 80% от 700px) на шаге 2
+                assert "Planned 3, executed micro-batch 2." in calls_meta[2]["user"], calls_meta[2]["user"]
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_kv_cache_split_nav_vs_form_and_viewport_span_guard")
+
+
+def test_vision_checkpoint_crops_empty_bottom_and_skips_zoom_for_plain_text():
+    """
+    Проверяет:
+    1) На короткой форме (y<=500) при высоком viewport (1080x1920) verify_microbatch_visually обрезает пустой нижний фон;
+    2) Для чисто успешного TEXT_FILL передаётся 1 изображение (без лишней 2.5x PNG-склейки);
+    3) Для TOGGLE_CHECK по-прежнему передаётся 2 изображения (обзорный + 2.5x PNG-склейка).
+    """
+    import base64
+    import io
+    from PIL import Image
+
+    html = """
+    <html><body style="margin:24px;">
+      <form>
+        <div><label for="n">Full name</label><input id="n" type="text" value="Aleksandr" /></div>
+        <div style="margin-top:20px;"><input id="cb" type="checkbox" checked /><label for="cb">Agree</label></div>
+        <div style="margin-top:20px;"><button type="submit">Apply</button></div>
+      </form>
+    </body></html>
+    """
+    captured_calls = []
+
+    def fake_vis_llm(client, **kwargs):
+        msgs = kwargs.get("messages") or []
+        u_content = msgs[-1]["content"] if msgs else []
+        img_sizes = []
+        for part in u_content:
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                url = (part.get("image_url") or {}).get("url", "")
+                raw = base64.b64decode(url.split(",", 1)[1])
+                im = Image.open(io.BytesIO(raw))
+                img_sizes.append(im.size)
+        captured_calls.append(img_sizes)
+        return _make_llm_response({"page_state": "form", "items": []})
+
+    dummy_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **k: None)))
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1080, "height": 1920})
+            page.set_content(html)
+            els, _, _, _ = universal_agent.extract_semantic_state(page)
+            n_el = next(e for e in els if e.get("domKey") == "n")
+            cb_el = next(e for e in els if e.get("domKey") == "cb")
+            _, clip_n = form_auditor.compute_focus_clip_for_eids(page, [n_el["id"]])
+            _, clip_cb = form_auditor.compute_focus_clip_for_eids(page, [cb_el["id"]])
+
+            with patch("ats.form_auditor.safe_chat_completion", side_effect=fake_vis_llm):
+                # 1. Чистый успешный TEXT_FILL -> 1 кадр, обрезан по высоте (< 1000px вместо 1920px)
+                form_auditor.verify_microbatch_visually(
+                    page,
+                    [{"element_id": n_el["id"], "action_name": "TEXT_FILL", "field_label": "Full name", "intended_value": "Aleksandr", "dom_status": "DONE"}],
+                    dummy_client,
+                    vision_model="mock-vlm",
+                    focus_clip=clip_n,
+                )
+                # 2. TOGGLE_CHECK -> 2 кадра (обзорный + 2.5x PNG-склейка)
+                form_auditor.verify_microbatch_visually(
+                    page,
+                    [{"element_id": cb_el["id"], "action_name": "TOGGLE_CHECK", "field_label": "Agree", "intended_value": "true", "dom_status": "DONE"}],
+                    dummy_client,
+                    vision_model="mock-vlm",
+                    focus_clip=clip_cb,
+                )
+        finally:
+            browser.close()
+
+    assert len(captured_calls) == 2
+    assert len(captured_calls[0]) == 1, f"Expected 1 image for plain TEXT_FILL, got {captured_calls[0]}"
+    assert captured_calls[0][0][1] < 1000, f"Expected cropped empty bottom (<1000px), got {captured_calls[0][0]}"
+    assert len(captured_calls[1]) == 2, f"Expected 2 images (overview + zoom) for TOGGLE_CHECK, got {captured_calls[1]}"
+    print("✓ test_vision_checkpoint_crops_empty_bottom_and_skips_zoom_for_plain_text")
+
+
 if __name__ == "__main__":
     test_action_telemetry_sqlite_ranking()
     test_greenhouse_react_select_chip_and_keyboard_strategy()
@@ -2026,4 +2287,7 @@ if __name__ == "__main__":
     test_execute_upload_cv_s3_file_chooser_widget()
     test_execute_upload_cv_s4_nearest_input_for_label_target()
     test_upload_confirmation_progress_indicator_extends_deadline_until_chip()
+    test_offscreen_honeypot_filtered_and_contenteditable_rich_text_filled()
+    test_kv_cache_split_nav_vs_form_and_viewport_span_guard()
+    test_vision_checkpoint_crops_empty_bottom_and_skips_zoom_for_plain_text()
     print("\n ALL ACTION SKILLS & MICROBATCH TESTS PASSED!")

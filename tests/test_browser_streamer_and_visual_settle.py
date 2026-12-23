@@ -268,8 +268,270 @@ def test_delayed_server_response_triggers_vision_recheck():
     print("✓ test_delayed_server_response_triggers_vision_recheck")
 
 
+def test_navigate_and_verify_http_404_semantic_live_content_check():
+    """
+    Реальный Playwright + локальный HTTP-сервер + реальная цепочка navigate_and_verify ->
+    _check_http_error_page_has_live_content -> core.llm.classify_http_error_page_content
+    (мокается только внешний вызов safe_chat_completion):
+    1) Ложный HTTP 404 (SSR/SPA отрендерил живую вакансию и форму, кейс people.uzum.com) -> ok=True;
+    2) Ложный HTTP 404 со stale <title>404 Not Found</title> -> navigate_and_verify и повторный is_page_loaded дают ok=True;
+    3) Настоящий брендированный HTTP 404 (шапка+меню+«страница не найдена»+футер) -> ok=False, 'Страница недоступна (HTTP 404)';
+    4) Голый короткий HTTP 404 (<50 симв.) -> ok=False БЕЗ вызова LLM;
+    5) Сбой LLM / противоречивый page_type='error_not_found' -> безопасный отказ ok=False без эвристик.
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from core import llm
+
+    routes = {
+        "/uzum-live-404": (
+            404,
+            """<!doctype html><html><head><title>Senior Java разработчик | Uzum People</title></head><body>
+            <header><nav>Вакансии Команды О нас</nav></header>
+            <main>
+              <h1>Senior Java разработчик</h1>
+              <p>Ташкент • Удалённая работа • От 3 лет. Разработка высоконагруженных финтех-сервисов Uzum Bank на Java, Spring, Kafka и PostgreSQL.</p>
+              <button type="button">Откликнуться</button>
+              <form id="apply-form">
+                <input name="name" placeholder="Имя" />
+                <input name="email" placeholder="Email" />
+                <input name="phone" placeholder="Телефон" />
+                <button type="submit">Отправить отклик</button>
+              </form>
+            </main></body></html>""",
+        ),
+        "/spa-stale-title-404": (
+            404,
+            """<!doctype html><html><head><title>404 Not Found</title></head><body>
+            <main>
+              <h1>Backend Engineer (Java)</h1>
+              <p>Полное описание открытой вакансии с задачами по микросервисам и формой подачи резюме.</p>
+              <form><input name="name" /><button type="submit">Apply</button></form>
+            </main></body></html>""",
+        ),
+        "/uzum-real-404": (
+            404,
+            """<!doctype html><html><head><title>Uzum People</title></head><body>
+            <header><nav>Вакансии Команды О нас Новости Стажировки</nav></header>
+            <main>
+              <h1>К сожалению, страница не найдена</h1>
+              <p>404</p>
+              <a href="/">Перейти на главную</a>
+            </main>
+            <footer>© 2026 Uzum. Все права защищены. Пользовательское соглашение.</footer>
+            </body></html>""",
+        ),
+        "/bare-404": (404, "<html><body>404 Not Found</body></html>"),
+    }
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            status, body = routes.get(self.path, (404, "Not Found"))
+            raw = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                captured_prompts = []
+
+                def _make_completion(payload):
+                    content = json.dumps(payload, ensure_ascii=False)
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(
+                            message=SimpleNamespace(content=content, reasoning_content=""),
+                            finish_reason="stop",
+                        )],
+                        usage=SimpleNamespace(prompt_tokens=100, completion_tokens=30),
+                    )
+
+                dummy_client = SimpleNamespace(base_url="http://127.0.0.1:1235/v1")
+
+                # 1) False HTTP 404 with real vacancy + form -> ok=True
+                def fake_live(client, **kwargs):
+                    captured_prompts.append(kwargs["messages"][1]["content"])
+                    return _make_completion({
+                        "has_live_content": True,
+                        "page_type": "live_vacancy_or_form",
+                        "reason": "Отображена открытая вакансия Senior Java разработчик с формой отклика",
+                    })
+
+                with patch.object(llm, "get_llm_client", return_value=dummy_client), \
+                     patch.object(llm, "safe_chat_completion", side_effect=fake_live):
+                    ok, ret_page, reason = browser_resilience.navigate_and_verify(
+                        page,
+                        f"http://127.0.0.1:{port}/uzum-live-404",
+                        max_attempts=1,
+                        timeout_ms=10000,
+                        label="тест Uzum",
+                    )
+                assert ok is True and reason == "ok", (ok, reason)
+                assert len(captured_prompts) == 1
+                assert "HTTP status: 404" in captured_prompts[0]
+                assert "Senior Java разработчик" in captured_prompts[0]
+                assert "Forms count: 1" in captured_prompts[0]
+
+                # 2) False HTTP 404 with stale <title>404 Not Found</title> -> both navigate_and_verify & is_page_loaded pass
+                with patch.object(llm, "get_llm_client", return_value=dummy_client), \
+                     patch.object(llm, "safe_chat_completion", side_effect=fake_live):
+                    ok2, _, reason2 = browser_resilience.navigate_and_verify(
+                        page,
+                        f"http://127.0.0.1:{port}/spa-stale-title-404",
+                        max_attempts=1,
+                        timeout_ms=10000,
+                    )
+                assert ok2 is True and reason2 == "ok", (ok2, reason2)
+                loaded_ok, loaded_reason = browser_resilience.is_page_loaded(page, min_text_len=0, check_spinners=False)
+                assert loaded_ok is True, (loaded_ok, loaded_reason)
+
+                # 3) Real branded HTTP 404 -> ok=False (и ровно 1 вызов LLM, без лишнего JSON Recovery на False)
+                real_404_calls = []
+
+                def fake_real_404(client, **kwargs):
+                    real_404_calls.append(kwargs["messages"][1]["content"])
+                    captured_prompts.append(kwargs["messages"][1]["content"])
+                    return _make_completion({
+                        "has_live_content": False,
+                        "page_type": "error_not_found",
+                        "reason": "Отображена страница 404 («страница не найдена»)",
+                    })
+
+                with patch.object(llm, "get_llm_client", return_value=dummy_client), \
+                     patch.object(llm, "safe_chat_completion", side_effect=fake_real_404):
+                    ok3, _, reason3 = browser_resilience.navigate_and_verify(
+                        page,
+                        f"http://127.0.0.1:{port}/uzum-real-404",
+                        max_attempts=1,
+                        timeout_ms=10000,
+                    )
+                assert ok3 is False and "HTTP 404" in reason3, (ok3, reason3)
+                assert len(real_404_calls) == 1, f"Expected 1 LLM call for boolean False JSON, got {len(real_404_calls)}"
+
+                # 4) Bare short HTTP 404 (<50 chars) -> ok=False with ZERO LLM calls
+                llm_called_for_bare = []
+
+                def fail_if_called(*args, **kwargs):
+                    llm_called_for_bare.append(True)
+                    raise AssertionError("LLM must not be called for <50 char bare 404")
+
+                with patch.object(llm, "get_llm_client", return_value=dummy_client), \
+                     patch.object(llm, "safe_chat_completion", side_effect=fail_if_called):
+                    ok4, _, reason4 = browser_resilience.navigate_and_verify(
+                        page,
+                        f"http://127.0.0.1:{port}/bare-404",
+                        max_attempts=1,
+                        timeout_ms=10000,
+                    )
+                assert ok4 is False and "HTTP 404" in reason4, (ok4, reason4)
+                assert llm_called_for_bare == []
+
+                # 5a) LLM exception -> safe fallback False (no keyword heuristics)
+                with patch.object(llm, "get_llm_client", return_value=dummy_client), \
+                     patch.object(llm, "safe_chat_completion", side_effect=RuntimeError("LLM offline")):
+                    ok5, _, reason5 = browser_resilience.navigate_and_verify(
+                        page,
+                        f"http://127.0.0.1:{port}/uzum-live-404",
+                        max_attempts=1,
+                        timeout_ms=10000,
+                    )
+                assert ok5 is False and "HTTP 404" in reason5, (ok5, reason5)
+
+                # 5b) Contradictory JSON (has_live_content=true + page_type=error_not_found) -> forced False
+                def fake_contradictory(client, **kwargs):
+                    return _make_completion({
+                        "has_live_content": True,
+                        "page_type": "error_not_found",
+                        "reason": "Страница не найдена",
+                    })
+
+                with patch.object(llm, "get_llm_client", return_value=dummy_client), \
+                     patch.object(llm, "safe_chat_completion", side_effect=fake_contradictory):
+                    ok6, _, reason6 = browser_resilience.navigate_and_verify(
+                        page,
+                        f"http://127.0.0.1:{port}/uzum-real-404",
+                        max_attempts=1,
+                        timeout_ms=10000,
+                    )
+                assert ok6 is False and "HTTP 404" in reason6, (ok6, reason6)
+            finally:
+                browser.close()
+    finally:
+        srv.shutdown()
+    print("✓ test_navigate_and_verify_http_404_semantic_live_content_check")
+
+
+def test_navigate_and_verify_http_403_captcha_retry_once():
+    """HTTP 403 с Cloudflare-капчей: navigate_and_verify сначала пробует существующий
+    решатель чекбокса (_try_solve_403_captcha, внешняя граница — мокается), и только
+    если капча решена, повторяем загрузку один раз. Если не решена — прежний failed."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    calls = {"n": 0}
+    LIVE = """<!doctype html><html><head><title>Careers</title></head><body><h1>Open Roles</h1><p>Вакансии компании и форма отклика.</p><form><input name='name' /></form></body></html>"""
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            calls["n"] += 1
+            status, body = (403, "Just a moment...") if calls["n"] == 1 else (200, LIVE)
+            raw = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                with patch.object(browser_resilience, "_check_http_error_page_has_live_content", return_value=(False, "нет живого контента")), \
+                     patch.object(browser_resilience, "_try_solve_403_captcha", return_value=True) as solve:
+                    ok, _, reason = browser_resilience.navigate_and_verify(
+                        page, f"http://127.0.0.1:{port}/careers", max_attempts=2, timeout_ms=10000)
+                assert solve.call_count == 1, solve.call_count
+                assert ok is True and reason == "ok", (ok, reason)
+                assert calls["n"] == 2, calls
+
+                calls["n"] = 0
+                with patch.object(browser_resilience, "_check_http_error_page_has_live_content", return_value=(False, "нет живого контента")), \
+                     patch.object(browser_resilience, "_try_solve_403_captcha", return_value=False) as solve2:
+                    ok2, _, reason2 = browser_resilience.navigate_and_verify(
+                        page, f"http://127.0.0.1:{port}/careers", max_attempts=2, timeout_ms=10000)
+                assert solve2.call_count == 1
+                assert ok2 is False and "HTTP 403" in reason2, (ok2, reason2)
+            finally:
+                browser.close()
+    finally:
+        srv.shutdown()
+    print("✓ test_navigate_and_verify_http_403_captcha_retry_once")
+
+
 if __name__ == "__main__":
     test_browser_streamer_idle_refresh_and_resume_capture()
     test_wait_for_visual_settle_waits_for_spinner_and_dom()
     test_delayed_server_response_triggers_vision_recheck()
+    test_navigate_and_verify_http_404_semantic_live_content_check()
+    test_navigate_and_verify_http_403_captcha_retry_once()
     print("ALL STREAMER & VISUAL SETTLE TESTS PASSED!")

@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from core import db
 from ats.dropdown_handler import select_dropdown_option
 
-MAX_MICROBATCH_ACTIONS = 5
+MAX_MICROBATCH_ACTIONS = 8
 MAX_CHECKBOX_MICROBATCH = 10
 
 STRATEGY_DEFAULTS: Dict[str, List[str]] = {
@@ -303,6 +303,11 @@ def _values_match(target_el: dict, action_name: str, actual: Optional[str], expe
             return True
     if not exp_s:
         return act_s == ""
+    if target_el.get("contenteditable"):
+        norm_act = re.sub(r"\s+", " ", act_s).strip()
+        norm_exp = re.sub(r"\s+", " ", exp_s).strip()
+        if norm_act == norm_exp:
+            return True
     return act_s == exp_s
 
 
@@ -367,7 +372,10 @@ def execute_text_fill(
                     loc.press("Backspace")
                 except Exception:
                     pass
-                loc.type(new_val, delay=15, timeout=5000)
+                if len(new_val) > 120 or target_el.get("contenteditable"):
+                    active_page.keyboard.insert_text(new_val)
+                else:
+                    loc.type(new_val, delay=15, timeout=5000)
                 try:
                     target_frame.evaluate(
                         "(id) => {\n" + find_el_js + "\n_findAgentEl(id)?.dispatchEvent(new Event('change', {bubbles: true}));\n}",

@@ -20,6 +20,148 @@ from typing import Any, Callable, Optional, Tuple, Union
 from playwright.sync_api import Page, ElementHandle, Locator
 
 _IS_PATCHED = False
+_LLM_VERIFIED_LIVE_PAGES: dict = {}
+_LLM_VERIFIED_LIVE_TTL_SEC = 120.0
+
+
+def _mark_page_verified_live(page) -> None:
+    """Помечает текущую пару (page, url) как семантически подтверждённую живую страницу (напр. при ложном HTTP 404)."""
+    if not page:
+        return
+    try:
+        cur_url = (getattr(page, "url", "") or "").strip()
+    except Exception:
+        cur_url = ""
+    if not cur_url:
+        return
+    now = time.monotonic()
+    expired = [k for k, ts in _LLM_VERIFIED_LIVE_PAGES.items() if now - ts > _LLM_VERIFIED_LIVE_TTL_SEC]
+    for k in expired:
+        _LLM_VERIFIED_LIVE_PAGES.pop(k, None)
+    if len(_LLM_VERIFIED_LIVE_PAGES) >= 64:
+        oldest_key = min(_LLM_VERIFIED_LIVE_PAGES, key=_LLM_VERIFIED_LIVE_PAGES.get)
+        _LLM_VERIFIED_LIVE_PAGES.pop(oldest_key, None)
+    _LLM_VERIFIED_LIVE_PAGES[(id(page), cur_url)] = now
+
+
+def _is_page_verified_live(page) -> bool:
+    """Возвращает True, если для текущей пары (page, url) недавно подтверждён живой контент через LLM."""
+    if not page:
+        return False
+    try:
+        cur_url = (getattr(page, "url", "") or "").strip()
+    except Exception:
+        return False
+    if not cur_url:
+        return False
+    ts = _LLM_VERIFIED_LIVE_PAGES.get((id(page), cur_url))
+    if ts is None:
+        return False
+    if time.monotonic() - ts > _LLM_VERIFIED_LIVE_TTL_SEC:
+        _LLM_VERIFIED_LIVE_PAGES.pop((id(page), cur_url), None)
+        return False
+    return True
+
+
+def _extract_http_error_page_snapshot(page) -> Optional[dict]:
+    """
+    Собирает компактный DOM-срез страницы после получения HTTP >= 400, чтобы отличить
+    настоящую страницу ошибки от SPA/SSR-сайта, отдавшего ошибочный HTTP-код при живом контенте.
+    """
+    if not page:
+        return None
+    try:
+        if hasattr(page, "is_closed") and page.is_closed():
+            return None
+    except Exception:
+        return None
+
+    try:
+        url_low = (getattr(page, "url", "") or "").strip().lower()
+    except Exception:
+        url_low = ""
+    if not url_low or url_low == "about:blank" or url_low.startswith("chrome-error://"):
+        return None
+
+    try:
+        wait_for_visual_settle(page, min_quiet_ms=250, max_wait_ms=2000, poll_ms=250)
+    except Exception:
+        pass
+
+    try:
+        snap = page.evaluate("""() => {
+            const isVisible = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return false;
+                const s = window.getComputedStyle(el);
+                return s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity || '1') > 0.05;
+            };
+            const headings = [];
+            for (const h of document.querySelectorAll('h1, h2, h3')) {
+                if (!isVisible(h)) continue;
+                const t = (h.innerText || '').trim().replace(/\\s+/g, ' ');
+                if (t && !headings.includes(t)) headings.push(t.slice(0, 160));
+                if (headings.length >= 8) break;
+            }
+            const buttons = [];
+            const seenBtn = new Set();
+            for (const b of document.querySelectorAll('button, input[type="submit"], [role="button"], main a, form a')) {
+                if (!isVisible(b)) continue;
+                const t = (b.innerText || b.value || b.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' ');
+                if (t && !seenBtn.has(t)) {
+                    seenBtn.add(t);
+                    buttons.push(t.slice(0, 80));
+                }
+                if (buttons.length >= 15) break;
+            }
+            const bodyText = document.body ? (document.body.innerText || '').trim() : '';
+            return {
+                url: window.location.href || '',
+                title: (document.title || '').trim(),
+                headings,
+                formsCount: document.querySelectorAll('form').length,
+                inputsCount: document.querySelectorAll('input:not([type="hidden"]), textarea, select').length,
+                buttons,
+                bodyText: bodyText.slice(0, 2500),
+                bodyLen: bodyText.length,
+            };
+        }""")
+    except Exception:
+        return None
+
+    return snap if isinstance(snap, dict) else None
+
+
+def _check_http_error_page_has_live_content(page, *, url: str, http_status: int) -> Tuple[bool, str]:
+    """
+    Проверяет страницу, отдавшую HTTP >= 400: если в DOM отрендерился непустой контент (>= 50 симв.),
+    передаёт срез в LLM (classify_http_error_page_content) для семантической классификации.
+    """
+    snap = _extract_http_error_page_snapshot(page)
+    if not snap:
+        return False, "Не удалось прочитать DOM страницы"
+    body_len = int(snap.get("bodyLen") or 0)
+    if body_len < 50:
+        return False, f"Недостаточно контента ({body_len} симв.)"
+
+    try:
+        from core.llm import classify_http_error_page_content
+        res = classify_http_error_page_content(
+            url=snap.get("url") or url,
+            http_status=http_status,
+            page_title=snap.get("title") or "",
+            headings=snap.get("headings") or [],
+            forms_count=int(snap.get("formsCount") or 0),
+            inputs_count=int(snap.get("inputsCount") or 0),
+            buttons=snap.get("buttons") or [],
+            body_text=snap.get("bodyText") or "",
+            body_len=body_len,
+        )
+        return bool(res.get("has_live_content")), str(res.get("reason") or "")
+    except Exception as e:
+        print(f"[Navigation] Ошибка проверки HTTP {http_status} для {url}: {e}")
+        return False, str(e)
 
 TRANSIENT_NETWORK_ERRORS = (
     "err_name_not_resolved",
@@ -71,7 +213,13 @@ def is_transient_network_error(err: Exception) -> bool:
     err_str = str(err).lower()
     return any(k in err_str for k in TRANSIENT_NETWORK_ERRORS)
 
-def is_page_loaded(page, min_text_len: int = 50, check_spinners: bool = True, require_ready_state: bool = True) -> Tuple[bool, str]:
+def is_page_loaded(
+    page,
+    min_text_len: int = 50,
+    check_spinners: bool = True,
+    require_ready_state: bool = True,
+    ignore_http_title: bool = False,
+) -> Tuple[bool, str]:
     """
     Универсально определяет, загрузилась ли страница и готова ли она к работе:
     - страница открыта и не на chrome-error:// / about:blank
@@ -126,12 +274,14 @@ def is_page_loaded(page, min_text_len: int = 50, check_spinners: bool = True, re
     body_low = (state.get("bodyText") or "").lower()
     body_len = int(state.get("bodyLen") or 0)
 
-    if any(b in title_low for b in ["403 forbidden", "403 - forbidden", "access denied", "404 not found", "error 403", "error 404", "502 bad gateway", "503 service unavailable"]):
-        return False, f"HTTP ошибка в заголовке ({state.get('title')})"
+    if not ignore_http_title and not _is_page_verified_live(page):
+        if any(b in title_low for b in ["403 forbidden", "403 - forbidden", "access denied", "404 not found", "error 403", "error 404", "502 bad gateway", "503 service unavailable"]):
+            return False, f"HTTP ошибка в заголовке ({state.get('title')})"
     if "net::err_" in body_low or "err_connection_reset" in body_low or "err_name_not_resolved" in body_low:
         return False, "Сетевая ошибка в содержимом страницы"
-    if body_len < 600 and "403 forbidden" in body_low:
-        return False, "Доступ запрещен (403 Forbidden)"
+    if not ignore_http_title and not _is_page_verified_live(page):
+        if body_len < 600 and "403 forbidden" in body_low:
+            return False, "Доступ запрещен (403 Forbidden)"
 
     if check_spinners:
         has_loading_text = body_len < 500 and any(w in body_low for w in ["loading...", "please wait", "загрузка..."])
@@ -305,6 +455,31 @@ def wait_for_page_ready(
     ok_final, final_reason = is_page_loaded(page, min_text_len=0, check_spinners=True, require_ready_state=require_ready_state)
     return (ok_final, final_reason if not ok_final else "ok") if min_text_len == 0 else (False, last_reason)
 
+def _try_solve_403_captcha(page) -> bool:
+    """HTTP 403 часто — не мёртвый URL, а Cloudflare Turnstile interstitial ('Just a moment').
+    Ограниченная попытка существующим решателем чекбокса: клик + ожидание токена/исчезновения
+    фрейма. Без 5-минутного ручного wait_for_user_captcha — в headless-автопайплайне
+    человека у окна нет. Возвращает True, только если капчи больше нет на странице."""
+    try:
+        from ats.captcha_solver import is_any_captcha_on_page, solve_robot_verification_or_captcha
+        has_cap, reason = is_any_captcha_on_page(page)
+        if not has_cap:
+            return False
+        print(f"[Navigation] HTTP 403 с капчей ({reason}) — пробуем существующий решатель чекбокса...")
+        solved, desc = solve_robot_verification_or_captcha(page)
+        if solved:
+            page.wait_for_timeout(1000)
+            still, _ = is_any_captcha_on_page(page)
+            if not still:
+                print(f"[Navigation] Капча пройдена ({desc}) — повторяем загрузку")
+                return True
+        print("[Navigation] Капча по чекбоксу не пройдена автоматически — оставляем как HTTP 403")
+        return False
+    except Exception as e:
+        print(f"[Navigation] Попытка решения капчи на HTTP 403 не удалась: {e}")
+        return False
+
+
 def navigate_and_verify(
     page_or_getter: Union[Any, Callable[[], Any]],
     url: str,
@@ -329,6 +504,7 @@ def navigate_and_verify(
         return page_or_getter
 
     last_reason = "Неизвестная ошибка загрузки"
+    captcha_retry_done = False
     cur_page = resolve_page()
 
     for attempt in range(1, max_attempts + 1):
@@ -339,16 +515,36 @@ def navigate_and_verify(
         try:
             resp = cur_page.goto(url, wait_until=wait_until, timeout=timeout_ms)
             resp_status = getattr(resp, "status", None) if resp is not None else None
+            http_error_overridden = False
             if isinstance(resp_status, int) and resp_status >= 400:
                 last_reason = f"HTTP {resp_status}"
-                if resp_status in (403, 404, 410):
-                    return False, cur_page, f"Страница недоступна ({last_reason})"
-                if attempt < max_attempts:
-                    wait_sec = 3 * attempt
-                    print(f"Ответ {last_reason} при загрузке {label} {url} (попытка {attempt}/{max_attempts}). Повтор через {wait_sec}с...")
-                    time.sleep(wait_sec)
-                    continue
-                return False, cur_page, last_reason
+                has_live, live_reason = _check_http_error_page_has_live_content(
+                    cur_page,
+                    url=url,
+                    http_status=resp_status,
+                )
+                if has_live:
+                    http_error_overridden = True
+                    _mark_page_verified_live(cur_page)
+                    print(
+                        f"[Navigation] {url} вернула {last_reason}, но страница отобразила рабочий контент "
+                        f"({live_reason or 'подтверждено LLM'}) — продолжаем."
+                    )
+                else:
+                    if resp_status == 403 and not captcha_retry_done:
+                        # Cloudflare Turnstile interstitial: решаем чекбокс и повторяем
+                        # загрузку один раз, вместо мгновенного failed.
+                        captcha_retry_done = True
+                        if attempt < max_attempts and _try_solve_403_captcha(cur_page):
+                            continue
+                    if resp_status in (403, 404, 410):
+                        return False, cur_page, f"Страница недоступна ({last_reason})"
+                    if attempt < max_attempts:
+                        wait_sec = 3 * attempt
+                        print(f"Ответ {last_reason} при загрузке {label} {url} (попытка {attempt}/{max_attempts}). Повтор через {wait_sec}с...")
+                        time.sleep(wait_sec)
+                        continue
+                    return False, cur_page, last_reason
 
             if hydration_timeout_sec > 0 or wait_selector:
                 ok_ready, ready_reason = wait_for_page_ready(
@@ -360,7 +556,12 @@ def navigate_and_verify(
                     require_ready_state=not wait_selector
                 )
             else:
-                ok_ready, ready_reason = is_page_loaded(cur_page, min_text_len=min_text_len, check_spinners=False)
+                ok_ready, ready_reason = is_page_loaded(
+                    cur_page,
+                    min_text_len=min_text_len,
+                    check_spinners=False,
+                    ignore_http_title=http_error_overridden,
+                )
 
             if ok_ready:
                 return True, cur_page, "ok"
