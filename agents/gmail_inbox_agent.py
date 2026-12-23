@@ -862,12 +862,8 @@ def _classify_email_stage1(client, model_name: str, sender: str, subj: str, clea
             return text[:head_budget].rstrip() + "\n\n[...]\n\n" + text[-tail_budget:].lstrip()
         return text[:max_chars]
 
-    for attempt in range(3):
-        if attempt > 0:
-            pause = attempt * 2.0
-            print(f"[Gmail] Стадия 1: ожидание Metal-памяти перед повтором ({pause}с, попытка {attempt + 1}/3)...")
-            time.sleep(pause)
-        prompt = f'''НЕ ДУМАЙ И НЕ РАССУЖДАЙ: сразу верни только валидный JSON, без <think> и пояснений.
+    stage1_system = '''Ты классификатор деловой переписки. Отвечай строго валидным JSON, не рассуждая.
+НЕ ДУМАЙ И НЕ РАССУЖДАЙ: сразу верни только валидный JSON, без <think> и пояснений.
 
 Категории:
 - "other" (is_job_related: false) — рассылки, дайджесты, алерты вакансий с бирж/сервисов, сервисные уведомления, реклама. НЕ персональный ответ работодателя.
@@ -875,9 +871,14 @@ def _classify_email_stage1(client, model_name: str, sender: str, subj: str, clea
 - "rejection" (is_job_related: true) — прямой или вежливый отказ работодателя по кандидатуре.
 - "requires_action" (is_job_related: true) — ТОЛЬКО живой рекрутер приглашает на интервью/скрининг (Zoom/Meet/Teams/Calendly), прислал тестовое/оффер, или задал конкретные вопросы по опыту/зарплате/стеку/контактам.
 
-JSON: {{"is_job_related": true, "classification": "other" | "confirmation" | "rejection" | "requires_action", "company": "Название компании или сервиса", "reason": "Краткая причина одним предложением"}}
+JSON: {"is_job_related": true, "classification": "other" | "confirmation" | "rejection" | "requires_action", "company": "Название компании или сервиса", "reason": "Краткая причина одним предложением"}'''
 
-От: {sender}
+    for attempt in range(3):
+        if attempt > 0:
+            pause = attempt * 2.0
+            print(f"[Gmail] Стадия 1: ожидание Metal-памяти перед повтором ({pause}с, попытка {attempt + 1}/3)...")
+            time.sleep(pause)
+        user_msg = f'''От: {sender}
 Тема: {subj}
 Текст:
 {_fit(clean_body, 4000 if attempt == 0 else 2500)}'''
@@ -886,8 +887,8 @@ JSON: {{"is_job_related": true, "classification": "other" | "confirmation" | "re
                 client,
                 model=model_name,
                 messages=[
-                    {"role": "system", "content": "Ты классификатор деловой переписки. Отвечай строго валидным JSON, не рассуждая."},
-                    {"role": "user", "content": prompt},
+                    {"role": "system", "content": stage1_system},
+                    {"role": "user", "content": user_msg},
                 ],
                 temperature=0.0,
                 max_tokens=800,
@@ -925,12 +926,14 @@ def _analyze_email_stage2(client, model_name: str, cfg: dict, email_data: dict, 
     if not qa_cfg:
         return None
     dossier = build_candidate_knowledge_context(candidate, lang="ru")
-    target_q = f"{sender} {subj} {clean_body[:400]}"
-    qa_context = build_qa_knowledge_context(qa_cfg, lang="ru", target_query=target_q, max_items=20)
+    # Стабильный порядок всей базы Q&A (target_query=None, max_items=None) + вынос всей статики
+    # в system-сообщение: при разборе нескольких писем requires_action подряд prefill попадает в KV-кэш.
+    qa_context = build_qa_knowledge_context(qa_cfg, lang="ru", target_query=None, max_items=None)
+    cand_name = str(candidate.get("name") or candidate.get("name_en") or "соискателя").strip()
+    cand_title = str(candidate.get("title") or "Senior Java / Kotlin Backend Developer").strip()
 
-    def build_prompt(body_text):
-        return f"""Ты персональный ИИ-ассистент Александра Линдеманна (Senior Java / Kotlin Backend Developer).
-Проанализируй входящее письмо и классифицируй его СТРОГО по смыслу.
+    stage2_system = f"""Ты эксперт-аналитик деловой переписки и персональный ИИ-ассистент {cand_name} ({cand_title}).
+Проанализируй входящее письмо и классифицируй его СТРОГО по смыслу. Отвечай строго валидным JSON.
 
 СОИСКАТЕЛЬ И РЕЗЮМЕ:
 {dossier}
@@ -976,9 +979,10 @@ def _analyze_email_stage2(client, model_name: str, cfg: dict, email_data: dict, 
     "resume_facts_used": "даты и факты из резюме или пустая строка",
     "suggested_reply": "готовый текст ответа соискателя на основе проверенной базы или пустая строка"
   }}
-}}
+}}"""
 
-Предварительная классификация (стадия 1): requires_action — {stage1_reason}. Проверь её по смыслу и при необходимости исправь.
+    def build_user_prompt(body_text):
+        return f"""Предварительная классификация (стадия 1): requires_action — {stage1_reason}. Проверь её по смыслу и при необходимости исправь.
 
 ВХОДЯЩЕЕ ПИСЬМО:
 От: {sender}
@@ -1001,17 +1005,17 @@ def _analyze_email_stage2(client, model_name: str, cfg: dict, email_data: dict, 
             pause = attempt * 2.0
             print(f"[LLM] Стадия 2: ожидание Metal-памяти перед повтором ({pause}с, попытка {attempt + 1}/3)...")
             time.sleep(pause)
-            prompt = build_prompt(_fit_body_to_budget(clean_body, 3000))
+            user_prompt = build_user_prompt(_fit_body_to_budget(clean_body, 3000))
         else:
-            prompt = build_prompt(_fit_body_to_budget(clean_body, 6000))
+            user_prompt = build_user_prompt(_fit_body_to_budget(clean_body, 6000))
 
         try:
             resp = safe_chat_completion(
                 client,
                 model=model_name,
                 messages=[
-                    {"role": "system", "content": "Ты эксперт-аналитик деловой переписки. Отвечай строго валидным JSON."},
-                    {"role": "user", "content": prompt}
+                    {"role": "system", "content": stage2_system},
+                    {"role": "user", "content": user_prompt}
                 ],
                 temperature=0.0,
                 max_tokens=4096,
