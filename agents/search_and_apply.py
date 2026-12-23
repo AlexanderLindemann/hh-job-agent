@@ -391,22 +391,25 @@ def dismiss_hh_promo_or_survey_modal(page, llm_client=None, model_name="qwen/qwe
         if not modal_text:
             return False
 
-        cls_prompt = f"""You are inspecting a popup/modal overlay on HeadHunter (hh.ru) that appeared during or after a job application.
-
-Modal visible text:
-{modal_text}
-
-Decide whether this modal is:
-- TRUE (`should_close_promo_or_survey: true`): a platform promotional upsell / paid services / subscription banner (e.g. hh PRO, paid boost, career services, advertising) OR a platform feedback/satisfaction survey popup that blocks the page and should be closed with the X button;
-- FALSE (`should_close_promo_or_survey: false`): a job application form, employer screening questions, cover letter dialog, relocation confirmation, login/auth prompt, CAPTCHA, or application error dialog that must NOT be closed.
-
-Respond strictly in valid JSON:
-{{"should_close_promo_or_survey": true | false, "reason": "<short Russian reason>"}}"""
+        cls_system = (
+            "You are inspecting a popup/modal overlay on HeadHunter (hh.ru) that appeared during or after a job application.\n"
+            "Decide whether this modal is:\n"
+            "- TRUE (`should_close_promo_or_survey: true`): a platform promotional upsell / paid services / subscription banner "
+            "(e.g. hh PRO, paid boost, career services, advertising) OR a platform feedback/satisfaction survey popup that blocks the page and should be closed with the X button;\n"
+            "- FALSE (`should_close_promo_or_survey: false`): a job application form, employer screening questions, cover letter dialog, "
+            "relocation confirmation, login/auth prompt, CAPTCHA, or application error dialog that must NOT be closed.\n\n"
+            "Respond strictly in valid JSON:\n"
+            "{\"should_close_promo_or_survey\": true | false, \"reason\": \"<short Russian reason>\"}"
+        )
+        cls_user = f"Modal visible text:\n{modal_text}"
 
         resp = safe_chat_completion(
             client=llm_client,
             model=model_name,
-            messages=[{"role": "user", "content": cls_prompt}],
+            messages=[
+                {"role": "system", "content": cls_system},
+                {"role": "user", "content": cls_user},
+            ],
             temperature=0.0,
             max_tokens=150,
             task_name="Классификация модалки HH",
@@ -1430,8 +1433,27 @@ def handle_modal_choices_neural(
 
         from core.llm import get_candidate_profile, build_candidate_knowledge_context, load_qa_answers, build_qa_knowledge_context
         cand = candidate_cfg or get_candidate_profile()
+        cand_label = (cand.get("name") or cand.get("name_en") or "соискателя").strip()
         dossier = build_candidate_knowledge_context(cand, lang=lang, resume_text=resume_text)
         qa_cfg = load_qa_answers()
+        # Стабильный порядок всей базы Q&A (target_query=None) и вынос статики в system-сообщение
+        # обеспечивают попадание в KV Prefix Cache между всеми вопросами анкеты/модалки.
+        qa_ctx = build_qa_knowledge_context(qa_cfg, lang=lang, target_query=None, max_items=None)
+        modal_sys_prompt = f"""Ты представляешь соискателя {cand_label}.
+
+{dossier}
+
+{qa_ctx}
+
+ИНСТРУКЦИЯ ПО ВЫБОРУ ВАРИАНТОВ В МОДАЛКЕ ОТКЛИКА:
+1. Сверь вопрос со ВСЕЙ базой проверенных ответов (Q&A) и Структурированным резюме выше.
+2. Даже если вариантов два («Да»/«Нет»), выбери вариант строго по фактам Q&A и резюме (например, «Нет» при отказе от тестового задания или отсутствии опыта в конкретной системе).
+3. НЕ копируй длинный текст ответа из Q&A вместо вариантов из списка! Сопоставь позицию соискателя с индексами из нумерованного списка.
+4. Ответь строго валидным JSON-объектом:
+{{
+  "selected_indices": [0],
+  "selected_options": ["точный текст выбранного варианта"]
+}}"""
 
         any_filled = False
         for g in groups:
@@ -1442,34 +1464,19 @@ def handle_modal_choices_neural(
             print(f"[Neural Choices] Вопрос в модалке: '{g['question'][:70]}...'")
             print(f"   Варианты: {opt_texts}")
 
-            qa_ctx = build_qa_knowledge_context(qa_cfg, lang=lang, target_query=g["question"], max_items=None)
             numbered_opts = "\n".join(f"[{idx}] {opt}" for idx, opt in enumerate(opt_texts))
-
-            prompt = f"""Ты представляешь соискателя Александра Линдеманна.
-В форме отклика работодателя задан вопрос:
+            user_prompt = f"""В форме отклика работодателя задан вопрос:
 "{g['question']}"
 
 Варианты ответов (выбирай строго по индексам 0..{len(opt_texts) - 1}):
-{numbered_opts}
-
-{dossier}
-
-{qa_ctx}
-
-ИНСТРУКЦИЯ:
-1. Сверь вопрос со ВСЕЙ базой проверенных ответов (Q&A) и Структурированным резюме.
-2. Даже если вариантов два («Да»/«Нет»), выбери вариант строго по фактам Q&A и резюме (например, «Нет» при отказе от тестового задания или отсутствии опыта в конкретной системе).
-3. НЕ копируй длинный текст ответа из Q&A вместо вариантов из списка! Сопоставь позицию соискателя с индексами [0..{len(opt_texts) - 1}].
-4. Ответь строго валидным JSON-объектом:
-{{
-  "selected_indices": [0],
-  "selected_options": ["точный текст выбранного варианта"]
-}}
-"""
+{numbered_opts}"""
             resp = safe_chat_completion(
                 client=client,
                 model=model_name,
-                messages=[{"role": "user", "content": prompt}],
+                messages=[
+                    {"role": "system", "content": modal_sys_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
                 temperature=0.0,
                 max_tokens=250,
                 task_name="Нейровыбор опций модалки"

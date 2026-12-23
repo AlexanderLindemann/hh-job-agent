@@ -2892,36 +2892,36 @@ def answer_screening_question(
 
     if not qa_cfg or not isinstance(qa_cfg, dict) or not qa_cfg.get("answers"):
         qa_cfg = load_qa_answers()
-    qa_context = build_qa_knowledge_context(qa_cfg, lang=eff_lang, target_query=question_text, max_items=None)
+    # Стабильный порядок всей базы Q&A (target_query=None, max_items=None) + общий префикс
+    # dossier + qa_context в начале system-сообщения обеспечивают попадание в KV Prefix Cache
+    # между всеми вопросами анкеты (включая чередование number / options / text / checkbox).
+    qa_context = build_qa_knowledge_context(qa_cfg, lang=eff_lang, target_query=None, max_items=None)
+    shared_knowledge_prefix = f"{dossier}\n\n{qa_context}"
 
     if input_type == "number":
         try:
             if is_non_ru:
-                num_prompt = f"""Employer question / form field requiring ONLY plain digits (HTML input type="number"):
-"{question_text}"
-{job_context_en}
-{dossier}
+                sys_prompt = f"""{shared_knowledge_prefix}
 
-{qa_context}
-
-INSTRUCTIONS:
-1. Analyze the field/question against ALL entries in the Q&A KNOWLEDGE BASE and Structured Resume above (note the CURRENT DATE for calculating experience duration from resume date ranges).
+ROLE: You are a precise data extractor representing the candidate above.
+INSTRUCTIONS (for HTML input type="number"):
+1. Analyze the employer field/question against ALL entries in the Q&A KNOWLEDGE BASE and Structured Resume above (note the CURRENT DATE for calculating experience duration from resume date ranges).
 2. Determine the exact numeric value (e.g., years of experience — compute from resume dates if not explicit in Q&A, or 0 if the candidate has no experience with that technology; salary digits, phone subscriber digits, age, rating).
 3. Output ONLY plain numeric digits (e.g., 6, 3, 0, 2400, 200000, 36, 833018523). No words, currency, punctuation, or thoughts."""
-                sys_prompt = "You are a precise data extractor. Output strictly digits only based on the Q&A base and resume."
-            else:
-                num_prompt = f"""Вопрос или поле анкеты, требующее строго ЧИСЛОВОЕ значение (HTML input type="number"):
+                num_prompt = f"""Employer question / form field requiring ONLY plain digits (HTML input type="number"):
 "{question_text}"
-{job_context_ru}
-{dossier}
+{job_context_en}"""
+            else:
+                sys_prompt = f"""{shared_knowledge_prefix}
 
-{qa_context}
-
-ИНСТРУКЦИЯ:
+РОЛЬ: Ты точный экстрактор числовых данных, представляющий соискателя выше.
+ИНСТРУКЦИЯ (для HTML input type="number"):
 1. Проанализируй вопрос и сопоставь его со ВСЕЙ БАЗОЙ ПРОВЕРЕННЫХ ОТВЕТОВ (Q&A) и Структурированным резюме выше (учитывай СЕГОДНЯШНЮЮ ДАТУ для расчёта стажа по датам резюме).
 2. Определи точное число (например: годы опыта по технологии — вычисли по датам резюме, если в Q&A нет цифры, либо 0, если опыта с этой технологией нет; сумма зарплаты, возраст, оценка 1-10, цифры телефона).
 3. Выведи ТОЛЬКО цифры (например: 6, 3, 0, 200000 или 36). Без слов, валют, точек и рассуждений."""
-                sys_prompt = "Ты точный экстрактор числовых данных. Выводи строго только цифры на основе Q&A и резюме."
+                num_prompt = f"""Вопрос или поле анкеты, требующее строго ЧИСЛОВОЕ значение (HTML input type="number"):
+"{question_text}"
+{job_context_ru}"""
 
             resp = safe_chat_completion(
                 client,
@@ -2949,51 +2949,45 @@ INSTRUCTIONS:
         try:
             numbered_options = "\n".join(f"[{idx}] {opt}" for idx, opt in enumerate(options))
             if is_non_ru:
-                opt_prompt = f"""Employer question / form field: "{question_text}"
-{job_context_en}Available options (choose strictly by index 0..{len(options) - 1}):
-{numbered_options}
+                cand_en_label = (cand.get("name_en") or cand.get("name") or "the candidate").strip()
+                sys_prompt = f"""{shared_knowledge_prefix}
 
-{dossier}
-
-{qa_context}
-
+ROLE: You represent candidate {cand_en_label}. Select strictly one option index from the numbered list as valid JSON based on Q&A and resume.
 INSTRUCTIONS:
 1. Carefully scan ALL `[QA#...]` entries in the Q&A KNOWLEDGE BASE (especially MANDATORY CANDIDATE RULES) and the Structured Resume (using CURRENT DATE to calculate exact years from resume date ranges).
 2. First list matched `[QA#N]` rules/facts in `matched_qa_rules` and relevant resume dates/facts in `resume_facts_used`. Obey any candidate rule/refusal/restriction in Q&A strictly.
 3. Even for simple binary options like 'Yes'/'No' or 'Да'/'Нет', deduce the truthful answer strictly from the Q&A base and resume (e.g. choose 'No' if Q&A states the candidate declines test tasks, AI interviews, or a channel, or lacks a skill/permit; choose 'Yes' if Q&A/resume confirms it).
-4. CRITICAL: Do NOT copy free-form answer sentences from Q&A if they are not in the numbered options list. Map the candidate's Q&A/resume position to the SINGLE best matching option [0..{len(options) - 1}] by semantic meaning.
+4. CRITICAL: Do NOT copy free-form answer sentences from Q&A if they are not in the numbered options list. Map the candidate's Q&A/resume position to the SINGLE best matching option index by semantic meaning.
 5. Output strictly valid JSON:
 {{
   "matched_qa_rules": ["QA#N: brief rule/fact"],
   "resume_facts_used": "relevant resume dates/facts or empty string",
-  "selected_index": <int 0..{len(options) - 1} or null>,
+  "selected_index": <int or null>,
   "selected_option": "<exact text of the chosen option or null>"
 }}"""
-                cand_en_label = (cand.get("name_en") or cand.get("name") or "the candidate").strip()
-                sys_prompt = f"You represent candidate {cand_en_label}. Select strictly one option index from the numbered list as valid JSON based on Q&A and resume."
+                opt_prompt = f"""Employer question / form field: "{question_text}"
+{job_context_en}Available options (choose strictly by index 0..{len(options) - 1}):
+{numbered_options}"""
             else:
-                opt_prompt = f"""Вопрос работодателя / поле анкеты: "{question_text}"
-{job_context_ru}Доступные варианты ответа (выбирай строго по индексу 0..{len(options) - 1}):
-{numbered_options}
+                cand_ru_label = (cand.get("name") or cand.get("name_en") or "кандидата").strip()
+                sys_prompt = f"""{shared_knowledge_prefix}
 
-{dossier}
-
-{qa_context}
-
+РОЛЬ: Ты представляешь соискателя {cand_ru_label}. Выбирай строго один индекс и точный вариант из нумерованного списка в формате JSON на основе базы Q&A и резюме.
 ИНСТРУКЦИЯ:
 1. Внимательно просмотри ВСЕ пункты `[QA#...]` (особенно ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА СОИСКАТЕЛЯ) и Структурированное резюме (учитывай СЕГОДНЯШНЮЮ ДАТУ для расчёта стажа по датам резюме).
 2. Сначала выпиши подходящие правила/факты в `matched_qa_rules` и факты/даты резюме в `resume_facts_used`. Строго соблюдай любые запреты и отказы соискателя из Q&A.
 3. Даже если вариантов всего два («Да» / «Нет»), выведи решение строго из фактов базы Q&A и резюме (например: если в Q&A указано, что кандидат НЕ делает тестовые задания, НЕ проходит ИИ-интервью, НЕ использует канал/формат или не имеет опыта с технологией — выбирай «Нет» / отрицательный вариант; если технология/формат подтверждены — выбирай «Да» / подходящий вариант).
-4. КРИТИЧЕСКИ ВАЖНО: НЕ копируй длинный свободный текст из базы Q&A! Сопоставь смысл позиции соискателя из Q&A с нумерованным списком и выбери ОДИН наиболее подходящий индекс [0..{len(options) - 1}] (например, если в Q&A указан только удаленный формат, а вариант [2] — «Нет, рассматриваю только полностью удаленную работу», выбирай индекс 2). Верни null только если ни один вариант не подходит по фактам.
+4. КРИТИЧЕСКИ ВАЖНО: НЕ копируй длинный свободный текст из базы Q&A! Сопоставь смысл позиции соискателя из Q&A с нумерованным списком и выбери ОДИН наиболее подходящий индекс (например, если в Q&A указан только удаленный формат, а вариант [2] — «Нет, рассматриваю только полностью удаленную работу», выбирай индекс 2). Верни null только если ни один вариант не подходит по фактам.
 5. Ответь строго валидным JSON:
 {{
   "matched_qa_rules": ["QA#N: суть правила/факта"],
   "resume_facts_used": "даты и факты из резюме или пустая строка",
-  "selected_index": <целое число 0..{len(options) - 1} или null>,
+  "selected_index": <целое число или null>,
   "selected_option": "<точный текст выбранного варианта или null>"
 }}"""
-                cand_ru_label = (cand.get("name") or cand.get("name_en") or "кандидата").strip()
-                sys_prompt = f"Ты представляешь соискателя {cand_ru_label}. Выбирай строго один индекс и точный вариант из нумерованного списка в формате JSON на основе базы Q&A и резюме."
+                opt_prompt = f"""Вопрос работодателя / поле анкеты: "{question_text}"
+{job_context_ru}Доступные варианты ответа (выбирай строго по индексу 0..{len(options) - 1}):
+{numbered_options}"""
 
             resp = safe_chat_completion(
                 client,
@@ -3042,13 +3036,10 @@ INSTRUCTIONS:
         return ""
 
     if is_non_ru:
-        prompt = f"""Employer question or application form field:
-"{question_text}"
-{job_context_en}
-{dossier}
+        cand_en_label = (cand.get("name_en") or cand.get("name") or "the candidate").strip()
+        sys_prompt = f"""{shared_knowledge_prefix}
 
-{qa_context}
-
+ROLE: You represent candidate {cand_en_label}. Ground your answer strictly in Q&A rules and Structured Resume and output valid JSON only.
 STEP-BY-STEP GROUNDING REQUIREMENTS (OUTPUT AS STRICT JSON):
 1. `question_dimension`: Identify the EXACT aspect/value being asked (e.g., exact years/duration of experience with a specific tech, direct personal contact field, refusal of a channel/condition, salary expectation).
 2. `matched_qa_rules`: Scan ALL `[QA#...]` entries above (especially MANDATORY CANDIDATE RULES) and list every applicable entry (including refusals, directives, and contacts if a directive asks to provide contacts).
@@ -3067,16 +3058,14 @@ Output strictly valid JSON:
   "draft_check": "brief verification",
   "answer": "final clean text value for the field"
 }}"""
-        cand_en_label = (cand.get("name_en") or cand.get("name") or "the candidate").strip()
-        sys_prompt = f"You represent candidate {cand_en_label}. Ground your answer strictly in Q&A rules and Structured Resume and output valid JSON only."
-    else:
-        prompt = f"""Вопрос работодателя или поле анкеты отклика:
+        prompt = f"""Employer question or application form field:
 "{question_text}"
-{job_context_ru}
-{dossier}
+{job_context_en}"""
+    else:
+        cand_ru_label = (cand.get("name") or cand.get("name_en") or "кандидата").strip()
+        sys_prompt = f"""{shared_knowledge_prefix}
 
-{qa_context}
-
+РОЛЬ: Ты представляешь соискателя {cand_ru_label}. Строго опирайся на правила Q&A и резюме. Отвечай только валидным JSON.
 АЛГОРИТМ ПРОВЕРЕННОГО ОТВЕТА (ВЫПОЛНЯЙ ПО ШАГАМ В СТРОГОМ JSON):
 1. `question_dimension`: Точно определи, ЧТО ИМЕННО спрашивает поле/вопрос (например: конкретный срок/годы опыта по технологии, анкетное поле ФИО/контакта, отношение к формату/каналу связи, зарплата).
 2. `matched_qa_rules`: Просмотри ВСЕ пункты `[QA#...]` выше (особенно ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА СОИСКАТЕЛЯ) и выпиши подходящие правила, запреты, директивы и факты (включая контакты, если правило требует предложить контакты).
@@ -3095,8 +3084,9 @@ Output strictly valid JSON:
   "draft_check": "короткая проверка соблюдения правил и полноты ответа",
   "answer": "готовый текст ответа для поля ввода"
 }}"""
-        cand_ru_label = (cand.get("name") or cand.get("name_en") or "кандидата").strip()
-        sys_prompt = f"Ты представляешь соискателя {cand_ru_label}. Строго опирайся на правила Q&A и резюме. Отвечай только валидным JSON."
+        prompt = f"""Вопрос работодателя или поле анкеты отклика:
+"{question_text}"
+{job_context_ru}"""
 
     ans = ""
     try:
@@ -3109,7 +3099,6 @@ Output strictly valid JSON:
             ],
             temperature=0.1,
             max_tokens=750,
-            reasoning_effort="low",
             task_name="answer_screening_question",
         )
         msg = resp.choices[0].message
@@ -3177,43 +3166,42 @@ def pick_checkbox_options(client, model_name, question_text, options, resume_tex
     is_non_ru = (lang == "en") or (len(re.findall(r'[а-яА-ЯёЁ]', question_text)) == 0 and len(re.findall(r'[a-zA-Z]', question_text)) > 0)
     eff_lang = "en" if is_non_ru else "ru"
     dossier = build_candidate_knowledge_context(cand, lang=eff_lang, resume_text=resume_text)
-    qa_context = build_qa_knowledge_context(qa_cfg, lang=eff_lang, target_query=question_text, max_items=None)
+    qa_context = build_qa_knowledge_context(qa_cfg, lang=eff_lang, target_query=None, max_items=None)
 
     cand_ru_label = (cand.get("name") or cand.get("name_en") or "кандидата").strip()
     numbered_options = "\n".join(f"[{idx}] {opt}" for idx, opt in enumerate(options))
-    prompt = f"""Ты представляешь соискателя {cand_ru_label}.
-В анкете работодателя задан вопрос с вариантами выбора (чекбоксы).
-
-Вопрос:
-"{question_text}"
-
-Варианты ответов (выбирай строго по индексам 0..{len(options) - 1}):
-{numbered_options}
-
-{dossier}
+    cb_sys_prompt = f"""{dossier}
 
 {qa_context}
 
-ИНСТРУКЦИЯ ПО ВЫБОРУ ВАРИАНТОВ:
+РОЛЬ: Ты представляешь соискателя {cand_ru_label}. Возвращай строго JSON-объект с selected_indices и selected_options из нумерованного списка на основе полной базы Q&A и резюме.
+ИНСТРУКЦИЯ ПО ВЫБОРУ ВАРИАНТОВ (ЧЕКБОКСЫ):
 1. Проанализируй смысл вопроса и каждый предложенный вариант ответа.
-2. Строго сверяйся со ВСЕЙ БАЗОЙ ПРОВЕРЕННЫХ ОТВЕТОВ (Q&A) и Структурированным резюме:
+2. Строго сверяйся со ВСЕЙ БАЗОЙ ПРОВЕРЕННЫХ ОТВЕТОВ (Q&A) и Структурированным резюме выше:
    - Если это выбор технологий/навыков -> отметь ТОЛЬКО те технологии из списка, которыми соискатель реально владеет согласно резюме и Q&A.
    - Если это вопрос о готовности/условиях (включая тестовые задания, ИИ-интервью, локацию, формат работы, документы, ТК РФ/ИП/B2B, релокацию) -> выбери варианты строго в соответствии с позицией в Q&A (включая отказ от тестовых заданий и ИИ-рекрутеров).
    - Если это техническая задача по коду/SQL -> выбери правильный вариант ответа.
    - Если это согласие на обработку персональных данных / условия отклика -> отметь согласие, если не противоречит условиям.
-3. НЕ копируй длинный текст ответа из Q&A вместо вариантов из списка! Сопоставь смысл позиции соискателя с индексами [0..{len(options) - 1}].
+3. НЕ копируй длинный текст ответа из Q&A вместо вариантов из списка! Сопоставь смысл позиции соискателя с индексами из нумерованного списка.
 4. Выведи СТРОГО валидный JSON-объект:
 {{
   "selected_indices": [0],
   "selected_options": ["точный текст выбранного варианта"]
 }}"""
+    prompt = f"""В анкете работодателя задан вопрос с вариантами выбора (чекбоксы).
+
+Вопрос:
+"{question_text}"
+
+Варианты ответов (выбирай строго по индексам 0..{len(options) - 1}):
+{numbered_options}"""
 
     try:
         resp = safe_chat_completion(
             client,
             model=model_name,
             messages=[
-                {"role": "system", "content": "Возвращай строго JSON-объект с selected_indices и selected_options из нумерованного списка на основе полной базы Q&A и резюме."},
+                {"role": "system", "content": cb_sys_prompt},
                 {"role": "user", "content": prompt},
             ],
             temperature=0.0,
@@ -3856,7 +3844,8 @@ def classify_vacancy_market(client, model_name, vacancy_title, company_name, vac
             "llm_stats": {"model": model_name, "time_sec": 0.01, "speed_tok_s": 0, "tokens": 0},
         }
 
-    prompt = f"""Определи юрисдикцию (рынок найма) и язык вакансии строго по смыслу текста.
+    cls_system = """Ты классификатор рынка найма вакансий. Отвечай строго валидным JSON.
+Определи юрисдикцию (рынок найма) и язык вакансии строго по смыслу текста.
 
 ПРАВИЛА КЛАССИФИКАЦИИ "market_scope":
 1. "rf_domestic":
@@ -3867,25 +3856,25 @@ def classify_vacancy_market(client, model_name, vacancy_title, company_name, vac
    - Любая зарубежная компания (включая Global Remote / B2B / EOR / Contractor в иностранную компанию, ЕС, США, Великобританию, Азию, ОАЭ и т.д.).
    - ЛИБО русскоязычная компания/команда, находящаяся за пределами РФ или предлагающая/требующая релокацию/оформление в другой стране (Кипр, Сербия, Черногория, Грузия, Армения, Казахстан, ОАЭ, ЕС, США и т.д.), даже если текст написан на русском языке.
 
-ВАКАНСИЯ:
-Должность: {vacancy_title}
-Компания: {company_name}
-Фрагмент описания:
-{str(vacancy_text or "")[:1400]}
-
 ВЕРНИ ТОЛЬКО JSON:
-{{
+{
   "market_scope": "<rf_domestic | international_or_relocation>",
   "language": "<ru | en>",
   "reason": "<1 короткое предложение на русском>"
-}}"""
+}"""
+
+    prompt = f"""ВАКАНСИЯ:
+Должность: {vacancy_title}
+Компания: {company_name}
+Фрагмент описания:
+{str(vacancy_text or "")[:1400]}"""
 
     try:
         parsed, llm_stats = llm_json_call_with_recovery(
             client,
             model_name,
             [
-                {"role": "system", "content": "Ты классификатор рынка найма вакансий. Отвечай строго валидным JSON."},
+                {"role": "system", "content": cls_system},
                 {"role": "user", "content": prompt},
             ],
             parse_general_json,
@@ -3972,7 +3961,9 @@ def _score_rf_domestic_vacancy(
         else "кандидат готов рассмотреть любой формат работы"
     )
 
-    prompt = f"""Проведи строгую логическую оценку соответствия российской вакансии профилю соискателя и составь короткое сопроводительное письмо.
+    rf_system = f"""Ты экспертный технический рекрутер по рынку РФ. Всегда возвращай валидный JSON строго по структуре. Оценивай вакансии строго логически по стеку, роли и грейду из резюме; график работы проверяй только по явно указанному в тексте вакансии.
+
+Проведи строгую логическую оценку соответствия российской вакансии профилю соискателя и составь короткое сопроводительное письмо.
 
 ПРОФИЛЬ СОИСКАТЕЛЯ:
 - {cand_name}{f' — {cand_title}' if cand_title else ''}
@@ -4003,9 +3994,9 @@ def _score_rf_domestic_vacancy(
   "fit_score": <число от 1 до 10>,
   "verdict": "<логический аргументированный вывод на русском языке>",
   "cover_letter": "<1-2 коротких живых предложения по делу на языке вакансии>"
-}}
+}}"""
 
-ВАКАНСИЯ:
+    prompt = f"""ВАКАНСИЯ:
 Должность: {vacancy_title}
 Компания: {company_name}
 Полное описание и требования:
@@ -4016,7 +4007,7 @@ def _score_rf_domestic_vacancy(
             client,
             model_name,
             [
-                {"role": "system", "content": "Ты экспертный технический рекрутер по рынку РФ. Всегда возвращай валидный JSON строго по структуре. Оценивай вакансии строго логически по стеку, роли и грейду из резюме; график работы проверяй только по явно указанному в тексте вакансии."},
+                {"role": "system", "content": rf_system},
                 {"role": "user", "content": prompt},
             ],
             extract_json_safely,
@@ -4124,7 +4115,9 @@ def _score_international_vacancy(
     )
     salary_line = f"- Ожидания по доходу: {' / '.join(p for p in [cand_salary_usd, cand_salary_eur] if p)}\n" if (cand_salary_usd or cand_salary_eur) else ""
 
-    prompt = f"""Проведи строгий многофакторный анализ международной вакансии (или русскоязычной команды за пределами РФ) для кандидата.
+    intl_system = f"""Ты экспертный международный IT-рекрутер. Всегда возвращай валидный JSON строго по структуре. Оценивай вакансии семантически с учетом стека, реальных гео- и визовых ограничений, языкового барьера и факторов дружественной среды.
+
+Проведи строгий многофакторный анализ международной вакансии (или русскоязычной команды за пределами РФ) для кандидата.
 
 ДОСЬЕ СОИСКАТЕЛЯ:
 - Имя и роль: {cand_name}{f' — {cand_title}' if cand_title else ''}
@@ -4162,22 +4155,21 @@ def _score_international_vacancy(
   "cover_letter": "<1-2 коротких предложения по делу на языке вакансии или пустая строка>"
 }}
 
-ВАКАНСИЯ:
+НАПОМИНАНИЕ ПЕРЕД ОТВЕТОМ:
+1. Строго сверь основной язык/стек и грейд вакансии с резюме кандидата выше: если вакансия требует чужой основной стек/язык или это стажировка/Intern при опытном резюме — ставь is_target_stack=false и fit_score<=4.
+2. Верни ТОЛЬКО валидный JSON-объект (без markdown) строго с ключами из схемы выше: is_target_stack, is_primary_stack, has_ai_or_llm_component, stack_verdict, language, english_and_local_lang_ok, work_format, work_format_desc, relocation_status, relocation_desc, has_visa_or_citizenship_barrier, is_russian_friendly, russian_bonus_desc, fit_score, match_level, verdict, cover_letter."""
+
+    prompt = f"""ВАКАНСИЯ:
 Должность: {vacancy_title}
 Компания: {company_name}
 Полное описание и требования:
-{str(vacancy_text or "")[:10000]}{title_reminder}
-
-НАПОМИНАНИЕ ПЕРЕД ОТВЕТОМ:
-1. Строго сверь основной язык/стек и грейд вакансии с резюме кандидата выше: если вакансия требует чужой основной стек/язык или это стажировка/Intern при опытном резюме — ставь is_target_stack=false и fit_score<=4.
-2. Верни ТОЛЬКО валидный JSON-объект (без markdown) строго с ключами из схемы выше: is_target_stack, is_primary_stack, has_ai_or_llm_component, stack_verdict, language, english_and_local_lang_ok, work_format, work_format_desc, relocation_status, relocation_desc, has_visa_or_citizenship_barrier, is_russian_friendly, russian_bonus_desc, fit_score, match_level, verdict, cover_letter.
-"""
+{str(vacancy_text or "")[:10000]}{title_reminder}"""
     try:
         data, recovery_stats = llm_json_call_with_recovery(
             client,
             model_name,
             [
-                {"role": "system", "content": "Ты экспертный международный IT-рекрутер. Всегда возвращай валидный JSON строго по структуре. Оценивай вакансии семантически с учетом стека, реальных гео- и визовых ограничений, языкового барьера и факторов дружественной среды."},
+                {"role": "system", "content": intl_system},
                 {"role": "user", "content": prompt},
             ],
             extract_json_safely,
@@ -4686,7 +4678,7 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
 4. Не придумывай технологии или факты, которых нет в резюме и Q&A, и не вплетай посторонние темы (AI-кейсы, ERP, банки), если сейчас спрашивали о другом.
 """
 
-    prompt = f"""Ты — интеллектуальный ассистент соискателя работы (Александр Линдеманн, Senior Java/Kotlin Backend & AI/LLM Engineer).
+    hh_chat_system = f"""Ты эксперт по деловой коммуникации в чатах вакансий и интеллектуальный ассистент соискателя работы (Александр Линдеманн, Senior Java/Kotlin Backend & AI/LLM Engineer). Строго выполняй правила и директивы из базы знаний кандидата. Отвечай только валидным JSON.
 
 {dossier}
 
@@ -4696,7 +4688,7 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
 {qa_context}
 
 Задача:
-Проанализируй входящее сообщение работодателя ниже и ответь СТРОГО валидным JSON, выполняя шаги заземления ДО написания `reply_text`:
+Проанализируй входящее сообщение работодателя в сообщении пользователя и ответь СТРОГО валидным JSON, выполняя шаги заземления ДО написания `reply_text`:
 1. is_rejection (bool): Это отказ работодателя? (например: "к сожалению, не готовы пригласить", "выбрали другого кандидата", "отказ", "отклонен", позиция закрыта).
 2. is_canned_ack (bool): Это просто дежурная отписка, автоответ или статусное уведомление БЕЗ вопросов и без предложений действий соискателю? (например: "мы получили ваш отклик", "резюме на рассмотрении, если подойдете — свяжемся").
 3. is_interview_or_meeting (bool): Содержит ли сообщение предложение ЖИВОГО созвона/интервью с человеком с согласованием конкретной даты/времени (слоты календаря, Zoom/Meet/Телемост) ИЛИ внешнюю ссылку на обычную форму Google Forms / Typeform?
@@ -4740,9 +4732,9 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
   "action_type": "click_option" | "send_text",
   "selected_option": "точный текст варианта или null",
   "reply_text": "текст ответа или пустая строка"
-}}
+}}"""
 
-ТЕКУЩИЙ ЧАТ HH.RU:
+    prompt = f"""ТЕКУЩИЙ ЧАТ HH.RU:
 Мы общаемся с работодателем в чате hh.ru по вакансии: "{vacancy_title}" в компании "{company}".
 
 {history_section}
@@ -4757,7 +4749,7 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
             model=model_name,
             task_name="hh_chat_analysis",
             messages=[
-                {"role": "system", "content": "Ты эксперт по деловой коммуникации в чатах вакансий. Строго выполняй правила и директивы из базы знаний кандидата. Отвечай только валидным JSON."},
+                {"role": "system", "content": hh_chat_system},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.1,
@@ -4976,7 +4968,7 @@ def analyze_and_reply_telegram_chat(
 ПРАВИЛА ДЛЯ ЛИЧНОГО ЧАТА:
 - Поскольку это переписка 1-на-1, входящее сообщение от собеседника направлено соискателю ("is_addressed_to_me": true), если только это не явная массовая рассылка/реклама/пересланный пост канала без обращения."""
 
-    prompt = f"""Ты — интеллектуальный ассистент соискателя работы ({cand_name_ru}, {cand.get("title") or "Senior Java/Kotlin Backend & AI/LLM Engineer"}).
+    tg_chat_system = f"""Ты строгий семантический анализатор рабочих переписок в Telegram и интеллектуальный ассистент соискателя работы ({cand_name_ru}, {cand.get("title") or "Senior Java/Kotlin Backend & AI/LLM Engineer"}). Строго выполняй правила и директивы из базы знаний кандидата. Всегда отвечай только валидным JSON.
 
 {dossier}
 
@@ -4985,9 +4977,9 @@ def analyze_and_reply_telegram_chat(
 
 {qa_context}
 
-ЗАДАЧА — ПРОАНАЛИЗИРУЙ ПЕРЕПИСКУ TELEGRAM НИЖЕ И ВЕРНИ СТРОГО JSON (ВЫПОЛНЯЯ ШАГИ ЗАЗЕМЛЕНИЯ ДО `reply_text`):
+ЗАДАЧА — ПРОАНАЛИЗИРУЙ ПЕРЕПИСКУ TELEGRAM В СООБЩЕНИИ ПОЛЬЗОВАТЕЛЯ И ВЕРНИ СТРОГО JSON (ВЫПОЛНЯЯ ШАГИ ЗАЗЕМЛЕНИЯ ДО `reply_text`):
 1. "is_work_related" (bool): Относится ли чат и новое сообщение к рабочим вопросам (вакансии, найм, собеседование, условия труда, стек, опыт, проекты, зарплата, сотрудничество)? Если это бытовой/личный разговор, спам, реклама или посторонняя тема — `false`.
-2. "is_addressed_to_me" (bool): Есть ли прямое личное обращение к соискателю (с учётом типа чата ниже)?
+2. "is_addressed_to_me" (bool): Есть ли прямое личное обращение к соискателю (с учётом типа чата)?
 3. "is_rejection" (bool): Это явный отказ работодателя/рекрутера (позиция закрыта, не готовы продолжить)?
 4. "is_canned_ack" (bool): Это просто подтверждение/реакция без вопроса и без ожидания ответа (например: «Спасибо, получил», «Хорошо, передам коллегам»)?
 5. "is_interview_or_meeting" (bool): Предлагается ли согласовать конкретный слот/ссылку календаря для живого созвона (Calendly, выбор точного времени встречи), на который соискатель должен сам выбрать время в расписании? (Если просто спрашивают удобный способ связи, просят перейти в другой мессенджер или уточняют формат/условия — это обычный вопрос, ставь `false` и отвечай строго по Q&A!).
@@ -5025,9 +5017,9 @@ def analyze_and_reply_telegram_chat(
   "reason": "краткое обоснование",
   "needs_reply": true/false,
   "reply_text": "текст ответа или пустая строка"
-}}
+}}"""
 
-ДАННЫЕ ПЕРЕПИСКИ В TELEGRAM:
+    prompt = f"""ДАННЫЕ ПЕРЕПИСКИ В TELEGRAM:
 {address_rules}
 
 {history_section}
@@ -5044,7 +5036,7 @@ def analyze_and_reply_telegram_chat(
             messages=[
                 {
                     "role": "system",
-                    "content": "Ты строгий семантический анализатор рабочих переписок в Telegram. Строго выполняй правила и директивы из базы знаний кандидата. Всегда отвечай только валидным JSON.",
+                    "content": tg_chat_system,
                 },
                 {"role": "user", "content": prompt},
             ],
@@ -5536,8 +5528,8 @@ def llm_triage_telegram_posts(
         )
 
     batch_body = "\n\n".join(formatted_posts)
-    prompt = f"""Ты экспертный AI-анализатор сообщений в IT-чатах и каналах Telegram ({channel_label or 'Telegram'}).
-Ниже передана пачка сообщений из чата/канала. Для КАЖДОГО сообщения определи его смысл.
+    triage_system = """Ты строгий семантический классификатор сообщений в IT-чатах и каналах Telegram. Всегда возвращай валидный JSON с полем items.
+Для КАЖДОГО сообщения из пачки определи его смысл.
 
 КРИТЕРИИ КЛАССИФИКАЦИИ:
 1. "is_vacancy": true, ТОЛЬКО если сообщение является объявлением о вакансии, найме специалиста, поиске сотрудника в команду/проект (включая короткие анонсы со ссылкой на вакансию на внешнем сайте/hh/habr/ATS/форме).
@@ -5549,29 +5541,30 @@ def llm_triage_telegram_posts(
 4. "company": название компании или проекта (если упомянуто, иначе "").
 5. "reason": 1 короткое предложение на русском языке, почему сообщение отнесено к вакансии или отброшено.
 
-СООБЩЕНИЯ ДЛЯ АНАЛИЗА:
-{batch_body}
-
 ВЕРНИ ОТВЕТ СТРОГО В ФОРМАТЕ JSON (массив по каждому сообщению из пачки):
-{{
+{
   "items": [
-    {{
+    {
       "index": <целое число # сообщения>,
       "is_vacancy": <true/false>,
       "needs_external_fetch": <true/false>,
       "title": "<название вакансии или ''>",
       "company": "<название компании или ''>",
       "reason": "<краткое обоснование>"
-    }}
+    }
   ]
-}}
-"""
+}"""
+
+    prompt = f"""КАНАЛ / ЧАТ: {channel_label or 'Telegram'}
+
+СООБЩЕНИЯ ДЛЯ АНАЛИЗА:
+{batch_body}"""
     try:
         response = safe_chat_completion(
             client,
             model=model_name,
             messages=[
-                {"role": "system", "content": "Ты строгий семантический классификатор сообщений Telegram. Всегда возвращай валидный JSON с полем items."},
+                {"role": "system", "content": triage_system},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.1,

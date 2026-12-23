@@ -236,7 +236,7 @@ class TestMuseReasoningAndPromptPrefixCache(unittest.TestCase):
         self.assertEqual(captured[2]["max_tokens"], 40)
 
     def test_rf_scoring_and_hh_chat_prompts_keep_static_prefix_before_dynamic_payload(self):
-        rf_prompts = []
+        rf_msgs = []
         digest_calls = 0
 
         def fake_rf_chat(client, **kwargs):
@@ -246,7 +246,7 @@ class TestMuseReasoningAndPromptPrefixCache(unittest.TestCase):
                 return _make_llm_response(json.dumps({
                     "scoring_digest": "- Формат: Full Remote.\n- Зарплата: от 200 000 руб / 2400 USD.\n- Запреты: без тестовых, без ИИ-рекрутеров, без MAX.",
                 }, ensure_ascii=False))
-            rf_prompts.append(kwargs["messages"][1]["content"])
+            rf_msgs.append((kwargs["messages"][0]["content"], kwargs["messages"][1]["content"]))
             return _make_llm_response(json.dumps({
                 "is_target_stack": True,
                 "is_primary_stack": True,
@@ -279,19 +279,19 @@ class TestMuseReasoningAndPromptPrefixCache(unittest.TestCase):
                 )
 
         self.assertEqual(digest_calls, 1)
-        self.assertEqual(len(rf_prompts), 2)
-        p1, p2 = rf_prompts
-        idx1 = p1.index("ВАКАНСИЯ:")
-        idx2 = p2.index("ВАКАНСИЯ:")
-        self.assertGreater(idx1, 1000)
-        self.assertEqual(p1[:idx1], p2[:idx2])
-        self.assertIn("«Java Backend Alpha»", p1[idx1:])
-        self.assertIn("«Kotlin Architect Beta»", p2[idx2:])
+        self.assertEqual(len(rf_msgs), 2)
+        (s1, u1), (s2, u2) = rf_msgs
+        self.assertGreater(len(s1), 1000)
+        # Статический system-префикс (резюме + Q&A дайджест + правила + JSON-схема) байт-в-байт идентичен
+        self.assertEqual(s1, s2)
+        self.assertNotIn("AlphaCorp", s1)
+        self.assertIn("«Java Backend Alpha»", u1)
+        self.assertIn("«Kotlin Architect Beta»", u2)
 
-        chat_prompts = []
+        chat_msgs = []
 
         def fake_hh_chat(client, **kwargs):
-            chat_prompts.append(kwargs["messages"][1]["content"])
+            chat_msgs.append((kwargs["messages"][0]["content"], kwargs["messages"][1]["content"]))
             return _make_llm_response(json.dumps({
                 "is_rejection": False,
                 "is_canned_ack": True,
@@ -326,12 +326,43 @@ class TestMuseReasoningAndPromptPrefixCache(unittest.TestCase):
                 auto_learn=False,
             )
 
-        self.assertEqual(len(chat_prompts), 2)
-        c1, c2 = chat_prompts
-        cidx1 = c1.index("ТЕКУЩИЙ ЧАТ HH.RU:")
-        cidx2 = c2.index("ТЕКУЩИЙ ЧАТ HH.RU:")
-        self.assertGreater(cidx1, 1000)
-        self.assertEqual(c1[:cidx1], c2[:cidx2])
+        self.assertEqual(len(chat_msgs), 2)
+        (cs1, cu1), (cs2, cu2) = chat_msgs
+        self.assertGreater(len(cs1), 1000)
+        self.assertEqual(cs1, cs2)
+        self.assertIn("ТЕКУЩИЙ ЧАТ HH.RU:", cu1)
+        self.assertIn("ТЕКУЩИЙ ЧАТ HH.RU:", cu2)
+
+        # Проверяем общий стабильный KV-префикс для всех видов скрининг-вопросов анкеты (options / number / text / checkbox)
+        screen_sys = []
+
+        def fake_screen(client, **kwargs):
+            screen_sys.append((kwargs.get("task_name"), kwargs["messages"][0]["content"], kwargs.get("reasoning_effort")))
+            tn = kwargs.get("task_name")
+            if tn == "answer_screening_numeric":
+                return _make_llm_response("6")
+            if tn == "answer_screening_option":
+                return _make_llm_response(json.dumps({"selected_index": 0, "selected_option": "Да"}))
+            if tn == "pick_checkbox_options":
+                return _make_llm_response(json.dumps({"selected_indices": [0], "selected_options": ["Java"]}))
+            return _make_llm_response(json.dumps({"answer": "6 лет коммерческого опыта"}))
+
+        with patch.object(llm, "safe_chat_completion", side_effect=fake_screen), \
+             patch.object(llm, "auto_learn_and_save_qa_answer", return_value=False), \
+             patch.object(llm, "log_question_to_queue"):
+            llm.answer_screening_question(object(), "qwen4-35b-a3b", "Опыт работы с Java (лет)?", input_type="number", lang="ru")
+            llm.answer_screening_question(object(), "qwen4-35b-a3b", "Готовы к удаленке?", options=["Да", "Нет"], lang="ru")
+            llm.answer_screening_question(object(), "qwen4-35b-a3b", "Готовы к релокации?", options=["Да", "Нет"], lang="ru")
+            llm.answer_screening_question(object(), "qwen4-35b-a3b", "Расскажите про опыт с Kafka", lang="ru")
+            llm.pick_checkbox_options(object(), "qwen4-35b-a3b", "Выберите ваш стек", ["Java", "PHP"], lang="ru")
+
+        # Оба options-вопроса имеют байт-в-байт одинаковый system-промпт
+        self.assertEqual(screen_sys[1][1], screen_sys[2][1])
+        # Все 5 вызовов делят длинный общий префикс dossier + qa_context (> 1000 симв.)
+        common_prefix = os.path.commonprefix([s for _, s, _ in screen_sys])
+        self.assertGreater(len(common_prefix), 1000)
+        # Текстовый вопрос не сбрасывает кэш переключением в reasoning_effort='low'
+        self.assertIsNone(screen_sys[3][2])
 
 
 class OllamaNativeContextTests(unittest.TestCase):

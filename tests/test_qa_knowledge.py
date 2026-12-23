@@ -54,7 +54,8 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
         captured = []
 
         def fake_completion(client, **kwargs):
-            captured.append(kwargs["messages"][1]["content"])
+            full_prompt = "\n".join(m.get("content", "") for m in kwargs["messages"])
+            captured.append(full_prompt)
             prompt = kwargs["messages"][1]["content"]
             if "Готовы ли вы пройти собеседование с ГигаРекрутером" in prompt:
                 return _make_resp("Нет")
@@ -198,7 +199,8 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
         captured = {}
 
         def fake_completion(client, **kwargs):
-            captured["prompt"] = kwargs["messages"][1]["content"]
+            if "prompt" not in captured:
+                captured["prompt"] = "\n".join(m.get("content", "") for m in kwargs["messages"])
             return _make_resp(json.dumps({
                 "is_rejection": False,
                 "is_canned_ack": False,
@@ -391,7 +393,8 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
         captured = {}
 
         def fake_completion(client, **kwargs):
-            captured["prompt"] = kwargs["messages"][1]["content"]
+            if "prompt" not in captured:
+                captured["prompt"] = "\n".join(m.get("content", "") for m in kwargs["messages"])
             return _make_resp(json.dumps({
                 "is_rejection": False,
                 "is_canned_ack": False,
@@ -540,7 +543,7 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
                 if kwargs.get("task_name") == "qa_scoring_digest":
                     digest_calls.append(kwargs["messages"][1]["content"])
                     return _make_resp(json.dumps({"scoring_digest": digest_text}, ensure_ascii=False))
-                scoring_prompts.append(kwargs["messages"][1]["content"])
+                scoring_prompts.append("\n".join(m.get("content", "") for m in kwargs["messages"]))
                 return _make_resp(json.dumps({
                     "is_target_stack": True,
                     "is_primary_stack": True,
