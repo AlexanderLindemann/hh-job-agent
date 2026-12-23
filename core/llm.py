@@ -611,7 +611,7 @@ def _report_llm_incident(error_message: str):
     except Exception as e:
         print(f"[JSON Failure] Не удалось зафиксировать инцидент в error_reporter: {e}")
 
-def llm_json_call_with_recovery(client, model_name, messages, parse_fn, *, temperature=0.15, max_tokens=700, task_name="", context_label="", max_repair_attempts=2, required_fields=()):
+def llm_json_call_with_recovery(client, model_name, messages, parse_fn, *, temperature=0.15, max_tokens=1200, task_name="", context_label="", max_repair_attempts=2, required_fields=()):
     """
     Единый инструмент LLM-вызовов с гарантией валидного JSON-результата.
 
@@ -693,7 +693,7 @@ def llm_json_call_with_recovery(client, model_name, messages, parse_fn, *, tempe
                 "чтобы ответ гарантированно поместился в лимит токенов."
             )},
         ]
-        current_max_tokens = min(current_max_tokens + 400, 2000)
+        current_max_tokens = min(current_max_tokens + 600, 4096)
 
     stats = _build_llm_recovery_stats(model_name, t_start, total_prompt_tokens, total_completion_tokens)
     snippet = (last_raw or "").strip()[:400]
@@ -4021,7 +4021,7 @@ def _score_rf_domestic_vacancy(
             ],
             extract_json_safely,
             temperature=0.15,
-            max_tokens=900,
+            max_tokens=2048,
             task_name="vacancy_matching",
             context_label=f"Скоринг РФ-вакансии '{vacancy_title}'",
             required_fields=("fit_score", "verdict"),
@@ -4182,7 +4182,7 @@ def _score_international_vacancy(
             ],
             extract_json_safely,
             temperature=0.1,
-            max_tokens=900,
+            max_tokens=2048,
             task_name="vacancy_matching",
             context_label=f"Скоринг международной вакансии '{vacancy_title}'",
             required_fields=("fit_score", "verdict"),
@@ -4761,7 +4761,7 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
                 {"role": "user", "content": prompt}
             ],
             temperature=0.1,
-            max_tokens=900
+            max_tokens=1600
         )
         content = resp.choices[0].message.content or ""
         reasoning = getattr(resp.choices[0].message, "reasoning_content", "") or ""
