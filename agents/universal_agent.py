@@ -765,9 +765,26 @@ EXTRACT_DOM_JS = """(startId) => {
         const placeholderRe = /^(select|choose|none|--|no selection|bitte wahlen|bitte wählen|выберите|выбрать|wybierz|sélectionner|seleccionar|kies|\\?)/i;
         const clsStr = (typeof el.className === 'string' ? el.className : '').toLowerCase();
         const phoneWrap = el.closest('.iti, .react-tel-input, .PhoneInput, [class*="phone-input" i], [class*="tel-input" i], [class*="phone" i]');
-        const hasSiblingTelInput = Boolean(phoneWrap && phoneWrap.querySelector('input[type="tel"], input[name*="phone" i], input[id*="phone" i]'));
+        let hasSiblingTelInput = Boolean(phoneWrap && phoneWrap.querySelector('input[type="tel"], input[name*="phone" i], input[id*="phone" i]'));
+        // Универсальное структурное распознавание нативного <select> с диал-кодами (+1, +49, +381...)
+        // рядом с <input type="tel"> в Tailwind/кастомных формах без спец-классов (.iti/.PhoneInput).
+        let isNativePhonePrefixSelect = false;
+        if (origTag === 'select') {
+            let pTel = el.parentElement;
+            for (let d = 0; d < 2 && pTel && pTel !== document.body; d++) {
+                if (countFormControls(pTel) <= 3 && pTel.querySelector('input[type="tel"]')) {
+                    const dialCodeOpts = Array.from(el.options || []).filter(o => /(?:^|\\s)\\+\\d{1,4}(?:\\s|$)/.test((o.text || o.value || '').trim()));
+                    if (dialCodeOpts.length >= 2) {
+                        hasSiblingTelInput = true;
+                        isNativePhonePrefixSelect = true;
+                    }
+                    break;
+                }
+                pTel = pTel.parentElement;
+            }
+        }
         const isPhoneCountryPicker = Boolean(
-            (hasSiblingTelInput && origTag !== 'input') ||
+            (hasSiblingTelInput && origTag !== 'input' && origTag !== 'select') ||
             clsStr.includes('selected-flag') ||
             clsStr.includes('phoneinputcountry') ||
             clsStr.includes('country-code')
@@ -859,6 +876,7 @@ EXTRACT_DOM_JS = """(startId) => {
         }
         const isPhonePrefix = Boolean(
             isPhoneCountryPicker ||
+            isNativePhonePrefixSelect ||
             (isCombobox && hasSiblingTelInput) ||
             (isCombobox && /^\\+\\d{1,4}$/.test(val))
         );
@@ -3673,14 +3691,11 @@ INTERACTIVE ELEMENTS:
             )
         else:
             has_choice_groups = any(bool(e.get("groupKey")) for e in elements)
-            if (
-                has_choice_groups
-                or bool(error_items)
-                or last_submit_rejected
-                or bool(vision_unconfirmed_sigs)
-                or stagnation_streak >= 1
-                or last_action == "retry"
-            ):
+            # На Qwen4 GGUF reasoning_effort='low' включает полный неограниченный thinking (+150-240с/шаг
+            # и сброс KV-кэша), поэтому эскалируем только на сложных radio/checkbox-группах или при
+            # реальном застревании (stagnation_streak >= 2). Одиночные ошибки валидации модель быстро
+            # исправляет на 'none' с живым KV-кэшем (~10-15с).
+            if has_choice_groups or stagnation_streak >= 2:
                 form_reasoning_escalated = True
             use_reasoning = form_reasoning_escalated
 
@@ -4076,10 +4091,20 @@ INTERACTIVE ELEMENTS:
                 f_val_for_vis = _expand_cover_letter_placeholder(f_val, cover_letter) if mod_name in ("TEXT_FILL", "DATE_PICK") else f_val
                 vis_conf_matches_intended = True
                 if already_vis_conf and mod_name in ("TEXT_FILL", "DATE_PICK"):
-                    vis_conf_matches_intended = _skill_values_match(
-                        f_el, mod_name, str(already_vis_conf), str(f_val_for_vis).strip()
-                    )
-                if already_vis_conf and not f_el.get("error") and f_sig not in vision_unconfirmed_sigs and vis_conf_matches_intended:
+                    if f_el.get("contenteditable"):
+                        vis_conf_matches_intended = (
+                            re.sub(r"\s+", " ", str(already_vis_conf)).strip()
+                            == re.sub(r"\s+", " ", str(f_val_for_vis)).strip()
+                        )
+                    else:
+                        vis_conf_matches_intended = str(already_vis_conf).strip() == str(f_val_for_vis).strip()
+                if (
+                    already_vis_conf
+                    and not f_el.get("error")
+                    and not last_submit_rejected
+                    and f_sig not in vision_unconfirmed_sigs
+                    and vis_conf_matches_intended
+                ):
                     res = ActionResult(
                         status="SKIPPED",
                         action_name=mod_name,
@@ -4155,7 +4180,7 @@ INTERACTIVE ELEMENTS:
                                 find_el_js=_FIND_AGENT_EL_JS,
                                 url=active_page.url,
                                 action_name=mod_name,
-                                force_retry=(f_sig in vision_unconfirmed_sigs),
+                                force_retry=(f_sig in vision_unconfirmed_sigs or bool(f_el.get("error")) or last_submit_rejected),
                                 session_failed_strategies=session_failed_strategies,
                             )
                 except Exception as e_b:
@@ -4345,7 +4370,7 @@ INTERACTIVE ELEMENTS:
 
         cur_val = str(target_el.get("value", "")).strip()
         new_val = str(val).strip()
-        if action == "fill" and cur_val and new_val and cur_val == new_val:
+        if action == "fill" and cur_val and new_val and cur_val == new_val and not last_submit_rejected and not target_el.get("error"):
             msg = f"Step {step}: Field [{eid}] already has value '{new_val[:30]}'. Duplicate fill skipped."
             print(f"[Universal Agent] {msg}")
             record_step(
@@ -4640,16 +4665,17 @@ INTERACTIVE ELEMENTS:
                     find_el_js=_FIND_AGENT_EL_JS,
                     url=active_page.url,
                     action_name=fill_mod,
-                    force_retry=(target_sig in vision_unconfirmed_sigs),
+                    force_retry=(target_sig in vision_unconfirmed_sigs or bool(target_el.get("error")) or last_submit_rejected),
                     session_failed_strategies=session_failed_strategies,
                 )
                 print(fill_res.format_log_line())
-                single_executed_for_vision = [{
-                    "element_id": eid, "action_name": fill_res.action_name,
-                    "field_label": fill_res.field_label, "intended_value": fill_res.intended_value,
-                    "dom_status": fill_res.status, "detail": fill_res.detail,
-                    "strategy_id": fill_res.strategy_id, "y": target_el.get("y"),
-                }]
+                if fill_res.status != "SKIPPED":
+                    single_executed_for_vision = [{
+                        "element_id": eid, "action_name": fill_res.action_name,
+                        "field_label": fill_res.field_label, "intended_value": fill_res.intended_value,
+                        "dom_status": fill_res.status, "detail": fill_res.detail,
+                        "strategy_id": fill_res.strategy_id, "y": target_el.get("y"),
+                    }]
                 if not fill_res.ok:
                     step_success = False
                     err_msg = fill_res.detail[:80]

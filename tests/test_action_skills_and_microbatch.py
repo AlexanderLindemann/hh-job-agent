@@ -2256,6 +2256,149 @@ def test_vision_checkpoint_crops_empty_bottom_and_skips_zoom_for_plain_text():
     print("✓ test_vision_checkpoint_crops_empty_bottom_and_skips_zoom_for_plain_text")
 
 
+def test_phone_refill_not_blocked_by_s0_already_filled_and_native_phone_prefix_detected():
+    """
+    Регрессия бага с workunio:
+    1) Нативный <select> с диал-кодами (+387, +381, +1) рядом с <input type="tel"> в обычном <div>
+       получает isPhonePrefix=True ([PHONE_COUNTRY_PREFIX]), оставаясь <select> (isCombobox=False);
+    2) execute_text_fill() НЕ пропускает перезапись телефона '+84833018523' -> '833018523' через
+       S0_already_filled (нечёткое endswith допускается только для пост-верификации, не до ввода);
+    3) В ReAct-цикле после отклонения Submit по ошибке телефона агент перезаписывает поле,
+       остаётся в reasoning_effort='none' на первой ошибке (не сбрасывая KV-кэш) и успешно отправляет форму.
+    """
+    html = """
+    <html><body>
+      <form id="app-form" novalidate>
+        <div>
+          <label>Phone numbers *</label>
+          <div class="flex gap-2">
+            <select id="cc" aria-label="Country code">
+              <option value="+387">BA +387</option>
+              <option value="+381">RS +381</option>
+              <option value="+1">US +1</option>
+            </select>
+            <input id="tel" type="tel" required />
+          </div>
+          <div id="tel-err" role="alert" style="display:none;color:red;">Enter a valid phone number.</div>
+        </div>
+        <button id="sub" type="submit">Apply</button>
+      </form>
+      <div id="thanks" style="display:none;"><h1>Thank you!</h1><p>Application received.</p></div>
+      <script>
+        document.getElementById('app-form').addEventListener('submit', (e) => {
+          e.preventDefault();
+          const v = document.getElementById('tel').value.trim();
+          if (v.includes('+') || v.length > 10) {
+            document.getElementById('tel-err').style.display = 'block';
+            return;
+          }
+          document.getElementById('tel-err').style.display = 'none';
+          document.getElementById('app-form').style.display = 'none';
+          document.getElementById('thanks').style.display = 'block';
+        });
+      </script>
+    </body></html>
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1080, "height": 900})
+                page.set_content(html)
+                els, frame_map, _, _ = universal_agent.extract_semantic_state(page)
+                cc_el = next(e for e in els if e["tag"] == "select")
+                tel_el = next(e for e in els if e.get("type") == "tel")
+                assert cc_el.get("isPhonePrefix") is True, cc_el
+                assert cc_el.get("isCombobox") is False, cc_el
+                formatted = universal_agent.format_elements_for_llm(els)
+                assert "[PHONE_COUNTRY_PREFIX" in formatted, formatted
+
+                # Прямой тест S0_already_filled: '+84833018523' -> '833018523' НЕ должно пропускаться!
+                tel_loc = frame_map[tel_el["id"]].locator(f'[data-agent-id="{tel_el["id"]}"]').first
+                r1 = ats_action_skills.execute_text_fill(
+                    page, frame_map[tel_el["id"]], tel_loc, tel_el["id"], tel_el, "+84833018523",
+                    find_el_js=universal_agent._FIND_AGENT_EL_JS, url="https://example.test/apply",
+                )
+                assert r1.ok and r1.status == "DONE", r1
+                r2 = ats_action_skills.execute_text_fill(
+                    page, frame_map[tel_el["id"]], tel_loc, tel_el["id"], tel_el, "833018523",
+                    find_el_js=universal_agent._FIND_AGENT_EL_JS, url="https://example.test/apply",
+                )
+                assert r2.ok and r2.status == "DONE", f"Expected DONE overwrite, got: {r2}"
+                assert page.locator("#tel").input_value() == "833018523"
+
+                # Сквозной ReAct тест: +84833018523 -> Submit rejected -> исправление на 833018523 -> Submit OK
+                page.set_content(html)
+                efforts_seen = []
+
+                def fake_react(client, model, messages, **kwargs):
+                    efforts_seen.append(kwargs.get("reasoning_effort"))
+                    n = len(efforts_seen)
+                    cur, _, _, _ = universal_agent.extract_semantic_state(page)
+                    cur_cc = next(e for e in cur if e["tag"] == "select")
+                    cur_tel = next(e for e in cur if e.get("type") == "tel")
+                    cur_sub = next(e for e in cur if e.get("type") == "submit")
+                    if n == 1:
+                        return _make_llm_response({
+                            "thought": "Fill phone with +84 prefix",
+                            "action": "batch_fill",
+                            "fields": [
+                                {"element_id": cur_cc["id"], "value": "US +1", "action": "select"},
+                                {"element_id": cur_tel["id"], "value": "+84833018523", "action": "fill"},
+                            ],
+                        })
+                    if n == 2:
+                        return _make_llm_response({"thought": "Submit", "action": "click", "element_id": cur_sub["id"], "is_advancing": True, "is_final_submit": True})
+                    if n == 3:
+                        return _make_llm_response({
+                            "thought": "Fix phone to local digits",
+                            "action": "fill",
+                            "element_id": cur_tel["id"],
+                            "value": "833018523",
+                        })
+                    return _make_llm_response({"thought": "Resubmit", "action": "click", "element_id": cur_sub["id"], "is_advancing": True, "is_final_submit": True})
+
+                def fake_proof(client, model_name, pg, vision_model="mock"):
+                    done = pg.evaluate("() => document.getElementById('thanks').style.display === 'block'")
+                    if done:
+                        return SimpleNamespace(is_confirmed=True, proof_quote="Application received.", audit_reason="OK", is_captcha=False, has_validation_errors=False, is_pending=False)
+                    return SimpleNamespace(is_confirmed=False, proof_quote="none", audit_reason="Enter a valid phone number.", is_captcha=False, has_validation_errors=True, is_pending=False)
+
+                dummy_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **k: None)))
+                with patch("agents.universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("agents.universal_agent.get_llm_client", return_value=dummy_client), \
+                     patch("agents.universal_agent.safe_chat_completion", side_effect=fake_react), \
+                     patch("agents.universal_agent.verify_microbatch_visually", return_value=None), \
+                     patch("agents.universal_agent.wait_for_page_hydration"), \
+                     patch("agents.universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("agents.universal_agent.verify_submission_with_neural_proof", side_effect=fake_proof), \
+                     patch("agents.universal_agent._finalize_playbook_learning"), \
+                     patch("core.db.get_ats_playbook", return_value=None):
+                    ok, _ = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "a@b.c", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        vacancy_title="Senior Software Engineer",
+                        company="SHG",
+                        max_steps=6,
+                        lang="en",
+                    )
+                assert ok is True
+                assert page.locator("#tel").input_value() == "833018523"
+                assert efforts_seen == ["none", "none", "none", "none"], f"Unexpected reasoning escalation: {efforts_seen}"
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_phone_refill_not_blocked_by_s0_already_filled_and_native_phone_prefix_detected")
+
+
 if __name__ == "__main__":
     test_action_telemetry_sqlite_ranking()
     test_greenhouse_react_select_chip_and_keyboard_strategy()
@@ -2290,4 +2433,5 @@ if __name__ == "__main__":
     test_offscreen_honeypot_filtered_and_contenteditable_rich_text_filled()
     test_kv_cache_split_nav_vs_form_and_viewport_span_guard()
     test_vision_checkpoint_crops_empty_bottom_and_skips_zoom_for_plain_text()
+    test_phone_refill_not_blocked_by_s0_already_filled_and_native_phone_prefix_detected()
     print("\n ALL ACTION SKILLS & MICROBATCH TESTS PASSED!")

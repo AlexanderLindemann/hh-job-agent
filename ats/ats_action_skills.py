@@ -288,6 +288,20 @@ def _safe_blur_element(target_frame, eid: int, find_el_js: str) -> None:
         pass
 
 
+def _exact_already_filled_match(target_el: dict, actual: Optional[str], expected: str) -> bool:
+    """Строгая проверка ДО ввода (S0_already_filled): не допускает нечёткого phone endswith,
+    чтобы модель могла переписать телефон (например '+84833018523' -> '833018523') при ошибке валидации."""
+    if actual is None or target_el.get("error"):
+        return False
+    exp_s = expected.strip()
+    act_s = actual.strip()
+    if not exp_s:
+        return act_s == ""
+    if target_el.get("contenteditable"):
+        return re.sub(r"\s+", " ", act_s).strip() == re.sub(r"\s+", " ", exp_s).strip()
+    return act_s == exp_s
+
+
 def _values_match(target_el: dict, action_name: str, actual: Optional[str], expected: str) -> bool:
     if actual is None:
         return True
@@ -344,7 +358,7 @@ def execute_text_fill(
         )
 
     cur_dom_val = _read_text_value_in_dom(target_frame, eid, find_el_js)
-    if not force_retry and cur_dom_val is not None and cur_dom_val and new_stripped and _values_match(target_el, action_name, cur_dom_val, new_stripped):
+    if not force_retry and cur_dom_val is not None and cur_dom_val and new_stripped and _exact_already_filled_match(target_el, cur_dom_val, new_stripped):
         _safe_blur_element(target_frame, eid, find_el_js)
         return ActionResult(
             status="SKIPPED",
