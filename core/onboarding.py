@@ -1860,25 +1860,39 @@ def process_uploaded_resume_stream(
     yield {"type": "stage", "stage": "queries", "label": "Подбор ключевых поисковых запросов по вакансиям..."}
     yield {"type": "log", "text": "[LLM 5/5] Подбор ключевых запросов для поиска вакансий..."}
     queries_sys = (
-        "Ты формируешь поисковые запросы для агрегаторов вакансий (HeadHunter, Хабр Карьера, GetMatch, LinkedIn). "
-        "Отвечай СТРОГО валидным JSON."
+        "Ты формируешь КОРОТКИЕ поисковые запросы (строго 1–2 слова) для агрегаторов вакансий "
+        "(HeadHunter, Хабр Карьера, Hirify, LinkedIn). Агрегаторы ищут по логическому И (AND) всех слов в запросе: "
+        "длинные фразы из 3–4 слов убивают выдачу и находят 0–2 вакансии. Отвечай СТРОГО валидным JSON."
     )
     queries_user = f"""Язык резюме: {lang_norm.upper()}.
 Должность кандидата: {profile_json.get("resume_title", "")}
 Резюме:
 {resume_excerpt[:5000]}
 
-Сгенерируй 4–6 НЕпересекающихся поисковых ключевых слов для агрегаторов (каждое слово/фраза запускает ОТДЕЛЬНЫЙ поиск).
-Правила:
-1) Подбирай запросы СТРОГО по реальной специализации, технологиям и платформе из резюме кандидата (не добавляй чужие языки и домены).
-2) Если кандидат работает в конкретном движке/платформе/домене поверх широкого языка (например, Unreal Engine, Unity, iOS, Embedded Linux, Data Engineering), используй запросы с этой платформой/специализацией (например, "Unreal Engine", "Unreal Engine Developer", "Gameplay Programmer"), а НЕ один голый широкий язык (вроде "C++" или "C#"), который принесёт нерелевантную выдачу из чужих доменов.
-3) Для достаточно узких ключевых технологий используй 1–2 слова без лишних грейдов ("Senior", "Middle") и без дублирования одного и того же базового слова в разных фразах.
+Сгенерируй 4–6 КОРОТКИХ непересекающихся поисковых запросов для агрегаторов (каждый запрос запускает ОТДЕЛЬНЫЙ поиск).
+Фильтровать по грейду, домену и точному стеку будет отдельный LLM-скоринг — задача поискового запроса дать ШИРОКУЮ релевантную выдачу!
+
+ЖЁСТКИЕ ПРАВИЛА (НАРУШЕНИЕ ЗАПРЕЩЕНО):
+1) ДЛИНА КАЖДОГО ЗАПРОСА — СТРОГО 1 СЛОВО (предпочтительно) или МАКСИМУМ 2 СЛОВА. ЗАПРЕЩЕНЫ фразы из 3 и более слов!
+2) Подбирай запросы СТРОГО по реальным технологиям, языкам и платформам из резюме кандидата (не добавляй чужие языки и домены).
+3) ДЛЯ RU-ПЛОЩАДОК (`search_queries`, `target_query` — HH, Хабр, Hirify):
+   - Для основных языков/технологий используй ОДНО слово (`"Java"`, `"Kotlin"`, `"Python"`, `"Go"`, `"LLM"`, `"Swift"`).
+   - Используй 2 слова ТОЛЬКО если одно слово слишком широкое или это составное название платформы/направления (`"Unreal Engine"`, `"Spring AI"`, `"AI Backend"`, `"Data Engineer"`, `"Embedded Linux"`, `"Gameplay Programmer"`).
+4) ДЛЯ LINKEDIN (`linkedin_queries`):
+   - Используй 1–2 слова на английском (`"Java Developer"`, `"Kotlin Developer"`, `"LLM Engineer"`, `"Unreal Engine"`, `"Gameplay Programmer"`, `"Python Developer"`). Никогда 3+ слова!
+5) НЕ СКЛЕИВАЙ разные технологии в один запрос и НЕ ПОВТОРЯЙ одно и то же базовое слово в 3+ запросах!
+   - ❌ ПЛОХО (находят 0–2 вакансии): "Java Kotlin Backend", "Java Backend FinTech", "Java Spring Boot микросервисы", "Java разработчик highload", "Senior Java Backend Engineer", "Java Developer Kubernetes AWS", "Senior Unreal Engine C++ Multiplayer".
+   - ✅ ХОРОШО:
+     * для бэкенд/AI-резюме -> `search_queries`: ["Java", "Kotlin", "LLM", "AI Backend", "Spring AI"], `linkedin_queries`: ["Java Developer", "Kotlin Developer", "LLM Engineer", "AI Backend"];
+     * для GameDev/Unreal-резюме -> `search_queries`: ["Unreal Engine", "Gameplay Programmer", "UE5"], `linkedin_queries`: ["Unreal Engine", "Unreal Engine Developer", "Gameplay Programmer"];
+     * для Python/ML-резюме -> `search_queries`: ["Python", "ML Engineer", "LLM"], `linkedin_queries`: ["Python Developer", "ML Engineer", "AI Engineer"].
+6) КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО добавлять в запросы грейды ("Senior", "Middle", "Junior", "Lead"), слова-свойства ("highload", "FinTech", "микросервисы", "microservices", "разработчик", "AWS", "Kubernetes" рядом с языком).
 
 Верни JSON:
 {{
-  "target_query": "<главный 1-2-словный запрос для HH строго по резюме>",
-  "search_queries": ["<запрос 1>", "<запрос 2>", "<запрос 3>"],
-  "linkedin_queries": ["<EN query 1>", "<EN query 2>", "<EN query 3>"],
+  "target_query": "<главный 1-словный (или 2-словный для составной платформы) запрос для HH строго по резюме>",
+  "search_queries": ["<1-2 слова>", "<1-2 слова>", "<1-2 слова>"],
+  "linkedin_queries": ["<1-2 EN words>", "<1-2 EN words>", "<1-2 EN words>"],
   "city": "город из резюме или пустая строка",
   "only_remote": false
 }}"""
@@ -1887,14 +1901,44 @@ def process_uploaded_resume_stream(
     except Exception:
         q_json = {}
 
-    ru_queries = [str(x).strip() for x in (q_json.get("search_queries") or []) if str(x).strip()][:10]
-    en_queries = [str(x).strip() for x in (q_json.get("linkedin_queries") or []) if str(x).strip()][:10]
+    ru_queries = _dedupe_short_queries(q_json.get("search_queries") or [], limit=8)
+    en_queries = _dedupe_short_queries(q_json.get("linkedin_queries") or [], limit=8)
+    raw_target_q = str(q_json.get("target_query") or "").strip()
+
+    compaction_issues = _queries_need_compaction(ru_queries, en_queries, raw_target_q)
+    if compaction_issues:
+        yield {"type": "log", "text": f"[LLM 5/5] Запросы слишком узкие ({'; '.join(compaction_issues)}) — сокращаем до 1–2 слов..."}
+        repair_user = f"""Предыдущий список поисковых запросов нарушил ограничения длины/уникальности ({'; '.join(compaction_issues)}):
+{json.dumps({"target_query": raw_target_q, "search_queries": ru_queries, "linkedin_queries": en_queries}, ensure_ascii=False)}
+
+ИСПРАВЬ запросы строго по правилам:
+1) КАЖДЫЙ элемент в `target_query`, `search_queries` и `linkedin_queries` ДОЛЖЕН содержать СТРОГО 1 или МАКСИМУМ 2 слова (НИ ОДНОЙ фразы из 3+ слов!).
+2) Убери грейды ("Senior", "Middle", "Lead") и сужающие слова ("FinTech", "highload", "микросервисы", "microservices", "разработчик", "Kubernetes", "AWS").
+3) Разбей склеенные технологии на отдельные короткие запросы и убери повторы одного и того же первого слова в 3+ запросах (один запрос по базовому языку уже покрывает все вакансии этого языка).
+4) Оставь только технологии из исходного резюме кандидата (не выдумывай чужой стек).
+
+Верни ТОЛЬКО исправленный JSON с ключами "target_query", "search_queries", "linkedin_queries"."""
+        try:
+            repaired_json = _call_onboarding_llm_json(cfg, queries_sys, repair_user, max_tokens=600)
+            rep_ru = _dedupe_short_queries(repaired_json.get("search_queries") or [], limit=8)
+            rep_en = _dedupe_short_queries(repaired_json.get("linkedin_queries") or [], limit=8)
+            rep_target = str(repaired_json.get("target_query") or "").strip()
+            if rep_ru:
+                ru_queries = rep_ru
+            if rep_en:
+                en_queries = rep_en
+            if rep_target:
+                raw_target_q = rep_target
+        except Exception as e_rep:
+            yield {"type": "log", "text": f"[Предупреждение 5/5] Не удалось сократить запросы: {e_rep}"}
 
     if lang_norm == "ru" or not cfg.get("search_queries"):
         if ru_queries:
             cfg["search_queries"] = ru_queries
-        if q_json.get("target_query"):
-            cfg["target_query"] = str(q_json["target_query"]).strip()
+        if raw_target_q:
+            cfg["target_query"] = raw_target_q
+        elif ru_queries:
+            cfg["target_query"] = ru_queries[0]
     if en_queries:
         li_cfg = cfg.setdefault("linkedin", {})
         if isinstance(li_cfg, dict):
@@ -1925,6 +1969,53 @@ def process_uploaded_resume_stream(
             "needs_review_count": needs_review_count,
         },
     }
+
+
+def _queries_need_compaction(
+    ru_queries: List[str],
+    en_queries: List[str],
+    target_query: str = "",
+) -> List[str]:
+    """
+    Чисто структурная проверка сгенерированных поисковых запросов (без семантических эвристик):
+    выявляет фразы длиннее 2 слов и дублирование одного и того же первого слова в >= 3 запросах,
+    которые убивают выдачу агрегаторов (поиск работает по логическому AND).
+    """
+    issues: List[str] = []
+    too_long = [
+        q for q in ([target_query] + list(ru_queries) + list(en_queries))
+        if q and len(q.split()) > 2
+    ]
+    if too_long:
+        issues.append(f"фразы длиннее 2 слов: {', '.join(too_long[:6])}")
+
+    for label, qlist in (("search_queries", ru_queries), ("linkedin_queries", en_queries)):
+        first_word_counts: Dict[str, int] = {}
+        for q in qlist:
+            parts = [p.lower() for p in q.split() if p.strip()]
+            if parts:
+                first_word_counts[parts[0]] = first_word_counts.get(parts[0], 0) + 1
+        repeated = [w for w, cnt in first_word_counts.items() if cnt >= 3]
+        if repeated:
+            issues.append(f"повтор базового слова в {label}: {', '.join(repeated)}")
+    return issues
+
+
+def _dedupe_short_queries(items: List[str], limit: int = 8) -> List[str]:
+    seen = set()
+    out: List[str] = []
+    for raw in items:
+        s = re.sub(r"\s+", " ", str(raw or "")).strip()
+        if not s:
+            continue
+        k = s.lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(s)
+        if len(out) >= limit:
+            break
+    return out
 
 
 def save_onboarding_search_settings(
