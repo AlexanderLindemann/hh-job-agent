@@ -202,12 +202,13 @@ def build_search_url(query, cfg, page_num=0, period="3"):
     return f"https://hh.ru/search/vacancy?{urllib.parse.urlencode(params)}"
 
 def attach_resume_file(page, lang="ru"):
-    """Автоматически прикрепляет файл резюме, если в форме есть поле загрузки."""
+    """Автоматически прикрепляет файл резюме из config.json, если в форме есть поле загрузки."""
     try:
         file_input = page.query_selector('input[type="file"]')
         if file_input:
-            pdf_path = f"/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_{lang}.pdf"
-            if os.path.exists(pdf_path):
+            from core.llm import get_candidate_cv_path
+            pdf_path = get_candidate_cv_path(lang)
+            if pdf_path and os.path.exists(pdf_path):
                 file_input.set_input_files(pdf_path)
                 print(f"Успешно прикреплен файл резюме: {os.path.basename(pdf_path)}")
                 page.wait_for_timeout(1000)
@@ -1107,11 +1108,11 @@ def _score_resume_match(candidate_texts: list[str], target_title: str) -> int:
             if target_is_ru and has_ru_marker:
                 best = max(best, 90)
                 continue
-            if target_is_en and has_en_marker and (
-                "java" in cand or "kotlin" in cand or "backend" in cand or "ai-native" in cand
-            ):
-                best = max(best, 90)
-                continue
+            if target_is_en and has_en_marker:
+                target_tokens = [tok for tok in re.findall(r"[a-zа-яё0-9+#]{3,}", target_clean) if tok not in {"senior", "middle", "junior", "lead", "developer", "engineer", "разработчик", "инженер"}]
+                if not target_tokens or any(tok in cand for tok in target_tokens):
+                    best = max(best, 90)
+                    continue
 
             if is_truncated:
                 prefix = cand.rstrip(".… ").strip()
@@ -1124,9 +1125,12 @@ def _score_resume_match(candidate_texts: list[str], target_title: str) -> int:
 def select_resume_in_modal(page, target_title, llm_client=None, model_name=None):
     """
     Выбирает нужное резюме в модальном окне или на странице отклика HH.ru:
-    - Устойчив к усечению длинных названий в Magritte ('...Java/Kotlin...' + '200 000 ₽').
+    - Устойчив к усечению длинных названий в Magritte.
+    - При пустом target_title оставляет уже выбранное в модалке резюме.
     - При неоднозначности использует LLM-арбитраж по видимому списку резюме.
     """
+    if not str(target_title or "").strip():
+        return True
     try:
         res_el = page.query_selector('[data-qa="resume-title"]')
         if res_el and res_el.is_visible():
@@ -1988,14 +1992,14 @@ def apply_with_letter_in_modal(
     company="",
     playwright_instance=None,
     lang="ru",
-    target_resume_title="Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Разработчик",
+    target_resume_title="",
     vision_model=None,
     outcome_meta=None,
     defer_external_fn=None,
 ):
     """
     Отправляет отклик на HH.ru:
-    - Выбирает подходящее резюме в модальном окне ('Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Разработчик' vs 'Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Engineer').
+    - Выбирает подходящее резюме в модальном окне по заголовку из config.json['resume_titles'].
     - Корректно подтверждает согласие на вакансию другого региона и гарантированно отправляет сопроводительное письмо.
     - Заполняет сопроводительное письмо (до клика, в форме отклика или в post-apply баннере).
     - Прикрепляет PDF-резюме соответствующего языка.
@@ -2128,7 +2132,8 @@ def apply_with_letter_in_modal(
             ext_tab.wait_for_load_state("domcontentloaded")
             if "hh.ru" not in ext_tab.url.lower():
                 print(f"Клик 'Откликнуться' открыл сайт работодателя: {ext_tab.url}")
-                pdf_path = f"/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_{lang}.pdf"
+                from core.llm import get_candidate_cv_path
+                pdf_path = get_candidate_cv_path(lang)
                 return _handle_hh_external_tab(
                     ext_tab,
                     candidate_cfg=candidate_cfg,
@@ -2277,7 +2282,8 @@ def apply_with_letter_in_modal(
                 new_pages = [p for p in page.context.pages if p not in before_pages and not p.is_closed()]
                 if new_pages:
                     ext_tab = new_pages[-1]
-                    pdf_path = f"/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_{lang}.pdf"
+                    from core.llm import get_candidate_cv_path
+                    pdf_path = get_candidate_cv_path(lang)
                     return _handle_hh_external_tab(
                         ext_tab,
                         candidate_cfg=candidate_cfg,
@@ -2557,7 +2563,7 @@ def main():
 
     min_fit_score = cfg.get("min_fit_score", 7)
     max_apps = cfg.get("max_applications_per_run") or 999999
-    queries = cfg.get("search_queries", [cfg.get("target_query", "Senior Java Developer")])
+    queries = cfg.get("search_queries") or ([cfg.get("target_query")] if cfg.get("target_query") else [])
     cover_letters = cfg.get("cover_letters", {})
     candidate_cfg = cfg.get("candidate", {})
 
@@ -2571,7 +2577,7 @@ def main():
 
     print("=" * 70)
     print("Запуск ПОЛНОСТЬЮ АВТОНОМНОГО агента поиска и откликов на hh.ru (Stealth)")
-    print(f"Соискатель: {candidate_cfg.get('name', 'Александр Линдеманн')}")
+    print(f"Соискатель: {candidate_cfg.get('name') or candidate_cfg.get('name_en') or 'Соискатель'}")
     print(f"Запросы: {', '.join(queries)}")
     print(f"Период поиска: {search_period} (дней/режим)")
     print(f"Режим: Полный проход всех страниц поисковой выдачи")
@@ -2898,14 +2904,10 @@ def main():
 
                         initial_lang = detect_language(item["title"] + " " + desc_text)
                         lang = initial_lang
-                        if lang == "ru":
-                            target_resume_title = cfg.get("resume_titles", {}).get("ru", "Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Разработчик")
-                            pdf_path = cfg.get("cv_files", {}).get("ru", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_ru.pdf")
-                            fallback_letter = cover_letters.get("ru", "")
-                        else:
-                            target_resume_title = cfg.get("resume_titles", {}).get("en", "Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Engineer")
-                            pdf_path = cfg.get("cv_files", {}).get("en", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_en.pdf")
-                            fallback_letter = cover_letters.get("en", cover_letters.get("ru", ""))
+                        from core.llm import get_candidate_cv_path, get_candidate_resume_title
+                        target_resume_title = get_candidate_resume_title(lang, cfg)
+                        pdf_path = get_candidate_cv_path(lang, cfg)
+                        fallback_letter = cover_letters.get("ru", "") if lang == "ru" else cover_letters.get("en", cover_letters.get("ru", ""))
                         chosen_letter = format_custom_cover_letter(fallback_letter, lang=lang, vacancy_title=item["title"])
 
                         is_available, vac_status, vac_reason, apply_btn = inspect_hh_vacancy_status(page)
@@ -2963,12 +2965,8 @@ def main():
                         if llm_lang in ["ru", "en"]:
                             lang = llm_lang
 
-                        if lang == "ru":
-                            target_resume_title = cfg.get("resume_titles", {}).get("ru", "Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Разработчик")
-                            pdf_path = cfg.get("cv_files", {}).get("ru", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_ru.pdf")
-                        else:
-                            target_resume_title = cfg.get("resume_titles", {}).get("en", "Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Engineer")
-                            pdf_path = cfg.get("cv_files", {}).get("en", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_en.pdf")
+                        target_resume_title = get_candidate_resume_title(lang, cfg)
+                        pdf_path = get_candidate_cv_path(lang, cfg)
 
                         print(f"Оценка: {score}/10 | Вердикт: {verdict}")
 
@@ -3217,7 +3215,7 @@ def main():
                                 "url": clean_item_url,
                                 "score": score,
                                 "lang": lang,
-                                "status": "ПРОПУЩЕНО (не Java)",
+                                "status": "ПРОПУЩЕНО (не подходит)",
                                 "reason": verdict,
                                 "applied_at": datetime.now().isoformat()
                             })

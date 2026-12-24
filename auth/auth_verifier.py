@@ -773,15 +773,22 @@ def auto_handle_google_account_chooser(page) -> bool:
         if "accounts.google.com" not in url and "signin" not in url:
             return False
 
-        selectors = [
-            'div[data-identifier*="contact.lindemann@gmail.com"]',
+        selectors = []
+        try:
+            from core.llm import get_candidate_own_identifiers
+            own_emails = sorted(get_candidate_own_identifiers().get("emails") or [])
+            for em in own_emails:
+                selectors.append(f'div[data-identifier*="{em}"]')
+                selectors.append(f'li:has-text("{em}")')
+                selectors.append(f'div:has-text("{em}")')
+        except Exception:
+            pass
+        selectors.extend([
             'div[data-identifier]',
             'div[role="link"][data-email]',
             'div[role="link"]:has-text("@gmail.com")',
-            'li:has-text("contact.lindemann@gmail.com")',
-            'div:has-text("contact.lindemann@gmail.com")',
-            '[data-profileindex="0"]'
-        ]
+            '[data-profileindex="0"]',
+        ])
         for sel in selectors:
             try:
                 el = page.query_selector(sel)

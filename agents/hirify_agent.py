@@ -742,15 +742,10 @@ def route_and_dedupe_contacts(context, tg_list: list, email_list: list, url_list
     Раскрывает /go/ редиректы и раскладывает контакты строго по целевым каналам (Telegram / Email / ATS),
     исключая дубли, невалидные юзернеймы и запрещенный мессенджер MAX.
     """
-    cand_emails = {"contact.lindemann@gmail.com", "idsmokedried@gmail.com"}
-    cand_tgs = {"a_lindemann", "alexanderlindemann"}
-    if candidate_cfg:
-        ce = (candidate_cfg.get("email") or "").strip().lower()
-        if ce:
-            cand_emails.add(ce)
-        ct = (candidate_cfg.get("telegram") or "").lstrip("@").strip().lower()
-        if ct:
-            cand_tgs.add(ct)
+    from core.llm import get_candidate_own_identifiers
+    own_ids = get_candidate_own_identifiers(candidate_cfg)
+    cand_emails = set(own_ids["emails"])
+    cand_tgs = set(own_ids["telegrams"])
 
     clean_tgs = []
     seen_tgs = set()
@@ -836,7 +831,7 @@ def run_hirify_agent():
             pass
 
     print("=" * 70)
-    print(f"ЗАПУСК АГЕНТА ОТКЛИКОВ HIRIFY.ME (Java Developer, период: {hirify_period}, Бесплатные)")
+    print(f"ЗАПУСК АГЕНТА ОТКЛИКОВ HIRIFY.ME (период: {hirify_period}, Бесплатные)")
     print("=" * 70)
 
     cfg = load_json(CONFIG_PATH)
@@ -853,9 +848,9 @@ def run_hirify_agent():
     resume_text = cfg.get("resume", "")
     candidate_cfg = cfg.get("candidate", {})
 
-    cv_files = cfg.get("cv_files", {})
-    default_pdf_ru = cv_files.get("ru", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_ru.pdf")
-    default_pdf_en = cv_files.get("en", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_en.pdf")
+    from core.llm import get_candidate_cv_path
+    default_pdf_ru = get_candidate_cv_path("ru", cfg)
+    default_pdf_en = get_candidate_cv_path("en", cfg)
 
     processed_count = 0
     applied_count = 0
@@ -958,7 +953,7 @@ def run_hirify_agent():
                 print(f"Не удалось восстановить сессию браузера: {e_rec}")
                 return None
 
-        queries = cfg.get("hirify", {}).get("search_queries") or cfg.get("search_queries", ["Java", "Kotlin"])
+        queries = cfg.get("hirify", {}).get("search_queries") or cfg.get("search_queries") or ([cfg.get("target_query")] if cfg.get("target_query") else [])
         if isinstance(queries, str):
             queries = [queries]
         print(f"Поисковые запросы на Hirify: {queries}")
@@ -1096,7 +1091,7 @@ def run_hirify_agent():
                     page.wait_for_timeout(2000)
     
                     title_el = page.query_selector('h1') or page.query_selector('[class*="title"]:not([class*="score"]):not([class*="badge"])')
-                    title = title_el.inner_text().strip() if title_el else "Java Developer"
+                    title = title_el.inner_text().strip() if title_el else "Вакансия"
     
                     company_el = page.query_selector('a[href*="/companies/"], [class*="company"]:not([class*="description"]), [class*="Company"]')
                     company_raw = company_el.inner_text().strip() if company_el else "Компания с Hirify.me"
@@ -1143,7 +1138,7 @@ def run_hirify_agent():
                             score=score,
                             lang=lang,
                             status="ПРОПУЩЕНО",
-                            reason=f"Низкий скор ({score}/{min_score}): {match_reason}",
+                            reason=f"Низкий скор ({score}/10, порог {min_score}): {match_reason}",
                             verdict=match_reason
                         )
                         skipped_count += 1
@@ -1345,15 +1340,31 @@ def run_hirify_agent():
                         if profile_btn and profile_btn.is_visible():
                             prof_text = profile_btn.inner_text().strip().replace('\n', ' ')
                             print(f"Выбранный профиль Hirify: {prof_text}")
-                            if "java" not in prof_text.lower():
+                            target_hints = [
+                                str(x).strip().lower()
+                                for x in [
+                                    cfg.get("target_query", ""),
+                                    *(cfg.get("search_queries") or [])[:3],
+                                ]
+                                if str(x).strip()
+                            ]
+                            if target_hints and not any(h in prof_text.lower() for h in target_hints):
                                 try:
                                     _safe_click_button(profile_btn, timeout_ms=4000)
                                     page.wait_for_timeout(600)
-                                    java_opt = page.query_selector('[role="option"]:has-text("Java"), [data-radix-collection-item]:has-text("Java")')
-                                    if java_opt:
-                                        _safe_click_button(java_opt, timeout_ms=4000)
+                                    opts = page.query_selector_all('[role="option"], [data-radix-collection-item]')
+                                    matched_opt = None
+                                    for opt in opts:
+                                        opt_t = (opt.inner_text() or "").strip().lower()
+                                        if any(h in opt_t for h in target_hints):
+                                            matched_opt = opt
+                                            break
+                                    if matched_opt:
+                                        _safe_click_button(matched_opt, timeout_ms=4000)
                                         page.wait_for_timeout(600)
-                                        print(f"Переключен на профиль: {java_opt.inner_text().strip().replace(chr(10), ' ')}")
+                                        print(f"Переключен на профиль: {matched_opt.inner_text().strip().replace(chr(10), ' ')}")
+                                    else:
+                                        page.keyboard.press("Escape")
                                 except Exception as e_prof:
                                     print(f"Переключение профиля: {e_prof}")
     

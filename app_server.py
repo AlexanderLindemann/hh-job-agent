@@ -1783,13 +1783,13 @@ class DismissRecurringErrorRequest(BaseModel):
 @app.get("/api/qa")
 def get_qa_answers():
     qa_path = _data_path("qa_answers.json")
-    data = load_json_file(qa_path, {"answers": [], "default_fallback": "Имею более 5 лет опыта Senior Java разработки."})
+    data = load_json_file(qa_path, {"answers": [], "default_fallback": ""})
     return data
 
 @app.post("/api/qa/update")
 def update_qa_answer(req: QaUpdateRequest):
     qa_path = _data_path("qa_answers.json")
-    data = load_json_file(qa_path, {"answers": [], "default_fallback": "Имею более 5 лет опыта Senior Java разработки."})
+    data = load_json_file(qa_path, {"answers": [], "default_fallback": ""})
     answers = data.setdefault("answers", [])
     
     clean_kw = [k.strip() for k in req.keywords if k.strip()]
@@ -1844,7 +1844,7 @@ def update_qa_answer(req: QaUpdateRequest):
 @app.post("/api/qa/delete")
 def delete_qa_answer(req: QaDeleteRequest):
     qa_path = _data_path("qa_answers.json")
-    data = load_json_file(qa_path, {"answers": [], "default_fallback": "Имею более 5 лет опыта Senior Java разработки."})
+    data = load_json_file(qa_path, {"answers": [], "default_fallback": ""})
     answers = data.setdefault("answers", [])
     
     if 0 <= req.index < len(answers):

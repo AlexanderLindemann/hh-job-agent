@@ -2341,30 +2341,40 @@ def run_universal_react_agent(
     is_ru = (effective_lang == "ru")
     cover_letter = ensure_vacancy_in_cover_letter(cover_letter, vacancy_title, lang=effective_lang)
 
-    email = candidate_cfg.get("email", "contact.lindemann@gmail.com")
-    if is_ru:
-        phone = candidate_cfg.get("phone_ru_raw", candidate_cfg.get("phone_ru", "+79505421842"))
-        phone_digits = "9505421842"
-    else:
-        phone = candidate_cfg.get("phone_vn_raw", candidate_cfg.get("phone_vn", "+84833018523"))
-        phone_digits = "833018523"
-    name_en = candidate_cfg.get("name_en", "Aleksandr Lindemann")
-    name_ru = candidate_cfg.get("name", "Александр Линдеманн")
+    from core.llm import (
+        load_qa_answers,
+        get_candidate_phone_info,
+        get_candidate_own_identifiers,
+        _clean_cand_val,
+    )
+    own_ids = get_candidate_own_identifiers(candidate_cfg, cfg)
+    phone_info = get_candidate_phone_info(candidate_cfg, lang=effective_lang)
+    email = own_ids["email"]
+    phone = phone_info["e164"] or phone_info["raw"]
+    phone_digits = phone_info["local_digits"] or phone_info["full_digits"]
+    phone_country_label = phone_info["country_code_label"] or phone_info["country_name"] or phone_info["dial_code"]
+    pref_country = (
+        _clean_cand_val(candidate_cfg, "country_ru") or phone_info["country_name"]
+        if is_ru
+        else _clean_cand_val(candidate_cfg, "country_en", "citizenship") or phone_info["country_name"]
+    )
+    pref_city = _clean_cand_val(candidate_cfg, "city_ru", "location_ru") if is_ru else _clean_cand_val(candidate_cfg, "city_en", "location_foreign", "location")
+
+    name_en = own_ids["name_en"] or own_ids["name_ru"] or "Candidate"
+    name_ru = own_ids["name_ru"] or own_ids["name_en"] or "Соискатель"
     parts_en = name_en.split(None, 1)
-    first_name_en = parts_en[0] if parts_en else "Aleksandr"
-    last_name_en = parts_en[1] if len(parts_en) > 1 else "Lindemann"
+    first_name_en = parts_en[0] if parts_en else ""
+    last_name_en = parts_en[1] if len(parts_en) > 1 else ""
     parts_ru = name_ru.split(None, 1)
-    first_name_ru = parts_ru[0] if parts_ru else "Александр"
-    last_name_ru = parts_ru[1] if len(parts_ru) > 1 else "Линдеманн"
+    first_name_ru = parts_ru[0] if parts_ru else ""
+    last_name_ru = parts_ru[1] if len(parts_ru) > 1 else ""
     first_name = first_name_ru if is_ru else first_name_en
     last_name = last_name_ru if is_ru else last_name_en
 
-    linkedin = candidate_cfg.get("linkedin", "https://linkedin.com/in/aleksandr-lindemann")
-    github = candidate_cfg.get("github", "https://github.com/AlexanderLindemann")
-    portfolio = candidate_cfg.get("portfolio", "https://aleksandrs.store")
-    cv_url = candidate_cfg.get("cv_url") or (portfolio.rstrip("/") + "/cv" if portfolio else "https://aleksandrs.store/cv")
-
-    from core.llm import load_qa_answers
+    linkedin = own_ids["linkedin"]
+    github = own_ids["github"]
+    portfolio = own_ids["portfolio"]
+    cv_url = own_ids["cv_url"]
     qa_cfg = load_qa_answers()
 
     dossier_context = build_candidate_knowledge_context(candidate_cfg, lang=effective_lang)
@@ -2912,7 +2922,7 @@ Respond strictly in valid JSON:
         cached = _system_prompt_cache.get(cache_key)
         if cached is not None:
             return cached
-        form_sys = f"""You are an autonomous job applicant agent acting on behalf of Aleksandr Lindemann.
+        form_sys = f"""You are an autonomous job applicant agent acting on behalf of {name_en if not is_ru else name_ru}.
 Your goal is to apply for the vacancy "{vacancy_title}" at "{company}".
 IMPORTANT: The website, form labels, buttons, dropdown options, and notices may be in ANY language (English, Russian, German, Polish, French, Spanish, Dutch, etc.). Understand every element semantically regardless of language.
 
@@ -2987,19 +2997,18 @@ DECISION RULES:
      * When you use action "select" with `"element_id"` and `"value"`, the executor opens the picker, types into a search box if one appears, or scrolls through the full scrollable list to click the option and verify the field changed.
      * Alternatively, you can "click" the combobox first to open it, inspect `[OPEN DROPDOWN DETECTED]` and the revealed search input or options, and then "fill" the search input or "click"/"select" an option on the next step.
      * If a previous "select" reported `Available options: [...]` because the target option does not exist in that list, NEVER repeat the same missing value — immediately pick a matching valid option from the reported `Available options`!
-     * For location / city autocomplete fields (e.g. `Select location`), typing only a country name may yield 0 options — if an autocomplete yields 0 options, search by a specific **city name** from the candidate profile (e.g. "Da Nang", "Ho Chi Minh", "Hanoi") or "Remote", and ALWAYS click/select a dropdown option rather than leaving plain typed text!
+     * For location / city autocomplete fields (e.g. `Select location`), typing only a country name may yield 0 options — if an autocomplete yields 0 options, search by a specific **city name** from the candidate profile{f' (e.g. "{pref_city}")' if pref_city else ''} or "Remote", and ALWAYS click/select a dropdown option rather than leaving plain typed text!
      * DEPENDENT SELECTS (Country to City): cascading forms often keep the dependent select (e.g. "Select city") disabled until the parent ("Country") is chosen; once you pick a Country, the dependent select becomes enabled and auto-populates with real options via AJAX. After choosing Country/Region, ALWAYS re-check the element list for a dependent select (City / Location / Region / Province) that just became available — any <select> tagged [SELECT_UNFILLED] with real options MUST be filled via "select" BEFORE Submit! Never assume "required fields are done" without re-scanning the list for newly enabled selects!
      * For legal / privacy / policy confirmation `*REQUIRED_EMPTY*` comboboxes (e.g. `"BY SUBMITTING YOUR APPLICATION YOU CONFIRM YOU'VE READ OUR *"`, `"Acknowledge/Confirm"`, terms/gdpr dropdowns): NEVER skip them as disclaimer text! Immediately use `"action": "select"` with `"Acknowledge/Confirm"` or `"Confirm"` (or `"click"` if unsure — the selector auto-matches the confirmation option or opens exact options).
    - COUNTRY SELECTION RULE (CRITICAL):
-     * For foreign / international / English-language vacancies: prefer **Vietnam** (`Vietnam`, `Viet Nam`, `Вьетнам`, `+84`) if present in the options.
-     * For Russian / Russian-language vacancies (without foreign relocation): prefer **Russia** (`Russia`, `Russian Federation`, `Россия`, `+7`) if present in the options.
-     * FALLBACK RULE: If **neither** the preferred country nor Russia/Vietnam is present in the dropdown's available options (e.g. a regional EU-only list), select **ANY valid available option** from the list (for example, the first valid country listed) rather than leaving the field unselected!
+     * Pick the country matching the candidate's profile and Q&A for the current vacancy language ({effective_lang.upper()}){f' — preferred: **{pref_country}**' if pref_country else ''}{f' / phone code **{phone_country_label}**' if phone_country_label else ''}.
+     * FALLBACK RULE: If the candidate's country is not present in the dropdown's available options (e.g. a regional EU-only list), select **ANY valid available option** from the list (or check Q&A for relocation/location preference) rather than leaving a required field unselected!
 7. FORMAT TYPES & FIELD MAPPING:
    - NAME FIELDS: Use the form language ({effective_lang.upper()}: First Name="{first_name}", Last Name="{last_name}"). When separate First Name ("Имя") and Last Name ("Фамилия") inputs exist, put ONLY "{first_name}" in First Name and ONLY "{last_name}" in Last Name — NEVER put the full name into First Name!
-   - [EXPECTS: URL] & LINK FIELDS: Match the field's meaning! For a Resume/CV link ("Ссылка на резюме", "Resume link", "CV URL"), ALWAYS fill {cv_url} (NEVER GitHub). For LinkedIn, fill {linkedin}. For GitHub / Social links ("Ссылки на соцсети"), fill {github} (or {linkedin}). For generic Website/Portfolio, fill {portfolio}. NEVER write "yes"/"no".
+   - [EXPECTS: URL] & LINK FIELDS: Match the field's meaning! For a Resume/CV link ("Ссылка на резюме", "Resume link", "CV URL"), fill {cv_url or '(omit if optional and empty)'}. For LinkedIn, fill {linkedin or '(omit if optional and empty)'}. For GitHub / Social links ("Ссылки на соцсети"), fill {github or linkedin or '(omit if optional and empty)'}. For generic Website/Portfolio, fill {portfolio or '(omit if optional and empty)'}. NEVER write "yes"/"no".
    - [EXPECTS: RESUME_FILE]: Use action 'upload' to attach {pdf_path}. If the page has SEVERAL file-upload widgets ([EXPECTS: RESUME_FILE]), tell them apart by [FILE_UPLOAD_SECTION: ...]: the resume PDF goes into the section meant for resume/CV and NEVER into a "Cover letter"/"Motivation letter" widget!
    - [EXPECTS: EMAIL]: Fill {email}.
-   - [EXPECTS: PHONE]: Note that a `Country` / `Phone country code` combobox marked `[PHONE_COUNTRY_PREFIX]` right next to/above `Phone*` is the **phone number prefix** (e.g., `Vietnam +84`), NOT a separate mailing address country! Select the matching country (`Vietnam` / `+84` for international, `Russia` / `+7` for RU) in that dropdown FIRST, and then fill {phone_digits} (local digits without repeating the `+84` prefix if the prefix selector is separate, or {phone} if there is no separate prefix selector). Once `[PHONE_COUNTRY_PREFIX]` is `[FILLED: ...]` or `[VISION_CONFIRMED: ...]`, DO NOT re-select or touch it again!
+   - [EXPECTS: PHONE]: Note that a `Country` / `Phone country code` combobox marked `[PHONE_COUNTRY_PREFIX]` right next to/above `Phone*` is the **phone number prefix**{f' (e.g., `{phone_country_label}`)' if phone_country_label else ''}, NOT a separate mailing address country! Select the candidate's matching phone country prefix{f' (`{phone_country_label}`)' if phone_country_label else ''} in that dropdown FIRST, and then fill {phone_digits} (local digits without repeating the dial code prefix if the prefix selector is separate, or {phone} if there is no separate prefix selector). Once `[PHONE_COUNTRY_PREFIX]` is `[FILLED: ...]` or `[VISION_CONFIRMED: ...]`, DO NOT re-select or touch it again!
 8. CONSENT CHECKBOXES: Check affirmative consent/privacy checkboxes; leave optional newsletter/marketing checkboxes unchecked.
 9. AVOID LOOPS & PROCEED TO SUBMIT:
    - If fields are marked `[FILLED: ...]`, `[CHECKED]`, or `[VISION_CONFIRMED: ...]`, DO NOT re-fill or re-select them! Only touch them if there is an active `[ERROR: ...]` or Vision explicitly reported `НЕ ПОДТВЕРЖДЕНО` on the previous step!
@@ -3306,10 +3315,10 @@ Respond strictly in valid JSON:
                     if fit_res.get("should_skip"):
                         skip_msg = (
                             f"Найденная на портале вакансия '{found_title}' не подходит по критериям "
-                            f"({found_score}/{eff_min_fit_score}): {found_verdict}"
+                            f"({found_score}/10, порог {eff_min_fit_score}): {found_verdict}"
                         )
                         print(f"[Universal Agent] {skip_msg}")
-                        update_stream(action=f"Вакансия не прошла проверку ({found_score}/{eff_min_fit_score})", url=active_page.url, page=active_page)
+                        update_stream(action=f"Вакансия не прошла проверку ({found_score}/10, порог {eff_min_fit_score})", url=active_page.url, page=active_page)
                         if isinstance(outcome_meta, dict):
                             outcome_meta["status"] = "skipped_low_score"
                             outcome_meta["score"] = found_score
@@ -3318,7 +3327,7 @@ Respond strictly in valid JSON:
                             outcome_meta["reason"] = skip_msg
                             outcome_meta["final_url"] = active_page.url
                         return False, skip_msg
-                    print(f"[Universal Agent] Найденная вакансия проверена ({found_score}/{eff_min_fit_score}): {found_verdict[:120]}")
+                    print(f"[Universal Agent] Найденная вакансия проверена ({found_score}/10, порог {eff_min_fit_score}): {found_verdict[:120]}")
                     if found_title:
                         vacancy_title = found_title
                     found_lang = fit_res.get("language")

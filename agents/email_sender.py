@@ -6,13 +6,21 @@ from datetime import datetime
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
 from core import browser_resilience
-from core.llm import get_llm_client, parse_general_json, safe_chat_completion, ensure_vacancy_in_cover_letter
+from core.llm import (
+    get_llm_client,
+    parse_general_json,
+    safe_chat_completion,
+    ensure_vacancy_in_cover_letter,
+    get_candidate_own_identifiers,
+    get_candidate_cv_path,
+    _clean_cand_val,
+)
 
 CONFIG_PATH = os.path.abspath("./config.json")
 GMAIL_USER_DATA_DIR = os.path.abspath("./gmail_browser_data")
 os.makedirs(GMAIL_USER_DATA_DIR, exist_ok=True)
-DEFAULT_CV = "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_ru.pdf"
-CV_PHOTO_URL = "https://res.cloudinary.com/dhi6jfoni/image/upload/v1777480327/shop_media/restoran-landing2_ba2979ec-b73e-4669-8451-45bc430af7c8.png"
+DEFAULT_CV = ""
+CV_PHOTO_URL = ""
 
 from auth.auth_verifier import (
     launch_auth_browser,
@@ -630,53 +638,74 @@ def check_gmail_history_for_contact(page, to_email: str, company: str, llm_clien
 
 def build_rich_cover_letter_html(cover_letter_text: str, is_en: bool = False) -> str:
     """
-    Генерирует HTML для тела письма в Gmail с интерактивной карточкой предпросмотра
-    резюме соискателя с фотографией из https://aleksandrs.store/cv
+    Генерирует HTML для тела письма в Gmail. Если в профиле кандидата задана ссылка на портфолио/резюме
+    и она присутствует в тексте письма, добавляет аккуратную карточку предпросмотра с данными из config.json.
     """
-    title_text = "Aleksandr Lindemann — Resume / CV" if is_en else "Александр Линдеманн — Резюме"
-    desc_text = "Senior Java / Kotlin Backend Developer | Spring Boot, Microservices, Kafka, Highload" if is_en else "Senior Java / Kotlin Backend Developer | Spring Boot, Микросервисы, Kafka, Highload"
+    cfg = load_config()
+    cand = cfg.get("candidate") if isinstance(cfg.get("candidate"), dict) else {}
+    own_ids = get_candidate_own_identifiers(cand, cfg)
+    cand_name = (own_ids["name_en"] if is_en else own_ids["name_ru"]) or own_ids["name_en"] or own_ids["name_ru"]
+    title_text = f"{cand_name} — {'Resume / CV' if is_en else 'Резюме'}" if cand_name else ("Resume / CV" if is_en else "Резюме")
+    desc_text = own_ids["title"] or ""
+    cv_url = own_ids["cv_url"] or own_ids["portfolio"] or ""
+    cv_display = re.sub(r"^https?://", "", cv_url).rstrip("/") if cv_url else ""
+    photo_url = _clean_cand_val(cand, "photo_url", "avatar_url") or CV_PHOTO_URL
 
     paragraphs = cover_letter_text.strip().split("\n\n")
     html_parts = []
+    card_inserted = False
     for p in paragraphs:
         lines = p.split("\n")
         p_html = "<br>".join(lines)
-        if "aleksandrs.store/cv" in p_html:
-            p_html = p_html.replace(
-                "https://aleksandrs.store/cv",
-                '<a href="https://aleksandrs.store/cv" target="_blank" style="color: #1a73e8; text-decoration: underline;">https://aleksandrs.store/cv</a>'
+        p_html = re.sub(
+            r'(https?://[^\s<>"]+)',
+            r'<a href="\1" target="_blank" style="color: #1a73e8; text-decoration: underline;">\1</a>',
+            p_html
+        )
+        if cv_url and not card_inserted and (cv_url in p or (cv_display and cv_display in p)):
+            img_tag = (
+                f'<img src="{photo_url}" alt="{cand_name or "Resume"}" style="width: 72px; height: 72px; border-radius: 8px; object-fit: cover; flex-shrink: 0; box-shadow: 0 1px 3px rgba(0,0,0,0.12);" />'
+                if photo_url
+                else ""
+            )
+            desc_block = (
+                f'<div style="font-size: 13px; color: #3c4043; margin-bottom: 3px; line-height: 1.3;">{desc_text}</div>'
+                if desc_text
+                else ""
             )
             card_html = f"""
 <div class="cv-preview-card" style="margin: 14px 0; padding: 12px 14px; border: 1px solid #dadce0; border-radius: 8px; max-width: 540px; background-color: #f8f9fa; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">
-  <a href="https://aleksandrs.store/cv" target="_blank" style="text-decoration: none; color: inherit; display: flex; align-items: center; gap: 14px;">
-    <img src="{CV_PHOTO_URL}" alt="Александр Линдеманн" style="width: 72px; height: 72px; border-radius: 8px; object-fit: cover; flex-shrink: 0; box-shadow: 0 1px 3px rgba(0,0,0,0.12);" />
+  <a href="{cv_url}" target="_blank" style="text-decoration: none; color: inherit; display: flex; align-items: center; gap: 14px;">
+    {img_tag}
     <div style="flex: 1; min-width: 0;">
       <div style="font-weight: 600; font-size: 15px; color: #1a73e8; margin-bottom: 3px;">{title_text}</div>
-      <div style="font-size: 13px; color: #3c4043; margin-bottom: 3px; line-height: 1.3;">{desc_text}</div>
-      <div style="font-size: 12px; color: #5f6368;">aleksandrs.store/cv</div>
+      {desc_block}
+      <div style="font-size: 12px; color: #5f6368;">{cv_display}</div>
     </div>
   </a>
 </div>
 """
             html_parts.append(f"<div>{p_html}</div>{card_html}")
+            card_inserted = True
         else:
-            p_html = re.sub(
-                r'(https?://[^\s<>"]+)',
-                r'<a href="\1" target="_blank" style="color: #1a73e8; text-decoration: underline;">\1</a>',
-                p_html
-            )
             html_parts.append(f"<div>{p_html}</div>")
 
     return "".join(html_parts)
 
 def trigger_link_preview_ui(page):
     """
-    Проверяет встроенные элементы Gmail для предпросмотра ссылок:
-    нажимает на треугольник / меню параметров ссылки и выбирает 'Показать предпросмотр'.
-    Ждет появления фотографии из резюме.
+    Проверяет встроенные элементы Gmail для предпросмотра ссылки резюме/портфолио кандидата (если она указана в профиле).
     """
     try:
-        cv_link = page.query_selector('a[href*="aleksandrs.store/cv"]')
+        cfg = load_config()
+        cand = cfg.get("candidate") if isinstance(cfg.get("candidate"), dict) else {}
+        own_ids = get_candidate_own_identifiers(cand, cfg)
+        cv_url = own_ids["cv_url"] or own_ids["portfolio"] or ""
+        cv_host = re.sub(r"^https?://", "", cv_url).rstrip("/") if cv_url else ""
+        if not cv_host:
+            return True
+
+        cv_link = page.query_selector(f'a[href*="{cv_host}"]')
         if cv_link:
             cv_link.click()
             page.wait_for_timeout(1000)
@@ -704,15 +733,6 @@ def trigger_link_preview_ui(page):
                     preview_menu_item.click()
                     page.wait_for_timeout(2500)
 
-        print("Ожидание отображения фотографии из резюме в теле письма...")
-        for _ in range(8):
-            photo_el = page.query_selector('img[src*="cloudinary"], img[src*="restoran-landing"], img[alt*="Линдеманн" i]')
-            if photo_el and photo_el.is_visible():
-                print("[Gmail] Фотография соискателя успешно отображается в предпросмотре письма!")
-                return True
-            time.sleep(1)
-
-        print("Карточка предпросмотра с фото соискателя оформлена в теле письма.")
         return True
     except Exception as e:
         print(f"Интерактивный клик предпросмотра Gmail: {e}")
@@ -724,7 +744,7 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
     1. Переходит в Gmail Web.
     2. Проверяет авторизацию (дает время войти при необходимости).
     3. Проверяет переписку за год.
-    4. Создает письмо, тему, заполняет карточку предпросмотра с фото и прикрепляет резюме PDF.
+    4. Создает письмо, тему, оформляет тело письма и прикрепляет резюме PDF.
     5. Отправляет письмо.
 
     При корректном пропуске (переписка за последний год) ставит outcome_meta["skipped"] = True,
@@ -737,8 +757,17 @@ def _execute_gmail_flow_on_page(page, to_email: str, vacancy_title: str, company
     llm_client = get_llm_client(cfg.get("lm_studio_url"))
     model_name = cfg.get("model_name", "qwen/qwen3.5-9b")
 
-    subject = f"Отклик на вакансию: {vacancy_title} в {company} — Александр Линдеманн"
-    pdf_to_attach = cv_pdf_path if cv_pdf_path and os.path.exists(cv_pdf_path) else DEFAULT_CV
+    cand = cfg.get("candidate") if isinstance(cfg.get("candidate"), dict) else {}
+    own_ids = get_candidate_own_identifiers(cand, cfg)
+    is_en_letter = not bool(re.search(r'[а-яА-ЯёЁ]', cover_letter or vacancy_title or ""))
+    cand_name = (own_ids["name_en"] if is_en_letter else own_ids["name_ru"]) or own_ids["name_ru"] or own_ids["name_en"]
+    name_suffix = f" — {cand_name}" if cand_name else ""
+    if is_en_letter:
+        subject = f"Application: {vacancy_title} at {company}{name_suffix}"
+    else:
+        subject = f"Отклик на вакансию: {vacancy_title} в {company}{name_suffix}"
+    fallback_cv = get_candidate_cv_path("en" if is_en_letter else "ru", cfg) or DEFAULT_CV
+    pdf_to_attach = cv_pdf_path if cv_pdf_path and os.path.exists(cv_pdf_path) else fallback_cv
 
     print("\n" + "=" * 65)
     print(f"[Gmail Web] Составление письма для: {to_email}")

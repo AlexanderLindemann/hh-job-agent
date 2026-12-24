@@ -137,6 +137,90 @@ def map_getmatch_period_to_pa(period: Optional[str]) -> str:
     return "all"
 
 
+GETMATCH_KNOWN_SPECS = [
+    "java_scala",
+    "python",
+    "golang",
+    "c_plus_plus",
+    "csharp",
+    "php",
+    "ruby",
+    "frontend",
+    "fullstack",
+    "mobile",
+    "gamedev",
+    "machine_learning",
+    "data_engineering",
+    "devops",
+    "qa",
+    "security",
+    "analytics",
+    "product",
+    "project",
+    "design",
+]
+
+
+def resolve_getmatch_specs(cfg: dict, llm_client=None, model_name: str = "") -> list[str]:
+    """
+    Определяет подходящие специализации GetMatch строго под резюме и профиль текущего кандидата:
+    1) Если в config.json задан getmatch.specs — использует его.
+    2) Иначе семантически подбирает 1-3 подходящих слага из GETMATCH_KNOWN_SPECS через LLM.
+    """
+    gm_cfg = cfg.get("getmatch") if isinstance(cfg.get("getmatch"), dict) else {}
+    explicit = [str(s).strip() for s in (gm_cfg.get("specs") or []) if str(s).strip()]
+    if explicit:
+        return explicit
+
+    cand = cfg.get("candidate") if isinstance(cfg.get("candidate"), dict) else {}
+    titles = cfg.get("resume_titles") if isinstance(cfg.get("resume_titles"), dict) else {}
+    queries = [str(q).strip() for q in (cfg.get("search_queries") or []) if str(q).strip()]
+    profile_summary = "\n".join(
+        p for p in [
+            f"Должность: {cand.get('title') or titles.get('ru') or titles.get('en') or ''}",
+            f"Поисковые запросы: {', '.join(queries)}" if queries else "",
+            f"Резюме: {str(cfg.get('resume_structured_ru') or cfg.get('resume_structured_en') or cfg.get('resume') or '')[:1200]}",
+        ] if p.strip()
+    )
+    if llm_client and model_name and profile_summary.strip():
+        try:
+            from core.llm import safe_chat_completion, parse_general_json
+            resp = safe_chat_completion(
+                llm_client,
+                model=model_name,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "Выбери 1-3 наиболее подходящих раздела getmatch.ru строго из разрешённого списка "
+                            "под профиль кандидата. Отвечай строго валидным JSON: {\"specs\": [\"...\"]}."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Разрешённые разделы getmatch.ru: {', '.join(GETMATCH_KNOWN_SPECS)}\n\n"
+                            f"Профиль кандидата:\n{profile_summary}\n\n"
+                            "Верни JSON с 1-3 наиболее релевантными разделами."
+                        ),
+                    },
+                ],
+                temperature=0.05,
+                max_tokens=200,
+                task_name="getmatch_spec_selection",
+            )
+            raw = (resp.choices[0].message.content or "") if resp and resp.choices else ""
+            parsed = parse_general_json(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("specs"), list):
+                picked = [str(s).strip() for s in parsed["specs"] if str(s).strip() in GETMATCH_KNOWN_SPECS]
+                if picked:
+                    return list(dict.fromkeys(picked))[:3]
+        except Exception as e_spec:
+            print(f"[GetMatch] Не удалось подобрать разделы через LLM: {e_spec}")
+
+    return ["backend"]
+
+
 def build_getmatch_search_url(spec: str, page_num: int = 1, period: Optional[str] = "7") -> str:
     """Формирует URL поисковой выдачи GetMatch с учётом фильтра периода pa=."""
     pa = map_getmatch_period_to_pa(period)
@@ -364,8 +448,9 @@ def attach_resume_file(page, lang="ru"):
     try:
         file_input = page.query_selector('input[type="file"]')
         if file_input:
-            pdf_path = f"/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_{lang}.pdf"
-            if os.path.exists(pdf_path):
+            from core.llm import get_candidate_cv_path
+            pdf_path = get_candidate_cv_path(lang)
+            if pdf_path and os.path.exists(pdf_path):
                 file_input.set_input_files(pdf_path)
                 print(f"Прикреплен PDF резюме: {os.path.basename(pdf_path)}")
                 page.wait_for_timeout(800)
@@ -574,8 +659,8 @@ def main():
 
     print("=" * 70)
     print("Запуск агента поиска и откликов на GETMATCH.RU")
-    print(f"Соискатель: {candidate_cfg.get('name', 'Александр Линдеманн')}")
-    print(f"Поиск: Все вакансии Java / Scala на платформе getmatch.ru")
+    print(f"Соискатель: {candidate_cfg.get('name') or candidate_cfg.get('name_en') or 'Соискатель'}")
+    print(f"Поиск: Актуальные направления на платформе getmatch.ru (по профилю кандидата)")
     print(f"Период поиска: {getmatch_period} (фильтр GetMatch: pa={pa_filter})")
     print(f"Режим: Проход страниц с учётом фильтра периода и остановкой в конце выдачи")
     print(f"Внешние ATS: автоматическое заполнение форм и прикрепление резюме")
@@ -652,7 +737,8 @@ def main():
         except Exception as e_auth:
             print(f"Предупреждение при проверке авторизации: {e_auth}")
 
-        getmatch_specs = ["java_scala", "machine_learning"]
+        getmatch_specs = resolve_getmatch_specs(cfg, llm_client=llm_client, model_name=active_model)
+        print(f"[GetMatch] Выбранные направления поиска: {', '.join(getmatch_specs)}")
         for spec in getmatch_specs:
             current_page = 1
             consecutive_history_pages = 0
@@ -772,7 +858,8 @@ def main():
                             lang=lang,
                             vacancy_title=item.get("title", ""),
                         )
-                        pdf_path = f"/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_{lang}.pdf"
+                        from core.llm import get_candidate_cv_path
+                        pdf_path = get_candidate_cv_path(lang, cfg)
 
                         print(f"Компания: {company} | Язык: {'Английский' if lang == 'en' else 'Русский'}")
 
@@ -878,7 +965,7 @@ def main():
                         else:
                             print(f" Оценка {score} < {min_fit_score}. Пропускаем (не подходит).")
                             _mark_url_seen(item["url"], applied_urls)
-                            log_application("GetMatch", item["title"], company, item["url"], score, lang, "ПРОПУЩЕНО (не Java)", verdict, verdict=verdict)
+                            log_application("GetMatch", item["title"], company, item["url"], score, lang, "ПРОПУЩЕНО (не подходит)", verdict, verdict=verdict)
 
                     except Exception as e:
                         err_msg = f"Ошибка обработки: {str(e)[:80]}"

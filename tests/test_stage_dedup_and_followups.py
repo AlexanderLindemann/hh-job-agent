@@ -3699,13 +3699,13 @@ class TestLinkedInLaunchAndResilience(unittest.TestCase, _TempDbMixin):
             # 2001 — из прошлого запуска в БД (не перепроверялась LLM)
             self.assertEqual(analyzed_titles, ["Session Skipped Role", "Session Queued Role"])
             self.assertIn(
-                "Пропущена в прошлом запуске (2026-12-09, скор 3/7): https://www.linkedin.com/jobs/view/2001/",
+                "Пропущена в прошлом запуске (2026-12-09, скор 3/10, порог 7): https://www.linkedin.com/jobs/view/2001/",
                 out,
             )
             # 2002 — пропущена в этой же сессии на локации Serbia, при повторе на Georgia логируется честно
             georgia_lines = out.split("Локация: 'Georgia'")[1].splitlines()
             line_2002 = next((ln for ln in georgia_lines if "/jobs/view/2002/" in ln), "")
-            self.assertIn("Уже просмотрена в этой сессии (скор 4/7, локация 'Serbia')", line_2002)
+            self.assertIn("Уже просмотрена в этой сессии (скор 4/10, порог 7, локация 'Serbia')", line_2002)
             self.assertNotIn("Пропущена в прошлом запуске", line_2002)
             # 2003 — добавлена в отложенные в этой же сессии
             self.assertIn(

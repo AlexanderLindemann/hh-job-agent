@@ -468,7 +468,7 @@ def extract_chat_history(page) -> str:
         return ""
     lines = []
     for m in raw_msgs:
-        sender = "Александр (Соискатель)" if m.get("is_out") else (m.get("sender") or "Рекрутер")
+        sender = "Соискатель (Вы)" if m.get("is_out") else (m.get("sender") or "Рекрутер")
         date_label = m.get("date_label") or _format_tg_bubble_date(m)
         reply_prefix = ""
         if m.get("reply_to_text"):
