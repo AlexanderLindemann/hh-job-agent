@@ -1258,20 +1258,24 @@ def discard_easy_apply_modal(page):
 
 def ensure_linkedin_contact_phone(page, modal, lang="en", candidate_cfg=None):
     """
-    Гарантирует строгое соблюдение единого правила для LinkedIn Easy Apply:
-    - Зарубежные / Англоязычные вакансии (lang='en'):
-        Код страны: Vietnam (+84)
-        Номер телефона: 833018523 (или 83 3018523)
-    - Российские компании (lang='ru'):
-        Код страны: Russia (+7)
-        Номер телефона: 9505421842
-    Применяется ДО и ПОСЛЕ заполнения полей шага, исключая любые сбросы или несоответствия.
+    Гарантирует заполнение кода страны и номера телефона в LinkedIn Easy Apply
+    строго по актуальному профилю кандидата (config.json['candidate']) для языка вакансии.
     """
-    is_en = (lang == "en")
-    target_country_code = "+84" if is_en else "+7"
-    target_country_name = "vietnam" if is_en else "russia"
-    target_number = "833018523" if is_en else "9505421842"
-    forbidden_prefixes = ["+7", "950", "7950"] if is_en else ["+84", "83", "8483"]
+    from core.llm import get_candidate_phone_info
+    phone_info = get_candidate_phone_info(candidate_cfg, lang=lang)
+    target_country_code = phone_info.get("dial_code", "")
+    target_country_name = (phone_info.get("country_name") or "").lower()
+    target_number = phone_info.get("local_digits") or phone_info.get("full_digits") or ""
+    if not target_number:
+        return
+
+    other_lang = "ru" if str(lang).lower().startswith("en") else "en"
+    other_info = get_candidate_phone_info(candidate_cfg, lang=other_lang)
+    forbidden_prefixes = []
+    if other_info.get("local_digits") and other_info.get("local_digits") != target_number:
+        if other_info.get("dial_code") and other_info.get("dial_code") != target_country_code:
+            forbidden_prefixes.append(other_info["dial_code"])
+        forbidden_prefixes.append(other_info["local_digits"][:4])
 
     try:
         country_select = (
@@ -1299,9 +1303,11 @@ def ensure_linkedin_contact_phone(page, modal, lang="en", candidate_cfg=None):
                     country_select = sel
                     break
 
-        if country_select and country_select.is_visible():
+        if country_select and country_select.is_visible() and (target_country_code or target_country_name):
             curr_selected = page.evaluate("el => el.options[el.selectedIndex]?.text || ''", country_select)
-            needs_change = (target_country_code not in curr_selected) and (target_country_name not in curr_selected.lower())
+            code_ok = bool(target_country_code and target_country_code in curr_selected)
+            name_ok = bool(target_country_name and target_country_name in curr_selected.lower())
+            needs_change = not (code_ok or name_ok)
             if needs_change:
                 options = country_select.query_selector_all('option')
                 chosen_val = None
@@ -1309,7 +1315,7 @@ def ensure_linkedin_contact_phone(page, modal, lang="en", candidate_cfg=None):
                 for opt in options:
                     t = opt.inner_text().strip()
                     val = opt.get_attribute("value") or t
-                    if target_country_code in t or target_country_name in t.lower():
+                    if (target_country_code and target_country_code in t) or (target_country_name and target_country_name in t.lower()):
                         chosen_val = val
                         chosen_lbl = t
                         break
@@ -1348,12 +1354,11 @@ def ensure_linkedin_contact_phone(page, modal, lang="en", candidate_cfg=None):
         if phone_input and phone_input.is_visible():
             curr_val = (phone_input.input_value() or "").strip()
             clean_digits = re.sub(r'\D', '', curr_val)
-            has_forbidden = any(curr_val.replace(" ", "").replace("-", "").startswith(pfx) for pfx in forbidden_prefixes)
+            has_forbidden = any(curr_val.replace(" ", "").replace("-", "").startswith(pfx) for pfx in forbidden_prefixes if pfx)
             is_empty = not curr_val
-            is_valid_en = is_en and ("833018523" in clean_digits or (clean_digits.startswith("83") and len(clean_digits) >= 9))
-            is_valid_ru = (not is_en) and ("9505421842" in clean_digits or (clean_digits.startswith("950") and len(clean_digits) >= 10))
+            is_matching = target_number in clean_digits or (len(target_number) >= 7 and clean_digits.endswith(target_number[-7:]))
 
-            if is_empty or has_forbidden or (is_en and not is_valid_en) or ((not is_en) and not is_valid_ru):
+            if is_empty or has_forbidden or not is_matching:
                 phone_input.click()
                 phone_input.fill("")
                 phone_input.fill(target_number)
@@ -1393,7 +1398,9 @@ def handle_linkedin_easy_apply(page, candidate_cfg, qa_cfg, llm_client, model_na
         lang = "ru" if has_cyrillic else "en"
 
     max_steps = 10
-    pdf_path = candidate_cfg.get("cv_files", {}).get(lang, candidate_cfg.get("cv_files", {}).get("en", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_en.pdf"))
+    from core.llm import get_candidate_cv_path
+    cv_in_cand = candidate_cfg.get("cv_files") if isinstance(candidate_cfg.get("cv_files"), dict) else {}
+    pdf_path = cv_in_cand.get(lang) or cv_in_cand.get("en") or get_candidate_cv_path(lang)
     step_logs = []
 
     print(f"[Easy Apply] Начинаем пошаговое прохождение формы для {company} - {vacancy_title} (Язык: {lang.upper()})...")
@@ -1660,7 +1667,7 @@ def format_linkedin_skip_reason(
         prev_loc = sess_skip.get("location", "")
         parts = []
         if sc is not None:
-            parts.append(f"скор {sc}/{ms}")
+            parts.append(f"скор {sc}/10, порог {ms}")
         if prev_loc:
             parts.append(f"локация '{prev_loc}'")
         details = f" ({', '.join(parts)})" if parts else ""
@@ -1677,7 +1684,7 @@ def format_linkedin_skip_reason(
         if db_skip.get("date"):
             parts.append(db_skip["date"])
         if db_skip.get("score") is not None:
-            parts.append(f"скор {db_skip['score']}/{min_score}")
+            parts.append(f"скор {db_skip['score']}/10, порог {min_score}")
         if parts:
             return f"Пропущена в прошлом запуске ({', '.join(parts)}): {vac_url}"
         return f"Пропущена в прошлом запуске по скору: {vac_url}"
@@ -1739,7 +1746,7 @@ def run_linkedin_agent():
     seen_session_job_ids = set()
 
     linkedin_cfg = cfg.get("linkedin", {})
-    search_queries = [args.query] if args.query else linkedin_cfg.get("search_queries", ["Java Developer", "Kotlin Developer"])
+    search_queries = [args.query] if args.query else (linkedin_cfg.get("search_queries") or cfg.get("search_queries") or [])
     locations = [args.location] if args.location else linkedin_cfg.get("locations", ["Worldwide", "Cyprus", "Serbia", "Georgia", "Armenia", "United Arab Emirates"])
     remote_only = args.remote_only if args.remote_only is not None else linkedin_cfg.get("remote_only", False)
     easy_apply_only = True if args.substage == "easy" else (args.easy_apply_only if args.easy_apply_only is not None else linkedin_cfg.get("easy_apply_only", False))
@@ -1983,7 +1990,7 @@ def run_linkedin_agent():
                 job_id = j_item.get("job_id", "")
                 comp_key = j_item.get("component_key", "")
                 vac_url = j_item.get("url") or (f"https://www.linkedin.com/jobs/view/{job_id}/" if job_id else page.url)
-                fallback_title = j_item.get("title", "Java Developer")
+                fallback_title = j_item.get("title") or "Vacancy"
                 fallback_company = j_item.get("company", "LinkedIn Employer")
                 fallback_ea = j_item.get("has_easy_apply", False)
 
@@ -2103,7 +2110,7 @@ def run_linkedin_agent():
                                     print(f"[Сбой нейросети] Вакансия '{title}' не проанализирована: {verdict}. Пропускаем без записи в историю; инцидент зарегистрирован в реестре ошибок.")
                                 else:
                                     if score < min_score:
-                                        print(f"Пропуск ({score}/{min_score}): {verdict}")
+                                        print(f"Пропуск ({score}/10, порог {min_score}): {verdict}")
                                         sess_skip_info = {
                                             "score": score,
                                             "min_score": min_score,
@@ -2120,12 +2127,12 @@ def run_linkedin_agent():
                                             score=score,
                                             lang=vac_lang,
                                             status="Пропущено",
-                                            reason=f"Низкий скор ({score}/{min_score}): {verdict}",
+                                            reason=f"Низкий скор ({score}/10, порог {min_score}): {verdict}",
                                             verdict=verdict
                                         )
                                         skipped_count += 1
                                     else:
-                                        print(f"Подходит ({score}/{min_score}) — переходим к отклику: {verdict}")
+                                        print(f"Подходит ({score}/10, порог {min_score}) — переходим к отклику: {verdict}")
 
                                         easy_apply_btn = page.query_selector('[data-agent-apply-type="easy"]')
                                         external_apply_btn = page.query_selector('[data-agent-apply-type="external"]')

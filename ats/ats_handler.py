@@ -367,10 +367,8 @@ def extract_contacts_from_page(
     organized = organize_extracted_contacts(contacts_list, candidate_cfg=candidate_cfg)
 
     if not organized["telegrams"] and not organized["emails"] and not organized["external_urls"]:
-        candidate_emails = {"contact.lindemann@gmail.com", "idsmokedried@gmail.com"}
-        cand_em = (candidate_cfg.get("email") or "").lower().strip()
-        if cand_em:
-            candidate_emails.add(cand_em)
+        from core.llm import get_candidate_own_identifiers
+        candidate_emails = set(get_candidate_own_identifiers(candidate_cfg).get("emails") or set())
 
         for lk in dom_links:
             href = lk["href"]

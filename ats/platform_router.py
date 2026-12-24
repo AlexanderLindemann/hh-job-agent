@@ -2836,7 +2836,7 @@ def _dispatch_on_open_page_impl(
                         status="routed_to_contacts",
                         platform_key="linkedin",
                         platform_label="LinkedIn",
-                        reason=f"Нет прямого совпадения на LinkedIn ({effective_score}/{min_score}), но извлечены и сохранены в Отложенные ссылки/контакты: {contacts_summary} ({added_cnt})",
+                        reason=f"Нет прямого совпадения на LinkedIn ({effective_score}/10, порог {min_score}), но извлечены и сохранены в Отложенные ссылки/контакты: {contacts_summary} ({added_cnt})",
                         title=effective_title,
                         company=effective_company,
                         final_url=curr_url,
@@ -2850,7 +2850,7 @@ def _dispatch_on_open_page_impl(
                 status="skipped_low_score",
                 platform_key=platform_key,
                 platform_label=PLATFORM_STAGE_NAMES.get(platform_key, "External ATS"),
-                reason=f"Низкий скор после перепроверки ({effective_score}/{cfg.get('min_fit_score', 7)}): {effective_verdict}",
+                reason=f"Низкий скор после перепроверки ({effective_score}/10, порог {cfg.get('min_fit_score', 7)}): {effective_verdict}",
                 title=effective_title,
                 company=effective_company,
                 final_url=curr_url,
@@ -2859,7 +2859,7 @@ def _dispatch_on_open_page_impl(
                 verdict=effective_verdict,
             )
     elif is_li_post and effective_score >= min_score:
-        print(f"[Router] Пост LinkedIn уже имеет проходной скор ({effective_score}/{min_score}), используем сохранённое сопроводительное для комментария и ссылок.")
+        print(f"[Router] Пост LinkedIn уже имеет проходной скор ({effective_score}/10, порог {min_score}), используем сохранённое сопроводительное для комментария и ссылок.")
     elif platform_key == "external" and effective_score > 0:
         min_score = int(cfg.get("min_fit_score", 7))
         if enforce_min_score and effective_score < min_score:
@@ -2868,7 +2868,7 @@ def _dispatch_on_open_page_impl(
                 status="skipped_low_score",
                 platform_key="external",
                 platform_label="External ATS",
-                reason=f"Низкий исходный скор ({effective_score}/{min_score})",
+                reason=f"Низкий исходный скор ({effective_score}/10, порог {min_score})",
                 title=effective_title,
                 company=effective_company,
                 final_url=curr_url,
@@ -2945,17 +2945,13 @@ def _dispatch_on_open_page_impl(
             apply_with_letter_in_modal,
             inspect_hh_vacancy_status,
         )
-        from core.llm import get_llm_client
+        from core.llm import get_llm_client, detect_cv_language, get_candidate_resume_title
 
         llm_client = get_llm_client(cfg.get("lm_studio_url", "http://127.0.0.1:1235/v1"))
         m_name = cfg.get("model_name", "qwen/qwen3.5-9b")
         r_text = cfg.get("resume", "")
-        hh_lang = "en" if "Aleksandr_Lindemann_CV_en" in (effective_pdf or "") else effective_lang
-        resume_titles = cfg.get("resume_titles", {})
-        if hh_lang == "en":
-            target_resume = resume_titles.get("en", "Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Engineer")
-        else:
-            target_resume = resume_titles.get("ru", "Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Разработчик")
+        hh_lang = detect_cv_language(effective_pdf, default_lang=effective_lang, cfg=cfg)
+        target_resume = get_candidate_resume_title(hh_lang, cfg)
 
         hh_letter = format_custom_cover_letter(effective_letter, lang=hh_lang, vacancy_title=effective_title) if effective_letter else ""
         is_avail, vac_stat, vac_reason, hh_btn = inspect_hh_vacancy_status(page)
@@ -3072,10 +3068,10 @@ def _dispatch_on_open_page_impl(
     if platform_key == "habr" and "habr" not in visited:
         print(f"[Router] Запуск специализированного адаптера Хабр Карьеры для {curr_url}")
         from agents.habr_agent import submit_habr_application_on_page
-        from core.llm import get_llm_client
+        from core.llm import get_llm_client, detect_cv_language
 
         llm_client = get_llm_client(cfg.get("lm_studio_url", "http://127.0.0.1:1235/v1"))
-        habr_lang = "en" if "Aleksandr_Lindemann_CV_en" in (effective_pdf or "") else effective_lang
+        habr_lang = detect_cv_language(effective_pdf, default_lang=effective_lang, cfg=cfg)
         ok_h, reason_h, tag_h = submit_habr_application_on_page(
             page=page,
             vacancy_title=effective_title,
@@ -3144,10 +3140,10 @@ def _dispatch_on_open_page_impl(
     if platform_key == "getmatch" and "getmatch" not in visited:
         print(f"[Router] Запуск специализированного адаптера GetMatch для {curr_url}")
         from agents.getmatch_agent import submit_getmatch_application_on_page
-        from core.llm import get_llm_client
+        from core.llm import get_llm_client, detect_cv_language
 
         llm_client = get_llm_client(cfg.get("lm_studio_url", "http://127.0.0.1:1235/v1"))
-        gm_lang = "en" if "Aleksandr_Lindemann_CV_en" in (effective_pdf or "") else effective_lang
+        gm_lang = detect_cv_language(effective_pdf, default_lang=effective_lang, cfg=cfg)
         ok_gm, reason_gm, tag_gm = submit_getmatch_application_on_page(
             page=page,
             vacancy_title=effective_title,
@@ -3231,7 +3227,8 @@ def _dispatch_on_open_page_impl(
                 queue_source=queue_source or "linkedin",
             )
         print(f"[Router] Запуск специализированного адаптера LinkedIn для {curr_url}")
-        li_lang = "en" if "Aleksandr_Lindemann_CV_en" in (effective_pdf or "") else effective_lang
+        from core.llm import detect_cv_language
+        li_lang = detect_cv_language(effective_pdf, default_lang=effective_lang, cfg=cfg)
         ok_li, reason_li, li_logs = handle_linkedin_page_apply(
             page=page,
             candidate_cfg=candidate_cfg,

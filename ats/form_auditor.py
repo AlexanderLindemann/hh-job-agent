@@ -378,19 +378,29 @@ def neural_audit_step_fields(
 
     formatted_pairs = "\n\n".join(pairs_text)
 
+    from core.llm import get_candidate_phone_info, _clean_cand_val
+    phone_info = get_candidate_phone_info(candidate_cfg, lang=lang)
+    cc_label = phone_info.get("country_code_label") or phone_info.get("dial_code") or "matching candidate phone country code"
+    local_num = phone_info.get("local_digits") or phone_info.get("raw") or ""
+    e164_num = phone_info.get("e164") or phone_info.get("raw") or ""
+    cand_loc_en = _clean_cand_val(candidate_cfg, "location_foreign", "location", "city_en")
+
     if lang == "ru":
-        phone_rule = """3. MANDATORY UNIFIED PHONE NUMBER RULE (Current vacancy is RUSSIAN / Russian company, lang='ru'):
-   - Phone Country Code MUST BE 'Russia (+7)'.
-   - Mobile Phone Number MUST BE '9505421842' (or '+79505421842').
-   - NEVER use Vietnamese phone (+84) on Russian vacancies!"""
+        phone_rule = (
+            f"3. MANDATORY PHONE NUMBER RULE (Current vacancy is RUSSIAN / Russian company, lang='ru'):\n"
+            f"   - Use the candidate's Russian/domestic phone from Candidate Dossier / Q&A"
+            + (f": Country Code '{cc_label}', Mobile Phone '{local_num}' (or '{e164_num}')." if local_num else ".")
+            + "\n   - Spaces or formatting differences in the phone number are acceptable and MUST NOT be flagged as errors."
+        )
     else:
-        phone_rule = """3. MANDATORY UNIFIED PHONE NUMBER RULE (Current vacancy is FOREIGN / INTERNATIONAL, lang='en'):
-   - Candidate currently lives and works remotely in Da Nang, Vietnam.
-   - Phone Country Code MUST BE 'Vietnam (+84)' (or matching choice with '+84' or 'Vietnam').
-   - Mobile Phone Number MUST BE '833018523' (or formatted '83 3018523', '+84833018523').
-   - A Phone Country Code of 'Vietnam (+84)' and Mobile Phone Number of '833018523' or '83 3018523' is 100% CORRECT, VERIFIED, AND FULLY COMPLIANT.
-   - Spaces like '83 3018523' are completely acceptable and MUST NOT be flagged as an error!
-   - NEVER change Vietnam (+84) to Russia (+7) on English/foreign vacancies!"""
+        loc_note = f"   - Candidate international location: {cand_loc_en}.\n" if cand_loc_en else ""
+        phone_rule = (
+            f"3. MANDATORY PHONE NUMBER RULE (Current vacancy is FOREIGN / INTERNATIONAL, lang='en'):\n"
+            f"{loc_note}"
+            f"   - Use the candidate's international phone from Candidate Dossier / Q&A"
+            + (f": Country Code '{cc_label}', Mobile Phone '{local_num}' (or '{e164_num}')." if local_num else ".")
+            + "\n   - Spaces or formatting differences in the phone number are completely acceptable and MUST NOT be flagged as an error!"
+        )
 
     prompt = f"""You are a strict, objective HR Application Compliance Auditor with full semantic reasoning.
 Examine the questions and answers currently entered on this step of a job application form.
@@ -841,14 +851,11 @@ def apply_correction_to_dom(page, modal, field_info: Dict[str, Any], correct_val
                         chosen_opt = o_text
                         break
                 if not chosen_opt:
-                    if "+84" in target_str or "vietnam" in target_str:
+                    m_dial = re.search(r"\+\d{1,3}", target_str)
+                    if m_dial:
+                        dial_tok = m_dial.group(0)
                         for o in options:
-                            if "+84" in o.inner_text() or "vietnam" in o.inner_text().lower():
-                                chosen_opt = o.inner_text().strip()
-                                break
-                    elif "+7" in target_str or "russia" in target_str:
-                        for o in options:
-                            if "+7" in o.inner_text() or "russia" in o.inner_text().lower():
+                            if dial_tok in o.inner_text():
                                 chosen_opt = o.inner_text().strip()
                                 break
                 if chosen_opt:
@@ -1052,20 +1059,23 @@ def audit_and_verify_step_fields(
                     curr_v = (inp.input_value() or "").strip()
                     is_phone_field = any(pk in q_lbl for pk in ["phone", "mobile", "телефон"]) or inp.get_attribute("type") == "tel" or "phone" in (f_id or "").lower()
                     if is_phone_field:
+                        from core.llm import get_candidate_phone_info
+                        p_info = get_candidate_phone_info(candidate_cfg, lang=lang)
+                        target_digits = p_info.get("local_digits") or p_info.get("full_digits") or ""
                         clean_digits = re.sub(r'\D', '', curr_v)
-                        target_digits = "833018523" if lang == "en" else "9505421842"
-                        needs_restore = not curr_v or (lang == "en" and not clean_digits.startswith("83")) or (lang == "ru" and not clean_digits.startswith("950"))
-                        if needs_restore:
-                            inp.click()
-                            inp.fill("")
-                            inp.fill(target_digits)
-                            try:
-                                inp.dispatch_event("input")
-                                inp.dispatch_event("change")
-                                inp.dispatch_event("blur")
-                            except Exception:
-                                pass
-                            print(f"  [Авто-восстановление] Восстановлен телефон ({lang.upper()}): '{target_digits}'")
+                        if target_digits:
+                            needs_restore = (not curr_v) or (target_digits not in clean_digits and not (len(target_digits) >= 7 and clean_digits.endswith(target_digits[-7:])))
+                            if needs_restore:
+                                inp.click()
+                                inp.fill("")
+                                inp.fill(target_digits)
+                                try:
+                                    inp.dispatch_event("input")
+                                    inp.dispatch_event("change")
+                                    inp.dispatch_event("blur")
+                                except Exception:
+                                    pass
+                                print(f"  [Авто-восстановление] Восстановлен телефон ({lang.upper()}): '{target_digits}'")
 
     print(f"[Зрение шага {step_num}] Проверка экрана через компьютерное зрение Qwen2.5-VL...")
     page.wait_for_timeout(400)
@@ -1078,10 +1088,12 @@ def audit_and_verify_step_fields(
         recovered = False
         err_str = " ".join(vis_errs).lower()
         if any(w in err_str for w in ["phone", "телефон", "mobile"]):
-            target_digits = "833018523" if lang == "en" else "9505421842"
+            from core.llm import get_candidate_phone_info
+            p_info = get_candidate_phone_info(candidate_cfg, lang=lang)
+            target_digits = p_info.get("local_digits") or p_info.get("full_digits") or ""
             phone_inputs = container.query_selector_all('input[type="tel"], input[id*="phone" i], input[name*="phone" i], input:not([type="hidden"])')
             for p_inp in phone_inputs:
-                if p_inp.is_visible():
+                if target_digits and p_inp.is_visible():
                     p_inp.click()
                     p_inp.fill("")
                     p_inp.fill(target_digits)
@@ -1783,7 +1795,7 @@ def verify_microbatch_visually(
         cand_excerpt = (candidate_summary or "").strip()[:1800]
         group_section = (
             "\nMULTI-CHECKBOX GROUP COMPLETION CHECK (against Candidate Profile/Q&A):\n"
-            f"Candidate summary:\n{cand_excerpt or '(use standard backend/Java/architecture profile)'}\n"
+            f"Candidate summary:\n{cand_excerpt or '(see candidate profile & Q&A above)'}\n"
             f"Checkbox groups currently touched:\n{json.dumps(checkbox_group_contexts[:3], ensure_ascii=False)}\n"
             "For EACH checkbox group above, decide purely by comparing checked/unchecked option labels against the candidate's real experience/Q&A:\n"
             "- \"in_progress\" if checked options do NOT yet cover all clearly matching skills/options from unchecked_labels (list remaining matching ones in \"missing_matching_options\");\n"
@@ -1807,8 +1819,8 @@ Check visually:
    - "form" if the application form is visible.
    - "other" otherwise.
 2. For each action in the batch, classify its visual state:
-   - CRITICAL VALIDATION ERROR & VALUE MISMATCH RULE: If ANY validation error message or red error border/text is visibly displayed under or beside a field (e.g., "Enter a valid phone number", "Invalid...", "Required"), OR if the value visibly displayed inside a `TEXT_FILL` input clearly disagrees with `intended_value` (for example, `intended_value` is `"833018523"` without `+`/country code, while the screenshot still shows `"+84833018523"`), you MUST classify that item as `"unconfirmed"` (NEVER `"confirmed"`!) and mention the visible error or mismatched value in `"note"`.
-   - "confirmed": clearly visible in screenshot, WITHOUT any validation error on that field, and filled with the intended value, selected, uploaded, or checked (or for `PAGE_SCROLL`, the target section/element is now clearly visible in frame). NOTE: Country / Phone code dropdowns often render ONLY a country flag icon and/or dial code (e.g. "[Vietnam flag] +84" or "+84") without the full country word — if the flag and/or dial code match, mark it "confirmed"! For `DROPDOWN_PICK` / `AUTOCOMPLETE_PICK`: if `selected_value` is present (picked from a finite `available_options` list where `intended_value` did not appear verbatim) and the screenshot displays that `selected_value` in the field (including truncated ellipsis of a long option or valid fallback like `'Other'`), mark it `"confirmed"`. For checkboxes ("TOGGLE_CHECK"), ANY visible checkmark/tick (including thin yellow #FFC000, gray, or subtle SVG stroke) or visual difference vs BEFORE / UNCHECKED blank box is "confirmed".
+   - CRITICAL VALIDATION ERROR & VALUE MISMATCH RULE: If ANY validation error message or red error border/text is visibly displayed under or beside a field (e.g., "Enter a valid phone number", "Invalid...", "Required"), OR if the value visibly displayed inside a `TEXT_FILL` input clearly disagrees with `intended_value` (for example, `intended_value` is local digits without `+`/country code, while the screenshot still shows the full `+CC...` prefix), you MUST classify that item as `"unconfirmed"` (NEVER `"confirmed"`!) and mention the visible error or mismatched value in `"note"`.
+   - "confirmed": clearly visible in screenshot, WITHOUT any validation error on that field, and filled with the intended value, selected, uploaded, or checked (or for `PAGE_SCROLL`, the target section/element is now clearly visible in frame). NOTE: Country / Phone code dropdowns often render ONLY a country flag icon and/or dial code (e.g. "[Country flag] +44" or "+1") without the full country word — if the flag and/or dial code match, mark it "confirmed"! For `DROPDOWN_PICK` / `AUTOCOMPLETE_PICK`: if `selected_value` is present (picked from a finite `available_options` list where `intended_value` did not appear verbatim) and the screenshot displays that `selected_value` in the field (including truncated ellipsis of a long option or valid fallback like `'Other'`), mark it `"confirmed"`. For checkboxes ("TOGGLE_CHECK"), ANY visible checkmark/tick (including thin yellow #FFC000, gray, or subtle SVG stroke) or visual difference vs BEFORE / UNCHECKED blank box is "confirmed".
    - "in_progress": dropdown/autocomplete list is currently open on screen awaiting option selection (list visible options in "visible_options").
    - "unconfirmed": CLEARLY VISIBLE in screenshot and either visually identical to an empty/unchecked baseline, displaying a DIFFERENT value than `intended_value`, or showing an active validation error message/border.
    - "not_visible_in_frame": the field is off-screen / scrolled outside this viewport screenshot OR visually covered by an open dropdown menu from another field (do NOT guess "unconfirmed" for off-screen or covered fields!).

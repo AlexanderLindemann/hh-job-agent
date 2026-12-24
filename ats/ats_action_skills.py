@@ -290,7 +290,7 @@ def _safe_blur_element(target_frame, eid: int, find_el_js: str) -> None:
 
 def _exact_already_filled_match(target_el: dict, actual: Optional[str], expected: str) -> bool:
     """Строгая проверка ДО ввода (S0_already_filled): не допускает нечёткого phone endswith,
-    чтобы модель могла переписать телефон (например '+84833018523' -> '833018523') при ошибке валидации."""
+    чтобы модель могла переписать телефон (например '+15551234567' -> '5551234567') при ошибке валидации."""
     if actual is None or target_el.get("error"):
         return False
     exp_s = expected.strip()

@@ -88,9 +88,9 @@ REAL AVAILABLE OPTIONS IN THIS DROPDOWN:
 RULES:
 1. Match by SEMANTIC MEANING, not literal characters! Examples:
    - Requested "B2" for English level -> pick "Upper-Intermediate" or "B2 - Upper Intermediate" or "Professional working proficiency" if present.
-   - Requested "Vietnam" for Phone Country Code -> pick "Vietnam (+84)" or "Viet Nam (+84)" or "+84".
+   - Requested a country name for Phone Country Code -> pick the matching option with its country name and/or dial code (e.g. "Country (+CC)").
    - Requested "5 years" -> pick "4-6 years" or "5+ years" if present.
-   - If the field is a country/location dropdown and neither the preferred country nor Russia/Vietnam exists (e.g. EU-only list), return null unless the candidate context explicitly names a valid country in the list.
+   - If the field is a country/location dropdown and the candidate's preferred country does not exist (e.g. EU-only list), return null unless the candidate context explicitly names a valid country in the list.
 2. NEVER invent an index outside 0..{len(options[:80]) - 1}.
 3. If NONE of the real options match the question/candidate at all, set "matched_index": null.
 4. If the list looks like a partial/async search result and you suggest a better short search term (e.g. "Viet" or "Upper"), put it in "search_hint", otherwise null.
@@ -163,7 +163,7 @@ CANDIDATE PROFILE & Q&A CONTEXT:
 TASK:
 Suggest ONE alternative short search query to type into this autocomplete field so real options appear.
 Examples:
-- If "{failed_query}" was a country name (e.g. "Vietnam", "Russia") and the location picker only lists cities, suggest the candidate's city name from the profile (e.g. "Da Nang", "Ho Chi Minh", "Hanoi", "Moscow") or "Remote".
+- If "{failed_query}" was a country name and the location picker only lists cities, suggest the candidate's city name from the profile or "Remote".
 - If "{failed_query}" was "City, Country", suggest just the city name without country.
 - If no plausible alternative exists, return null.
 
@@ -1420,7 +1420,7 @@ def select_dropdown_option(
             return (
                 False,
                 f"Typed '{val_str}' into autocomplete field, but 0 dropdown options appeared. "
-                f"Try searching by a specific city name from candidate profile (e.g. 'Da Nang', 'Ho Chi Minh', 'Hanoi') or 'Remote' instead.",
+                f"Try searching by a specific city name from the candidate profile or 'Remote' instead.",
             )
         opts_hint = f" Available options ({len(report_opts)}): {report_opts[:25]}" if report_opts else ""
         return False, f"Option '{val_str}' not found in visible dropdown.{opts_hint}"

@@ -200,8 +200,9 @@ def attach_resume_file(page, lang="ru"):
     try:
         file_input = page.query_selector('input[type="file"]')
         if file_input:
-            pdf_path = f"/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_{lang}.pdf"
-            if os.path.exists(pdf_path):
+            from core.llm import get_candidate_cv_path
+            pdf_path = get_candidate_cv_path(lang)
+            if pdf_path and os.path.exists(pdf_path):
                 file_input.set_input_files(pdf_path)
                 print(f"Прикреплен файл резюме: {os.path.basename(pdf_path)}")
                 page.wait_for_timeout(800)
@@ -480,7 +481,7 @@ def main():
         applied_urls = set(settled) | set(failed) | queued_habr
 
     min_fit_score = cfg.get("min_fit_score", 7)
-    queries = cfg.get("search_queries", ["Java Developer", "Java разработчик", "Java"])
+    queries = cfg.get("search_queries") or ([cfg.get("target_query")] if cfg.get("target_query") else [])
     cover_letters = cfg.get("cover_letters", {})
     candidate_cfg = cfg.get("candidate", {})
 
@@ -501,7 +502,7 @@ def main():
 
     print("=" * 70)
     print("Запуск агента поиска и откликов на ХАБР КАРЬЕРЕ (career.habr.com)")
-    print(f"Соискатель: {candidate_cfg.get('name', 'Александр Линдеманн')}")
+    print(f"Соискатель: {candidate_cfg.get('name') or candidate_cfg.get('name_en') or 'Соискатель'}")
     print(f"Поисковые запросы: {', '.join(queries)}")
     print(f"Период поиска: {habr_period} (дней/режим)")
     print(f"Режим: Полный проход страниц поисковой выдачи (сортировка по дате)")
@@ -805,7 +806,8 @@ def main():
                             lang=lang,
                             vacancy_title=item.get("title", ""),
                         )
-                        pdf_path = f"/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_{lang}.pdf"
+                        from core.llm import get_candidate_cv_path
+                        pdf_path = get_candidate_cv_path(lang, cfg)
                         print(f"Компания: {company} | Язык: {'Английский' if lang == 'en' else 'Русский'}")
 
                         active_model = cfg.get("model_name", "qwen/qwen3.5-9b")
@@ -941,7 +943,7 @@ def main():
                                 )
 
                         else:
-                            print(f" Оценка {score} < {min_fit_score}. Пропускаем (не Java-стек).")
+                            print(f" Оценка {score}/10 < порога {min_fit_score}. Пропускаем (не подходит).")
                             applied_urls.add(item["url"])
                             log_application(
                                 platform="Хабр Карьера",
@@ -950,7 +952,7 @@ def main():
                                 url=item["url"],
                                 score=score,
                                 lang=lang,
-                                status="ПРОПУЩЕНО (не Java)",
+                                status="ПРОПУЩЕНО (не подходит)",
                                 reason=verdict,
                                 verdict=verdict
                             )

@@ -1418,7 +1418,7 @@ def process_telegram_channel(
                 continue
 
             prc_cnt += 1
-            title = (t_item.get("title") or "").strip() or "Java/Kotlin Developer"
+            title = (t_item.get("title") or "").strip() or "Вакансия"
             company = (t_item.get("company") or "").strip() or ch_label
             needs_external_fetch = bool(t_item.get("needs_external_fetch"))
 
@@ -1527,7 +1527,7 @@ def process_telegram_channel(
                     "post_key": post["post_hash"],
                     "channel": clean_target,
                     "post_link": post["post_link"],
-                    "reason": f"low_score:{score}/{min_score}",
+                    "reason": f"low_score:{score}/10_min_{min_score}",
                 })
                 log_application(
                     platform=f"Telegram (@{clean_target})",
@@ -1793,9 +1793,9 @@ def run_telegram_job_agent():
     candidate_cfg = cfg.get("candidate", {})
     min_score = cfg.get("min_fit_score", 7)
 
-    cv_files = cfg.get("cv_files", {})
-    default_pdf_ru = cv_files.get("ru", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_ru.pdf")
-    default_pdf_en = cv_files.get("en", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_en.pdf")
+    from core.llm import get_candidate_cv_path
+    default_pdf_ru = get_candidate_cv_path("ru", cfg)
+    default_pdf_en = get_candidate_cv_path("en", cfg)
 
     processed_count = 0
     queued_count = 0

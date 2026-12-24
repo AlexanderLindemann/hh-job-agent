@@ -427,7 +427,7 @@ class TestTelegramHistoryCheck(unittest.TestCase):
         history = telegram_sender.extract_chat_history(FakeTgPage())
         self.assertIn("2026-11-10 14:23", history)
         self.assertIn("Aleksandr_Lindemann_CV_ru.pdf", history)
-        self.assertIn("Александр (Соискатель)", history)
+        self.assertIn("Соискатель (Вы)", history)
 
     def test_telegram_skips_when_db_has_recent_outreach(self):
         with patch("agents.telegram_sender.load_telegram_contacts_cache", return_value={}), \

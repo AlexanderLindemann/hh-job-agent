@@ -34,9 +34,9 @@ interface ResumeSummaryWidgetProps {
 }
 
 const CANDIDATE_FIELDS: Array<{ key: string; label: string; placeholder: string }> = [
-  { key: 'name', label: 'Имя', placeholder: 'Александр Линдеманн' },
-  { key: 'name_en', label: 'Name (EN)', placeholder: 'Aleksandr Lindemann' },
-  { key: 'phone', label: 'Телефон', placeholder: '+7 950 542 18 42' },
+  { key: 'name', label: 'Имя', placeholder: 'Иван Иванов' },
+  { key: 'name_en', label: 'Name (EN)', placeholder: 'Ivan Ivanov' },
+  { key: 'phone', label: 'Телефон', placeholder: '+7 900 000 00 00' },
   { key: 'email', label: 'Email', placeholder: 'name@example.com' },
   { key: 'telegram', label: 'Telegram', placeholder: '@username' },
   { key: 'city_ru', label: 'Город', placeholder: 'Москва' },

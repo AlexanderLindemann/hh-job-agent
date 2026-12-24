@@ -1632,7 +1632,7 @@ def save_qa_answer(
 ):
     """Сохраняет новую или объединяет существующую запись в qa_answers.json."""
     try:
-        data = {"answers": [], "default_fallback": "Имею более 5 лет опыта Senior Java разработки."}
+        data = {"answers": [], "default_fallback": ""}
         if os.path.exists(file_path):
             with open(file_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -1886,7 +1886,7 @@ def load_qa_answers(file_path=None) -> dict:
 
     if _QA_ANSWERS_CACHE is not None and _QA_ANSWERS_PATH_CACHED == target_path and file_path is None:
         return _QA_ANSWERS_CACHE
-    return {"answers": [], "default_fallback": "Более 5 лет коммерческой разработки на Java и Spring Boot в финтехе."}
+    return {"answers": [], "default_fallback": ""}
 
 
 def get_qa_answers_hash(file_path=None) -> str:
@@ -2334,8 +2334,12 @@ def ask_user_or_refine_answer(client, model_name, question_text, draft_answer, o
         return clean_draft
 
     print("Формулируем экспертный ответ на основе ваших указаний...")
+    cand = get_candidate_profile()
+    cand_name = str(cand.get("name") or cand.get("name_en") or "соискателя").strip()
+    cand_role = str(cand.get("title") or "").strip()
+    cand_desc = f"{cand_name} ({cand_role})" if cand_role else cand_name
     refine_prompt = f"""
-Ты представляешь соискателя Александра Линдеманна (Senior Java Backend Developer).
+Ты представляешь соискателя {cand_desc}.
 Работодатель задал вопрос: "{question_text}"
 {f"Варианты ответа: {options}" if options else ""}
 Кандидат дал краткое указание, как ответить: "{user_input}"
@@ -2430,7 +2434,240 @@ def _is_config_placeholder(val: Any) -> bool:
         return True
     if (s.startswith("<") and s.endswith(">")) or "CHANGE_ME" in s:
         return True
+    low = s.lower()
+    if low.startswith("/path/to/your/") or low in (
+        "имя фамилия",
+        "first last",
+        "you@example.com",
+        "@your_telegram",
+        "https://linkedin.com/in/your-profile",
+        "https://github.com/your-username",
+        "https://your-portfolio.example.com",
+        "+0 (000) 000-00-00",
+        "+00 000 000 000",
+        "+0000000000",
+        "+00000000000",
+        "0000000000",
+        "000000000",
+    ):
+        return True
     return False
+
+
+_ITU_DIAL_COUNTRY_MAP = {
+    "1": ("United States", "United States (+1)"),
+    "7": ("Russia", "Russia (+7)"),
+    "31": ("Netherlands", "Netherlands (+31)"),
+    "33": ("France", "France (+33)"),
+    "34": ("Spain", "Spain (+34)"),
+    "39": ("Italy", "Italy (+39)"),
+    "44": ("United Kingdom", "United Kingdom (+44)"),
+    "48": ("Poland", "Poland (+48)"),
+    "49": ("Germany", "Germany (+49)"),
+    "61": ("Australia", "Australia (+61)"),
+    "62": ("Indonesia", "Indonesia (+62)"),
+    "63": ("Philippines", "Philippines (+63)"),
+    "65": ("Singapore", "Singapore (+65)"),
+    "66": ("Thailand", "Thailand (+66)"),
+    "81": ("Japan", "Japan (+81)"),
+    "82": ("South Korea", "South Korea (+82)"),
+    "84": ("Vietnam", "Vietnam (+84)"),
+    "90": ("Turkey", "Turkey (+90)"),
+    "91": ("India", "India (+91)"),
+    "357": ("Cyprus", "Cyprus (+357)"),
+    "374": ("Armenia", "Armenia (+374)"),
+    "375": ("Belarus", "Belarus (+375)"),
+    "380": ("Ukraine", "Ukraine (+380)"),
+    "381": ("Serbia", "Serbia (+381)"),
+    "382": ("Montenegro", "Montenegro (+382)"),
+    "971": ("United Arab Emirates", "United Arab Emirates (+971)"),
+    "972": ("Israel", "Israel (+972)"),
+    "995": ("Georgia", "Georgia (+995)"),
+    "998": ("Uzbekistan", "Uzbekistan (+998)"),
+}
+
+
+def _clean_cand_val(cand: Optional[dict], *keys: str) -> str:
+    if not isinstance(cand, dict):
+        return ""
+    for k in keys:
+        v = cand.get(k)
+        if v is None:
+            continue
+        s = str(v).strip()
+        if s and not _is_config_placeholder(s):
+            return s
+    return ""
+
+
+def get_candidate_phone_info(cand: Optional[dict] = None, lang: str = "en") -> dict:
+    """
+    Универсально извлекает номер телефона, локальные цифры без кода страны, dial-код
+    и страну телефона из профиля кандидата (config.json['candidate']) без хардкода.
+    """
+    eff_cand = cand if isinstance(cand, dict) else get_candidate_profile()
+    is_ru = str(lang or "en").strip().lower().startswith("ru")
+
+    selected_key = ""
+    raw_phone = ""
+    if is_ru:
+        search_keys = ("phone_ru_raw", "phone_ru", "phone", "phone_en", "phone_international", "phone_vn_raw", "phone_vn")
+    else:
+        search_keys = ("phone_international", "phone_en", "phone_vn_raw", "phone_vn", "phone", "phone_ru_raw", "phone_ru")
+
+    for k in search_keys:
+        val = _clean_cand_val(eff_cand, k)
+        if val:
+            selected_key = k
+            raw_phone = val
+            break
+
+    full_digits = re.sub(r"\D", "", raw_phone)
+    dial_code = ""
+    country_name = ""
+    country_code_label = ""
+
+    if selected_key in ("phone_ru_raw", "phone_ru"):
+        country_code_label = _clean_cand_val(eff_cand, "phone_ru_country_code")
+        explicit_local = _clean_cand_val(eff_cand, "phone_ru_digits")
+    elif selected_key in ("phone_vn_raw", "phone_vn"):
+        country_code_label = _clean_cand_val(eff_cand, "phone_vn_country_code")
+        explicit_local = _clean_cand_val(eff_cand, "phone_vn_digits")
+    else:
+        country_code_label = _clean_cand_val(eff_cand, "phone_country_code")
+        explicit_local = _clean_cand_val(eff_cand, "phone_digits")
+
+    if raw_phone.startswith("+") and full_digits:
+        for cc_len in (3, 2, 1):
+            pref = full_digits[:cc_len]
+            if pref in _ITU_DIAL_COUNTRY_MAP:
+                dial_code = pref
+                country_name, mapped_label = _ITU_DIAL_COUNTRY_MAP[pref]
+                if not country_code_label:
+                    country_code_label = mapped_label
+                break
+        if not dial_code and len(full_digits) > 9:
+            dial_code = full_digits[: max(1, len(full_digits) - 10)]
+    elif country_code_label:
+        m_cc = re.search(r"\+(\d{1,3})", country_code_label)
+        if m_cc:
+            dial_code = m_cc.group(1)
+        m_name = re.match(r"^\s*([A-Za-zА-Яа-яЁё\s\-]+?)(?:\s*\(|$)", country_code_label)
+        if m_name:
+            country_name = m_name.group(1).strip()
+
+    if not country_name and country_code_label:
+        m_name = re.match(r"^\s*([A-Za-zА-Яа-яЁё\s\-]+?)(?:\s*\(|$)", country_code_label)
+        if m_name:
+            country_name = m_name.group(1).strip()
+
+    if explicit_local and re.sub(r"\D", "", explicit_local):
+        local_digits = re.sub(r"\D", "", explicit_local)
+    elif dial_code and full_digits.startswith(dial_code) and len(full_digits) > len(dial_code) + 5:
+        local_digits = full_digits[len(dial_code):]
+    else:
+        local_digits = full_digits
+
+    e164 = f"+{full_digits}" if full_digits and raw_phone.startswith("+") else (raw_phone or (f"+{dial_code}{local_digits}" if dial_code and local_digits else local_digits))
+
+    return {
+        "raw": raw_phone,
+        "e164": e164,
+        "full_digits": full_digits,
+        "local_digits": local_digits,
+        "dial_code": f"+{dial_code}" if dial_code else "",
+        "country_name": country_name,
+        "country_code_label": country_code_label,
+    }
+
+
+def get_candidate_own_identifiers(cand: Optional[dict] = None, cfg: Optional[dict] = None) -> dict:
+    """Возвращает собственные email, telegram-ники и контакты кандидата строго из config.json."""
+    eff_cfg = cfg if isinstance(cfg, dict) else _load_config_cached()
+    eff_cand = cand if isinstance(cand, dict) else (eff_cfg.get("candidate") if isinstance(eff_cfg.get("candidate"), dict) else get_candidate_profile())
+
+    emails = set()
+    for em in (
+        _clean_cand_val(eff_cand, "email"),
+        _clean_cand_val(eff_cand, "email_secondary"),
+        _clean_cand_val(eff_cfg.get("linkedin") if isinstance(eff_cfg.get("linkedin"), dict) else {}, "login"),
+    ):
+        if em and "@" in em and "." in em:
+            emails.add(em.lower())
+
+    telegrams = set()
+    raw_tg = _clean_cand_val(eff_cand, "telegram")
+    if raw_tg:
+        tg_clean = re.sub(r"^https?://(?:www\.)?(?:t\.me|telegram\.me)/", "", raw_tg, flags=re.I)
+        tg_clean = tg_clean.split("?")[0].strip("/").lstrip("@").strip().lower()
+        if tg_clean:
+            telegrams.add(tg_clean)
+
+    portfolio = _clean_cand_val(eff_cand, "portfolio")
+    cv_url = _clean_cand_val(eff_cand, "cv_url") or portfolio
+    return {
+        "emails": emails,
+        "telegrams": telegrams,
+        "email": _clean_cand_val(eff_cand, "email"),
+        "telegram": raw_tg,
+        "name_ru": _clean_cand_val(eff_cand, "name", "name_ru", "name_en"),
+        "name_en": _clean_cand_val(eff_cand, "name_en", "name"),
+        "title": _clean_cand_val(eff_cand, "title"),
+        "portfolio": portfolio,
+        "cv_url": cv_url,
+        "linkedin": _clean_cand_val(eff_cand, "linkedin"),
+        "github": _clean_cand_val(eff_cand, "github"),
+    }
+
+
+def get_candidate_cv_path(lang: str = "ru", cfg: Optional[dict] = None) -> str:
+    """Возвращает путь к резюме кандидата из config.json['cv_files'] без хардкода автора."""
+    eff_cfg = cfg if isinstance(cfg, dict) else _load_config_cached()
+    cv_files = eff_cfg.get("cv_files") if isinstance(eff_cfg.get("cv_files"), dict) else {}
+    lang_norm = "en" if str(lang or "").strip().lower().startswith("en") else "ru"
+    other_lang = "ru" if lang_norm == "en" else "en"
+    for k in (lang_norm, other_lang):
+        p = str(cv_files.get(k) or "").strip()
+        if p and not _is_config_placeholder(p):
+            return p
+    return ""
+
+
+def get_candidate_resume_title(lang: str = "ru", cfg: Optional[dict] = None) -> str:
+    """Возвращает заголовок резюме кандидата из config.json без хардкода автора."""
+    eff_cfg = cfg if isinstance(cfg, dict) else _load_config_cached()
+    titles = eff_cfg.get("resume_titles") if isinstance(eff_cfg.get("resume_titles"), dict) else {}
+    cand = eff_cfg.get("candidate") if isinstance(eff_cfg.get("candidate"), dict) else {}
+    lang_norm = "en" if str(lang or "").strip().lower().startswith("en") else "ru"
+    other_lang = "ru" if lang_norm == "en" else "en"
+    for candidate_val in (titles.get(lang_norm), titles.get(other_lang), cand.get("title")):
+        s = str(candidate_val or "").strip()
+        if s and not _is_config_placeholder(s):
+            return s
+    return ""
+
+
+def detect_cv_language(pdf_path: str, default_lang: str = "ru", cfg: Optional[dict] = None) -> str:
+    """Определяет язык файла резюме по сопоставлению с config.json['cv_files'] или суффиксу _en/_ru."""
+    eff_default = "en" if str(default_lang or "").strip().lower().startswith("en") else "ru"
+    p = str(pdf_path or "").strip()
+    if not p:
+        return eff_default
+    eff_cfg = cfg if isinstance(cfg, dict) else _load_config_cached()
+    cv_files = eff_cfg.get("cv_files") if isinstance(eff_cfg.get("cv_files"), dict) else {}
+    p_norm = os.path.normpath(p).lower()
+    en_cfg = str(cv_files.get("en") or "").strip()
+    ru_cfg = str(cv_files.get("ru") or "").strip()
+    if en_cfg and os.path.normpath(en_cfg).lower() == p_norm:
+        return "en"
+    if ru_cfg and os.path.normpath(ru_cfg).lower() == p_norm:
+        return "ru"
+    base = os.path.basename(p_norm)
+    if re.search(r"(?:^|[_\-\s])en(?:\.[^.]+)?$", base):
+        return "en"
+    if re.search(r"(?:^|[_\-\s])ru(?:\.[^.]+)?$", base):
+        return "ru"
+    return eff_default
 
 
 def build_default_vacancy_validation_prompt(scope: str = "ru", cfg: Optional[dict] = None) -> str:
@@ -2450,11 +2687,12 @@ def build_default_vacancy_validation_prompt(scope: str = "ru", cfg: Optional[dic
                 "КРИТЕРИИ ВАЛИДАЦИИ ДЛЯ РОССИЙСКИХ КОМПАНИЙ (РЫНОК РФ):",
                 role_line,
                 queries_line,
-                "1. ЦЕЛЕВОЙ СТЕК И ТИП РОЛИ (is_target_stack = true, fit_score 7-10):",
-                "   - Вакансия соответствует основному стеку, целевым ролям и проектному опыту из структурированного резюме кандидата (включая смежные задачи и интеграцию AI/LLM, если они есть в профиле).",
+                "1. ЦЕЛЕВОЙ СТЕК, ДОМЕН И ТИП РОЛИ (is_target_stack = true, fit_score 7-10):",
+                "   - Вакансия соответствует не только языку программирования, но и ИНЖЕНЕРНОМУ ДОМЕНУ, платформе, экосистеме и проектному опыту из структурированного резюме кандидата.",
                 "   - Грейд задач соответствует уровню кандидата (без стажёрских позиций и обучения с нуля).",
                 "2. ДИСКВАЛИФИЦИРУЮЩИЕ И НЕЦЕЛЕВЫЕ ВАКАНСИИ (is_target_stack = false, fit_score <= 4):",
                 "   - Позиции на чужой основной стек или роль (не соответствующие опыту и ограничениям стека в резюме), стажировки, реклама курсов или резюме соискателя.",
+                "   - ДОМЕННОЕ НЕСОВПАДЕНИЕ ПРИ ТОМ ЖЕ ЯЗЫКЕ: если язык программирования совпадает (например, C++ или Python), но вакансия относится к принципиально другому инженерному домену/платформе, чьи ключевые технологии отсутствуют в резюме (например, Embedded Linux/Kernel/Yocto/Firmware vs GameDev/Unreal Engine; системное программирование/драйверы vs веб-бэкенд; QA/DevOps vs продуктовая разработка) -> is_target_stack = false, fit_score <= 4.",
                 "3. ГРАФИК И ФОРМАТ РАБОТЫ (строго по ЯВНО указанному в тексте вакансии):",
                 "   - Проверяй, указан ли в тексте вакансии ЯВНО график работы (офис / гибрид / сменный / удалёнка).",
                 "   - Явно указанный график офис/гибрид/сменный при предпочтении кандидата только удалённой работой -> is_target_stack = false, fit_score <= 4, schedule_conflicts_with_profile = true.",
@@ -2466,9 +2704,9 @@ def build_default_vacancy_validation_prompt(scope: str = "ru", cfg: Optional[dic
     role_title = str(titles.get("en") or cand.get("title") or "").strip()
     li_cfg = eff_cfg.get("linkedin") if isinstance(eff_cfg.get("linkedin"), dict) else {}
     en_queries = [str(q).strip() for q in (li_cfg.get("search_queries") or queries) if str(q).strip()]
-    cand_english = str(cand.get("english_level") or "B2 (Upper Intermediate)").strip()
-    cand_citizenship = str(cand.get("citizenship") or "Russian Federation").strip()
-    cand_auth = str(cand.get("work_authorization") or "Requires visa sponsorship / Remote B2B contract").strip()
+    cand_english = _clean_cand_val(cand, "english_level") or "указан в резюме"
+    cand_citizenship = _clean_cand_val(cand, "citizenship", "citizenship_ru") or "указано в резюме / Q&A"
+    cand_auth = _clean_cand_val(cand, "work_authorization") or "указано в резюме / Q&A"
     role_line = f"Target role & specialization: {role_title}." if role_title else ""
     queries_line = f"Target keywords: {', '.join(en_queries)}." if en_queries else ""
     return "\n".join(
@@ -2477,20 +2715,21 @@ def build_default_vacancy_validation_prompt(scope: str = "ru", cfg: Optional[dic
             role_line,
             queries_line,
             f"Гражданство и разрешение на работу: {cand_citizenship}; {cand_auth}.",
-            f"Уровень английского кандидата: {cand_english} (Non-Native; других иностранных языков кроме русского и английского нет).",
-            "1. ОСЬ 1 — СТЕК И РОЛЬ (is_target_stack = true, база 7-10):",
-            "   - Соответствие ключевому стеку, специализации и грейду из резюме кандидата; нецелевые стеки/роли и стажировки -> is_target_stack = false, fit_score <= 4.",
-            "2. ОСЬ 2 — ФОРМАТ РАБОТЫ, ГЕО-ОГРАНИЧЕНИЯ И РЕЛОКАЦИЯ:",
-            "   - ПРИОРИТЕТ №1 (fit_score 9-10): Global Remote / Work from anywhere / Worldwide / Remote B2B / Contractor / EOR (Deel, Remote.com, Oyster) без требования местного ВНЖ или гражданства ЕС/США.",
-            "   - ЛОВУШКА «ЛОКАЛЬНЫЙ REMOTE» (ДИСКВАЛИФИКАЦИЯ, fit_score <= 4, has_visa_or_citizenship_barrier = true, work_format = \"remote_geo_locked\"): Remote в рамках EU/US/UK only, требование местного разрешения на работу без спонсорства, W2 only / no B2B.",
-            "   - ПРИОРИТЕТ №2 (fit_score 7-9): Офис или гибрид с реальной релокацией и визовым спонсорством (Visa Sponsorship / Relocation package / Blue Card) в дружественные и комфортные хабы (Кипр, Сербия, Черногория, Грузия, Армения, Казахстан, ОАЭ, Таиланд, Вьетнам, ЕС, Великобритания, Швейцария, США, Канада, Сингапур и др.).",
-            f"   - ДИСКВАЛИФИКАЦИЯ (fit_score <= 4): зарубежный офис/гибрид без визового спонсорства (office_no_sponsor) либо физическая релокация в небезопасные/нежелательные страны или юрисдикции с запретом найма для гражданства {cand_citizenship} (relocation_undesirable).",
+            f"Уровень английского кандидата: {cand_english} (ориентируйся на языки из резюме и Q&A).",
+            "1. ОСЬ 1 — СТЕК, ДОМЕН И РОЛЬ (ОБЯЗАТЕЛЬНЫЙ ПОТОЛОК ОЦЕНКИ):",
+            "   - Вакансия должна совпадать с резюме кандидата по ОСНОВНОМУ языку/стеку, ИНЖЕНЕРНОМУ ДОМЕНУ/ПЛАТФОРМЕ/ЭКОСИСТЕМЕ и грейду (7-10 только при реальном совпадении стека и домена).",
+            "   - ДИСКВАЛИФИКАЦИЯ ПО ДОМЕНУ И СТЕКУ (is_target_stack = false, fit_score <= 4): чужой основной стек/роль, стажировки, А ТАКЖЕ чужой инженерный домен/платформа при формальном совпадении одного языка программирования (например, Embedded Linux / Kernel / Yocto / Firmware / Drivers на C/C++ для GameDev / Unreal Engine C++ разработчика, или наоборот — если ключевые платформы и технологии вакансии отсутствуют в резюме кандидата).",
+            "2. ОСЬ 2 — ФОРМАТ РАБОТЫ, ГЕО-ОГРАНИЧЕНИЯ И РЕЛОКАЦИЯ (НЕ ПОВЫШАЕТ ОЦЕНКУ ВЫШЕ ОСИ 1):",
+            "   - Global Remote / Work from anywhere / Worldwide / Remote B2B / Contractor / EOR (Deel, Remote.com, Oyster) без требования местного ВНЖ: нет гео-штрафа; итоговый fit_score может быть 9-10 ТОЛЬКО если Ось 1 (стек + домен + роль) также совпадает на 9-10! Сам по себе Global Remote НИКОГДА не делает нерелевантную по домену вакансию подходящей.",
+            "   - ЛОВУШКА «ЛОКАЛЬНЫЙ REMOTE» (ДИСКВАЛИФИКАЦИЯ, fit_score <= 4, has_visa_or_citizenship_barrier = true, work_format = \"remote_geo_locked\"): Remote в рамках EU/US/UK only или требование местного разрешения на работу без спонсорства (если у кандидата нет такого разрешения по профилю/Q&A), W2 only / no B2B.",
+            "   - Офис или гибрид с реальной релокацией и визовым спонсорством (Visa Sponsorship / Relocation package / Blue Card) в дружественные и комфортные хабы (Кипр, Сербия, Черногория, Грузия, Армения, Казахстан, ОАЭ, Таиланд, Вьетнам, ЕС, Великобритания, Швейцария, США, Канада, Сингапур и др.): допустимо (fit_score до 7-9 при совпадении Оси 1).",
+            f"   - ДИСКВАЛИФИКАЦИЯ (fit_score <= 4): зарубежный офис/гибрид без визового спонсорства (office_no_sponsor), если кандидату требуется виза, либо физическая релокация в небезопасные/нежелательные юрисдикции (relocation_undesirable).",
             "3. ОСЬ 3 — ЯЗЫКОВОЙ БАРЬЕР (english_and_local_lang_ok):",
-            f"   - Допустим рабочий/свободный английский уровня {cand_english} в международной команде без требования местного языка -> english_and_local_lang_ok = true.",
-            "   - Жёсткое требование Native / C2 / Bilingual English либо обязательное знание местного языка страны (немецкий, польский, нидерландский, французский и т.д.) -> english_and_local_lang_ok = false, fit_score <= 4.",
-            "4. ОСЬ 4 — ДРУЖЕЛЮБНАЯ СРЕДА (+1..+2 к fit_score, is_russian_friendly = true):",
-            "   - Русскоязычная команда/фаундеры, компании с корнями из РФ/СНГ в дружественных хабах, готовность к международному B2B/EOR или явная визовая поддержка и лояльность к B2 English.",
-            "   - ВАЖНО: даже если команда русскоязычная, но находится вне РФ, обязательная проверка релокации, визы и разрешения на работу из Оси 2 сохраняется.",
+            f"   - Сопоставь требования языка в вакансии с реальными языками кандидата ({cand_english} и языки в резюме). Если уровня кандидата достаточно и не требуется отсутствующий у него местный язык -> english_and_local_lang_ok = true.",
+            "   - Жёсткое требование уровня выше имеющегося у кандидата (например, Native/C2 при B2) либо обязательное знание местного языка страны, которого нет в резюме (немецкий, польский, нидерландский, французский и т.д.) -> english_and_local_lang_ok = false, fit_score <= 4.",
+            "4. ОСЬ 4 — ДРУЖЕЛЮБНАЯ СРЕДА (бонус +1..+2 ТОЛЬКО при совпадении Оси 1, is_russian_friendly = true):",
+            "   - Русскоязычная команда/фаундеры, компании с корнями из РФ/СНГ в дружественных хабах, готовность к международному B2B/EOR или явная визовая поддержка.",
+            "   - ВАЖНО: бонус Оси 4 НЕ отменяет проверку Оси 1 (стек + домен) и Оси 2 (виза/разрешение на работу).",
         ] if p
     )
 
@@ -2594,16 +2833,25 @@ def build_candidate_knowledge_context(cand=None, lang="ru", resume_text: str = "
         ]
         if general_block:
             parts.append(f"ОБЩИЕ ДАННЫЕ СОИСКАТЕЛЯ:\n{general_block}")
-        ru_loc_hint = str(cand.get("location_ru") or cand.get("city_ru") or "").strip() if isinstance(cand, dict) else ""
+        ru_loc_hint = _clean_cand_val(cand, "location_ru", "city_ru")
         ru_loc_suffix = f" ({ru_loc_hint})" if ru_loc_hint else ""
-        parts.append(
-            "КОНТЕКСТНЫЕ ПРАВИЛА (ТЕЛЕФОН И ПРИВАТНОСТЬ ЛОКАЦИИ):\n"
-            "- Если в Q&A или общих данных указаны раздельные контакты/города для РФ и зарубежных вакансий, выбирай вариант под язык и регион компании.\n"
-            f"- Локация для российских / русскоязычных компаний (РФ / СНГ): кандидат находится в РОССИИ{ru_loc_suffix} и работает с территории РФ. "
-            "На любые вопросы о проживании или готовности работать с территории РФ / только из РФ / из РФ, РБ, Армении, Казахстана (в т.ч. кнопки «Да»/«Нет») — подтверждай работу с территории РФ (выбирай «Да»)!\n"
-            "- КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать нахождение за границей (Вьетнам, Дананг и др.) в русскоязычных чатах, письмах и анкетах, даже если в других пунктах базы для EN-вакансий указана другая страна!\n"
-            "- Если работодатель прямо НЕ спрашивал про город и страну проживания — НЕ упоминай их вообще."
-        )
+        if ru_loc_hint:
+            loc_rule_block = (
+                "КОНТЕКСТНЫЕ ПРАВИЛА (ТЕЛЕФОН И ПРИВАТНОСТЬ ЛОКАЦИИ):\n"
+                "- Если в Q&A или общих данных указаны раздельные контакты/города для РФ и зарубежных вакансий, выбирай вариант под язык и регион компании.\n"
+                f"- Локация для российских / русскоязычных компаний (РФ / СНГ): кандидат находится в РОССИИ{ru_loc_suffix} и работает с территории РФ. "
+                "На любые вопросы о проживании или готовности работать с территории РФ / только из РФ / из РФ, РБ, Армении, Казахстана (в т.ч. кнопки «Да»/«Нет») — подтверждай работу с территории РФ (выбирай «Да»)!\n"
+                "- КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать зарубежную локацию в русскоязычных чатах, письмах и анкетах, даже если в других пунктах базы для EN-вакансий указана другая страна!\n"
+                "- Если работодатель прямо НЕ спрашивал про город и страну проживания — НЕ упоминай их вообще."
+            )
+        else:
+            loc_rule_block = (
+                "КОНТЕКСТНЫЕ ПРАВИЛА (ТЕЛЕФОН И ПРИВАТНОСТЬ ЛОКАЦИИ):\n"
+                "- Если в Q&A или общих данных указаны раздельные контакты/города для разных регионов, выбирай вариант под язык и регион компании.\n"
+                "- В вопросах о локации и территории работы опирайся строго на факты из общих данных, резюме и базы Q&A кандидата.\n"
+                "- Если работодатель прямо НЕ спрашивал про город и страну проживания — НЕ упоминай их вообще."
+            )
+        parts.append(loc_rule_block)
         return "\n\n".join(parts)
 
 
@@ -2907,7 +3155,7 @@ ROLE: You are a precise data extractor representing the candidate above.
 INSTRUCTIONS (for HTML input type="number"):
 1. Analyze the employer field/question against ALL entries in the Q&A KNOWLEDGE BASE and Structured Resume above (note the CURRENT DATE for calculating experience duration from resume date ranges).
 2. Determine the exact numeric value (e.g., years of experience — compute from resume dates if not explicit in Q&A, or 0 if the candidate has no experience with that technology; salary digits, phone subscriber digits, age, rating).
-3. Output ONLY plain numeric digits (e.g., 6, 3, 0, 2400, 200000, 36, 833018523). No words, currency, punctuation, or thoughts."""
+3. Output ONLY plain numeric digits (e.g., 6, 3, 0, 2400, 200000, 36, 5551234567). No words, currency, punctuation, or thoughts."""
                 num_prompt = f"""Employer question / form field requiring ONLY plain digits (HTML input type="number"):
 "{question_text}"
 {job_context_en}"""
@@ -3249,8 +3497,8 @@ def is_answer_problematic(answer_text: str, question_text: str = "") -> tuple:
 
     if question_text and is_technical_question(question_text):
         resume_markers = [
-            "коммерческой разработки", "в финтехе", "spring boot в финтехе",
-            "более 5 лет", "более 4 лет", "более 6 лет", "техническом интервью",
+            "коммерческой разработки", "техническом интервью",
+            "более 5 лет", "более 4 лет", "более 6 лет",
             "детали на интервью", "мое резюме", "подробнее обсудить на"
         ]
         if any(rm in s.lower() for rm in resume_markers):
@@ -3266,7 +3514,7 @@ def is_answer_problematic(answer_text: str, question_text: str = "") -> tuple:
     if is_arch_or_case:
         if any(bad in ans_lower for bad in [
             "готов выйти", "в течение 1-2 недель", "недел", "дней на передачу",
-            "200 000 руб", "2400$", "зарплат"
+            "зарплат"
         ]):
             return True, "Ответ про срок выхода/зарплату дан на вопрос об опыте/архитектуре"
 
@@ -3275,7 +3523,7 @@ def is_answer_problematic(answer_text: str, question_text: str = "") -> tuple:
             return True, "Ответ на вопрос о зарплате не содержит суммы или валюты"
 
     if any(k in q_lower for k in ["когда готовы приступить", "срок выхода", "start date", "notice period", "how soon"]):
-        if any(bad in ans_lower for bad in ["http://", "https://", "github.com", "spring boot в финтехе"]):
+        if any(bad in ans_lower for bad in ["http://", "https://", "github.com"]):
             return True, "Ответ не содержит срока выхода на работу"
 
     cot_markers = [
@@ -3287,7 +3535,7 @@ def is_answer_problematic(answer_text: str, question_text: str = "") -> tuple:
         if re.search(m, s, re.IGNORECASE):
             return True, f"Обнаружен служебный маркер мыслей CoT: '{m}'"
 
-    is_link_or_contact = any(k in s.lower() for k in ["http://", "https://", "t.me", "@", "tg:", "+7", "+84", "+", "84833018523", "github.com", ".ru", ".com"])
+    is_link_or_contact = any(k in s.lower() for k in ["http://", "https://", "t.me", "@", "tg:", "+", "github.com", ".ru", ".com"])
     if not re.search(r'[А-Яа-я]', s) and not s.isdigit() and len(s) > 10 and not is_link_or_contact:
         return True, "Ответ на английском языке вместо русского"
 
@@ -3601,10 +3849,7 @@ def format_custom_cover_letter(body_text: str, lang: str = "ru", vacancy_title: 
     - Убирает навязчивые точки в конце предложений перед ссылками.
     - Очищает от лишних клише и дублей контактов.
     - Гарантирует упоминание названия вакансии (если передан vacancy_title).
-    - Обязательно добавляет правильные контакты соискателя:
-      https://aleksandrs.store/cv
-      Telegram: https://t.me/A_lindemann
-      Email: contact.lindemann@gmail.com
+    - Добавляет актуальные контакты соискателя строго из config.json['candidate'] (без хардкода).
     """
     if not body_text:
         body_text = ""
@@ -3616,7 +3861,6 @@ def format_custom_cover_letter(body_text: str, lang: str = "ru", vacancy_title: 
     cleaned = re.sub(r'[\w\.-]+@[\w\.-]+', '', cleaned)
     cleaned = re.sub(r'@[\w_]+', '', cleaned)
 
-    cleaned = re.sub(r'(?i)\b(проживаю|живу|нахожусь|локация|г\.|город)?\s*(во вьетнаме|в дананг[еа]|в ленинск[еа]?-кузнецк[еом]*|вьетнам[еа]?|дананг[еа]?|ленинск-кузнецк\w*)\b[^,\.;]*[,\.;]?', '', cleaned)
     cleaned = re.sub(r'(?i)\s*\b(?:откликаюсь|наш[её]л(?:\s+вакансию)?|увидел(?:\s+вакансию)?|переш[её]л|applying|found(?:\s+the\s+role)?)\s+(?:с\s+сайта|на\s+сайте|через\s+сайт|через|из\s+(?:канала|чата|группы)|в\s+(?:канале|чате)|via|from|on)\s+(?:hirify(?:\.me)?|getmatch(?:\.ru)?|habr(?:\s+career)?|хабр(?:\s+карьер[аыуе])?|hh\.ru|headhunter|linkedin|telegram)\b', lambda m: m.group(0).split()[0], cleaned)
     cleaned = re.sub(r'(?i)\s*\b(?:с\s+сайта|на\s+сайте|через\s+сайт|via)\s+(?:hirify(?:\.me)?|getmatch(?:\.ru)?|habr(?:\s+career)?|хабр(?:\s+карьер[аыуе])?|hh\.ru|headhunter|linkedin)\b', '', cleaned)
     cleaned = re.sub(r'\s{2,}', ' ', cleaned)
@@ -3628,38 +3872,23 @@ def format_custom_cover_letter(body_text: str, lang: str = "ru", vacancy_title: 
 
     is_en = (lang == "en")
     cand = get_candidate_profile() or {}
-    has_cand_profile = any(
-        bool(str(v).strip()) and not (str(v).strip().startswith("<") or "CHANGE_ME" in str(v))
-        for v in cand.values()
-        if v is not None
-    )
 
-    cand_portfolio = str(cand.get("portfolio") or "").strip()
-    if cand_portfolio and not (cand_portfolio.startswith("<") or "CHANGE_ME" in cand_portfolio):
-        resume_link = cand_portfolio if cand_portfolio.rstrip("/").endswith("/cv") else f"{cand_portfolio.rstrip('/')}/cv" if "aleksandrs.store" in cand_portfolio else cand_portfolio
-    elif not has_cand_profile:
-        resume_link = "https://aleksandrs.store/cv"
+    cand_portfolio = _clean_cand_val(cand, "cv_url", "portfolio")
+    if cand_portfolio:
+        resume_link = cand_portfolio
     else:
         resume_link = ""
 
-    cand_tg = str(cand.get("telegram") or "").strip()
-    if cand_tg and not (cand_tg.startswith("<") or "CHANGE_ME" in cand_tg):
+    cand_tg = _clean_cand_val(cand, "telegram")
+    if cand_tg:
         if cand_tg.startswith("http"):
             tg_link = cand_tg
         else:
             tg_link = f"https://t.me/{cand_tg.lstrip('@')}"
-    elif not has_cand_profile:
-        tg_link = "https://t.me/A_lindemann"
     else:
         tg_link = ""
 
-    cand_email = str(cand.get("email") or "").strip()
-    if cand_email and not (cand_email.startswith("<") or "CHANGE_ME" in cand_email):
-        eff_email = cand_email
-    elif not has_cand_profile:
-        eff_email = "contact.lindemann@gmail.com"
-    else:
-        eff_email = ""
+    eff_email = _clean_cand_val(cand, "email")
 
     if is_en:
         if not re.match(r'^(hello|hi|good day|dear)\b', cleaned_body, re.I) or len(cleaned_body) <= 15:
@@ -3801,7 +4030,7 @@ def _build_cover_letter_rules_block(is_international: bool = False, vacancy_titl
     3. ЗАПРЕЩЕНЫ длинные тире «—» (используй дефис «-» или строй фразы без него).
     4. Не ставь точки в конце предложений перед ссылками.
     5. МАКСИМАЛЬНО ЛАКОНИЧНО: 1-2 коротких предложения по существу.
-    6. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать страну или город проживания (Вьетнам, Дананг, Ленинск-Кузнецкий, РФ и др.) в сопроводительном письме!
+    6. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать страну или город текущего проживания в сопроводительном письме!
     7. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать сайт, площадку или канал, где найдена вакансия (Hirify, Telegram, LinkedIn, Хабр, GetMatch, hh.ru и т.д.).
     (Контакты и ссылки добавятся автоматически, напиши только суть обращения).
   * Если fit_score < 7, оставь "cover_letter": ""."""
@@ -3821,7 +4050,7 @@ def _finalize_cover_letter_for_result(
     if vac_lang == "en" and re.search(r'[а-яА-ЯёЁ]', cleaned):
         role_hint = str(vacancy_title or "this").strip()
         comp_hint = str(company_name or "your company").strip()
-        cleaned = f"I have relevant commercial backend/engineering experience matching the core requirements for the {role_hint} role at {comp_hint}."
+        cleaned = f"I have relevant commercial engineering experience matching the core requirements for the {role_hint} role at {comp_hint}."
     return format_custom_cover_letter(cleaned, lang=vac_lang, vacancy_title=vacancy_title)
 
 
@@ -3982,6 +4211,10 @@ def _score_rf_domestic_vacancy(
 - Определи график, который ЯВНО указан в тексте вакансии (поле schedule_in_text): "remote" / "office" / "hybrid" / "shift" / "not_specified". Значение "not_specified" — если в тексте вакансии прямо не упомянут конкретный график работы.
 - schedule_conflicts_with_profile = true ТОЛЬКО если в тексте вакансии ЯВНО указан график офис/гибрид/сменный при предпочтении кандидата только удалённой работой. Если график в тексте не указан или указан удалённый — schedule_conflicts_with_profile = false (оценку за формат не снижай, формат может обсуждаться).
 
+ОБЯЗАТЕЛЬНОЕ ПРАВИЛО ПРОВЕРКИ СТЕКА И ДОМЕНА:
+- Проверяй совпадение НЕ ТОЛЬКО языка программирования, но и ИНЖЕНЕРНОГО ДОМЕНА / ПЛАТФОРМЫ / ЭКОСИСТЕМЫ вакансии с резюме кандидата.
+- Если язык программирования совпадает (например, C++ или Python), но вакансия относится к чужому домену/платформе, чьих ключевых технологий нет в резюме (например, Embedded Linux / Kernel / Yocto / Firmware vs GameDev / Unreal Engine; системные драйверы vs веб-бэкенд), ОБЯЗАТЕЛЬНО ставь is_target_stack=false и fit_score<=4!
+
 ВЕРНИ ТОЛЬКО JSON:
 {{
   "is_target_stack": <true/false>,
@@ -4093,14 +4326,14 @@ def _score_international_vacancy(
     raw_text = f"{vacancy_title or ''} {vacancy_text or ''}".strip()
     m_info = market_info if isinstance(market_info, dict) else {}
     cand = candidate_cfg if isinstance(candidate_cfg, dict) and candidate_cfg else get_candidate_profile()
-    cand_name = cand.get("name_en") or cand.get("name") or "Candidate"
-    cand_title = cand.get("title") or ""
-    cand_english = cand.get("english_level", "B2 (Upper Intermediate)")
-    cand_citizenship = cand.get("citizenship", "Russian Federation")
-    cand_loc = cand.get("location_foreign") or cand.get("location") or "Remote"
-    cand_auth = cand.get("work_authorization", "Requires visa sponsorship / Remote B2B contract")
-    cand_salary_usd = cand.get("salary_expectation_usd", "")
-    cand_salary_eur = cand.get("salary_expectation_eur", "")
+    cand_name = _clean_cand_val(cand, "name_en", "name") or "Candidate"
+    cand_title = _clean_cand_val(cand, "title")
+    cand_english = _clean_cand_val(cand, "english_level") or "см. резюме и Q&A"
+    cand_citizenship = _clean_cand_val(cand, "citizenship", "citizenship_ru") or "см. резюме и Q&A"
+    cand_loc = _clean_cand_val(cand, "location_foreign", "location", "city_en", "city_ru") or "Remote"
+    cand_auth = _clean_cand_val(cand, "work_authorization") or "см. резюме и Q&A"
+    cand_salary_usd = _clean_cand_val(cand, "salary_expectation_usd")
+    cand_salary_eur = _clean_cand_val(cand, "salary_expectation_eur")
 
     resume_block = get_structured_resume_context(lang=vac_lang, resume_text=resume_text)
     qa_context = get_qa_scoring_digest(client, model_name, qa_cfg=load_qa_answers(), lang="ru")
@@ -4156,7 +4389,9 @@ def _score_international_vacancy(
 }}
 
 НАПОМИНАНИЕ ПЕРЕД ОТВЕТОМ:
-1. Строго сверь основной язык/стек и грейд вакансии с резюме кандидата выше: если вакансия требует чужой основной стек/язык или это стажировка/Intern при опытном резюме — ставь is_target_stack=false и fit_score<=4.
+1. Строго сверь НЕ ТОЛЬКО основной язык программирования, но и ИНЖЕНЕРНЫЙ ДОМЕН / ПЛАТФОРМУ / ЭКОСИСТЕМУ и грейд вакансии с резюме кандидата выше:
+   - Если вакансия требует чужой основной стек/язык, это стажировка/Intern при опытном резюме, ИЛИ язык программирования совпадает (например, C++ или Python), но домен и ключевые платформы/технологии вакансии принципиально чужие и отсутствуют в резюме (например, Embedded Linux / Kernel / Yocto / Firmware / Drivers для GameDev / Unreal Engine C++ разработчика, или наоборот) — ОБЯЗАТЕЛЬНО ставь is_target_stack=false и fit_score<=4!
+   - Удобный формат работы (Global Remote / B2B), хороший английский или совпадение одного слова в заголовке («Optimisation», «Senior») НИКОГДА не могут поднять fit_score выше реального совпадения по стеку и домену (Ось 1). Оценку 9-10 ставь ТОЛЬКО при прямом и глубоком совпадении и стека, и инженерного домена/платформы, и формата работы.
 2. Верни ТОЛЬКО валидный JSON-объект (без markdown) строго с ключами из схемы выше: is_target_stack, is_primary_stack, has_ai_or_llm_component, stack_verdict, language, english_and_local_lang_ok, work_format, work_format_desc, relocation_status, relocation_desc, has_visa_or_citizenship_barrier, is_russian_friendly, russian_bonus_desc, fit_score, match_level, verdict, cover_letter."""
 
     prompt = f"""ВАКАНСИЯ:
@@ -4463,7 +4698,10 @@ def analyze_recruiter_chat_history(client, model_name, chat_history_text, vacanc
     today_str = now_dt.strftime("%Y-%m-%d")
     cutoff_str = (now_dt - timedelta(days=365)).strftime("%Y-%m-%d")
 
-    prompt = f"""Ты — интеллектуальный ассистент соискателя работы (Александр Линдеманн, Senior Java Developer).
+    cand_name_label = _clean_cand_val(cand, "name", "name_en") or "соискателя"
+    cand_role_label = _clean_cand_val(cand, "title")
+    cand_desc = f"{cand_name_label}, {cand_role_label}" if cand_role_label else cand_name_label
+    prompt = f"""Ты — интеллектуальный ассистент соискателя работы ({cand_desc}).
 Текущая дата: {today_str}.
 Порог давности (ровно 365 дней назад): {cutoff_str}.
 
@@ -4565,20 +4803,40 @@ def _build_chat_language_and_location_context(
     qa_context = build_qa_knowledge_context(qa_cfg, lang=lang, target_query=None, max_items=None)
 
     if is_non_ru:
+        foreign_loc = _clean_cand_val(cand, "location_foreign", "location", "city_en", "country_en")
+        cit = _clean_cand_val(cand, "citizenship", "citizenship_ru")
+        auth = _clean_cand_val(cand, "work_authorization")
+        loc_parts = []
+        if foreign_loc:
+            loc_parts.append(f"Локация: {foreign_loc}")
+        if cit:
+            loc_parts.append(f"гражданство: {cit}")
+        if auth:
+            loc_parts.append(f"статус: {auth}")
+        loc_line = f"- {'; '.join(loc_parts)}.\n" if loc_parts else "- Опирайся на локацию, гражданство и формат работы из досье, резюме и Q&A кандидата.\n"
         loc_instructions = (
             "КОНТЕКСТ: Международная / англоязычная компания.\n"
-            "- ЛОКАЦИЯ: Находится в г. Дананг (Вьетнам), гражданство РФ, открыт к международному B2B или релокации.\n"
+            f"{loc_line}"
             "- ЕСЛИ ПРЯМОГО ВОПРОСА О ЛОКАЦИИ НЕ БЫЛО: НЕ упоминай город и страну вообще!"
         )
     else:
-        ru_loc_hint = str(cand.get("location_ru") or cand.get("city_ru") or "г. Ленинск-Кузнецкий, Кемеровская область").strip()
-        loc_instructions = (
-            "КОНТЕКСТ: Русскоязычная компания (Россия / СНГ).\n"
-            f"- ЛОКАЦИЯ: Находится в РОССИИ ({ru_loc_hint}), гражданство РФ, работает с территории РФ, полная удалёнка по МСК.\n"
-            "- ЕСЛИ задан вопрос о проживании ИЛИ готовности работать с территории РФ / только из РФ / из РФ, РБ, Армении, Казахстана (в т.ч. кнопки ['Да', 'Нет']) -> ОБЯЗАТЕЛЬНО выбирай 'Да' (подтверждай работу с территории РФ)!\n"
-            "- КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать Вьетнам, Дананг или нахождение за границей в русскоязычных чатах (даже если в других пунктах базы для EN-вакансий указана другая страна — это правило имеет высший приоритет для РФ/СНГ)!\n"
-            "- ЕСЛИ ПРЯМОГО ВОПРОСА О ЛОКАЦИИ НЕ БЫЛО: НЕ упоминай город и страну вообще!"
-        )
+        ru_loc_hint = _clean_cand_val(cand, "location_ru", "city_ru")
+        if ru_loc_hint:
+            loc_instructions = (
+                "КОНТЕКСТ: Русскоязычная компания (Россия / СНГ).\n"
+                f"- ЛОКАЦИЯ: Находится в РОССИИ ({ru_loc_hint}), работает с территории РФ.\n"
+                "- ЕСЛИ задан вопрос о проживании ИЛИ готовности работать с территории РФ / только из РФ / из РФ, РБ, Армении, Казахстана (в т.ч. кнопки ['Да', 'Нет']) -> ОБЯЗАТЕЛЬНО выбирай 'Да' (подтверждай работу с территории РФ)!\n"
+                "- КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО упоминать зарубежную локацию в русскоязычных чатах (даже если в других пунктах базы для EN-вакансий указана другая страна — это правило имеет высший приоритет для РФ/СНГ)!\n"
+                "- ЕСЛИ ПРЯМОГО ВОПРОСА О ЛОКАЦИИ НЕ БЫЛО: НЕ упоминай город и страну вообще!"
+            )
+        else:
+            gen_loc = _clean_cand_val(cand, "location", "city_en")
+            loc_line = f"- ЛОКАЦИЯ: {gen_loc} (сверяй также с базой Q&A и резюме).\n" if gen_loc else "- В вопросах локации опирайся строго на данные из досье, резюме и базы Q&A кандидата.\n"
+            loc_instructions = (
+                "КОНТЕКСТ: Русскоязычная компания.\n"
+                f"{loc_line}"
+                "- ЕСЛИ ПРЯМОГО ВОПРОСА О ЛОКАЦИИ НЕ БЫЛО: НЕ упоминай город и страну вообще!"
+            )
     return lang, dossier, qa_context, loc_instructions
 
 
@@ -4634,7 +4892,7 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
             '"""\n\n'
             "КРИТИЧЕСКИ ВАЖНЫЕ ПРАВИЛА ЖИВОГО ДИАЛОГА (АНТИ-ШАБЛОН И АНТИ-ПОВТОР):\n"
             "1. Обязательно учти всё, что ТЫ ([Вы]) уже написал выше в сопроводительном письме или прошлых ответах.\n"
-            "2. ЗАПРЕЩЕНО повторять уже упомянутые названия компаний (Сбербанк, Дом.РФ, SmartDeal и т.п.), стек, высоконагруженные микросервисы, финтех или AI/LLM-кейсы, если в этом чате ты о них уже писал и работодатель не попросил рассказать подробнее именно об этом.\n"
+            "2. ЗАПРЕЩЕНО повторять уже упомянутые названия прошлых компаний, стек, проекты или кейсы из резюме, если в этом чате ты о них уже писал и работодатель не попросил рассказать подробнее именно об этом.\n"
             "3. Если работодатель уточняет конкретную деталь или задаёт следующий вопрос по уже начатой теме — отвечай ТОЛЬКО по сути нового вопроса, кратко и естественно (1–2 предложения, как живой человек в рабочем чате), без повторной самопрезентации и рекламных вступлений вроде «Мой основной опыт сосредоточен на...».\n"
             "4. Не втискивай несвязанные темы (AI-кейсы, ERP, тестовые), если о них сейчас не спрашивали.\n"
         )
@@ -4678,7 +4936,12 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
 4. Не придумывай технологии или факты, которых нет в резюме и Q&A, и не вплетай посторонние темы (AI-кейсы, ERP, банки), если сейчас спрашивали о другом.
 """
 
-    hh_chat_system = f"""Ты эксперт по деловой коммуникации в чатах вакансий и интеллектуальный ассистент соискателя работы (Александр Линдеманн, Senior Java/Kotlin Backend & AI/LLM Engineer). Строго выполняй правила и директивы из базы знаний кандидата. Отвечай только валидным JSON.
+    cand_hh_name = _clean_cand_val(cand, "name", "name_en") or "соискателя"
+    cand_hh_title = _clean_cand_val(cand, "title")
+    cand_hh_desc = f"{cand_hh_name}, {cand_hh_title}" if cand_hh_title else cand_hh_name
+    cand_tg_hint = _clean_cand_val(cand, "telegram")
+    tg_example_hint = f"Telegram {cand_tg_hint}, email, телефон по региону" if cand_tg_hint else "Telegram, email, телефон из досье"
+    hh_chat_system = f"""Ты эксперт по деловой коммуникации в чатах вакансий и интеллектуальный ассистент соискателя работы ({cand_hh_desc}). Строго выполняй правила и директивы из базы знаний кандидата. Отвечай только валидным JSON.
 
 {dossier}
 
@@ -4696,14 +4959,14 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
    - Вопросы бота/рекрутера в чате И приглашения пройти интервью с ИИ-агентом / ГигаРекрутером / ГигаЧатом / нейросетью — это НЕ живое интервью (`is_interview_or_meeting = false`)!
    - Предложение связаться в мессенджере (например, MAX или Telegram) без согласования слотов времени — это запрос контакта/канала связи (`is_interview_or_meeting = false`, `has_question = true`), на который нужно ответить строго по базе Q&A!
    - Если в сообщении есть ссылка на внешнюю форму / анкету / опросник, которую просят заполнить соискателя (Google Forms, Яндекс.Формы, Typeform, HubSpot-форму, форму на сайте компании и т.п.) — ОБЯЗАТЕЛЬНО скопируй ЭТУ ТОЧНУЮ ССЫЛКУ в поле `form_url` (полный URL из сообщения, ничего не додумывай и не изменяй), иначе `form_url = null`.
-4. is_unknown_question (bool): Задан ли личный вопрос, на который в резюме и Q&A ВООБЩЕ нет информации (например, паспортные данные, личные семейные обстоятельства)? Для технических вопросов, стека, стажа по технологиям (даже если опыта 0 лет), мессенджеров, ИИ-рекрутеров, тестовых заданий, ERP и условий ответ ЕСТЬ в резюме/Q&A -> `false`.
+4. is_unknown_question (bool): Задан ли личный вопрос, на который в резюме и Q&A ВООБЩЕ нет информации (например, паспортные данные, личные семейные обстоятельства)? Для технических вопросов, стека, стажа по технологиям (даже если опыта 0 лет), мессенджеров, ИИ-рекрутеров, тестовых заданий и условий ответ ЕСТЬ в резюме/Q&A -> `false`.
 5. has_question (bool): Задал ли работодатель / рекрутер / бот вопрос, попросил контакт/переход в мессенджер или предложил этап (включая ИИ-интервью / тестовое задание)? Если да -> `true`.
 6. question_summary (str): Кратко суть сообщения, предложения или вопроса работодателя.
-7. question_dimension (str): ТОЧНО сформулируй, какой именно аспект или действие запрашивается (например: «срок/количество лет опыта интеграции LLM», «количество лет опыта на React Native», «предложение связаться через мессенджер MAX», «зарплатные ожидания»).
+7. question_dimension (str): ТОЧНО сформулируй, какой именно аспект или действие запрашивается (например: «срок/количество лет опыта с технологией», «предложение связаться через мессенджер», «зарплатные ожидания»).
 8. matched_qa_rules (list[str]): ОБЯЗАТЕЛЬНО просмотри ВСЕ пункты `[QA#...]` выше (особенно ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА СОИСКАТЕЛЯ) и выпиши номера и суть ВСЕХ записей, относящихся к этому сообщению, каналу связи, запрету, условию или технологии (плюс контакты кандидата, если правило требует предложить контакты). Если релевантных записей нет -> `[]`.
-9. resume_facts_used (str): Если спрашивают про опыт, срок или технологию — выпиши точные факты и даты из резюме (вычислив срок относительно СЕГОДНЯШНЕЙ ДАТЫ из досье, например: «интеграция LLM на проекте SmartDeal с 03/2023 по текущую дату -> более 3 лет»), либо прямо укажи, что технология отсутствует в резюме; иначе `""`.
+9. resume_facts_used (str): Если спрашивают про опыт, срок или технологию — выпиши точные факты и даты из резюме (вычислив срок относительно СЕГОДНЯШНЕЙ ДАТЫ из досье), либо прямо укажи, что технология отсутствует в резюме; иначе `""`.
 10. draft_check (str): Короткая самопроверка ПЕРЕД написанием `reply_text`:
-   - Если в `matched_qa_rules` есть запрет, отказ или директива/мета-инструкция (например: «не могу связаться этим способом, предложи известные контакты соискателя из базы знаний») — ты ОБЯЗАН строго выполнить её: отказаться от недоступного канала/условия и подставить реальные контакты соискателя из базы знаний (Telegram `@A_lindemann` / `https://t.me/A_lindemann`, email, телефон по региону). КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО соглашаться вопреки правилу Q&A или копировать саму инструкцию дословно!
+   - Если в `matched_qa_rules` есть запрет, отказ или директива/мета-инструкция (например: «не могу связаться этим способом, предложи известные контакты соискателя из базы знаний») — ты ОБЯЗАН строго выполнить её: отказаться от недоступного канала/условия и подставить реальные контакты соискателя из базы знаний ({tg_example_hint}). КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО соглашаться вопреки правилу Q&A или копировать саму инструкцию дословно!
    - Если `question_dimension` спрашивает СРОК / СКОЛЬКО ЛЕТ / КАК ДОЛГО — в `reply_text` ОБЯЗАТЕЛЬНО должен быть явный ответ о сроке (годы/месяцы по датам резюме или Q&A), либо честное указание, что коммерческого опыта с этой технологией нет (0 лет). КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО отвечать на вопрос о сроке фразой только про количество проектов или слепым копированием смежной записи Q&A!
    - Учтены ли правила анти-повтора из истории переписки?
 11. needs_reply (bool): Требуется ли ответ кандидата в чат прямо сейчас?
@@ -4927,9 +5190,16 @@ def analyze_and_reply_telegram_chat(
         qa_cfg=qa_cfg,
     )
 
-    cand_name_ru = (cand.get("name") or "Александр Линдеманн").strip()
-    cand_name_en = (cand.get("name_en") or "Aleksandr Lindemann").strip()
-    cand_tg = (cand.get("telegram") or "@A_lindemann").strip()
+    cand_name_ru = _clean_cand_val(cand, "name", "name_en") or "Соискатель"
+    cand_name_en = _clean_cand_val(cand, "name_en", "name") or cand_name_ru
+    cand_tg = _clean_cand_val(cand, "telegram")
+    cand_title_tg = _clean_cand_val(cand, "title")
+    cand_tg_desc = f"{cand_name_ru}, {cand_title_tg}" if cand_title_tg else cand_name_ru
+    id_parts = [p for p in dict.fromkeys([cand_name_ru, cand_name_en, cand_tg]) if p]
+    id_str = ", ".join(id_parts) or "Соискатель"
+    first_names = list(dict.fromkeys([p.split()[0] for p in [cand_name_ru, cand_name_en] if p and p.split()]))
+    first_names_hint = " / ".join(first_names) if first_names else "имени кандидата"
+    tg_nick_hint = f"ника ({cand_tg}) или " if cand_tg else ""
 
     history_clean = (full_chat_text or "").strip()
     if len(history_clean) > 4500:
@@ -4943,7 +5213,7 @@ def analyze_and_reply_telegram_chat(
             '"""\n\n'
             "КРИТИЧЕСКИ ВАЖНЫЕ ПРАВИЛА ЖИВОГО ДИАЛОГА (АНТИ-ПОВТОР И АНТИ-ШАБЛОН):\n"
             "1. ОБЯЗАТЕЛЬНО прочитай всё, что [Вы] уже отправили выше (приветствия, опыт, компании, стек, зарплату, ссылки).\n"
-            "2. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО повторять уже написанные ранее фразы, приветствия («Здравствуйте!» / «Добрый день!» если уже здоровались), названия компаний (Сбербанк, Дом.РФ, SmartDeal и т.п.), списки технологий или цифры, если в новом вопросе не попросили уточнить именно это.\n"
+            "2. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО повторять уже написанные ранее фразы, приветствия («Здравствуйте!» / «Добрый день!» если уже здоровались), названия прошлых компаний из резюме, списки технологий или цифры, если в новом вопросе не попросили уточнить именно это.\n"
             "3. Если собеседник продолжает уже начатый разговор — отвечай сразу и строго по сути нового вопроса (1–3 коротких предложения, как живой разработчик в Telegram), без повторной самопрезентации.\n"
         )
     else:
@@ -4955,20 +5225,20 @@ def analyze_and_reply_telegram_chat(
     is_group = (peer_type == "group")
     if is_group:
         address_rules = f"""ТИП ЧАТА: ГРУППА Telegram («{chat_title}», @{chat_handle}).
-ИДЕНТИФИКАТОРЫ СОИСКАТЕЛЯ («Я»): {cand_name_ru}, {cand_name_en}, {cand_tg}, @alexanderlindemann; сообщения самого соискателя помечены [Вы].
+ИДЕНТИФИКАТОРЫ СОИСКАТЕЛЯ («Я»): {id_str}; сообщения самого соискателя помечены [Вы].
 ПРАВИЛА ДЛЯ ГРУППЫ (ОЧЕНЬ СТРОГО!):
 - "is_addressed_to_me": true ТОЛЬКО если в новых сообщениях есть ПРЯМОЕ ЛИЧНОЕ обращение именно к соискателю:
   * прямой ответ/цитата на сообщение [Вы] (пометка [в ответ на ваше сообщение ...]), ИЛИ
-  * прямое упоминание ника ({cand_tg}, @alexanderlindemann) или обращение по имени (Александр / Саша / Aleksandr) с вопросом/просьбой, ИЛИ
+  * прямое упоминание {tg_nick_hint}обращение по имени ({first_names_hint}) с вопросом/просьбой, ИЛИ
   * рекрутер/тимлид в небольшом рабочем чате найма прямо задаёт следующий вопрос по диалогу с [Вы].
 - "is_addressed_to_me": false, если сообщение адресовано всей группе («коллеги», «ищем разработчика», «подскажите кто-нибудь»), другому участнику группы, или это общая публикация вакансии/обсуждение в чате."""
     else:
         address_rules = f"""ТИП ЧАТА: ЛИЧНЫЙ ДИАЛОГ 1-НА-1 Telegram с «{chat_title}» (@{chat_handle}).
-ИДЕНТИФИКАТОРЫ СОИСКАТЕЛЯ («Я»): {cand_name_ru}, {cand_name_en}, {cand_tg}; сообщения соискателя помечены [Вы].
+ИДЕНТИФИКАТОРЫ СОИСКАТЕЛЯ («Я»): {id_str}; сообщения соискателя помечены [Вы].
 ПРАВИЛА ДЛЯ ЛИЧНОГО ЧАТА:
 - Поскольку это переписка 1-на-1, входящее сообщение от собеседника направлено соискателю ("is_addressed_to_me": true), если только это не явная массовая рассылка/реклама/пересланный пост канала без обращения."""
 
-    tg_chat_system = f"""Ты строгий семантический анализатор рабочих переписок в Telegram и интеллектуальный ассистент соискателя работы ({cand_name_ru}, {cand.get("title") or "Senior Java/Kotlin Backend & AI/LLM Engineer"}). Строго выполняй правила и директивы из базы знаний кандидата. Всегда отвечай только валидным JSON.
+    tg_chat_system = f"""Ты строгий семантический анализатор рабочих переписок в Telegram и интеллектуальный ассистент соискателя работы ({cand_tg_desc}). Строго выполняй правила и директивы из базы знаний кандидата. Всегда отвечай только валидным JSON.
 
 {dossier}
 
@@ -5097,13 +5367,15 @@ def analyze_and_reply_telegram_chat(
 
 def generate_followup_reminder(client, model_name, vacancy_title, company, days_elapsed=7):
     """
-    Формирует корректное, вежливое напоминание соискателя (Александр Линдеманн)
+    Формирует корректное, вежливое напоминание соискателя
     о ранее отправленном резюме / отклике, если прошла неделя или более.
     """
     cand = get_candidate_profile()
-    name = cand.get("name_ru", "Александр Линдеманн")
+    name = _clean_cand_val(cand, "name", "name_ru", "name_en") or "соискатель"
+    role = _clean_cand_val(cand, "title")
+    who = f"{name} ({role})" if role else name
 
-    prompt = f"""Ты — {name} (Senior Java/Kotlin Backend Developer).
+    prompt = f"""Ты — {who}.
 Ты откликнулся на вакансию "{vacancy_title}" в компании "{company}" {days_elapsed} дней назад, но ответа пока нет.
 Сформируй вежливое, лаконичное деловое напоминание о своем резюме (1-2 предложения) для чата hh.ru.
 Уточни, удалось ли ознакомиться с резюме, и вырази готовность ответить на любые вопросы.
@@ -5236,11 +5508,17 @@ def llm_extract_recruiter_contacts(
     if not candidate_cfg:
         candidate_cfg = get_candidate_profile()
 
-    cand_em = (candidate_cfg.get("email") or "").strip()
-    cand_tg = (candidate_cfg.get("telegram") or "").strip()
-    cand_ph = (candidate_cfg.get("phone") or "").strip()
-    cand_name = (candidate_cfg.get("name") or "").strip()
-    cand_summary = f"- Имя соискателя: {cand_name}\n- Email соискателя: {cand_em}, idsmokedried@gmail.com\n- Telegram соискателя: {cand_tg}, @A_lindemann, @alexanderlindemann\n- Телефон соискателя: {cand_ph}"
+    own_ids = get_candidate_own_identifiers(candidate_cfg)
+    cand_ph = _clean_cand_val(candidate_cfg, "phone", "phone_ru", "phone_en", "phone_international")
+    cand_name = own_ids["name_ru"] or own_ids["name_en"]
+    cand_em_str = ", ".join(sorted(own_ids["emails"])) or own_ids["email"]
+    cand_tg_str = ", ".join(f"@{t}" for t in sorted(own_ids["telegrams"])) or own_ids["telegram"]
+    cand_summary = (
+        f"- Имя соискателя: {cand_name or 'не указано'}\n"
+        f"- Email соискателя: {cand_em_str or 'не указан'}\n"
+        f"- Telegram соискателя: {cand_tg_str or 'не указан'}\n"
+        f"- Телефон соискателя: {cand_ph or 'не указан'}"
+    )
 
     formatted_links_list = []
     if links:
@@ -5393,14 +5671,9 @@ def organize_extracted_contacts(contacts_data, candidate_cfg: dict = None) -> di
     elif isinstance(contacts_data, list):
         contacts_list = contacts_data
 
-    candidate_emails = {"contact.lindemann@gmail.com", "idsmokedried@gmail.com"}
-    candidate_tgs = {"a_lindemann", "alexanderlindemann"}
-    cand_em = (candidate_cfg.get("email") or "").lower().strip()
-    if cand_em:
-        candidate_emails.add(cand_em)
-    cand_tg = (candidate_cfg.get("telegram") or "").lower().replace("@", "").strip()
-    if cand_tg:
-        candidate_tgs.add(cand_tg)
+    own_ids = get_candidate_own_identifiers(candidate_cfg)
+    candidate_emails = set(own_ids["emails"])
+    candidate_tgs = set(own_ids["telegrams"])
 
     telegrams = []
     emails = []
@@ -5528,7 +5801,17 @@ def llm_triage_telegram_posts(
         )
 
     batch_body = "\n\n".join(formatted_posts)
-    triage_system = """Ты строгий семантический классификатор сообщений в IT-чатах и каналах Telegram. Всегда возвращай валидный JSON с полем items.
+    eff_cfg = _load_config_cached()
+    cand_profile = eff_cfg.get("candidate") if isinstance(eff_cfg.get("candidate"), dict) else {}
+    cand_role_hint = get_candidate_resume_title("ru", eff_cfg) or get_candidate_resume_title("en", eff_cfg) or _clean_cand_val(cand_profile, "title")
+    cand_queries = [str(q).strip() for q in (eff_cfg.get("search_queries") or []) if str(q).strip()][:8]
+    target_stack_hint = ", ".join(p for p in [cand_role_hint, ", ".join(cand_queries)] if p)
+    stack_filter_clause = (
+        f"целевой профиль кандидата: {target_stack_hint}; если в заголовке/анонсе явно указан совершенно чужой стек/роль, не связанный с этим профилем — ставь false, чтобы не ходить по лишней ссылке"
+        if target_stack_hint
+        else "если в заголовке/анонсе явно указан нецелевой стек/роль — ставь false"
+    )
+    triage_system = f"""Ты строгий семантический классификатор сообщений в IT-чатах и каналах Telegram. Всегда возвращай валидный JSON с полем items.
 Для КАЖДОГО сообщения из пачки определи его смысл.
 
 КРИТЕРИИ КЛАССИФИКАЦИИ:
@@ -5536,24 +5819,24 @@ def llm_triage_telegram_posts(
    - "is_vacancy": false для:
      * резюме/самопрезентаций соискателей («ищу работу», «рассмотрю предложения», #резюме);
      * обычных обсуждений, вопросов в чате, комментариев, мемов, новостей, статей, подкастов, викторин, рекламы курсов/каналов/крипты/услуг.
-2. "needs_external_fetch": true, ТОЛЬКО если "is_vacancy": true, в сообщении есть внешняя ссылка (http/https) на описание вакансии (НЕ ссылка на соцсеть/канал вроде vk.com или t.me), самого текста недостаточно для оценки требований, И при этом в заголовке/анонсе НЕ указан явно чужой основной стек (например, .NET, Go, Rust, PHP, C++, 1C, QA, чистый Frontend React/Vue без Java/Kotlin/AI — для таких ставь false, чтобы они сразу отсеялись на скоринге). Во всех остальных случаях — false.
+2. "needs_external_fetch": true, ТОЛЬКО если "is_vacancy": true, в сообщении есть внешняя ссылка (http/https) на описание вакансии (НЕ ссылка на соцсеть/канал вроде vk.com или t.me), самого текста недостаточно для оценки требований, И при этом заголовок/анонс не противоречит профилю кандидата ({stack_filter_clause}). Во всех остальных случаях — false.
 3. "title": краткое название должности (если это вакансия, иначе "").
 4. "company": название компании или проекта (если упомянуто, иначе "").
 5. "reason": 1 короткое предложение на русском языке, почему сообщение отнесено к вакансии или отброшено.
 
 ВЕРНИ ОТВЕТ СТРОГО В ФОРМАТЕ JSON (массив по каждому сообщению из пачки):
-{
+{{
   "items": [
-    {
+    {{
       "index": <целое число # сообщения>,
       "is_vacancy": <true/false>,
       "needs_external_fetch": <true/false>,
       "title": "<название вакансии или ''>",
       "company": "<название компании или ''>",
       "reason": "<краткое обоснование>"
-    }
+    }}
   ]
-}"""
+}}"""
 
     prompt = f"""КАНАЛ / ЧАТ: {channel_label or 'Telegram'}
 

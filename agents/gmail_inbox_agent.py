@@ -110,15 +110,17 @@ def _compute_row_signatures(sender: str, subject: str, snippet: str) -> tuple[st
     content_sig = "cnt_" + hashlib.md5(f"{s_norm}|{subj_norm}".encode("utf-8")).hexdigest()[:16]
     return row_sig, content_sig
 
+def _get_own_emails(cfg: dict = None) -> set:
+    from core.llm import get_candidate_own_identifiers
+    own_ids = get_candidate_own_identifiers(cfg=cfg)
+    return set(own_ids.get("emails") or set())
+
+
 def _is_own_sender(sender_str: str, cfg: dict = None) -> bool:
     s_low = (sender_str or "").strip().lower()
     if not s_low:
         return False
-    own_emails = {"contact.lindemann@gmail.com"}
-    if cfg and isinstance(cfg.get("candidate"), dict):
-        cand_em = (cfg["candidate"].get("email") or "").strip().lower()
-        if cand_em:
-            own_emails.add(cand_em)
+    own_emails = _get_own_emails(cfg)
     if any(em in s_low for em in own_emails):
         return True
     return s_low in {"я", "me"}
@@ -781,35 +783,44 @@ def is_no_reply_email(email_str: str) -> bool:
     return any(k in e_low for k in no_reply_keywords)
 
 def build_followup_message(company: str, vacancy_title: str, is_en: bool = False) -> str:
-    """Генерирует тактичное вежливое напоминание в ветку переписки."""
+    """Генерирует тактичное вежливое напоминание в ветку переписки по данным текущего кандидата."""
+    from core.llm import get_candidate_own_identifiers
+    own_ids = get_candidate_own_identifiers()
     clean_vac = vacancy_title.replace("Отклик на вакансию:", "").strip()
     clean_comp = f" в {company}" if company and company.lower() not in clean_vac.lower() else ""
+    cand_name = (own_ids["name_en"] if is_en else own_ids["name_ru"]) or own_ids["name_en"] or own_ids["name_ru"]
+    cand_role = own_ids["title"]
+    sig_lines = []
+    if cand_name:
+        sig_lines.append(cand_name)
+    if own_ids["telegram"]:
+        sig_lines.append(f"Telegram: {own_ids['telegram']}")
+    if own_ids["cv_url"]:
+        sig_lines.append(f"{'Resume' if is_en else 'Резюме'}: {own_ids['cv_url']}")
+    if own_ids["email"]:
+        sig_lines.append(f"Email: {own_ids['email']}")
+    sig_block = "\n".join(sig_lines)
+
     if is_en:
+        role_clause = f" as a {cand_role}" if cand_role else ""
         return (
             "Hello!\n\n"
             f"I wanted to politely follow up on my application for the {clean_vac} position"
             + (f" at {company}" if company else "")
             + ".\n\n"
             "Please let me know if you need any additional details, references, or code samples. "
-            "I would be glad to arrange a brief call to discuss how my background in Senior Java/Kotlin backend "
-            "and microservices fits your team.\n\n"
-            "Best regards,\n"
-            "Aleksandr Lindemann\n"
-            "Telegram: @A_lindemann\n"
-            "Resume: https://aleksandrs.store/cv\n"
-            "Email: contact.lindemann@gmail.com"
+            f"I would be glad to arrange a brief call to discuss how my background{role_clause} "
+            "fits your team.\n\n"
+            "Best regards" + (f",\n{sig_block}" if sig_block else ".")
         )
     else:
+        role_clause = f" ({cand_role})" if cand_role else ""
         return (
             "Добрый день!\n\n"
             f"Хотел тактично поинтересоваться, удалось ли ознакомиться с моим откликом и резюме на позицию {clean_vac}{clean_comp}?\n\n"
-            "С удовольствием отвечу на любые уточняющие вопросы и готов подробнее рассказать о своем коммерческом опыте "
-            "в Senior Java / Kotlin, Spring Boot и Kafka на кратком онлайн-созвоне.\n\n"
-            "С уважением,\n"
-            "Александр Линдеманн\n"
-            "Telegram: @A_lindemann\n"
-            "Резюме: https://aleksandrs.store/cv\n"
-            "Email: contact.lindemann@gmail.com"
+            f"С удовольствием отвечу на любые уточняющие вопросы и готов подробнее рассказать о своем коммерческом опыте{role_clause} "
+            "на кратком онлайн-созвоне.\n\n"
+            "С уважением" + (f",\n{sig_block}" if sig_block else ".")
         )
 
 def find_recipient_email_for_thread(subj: str, company: str, page, applied_history: list) -> str:
@@ -818,6 +829,7 @@ def find_recipient_email_for_thread(subj: str, company: str, page, applied_histo
     1. По базе откликов в SQLite (job_agent.db)
     2. По заголовкам сообщения в интерфейсе Gmail
     """
+    own_emails = _get_own_emails()
     comp_low = company.lower().strip() if company else ""
     subj_low = subj.lower().strip() if subj else ""
 
@@ -828,14 +840,14 @@ def find_recipient_email_for_thread(subj: str, company: str, page, applied_histo
             m = re.search(r'[\w\.-]+@[\w\.-]+\.\w+', str(h.get("reason", "")) + " " + str(h.get("url", "")))
             if m:
                 found_em = m.group(0).lower()
-                if "contact.lindemann@gmail.com" not in found_em:
+                if found_em not in own_emails:
                     return found_em
 
     try:
         spans = page.query_selector_all("div[role='main'] span[email]")
         for s in spans:
             em = (s.get_attribute("email") or "").lower().strip()
-            if not em or "contact.lindemann@gmail.com" in em:
+            if not em or em in own_emails:
                 continue
             if any(ign in em for ign in ["sentry", "google", "vercel", "github", "render", "service"]):
                 continue
@@ -930,9 +942,10 @@ def _analyze_email_stage2(client, model_name: str, cfg: dict, email_data: dict, 
     # в system-сообщение: при разборе нескольких писем requires_action подряд prefill попадает в KV-кэш.
     qa_context = build_qa_knowledge_context(qa_cfg, lang="ru", target_query=None, max_items=None)
     cand_name = str(candidate.get("name") or candidate.get("name_en") or "соискателя").strip()
-    cand_title = str(candidate.get("title") or "Senior Java / Kotlin Backend Developer").strip()
+    cand_title = str(candidate.get("title") or "").strip()
+    cand_role_suffix = f" ({cand_title})" if cand_title else ""
 
-    stage2_system = f"""Ты эксперт-аналитик деловой переписки и персональный ИИ-ассистент {cand_name} ({cand_title}).
+    stage2_system = f"""Ты эксперт-аналитик деловой переписки и персональный ИИ-ассистент {cand_name}{cand_role_suffix}.
 Проанализируй входящее письмо и классифицируй его СТРОГО по смыслу. Отвечай строго валидным JSON.
 
 СОИСКАТЕЛЬ И РЕЗЮМЕ:
@@ -1315,13 +1328,10 @@ def reply_to_thread(page, reply_text: str, attach_cv: bool = False, cv_lang: str
         page.wait_for_timeout(1000)
 
         if attach_cv:
-            cv_path = None
-            if cfg and "cv_files" in cfg:
-                cv_path = cfg["cv_files"].get(cv_lang) or cfg["cv_files"].get("ru") or cfg["cv_files"].get("en")
-            if not cv_path or not os.path.exists(cv_path):
-                cv_path = "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_ru.pdf"
+            from core.llm import get_candidate_cv_path
+            cv_path = get_candidate_cv_path(cv_lang, cfg)
 
-            if os.path.exists(cv_path):
+            if cv_path and os.path.exists(cv_path):
                 print(f"[Gmail] Прикрепляем файл резюме ({cv_lang}): {os.path.basename(cv_path)}...")
                 file_input = page.query_selector("input[type='file'][name='Filedata'], input[type='file']")
                 if file_input:
@@ -1779,10 +1789,11 @@ def process_followups_and_stale_applications(
                         stats["followups_sent"] += 1
                         apply_label_to_thread(page, LABEL_WAITING)
                         sent_ts = now.isoformat()
+                        own_sender = next(iter(_get_own_emails(cfg)), "me")
                         meta = _row_metadata_updates(
                             row_info,
                             num_msgs=num_msgs + 1,
-                            last_sender="contact.lindemann@gmail.com",
+                            last_sender=own_sender,
                             is_unread=False,
                         )
                         meta["msg_count"] = max(int(row_info.get("msg_count") or 1), num_msgs) + 1
@@ -2345,10 +2356,20 @@ def scan_gmail_inbox_pages(
 
                     if can_auto_reply:
                         if not suggested_reply:
+                            from core.llm import get_candidate_own_identifiers
+                            own_ids_rep = get_candidate_own_identifiers(cfg=cfg)
                             if cv_lang == "en":
-                                suggested_reply = "Hello! Please find attached my updated resume. I would be happy to discuss how my background aligns with your role. Best regards, Aleksandr Lindemann"
+                                rep_name = own_ids_rep["name_en"] or own_ids_rep["name_ru"]
+                                suggested_reply = (
+                                    "Hello! Please find attached my updated resume. I would be happy to discuss how my background aligns with your role. Best regards"
+                                    + (f", {rep_name}" if rep_name else ".")
+                                )
                             else:
-                                suggested_reply = "Добрый день! Во вложении направляю актуальное резюме. Буду рад обсудить подробности и ответить на ваши вопросы. С уважением, Александр Линдеманн"
+                                rep_name = own_ids_rep["name_ru"] or own_ids_rep["name_en"]
+                                suggested_reply = (
+                                    "Добрый день! Во вложении направляю актуальное резюме. Буду рад обсудить подробности и ответить на ваши вопросы. С уважением"
+                                    + (f", {rep_name}" if rep_name else ".")
+                                )
 
                         print(f"✉[АВТО-ОТВЕТ] Отвечаем работодателю (резюме: {requires_cv}):\n\"{suggested_reply[:120]}...\"")
                         if streamer:
@@ -2364,7 +2385,7 @@ def scan_gmail_inbox_pages(
                                 reply_meta = dict(base_meta)
                                 reply_meta["num_msgs"] = num_msgs + 1
                                 reply_meta["msg_count"] = max(int(row_info.get("msg_count") or 1), num_msgs) + 1
-                                reply_meta["last_sender"] = "contact.lindemann@gmail.com"
+                                reply_meta["last_sender"] = next(iter(_get_own_emails(cfg)), "me")
                                 _update_cache_entry(
                                     cache,
                                     cache_index,

@@ -179,9 +179,9 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24, target_items=
     cover_letters = cfg.get("cover_letters", {})
     default_letter_ru = cover_letters.get("ru", "")
     default_letter_en = cover_letters.get("en", "")
-    cv_files = cfg.get("cv_files", {})
-    default_pdf_ru = cv_files.get("ru", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_ru.pdf")
-    default_pdf_en = cv_files.get("en", "/Users/aleksandrlindemann/Desktop/CV/Aleksandr_Lindemann_CV_en.pdf")
+    from core.llm import get_candidate_cv_path
+    default_pdf_ru = get_candidate_cv_path("ru", cfg)
+    default_pdf_en = get_candidate_cv_path("en", cfg)
 
     from core.check_llm_status import ensure_llm_ready_or_exit
     ensure_llm_ready_or_exit("Повтор неуспешных откликов")
@@ -707,9 +707,8 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24, target_items=
                     if not applied_successfully and not final_diagnosed_reason and platform == "HeadHunter":
                         try:
                             from agents.search_and_apply import apply_with_letter_in_modal
-                            ru_title = cfg.get("resume_titles", {}).get("ru", "Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Разработчик")
-                            en_title = cfg.get("resume_titles", {}).get("en", "Senior AI-Native & LLM-Powered Highload Cloud Backend, Multi-Agent Solutions Java/Kotlin Engineer")
-                            target_res_title = ru_title if lang == "ru" else en_title
+                            from core.llm import get_candidate_resume_title
+                            target_res_title = get_candidate_resume_title(lang, cfg)
                             ok_hh, r_hh = apply_with_letter_in_modal(
                                 page=page,
                                 letter=chosen_letter,
