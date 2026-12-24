@@ -670,6 +670,7 @@ def main():
     ensure_llm_ready_or_exit("GetMatch")
 
     llm_client = get_llm_client(cfg.get("lm_studio_url"))
+    active_model = cfg.get("model_name", "qwen/qwen3.5-9b")
     applications_count = 0
     current_page = 1
     max_pages = 50
@@ -813,7 +814,6 @@ def main():
                                 print(f"Вакансия опубликована {age_txt} (порог: {getmatch_period} дн.). Пропускаем.")
                                 continue
 
-                        active_model = cfg.get("model_name", "qwen/qwen3.5-9b")
                         apply_btn, apply_type, sel_reason = neural_select_job_apply_button(
                             page=page,
                             llm_client=llm_client,

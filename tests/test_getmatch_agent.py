@@ -8,11 +8,17 @@ os.chdir(PROJECT_DIR)
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
+import json
+import tempfile
+import types
 import unittest
 from datetime import datetime, timezone, timedelta
-from unittest.mock import MagicMock
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 from agents import getmatch_agent as gm
+from auth.auth_verifier import AuthCheckResult, AuthState
+from core import db, llm
 
 
 class _FakeResponse:
@@ -191,6 +197,117 @@ class TestGetMatchPeriodFiltering(unittest.TestCase):
         self.assertEqual(res["total_on_page"], 2)
         self.assertEqual(len(res["vacancy_links"]), 1)
         self.assertEqual(res["vacancy_links"][0]["url"], "https://getmatch.ru/vacancies/36541-scala-dev")
+
+
+class _MainFlowFakePage(_FakePage):
+    def __init__(self, api_responses=None):
+        super().__init__(api_responses=api_responses)
+        self.visited_urls = []
+        self._closed = False
+
+    def is_closed(self):
+        return self._closed
+
+    def goto(self, url: str, wait_until: str = "domcontentloaded", **kwargs):
+        self.visited_urls.append(url)
+        if "/vacancies/" in url:
+            super().goto(url, wait_until=wait_until)
+
+
+class _MainFlowFakeContext:
+    def __init__(self, page):
+        self._page = page
+        self.pages = [page]
+        self.closed = False
+
+    def add_cookies(self, cookies):
+        pass
+
+    def add_init_script(self, script):
+        pass
+
+    def new_page(self):
+        return self._page
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeSyncPlaywrightCM:
+    def __enter__(self):
+        return MagicMock()
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class TestGetMatchMainFlow(unittest.TestCase):
+    def test_main_initializes_active_model_before_resolve_getmatch_specs(self):
+        orig_data_dir = db.DATA_DIR
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            db.set_active_data_dir(tmp_path)
+            llm.invalidate_runtime_caches()
+            try:
+                cfg_path = tmp_path / "config.json"
+                qa_path = tmp_path / "qa_answers.json"
+                cfg_data = {
+                    "model_name": "qwen4-35b-a3b",
+                    "lm_studio_url": "http://127.0.0.1:1235/v1",
+                    "min_fit_score": 7,
+                    "dry_run": False,
+                    "search_queries": ["Java", "Kotlin"],
+                    "candidate": {"name": "Test Candidate", "title": "Senior Java Developer"},
+                    "resume": "Senior Java/Kotlin backend developer.",
+                    "cover_letters": {"ru": "Привет"},
+                }
+                cfg_path.write_text(json.dumps(cfg_data, ensure_ascii=False), encoding="utf-8")
+                qa_path.write_text(json.dumps({"answers": []}, ensure_ascii=False), encoding="utf-8")
+
+                api_url = "https://getmatch.ru/api/offers?sa=any&p=1&offset=0&limit=20&pa=1d&sp=java_scala"
+                empty_payload = {"meta": {"total": 0, "offset": 0, "limit": 20}, "offers": []}
+                fake_page = _MainFlowFakePage(api_responses=[_FakeResponse(api_url, empty_payload)])
+                fake_context = _MainFlowFakeContext(fake_page)
+
+                captured_models = []
+
+                def fake_completion(client, **kwargs):
+                    captured_models.append(kwargs.get("model"))
+                    msg = types.SimpleNamespace(content='{"specs": ["java_scala"]}', reasoning_content="")
+                    choice = types.SimpleNamespace(message=msg, finish_reason="stop")
+                    return types.SimpleNamespace(choices=[choice], usage=None)
+
+                fake_streamer = MagicMock()
+
+                with (
+                    patch.object(gm, "CONFIG_PATH", str(cfg_path)),
+                    patch.object(gm, "QA_PATH", str(qa_path)),
+                    patch.object(gm, "GETMATCH_USER_DATA_DIR", str(tmp_path / "gm_profile")),
+                    patch.object(gm, "sync_playwright", return_value=_FakeSyncPlaywrightCM()),
+                    patch.object(gm, "launch_persistent_context_prefer_system_chrome", return_value=fake_context),
+                    patch.object(gm, "Stealth", return_value=MagicMock()),
+                    patch.object(gm, "BrowserStreamer", return_value=fake_streamer),
+                    patch.object(
+                        gm,
+                        "check_getmatch_structure",
+                        return_value=AuthCheckResult(AuthState.LOGGED_IN, "getmatch", "OK"),
+                    ),
+                    patch.object(gm, "get_llm_client", return_value=MagicMock()),
+                    patch("core.check_llm_status.ensure_llm_ready_or_exit", return_value=True),
+                    patch.object(llm, "safe_chat_completion", side_effect=fake_completion),
+                    patch.object(sys, "argv", ["getmatch_agent.py", "--period", "1"]),
+                ):
+                    gm.main()
+
+                self.assertEqual(captured_models, ["qwen4-35b-a3b"])
+                self.assertIn(
+                    "https://getmatch.ru/vacancies/java_scala?p=1&sa=any&pa=1d&sp=java_scala",
+                    fake_page.visited_urls,
+                )
+                self.assertTrue(fake_context.closed)
+            finally:
+                db.set_active_data_dir(orig_data_dir)
+                llm.invalidate_runtime_caches()
 
 
 if __name__ == "__main__":
