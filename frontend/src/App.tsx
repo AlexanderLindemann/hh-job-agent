@@ -17,9 +17,11 @@ import { LanQrWidget } from '@/components/LanQrWidget'
 import { OnboardingWizard, type OnboardingStatusPayload } from '@/components/OnboardingWizard'
 import {
   AUTH_REQUIRED_EVENT,
+  WEB_APP_VERSION,
   type BridgeHealthResult,
   type BridgeProbeState,
   apiFetch,
+  compareVersions,
   isLocalOrigin,
   probeBridgeHealth,
   wsUrl
@@ -58,6 +60,8 @@ export default function App() {
   )
   const [bridgeError, setBridgeError] = useState<string | null>(null)
   const [bridgeGeneration, setBridgeGeneration] = useState(0)
+  const [agentVersion, setAgentVersion] = useState<string | null>(null)
+  const [agentCommit, setAgentCommit] = useState<string | null>(null)
   const [onboardingStatus, setOnboardingStatus] = useState<OnboardingStatusPayload | null>(null)
   const [onboardingChecked, setOnboardingChecked] = useState(false)
   const [onboardingActive, setOnboardingActive] = useState(true)
@@ -93,6 +97,8 @@ export default function App() {
     const res = await probeBridgeHealth()
     setBridgeState(res.state)
     setBridgeError(res.error || null)
+    if (res.version) setAgentVersion(res.version)
+    if (res.commit) setAgentCommit(res.commit)
     if (res.state === 'online') {
       setBridgeGeneration((g) => g + 1)
     }
@@ -199,6 +205,12 @@ export default function App() {
         setCurrentStage(data.current_stage || null)
         setStageStatuses(data.stage_statuses || {})
         setTotalApplied(data.total_applications || 0)
+        if (typeof data.agent_version === 'string' && data.agent_version.trim()) {
+          setAgentVersion(data.agent_version.trim())
+        }
+        if (typeof data.agent_commit === 'string' && data.agent_commit.trim()) {
+          setAgentCommit(data.agent_commit.trim())
+        }
       })
       .catch((err) => console.error('Ошибка загрузки статуса:', err))
 
@@ -419,6 +431,12 @@ export default function App() {
         setCurrentStage(data.current_stage || null)
         setStageStatuses(data.stage_statuses || {})
         setTotalApplied(data.total_applications || 0)
+        if (typeof data.agent_version === 'string' && data.agent_version.trim()) {
+          setAgentVersion(data.agent_version.trim())
+        }
+        if (typeof data.agent_commit === 'string' && data.agent_commit.trim()) {
+          setAgentCommit(data.agent_commit.trim())
+        }
       } catch {
       }
     }
@@ -821,14 +839,50 @@ export default function App() {
     !onboardingActive &&
     !isWizardManuallyOpen
 
+  const hasWebVersion = Boolean(WEB_APP_VERSION)
+  const isAgentOutdated =
+    hasWebVersion &&
+    (!agentVersion || compareVersions(agentVersion, WEB_APP_VERSION) < 0)
+  const versionTooltip = isAgentOutdated
+    ? agentVersion
+      ? `Установлен агент v${agentVersion}${agentCommit ? ` (${agentCommit})` : ''}, последняя версия: v${WEB_APP_VERSION}. Перезагрузите страницу для автообновления.`
+      : `Установлена старая сборка агента (не передаёт версию), последняя версия: v${WEB_APP_VERSION}. Перезагрузите страницу для обновления.`
+    : `Установлена последняя версия агента v${agentVersion || WEB_APP_VERSION}${agentCommit ? ` (${agentCommit})` : ''}`
+
   return (
     <div className="h-[100dvh] w-screen bg-[#09090b] text-neutral-100 font-sans p-3 sm:p-5 lg:p-7 flex flex-col overflow-hidden">
       {showMainApp && (
         <Fragment key={bridgeGeneration}>
       <header className="relative z-40 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 lg:gap-4 pb-4 lg:pb-5 shrink-0 min-w-0">
-        <h1 className="order-1 font-bold text-lg lg:text-2xl leading-none tracking-tight text-white uppercase shrink-0 whitespace-nowrap">
-          JOB AGENT
-        </h1>
+        <div className="order-1 flex flex-col shrink-0">
+          <h1 className="font-bold text-lg lg:text-2xl leading-none tracking-tight text-white uppercase whitespace-nowrap">
+            JOB AGENT
+          </h1>
+          {(agentVersion || WEB_APP_VERSION) && (
+            <div
+              className="mt-1 flex items-center gap-1.5 text-[10px] font-mono leading-none tracking-wide whitespace-nowrap"
+              title={versionTooltip}
+            >
+              <span
+                className={
+                  isAgentOutdated
+                    ? 'inline-block w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0'
+                    : 'inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0'
+                }
+              />
+              {isAgentOutdated ? (
+                <span className="text-amber-300">
+                  {agentVersion ? `v${agentVersion}` : 'устарел'} → v{WEB_APP_VERSION}
+                </span>
+              ) : (
+                <span className="text-neutral-400">
+                  v{agentVersion || WEB_APP_VERSION}
+                  {agentCommit ? <span className="text-neutral-600 ml-1">({agentCommit})</span> : null}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
 
         <div className="order-3 lg:order-2 flex flex-nowrap items-center gap-1.5 lg:gap-3 min-w-0 lg:overflow-x-clip w-full lg:w-auto lg:flex-1">
           <ConnectionStatusWidget

@@ -2,6 +2,22 @@ export const API_BASE_STORAGE_KEY = 'hh_agent_api_base'
 export const BRIDGE_TOKEN_STORAGE_KEY = 'hh_agent_bridge_token'
 export const DEFAULT_LOCAL_API_BASE = 'http://127.0.0.1:8000'
 export const AUTH_REQUIRED_EVENT = 'hh-agent-auth-required'
+export const WEB_APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : ''
+
+export function compareVersions(a?: string | null, b?: string | null): number {
+  const parse = (v?: string | null) =>
+    (v || '')
+      .replace(/^v/i, '')
+      .split('.')
+      .map((n) => parseInt(n, 10) || 0)
+  const pa = parse(a)
+  const pb = parse(b)
+  for (let i = 0; i < Math.max(pa.length, pb.length, 3); i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0)
+    if (diff !== 0) return diff
+  }
+  return 0
+}
 
 export type BridgeProbeState = 'checking' | 'online' | 'auth_required' | 'degraded' | 'offline'
 
@@ -9,6 +25,7 @@ export interface BridgeHealthResult {
   state: BridgeProbeState
   requiresToken?: boolean
   version?: string
+  commit?: string
   platform?: string
   error?: string
 }
@@ -215,6 +232,7 @@ export async function probeBridgeHealth(
         state: 'degraded',
         requiresToken: Boolean(health.requires_token),
         version: health.version,
+        commit: health.commit,
         platform: health.platform,
         error: health.detail || `HTTP ${healthRes.status}`
       }
@@ -234,6 +252,7 @@ export async function probeBridgeHealth(
         state: 'auth_required',
         requiresToken: true,
         version: health.version,
+        commit: health.commit,
         platform: health.platform
       }
     }
@@ -242,6 +261,7 @@ export async function probeBridgeHealth(
         state: 'degraded',
         requiresToken: Boolean(health.requires_token),
         version: health.version,
+        commit: health.commit,
         platform: health.platform,
         error: `HTTP ${statusRes.status}`
       }
@@ -253,6 +273,7 @@ export async function probeBridgeHealth(
       state: 'online',
       requiresToken: Boolean(health.requires_token),
       version: health.version,
+      commit: health.commit,
       platform: health.platform
     }
   } catch (err) {

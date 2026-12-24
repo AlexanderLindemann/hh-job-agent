@@ -1,0 +1,7 @@
+#!/usr/bin/env sh
+# Auto-bump VERSION and frontend/package.json based on staged diff size.
+if [ -x "./.venv/bin/python" ]; then
+  ./.venv/bin/python scripts/bump_version.py
+elif command -v python3 >/dev/null 2>&1; then
+  python3 scripts/bump_version.py
+fi
