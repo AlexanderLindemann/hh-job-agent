@@ -116,7 +116,30 @@ def _get_git_head_sha(project_dir: Path = PROJECT_DIR) -> str:
         return ""
 
 
+def _read_agent_version(project_dir: Path) -> str:
+    """Читает SemVer-версию установленного агента из VERSION (фолбэк: frontend/package.json)."""
+    vf = project_dir / "VERSION"
+    if vf.exists():
+        try:
+            v = vf.read_text(encoding="utf-8").strip()
+            if v:
+                return v
+        except Exception:
+            pass
+    pkg = project_dir / "frontend" / "package.json"
+    if pkg.exists():
+        try:
+            data = json.loads(pkg.read_text(encoding="utf-8"))
+            v = str(data.get("version") or "").strip()
+            if v:
+                return v
+        except Exception:
+            pass
+    return "0.0.0"
+
+
 SERVER_BOOT_COMMIT = _get_git_head_sha(PROJECT_DIR)
+AGENT_VERSION = _read_agent_version(PROJECT_DIR)
 BRIDGE_TOKEN_PATH = PROJECT_DIR / ".bridge_token"
 SERVER_START_TIME = time.time()
 
@@ -1649,6 +1672,8 @@ def bridge_health():
     payload = {
         "status": "ok" if db_ok else "degraded",
         "app": "hh-job-agent",
+        "version": AGENT_VERSION,
+        "commit": SERVER_BOOT_COMMIT[:7] if SERVER_BOOT_COMMIT else "",
         "platform": sys.platform,
         "requires_token": True,
         "db_ok": db_ok,
@@ -2219,6 +2244,8 @@ def get_status():
         "stage_statuses": pipeline_mgr.stage_statuses,
         "total_applications": total_applications,
         "total_interviews": len(bot_interviews),
+        "agent_version": AGENT_VERSION,
+        "agent_commit": SERVER_BOOT_COMMIT[:7] if SERVER_BOOT_COMMIT else "",
         "config_summary": {
             "target_query": config.get("target_query", "Не указано"),
             "only_remote": config.get("only_remote", False),
