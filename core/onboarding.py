@@ -367,6 +367,10 @@ CANDIDATE_QA_SPECS: Dict[str, Dict[str, Any]] = {
         "keywords": ["номер телефона", "phone number", "mobile phone number", "contact phone", "телефон"],
         "source_questions": ["Укажите ваш номер телефона"],
     },
+    "date_of_birth": {
+        "keywords": ["дата рождения", "день рождения", "год рождения", "date of birth", "birth date", "birthday", "dob"],
+        "source_questions": ["Укажите дату вашего рождения", "Date of Birth"],
+    },
     "telegram": {
         "keywords": ["телеграм", "telegram", "тг для связи", "логин в тг"],
         "source_questions": ["Ваш Telegram для связи?"],
@@ -418,6 +422,17 @@ CANDIDATE_QA_SPECS: Dict[str, Dict[str, Any]] = {
 }
 
 
+_COMPOSITE_QA_GROUP_ALIASES: Dict[str, List[str]] = {
+    "name_en": ["фио", "ваше имя", "full name", "first name", "last name"],
+    "city_ru": ["город проживания", "локация", "current location", "city of residence", "место проживания"],
+    "city_en": ["город проживания", "локация", "current location", "city of residence", "location"],
+    "location": ["город проживания", "локация", "current location", "city of residence"],
+    "current_title": ["desired job title", "professional headline", "текущая должность", "текущая роль", "current title"],
+    "salary_expectation_rub": ["зарплатные ожидания", "ожидания по зарплате", "желаемый доход", "зарплатная вилка", "salary expectations"],
+    "salary_expectation_usd": ["зарплатные ожидания", "salary expectation", "salary expectations", "salary usd", "expected salary"],
+}
+
+
 def _find_qa_index_for_candidate_field(answers: List[Dict[str, Any]], field_key: str) -> Optional[int]:
     spec = CANDIDATE_QA_SPECS.get(field_key)
     if not spec:
@@ -435,6 +450,23 @@ def _find_qa_index_for_candidate_field(answers: List[Dict[str, Any]], field_key:
     return None
 
 
+def _has_composite_qa_entry_for_field(answers: List[Dict[str, Any]], field_key: str) -> bool:
+    """Проверяет, покрыто ли суб-поле кандидата (например city_en / salary_expectation_usd) общей записью Q&A."""
+    aliases = _COMPOSITE_QA_GROUP_ALIASES.get(field_key)
+    if not aliases:
+        return False
+    alias_set = {a.strip().lower() for a in aliases}
+    for item in answers:
+        if not isinstance(item, dict):
+            continue
+        if item.get("candidate_field") == field_key:
+            return False
+        item_kws = {str(k).strip().lower() for k in (item.get("keywords") or []) if str(k).strip()}
+        if (item_kws & alias_set) and str(item.get("answer") or "").strip():
+            return True
+    return False
+
+
 def _sync_candidate_field_to_qa(qa_data: Dict[str, Any], field_key: str, value: str) -> bool:
     spec = CANDIDATE_QA_SPECS.get(field_key)
     if not spec:
@@ -449,6 +481,14 @@ def _sync_candidate_field_to_qa(qa_data: Dict[str, Any], field_key: str, value: 
 
     if idx is not None:
         item = answers[idx]
+        # Если карточка содержит комбинированный многоязычный/многовалютный ответ и не привязана к этому суб-полю,
+        # не затираем её одним суб-полем и не плодим дубль.
+        if (
+            field_key in _COMPOSITE_QA_GROUP_ALIASES
+            and item.get("candidate_field") != field_key
+            and len(str(item.get("answer") or "")) > len(cleaned_val) + 30
+        ):
+            return False
         item["answer"] = cleaned_val
         item["needs_review"] = not bool(cleaned_val)
         item["auto_learned"] = False
@@ -456,6 +496,9 @@ def _sync_candidate_field_to_qa(qa_data: Dict[str, Any], field_key: str, value: 
         return True
 
     if not cleaned_val:
+        return False
+
+    if _has_composite_qa_entry_for_field(answers, field_key):
         return False
 
     answers.append({
@@ -1490,51 +1533,82 @@ def _merge_candidate_fields(cfg: Dict[str, Any], extracted: Dict[str, Any], lang
         cand["name_en"] = str(extracted["name_en"]).strip()
 
 
-def _merge_qa_items(existing_answers: List[Dict[str, Any]], new_items: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int, int]:
-    """Объединяет новые вопросы с существующими без дублирования по нормализованным ключевым словам."""
-    merged = [dict(x) for x in existing_answers if isinstance(x, dict)]
-    existing_kw_sets = [
-        set(str(k).strip().lower() for k in item.get("keywords", []) if str(k).strip())
-        for item in merged
-    ]
+def _select_missing_hr_checklist_items_with_llm(
+    cfg: Dict[str, Any],
+    existing_answers: List[Dict[str, Any]],
+    lang_norm: str,
+) -> List[Dict[str, Any]]:
+    """
+    Семантически через LLM определяет, каких пунктов HR_CHECKLIST_ITEMS действительно не хватает в базе Q&A.
+    При пустой базе возвращает весь чеклист без лишнего вызова LLM.
+    При ошибке LLM безопасно возвращает [], не создавая дублей по эвристикам.
+    """
+    if not existing_answers:
+        return list(HR_CHECKLIST_ITEMS)
 
-    added_count = 0
-    needs_review_count = sum(1 for item in merged if item.get("needs_review"))
+    existing_block = llm._format_qa_entries_for_dedup(existing_answers, max_kw=6, max_ans_chars=180)
+    checklist_block = "\n".join(
+        f"{idx}. {item['topic']} (ориентир: {item['hint']})"
+        for idx, item in enumerate(HR_CHECKLIST_ITEMS)
+    )
+    sys_prompt = (
+        "Ты проверяешь полноту базы Q&A соискателя. Не допускай дублей: если тема из чеклиста уже покрыта "
+        "по смыслу (на русском или английском, отдельной или объединённой карточкой), НЕ включай её в missing_indices. "
+        "Отвечай строго валидным JSON."
+    )
+    user_prompt = f"""Язык загружаемого резюме: {lang_norm.upper()}.
 
-    for raw_item in new_items:
-        if not isinstance(raw_item, dict):
-            continue
-        kws = [str(k).strip().lower() for k in (raw_item.get("keywords") or []) if str(k).strip()]
-        if not kws:
-            continue
-        kw_set = set(kws)
-        duplicate = False
-        for idx, ex_set in enumerate(existing_kw_sets):
-            if kw_set & ex_set:
-                duplicate = True
-                if merged[idx].get("needs_review") and raw_item.get("answer") and not raw_item.get("needs_review"):
-                    merged[idx]["answer"] = str(raw_item["answer"]).strip()
-                    merged[idx]["needs_review"] = False
-                break
-        if duplicate:
-            continue
+СУЩЕСТВУЮЩАЯ БАЗА Q&A:
+{existing_block}
 
-        ans = str(raw_item.get("answer") or "").strip()
-        needs_rev = bool(raw_item.get("needs_review")) or not ans
-        entry = {
-            "keywords": kws[:8],
-            "answer": ans,
-            "auto_learned": True,
-            "needs_review": needs_rev,
-            "source_questions": [str(q).strip() for q in (raw_item.get("source_questions") or []) if str(q).strip()][:5],
-        }
-        merged.append(entry)
-        existing_kw_sets.append(kw_set)
-        added_count += 1
-        if needs_rev:
-            needs_review_count += 1
+HR-ЧЕКЛИСТ (индексы 0..{len(HR_CHECKLIST_ITEMS) - 1}):
+{checklist_block}
 
-    return merged, added_count, needs_review_count
+Верни индексы ТОЛЬКО тех пунктов чеклиста, ответа на которые реально НЕТ в существующей базе Q&A.
+- Если в базе уже есть комбинированная запись (например, зарплата сразу в RUB и USD/EUR, или ФИО RU+EN, или телефон RU+EN, или локация/город, или образование/вуз/год выпуска, или релокация/формат) — соответствующий пункт СЧИТАЕТСЯ ПОКРЫТЫМ!
+- Для EN-резюме поверх существующей RU-базы не добавляй сугубо РФ-пункты (воинский учёт, ТК РФ, СТД-Р), если они не актуальны или уже есть.
+- Если все пункты уже покрыты, верни пустой массив `[]`.
+
+Ответь строго JSON:
+{{"missing_indices": [<int>, ...]}}"""
+    try:
+        res = _call_onboarding_llm_json(
+            cfg,
+            sys_prompt,
+            user_prompt,
+            max_tokens=600,
+            required_keys=["missing_indices"],
+            max_attempts=2,
+        )
+        raw_indices = res.get("missing_indices") if isinstance(res, dict) else []
+        if not isinstance(raw_indices, list):
+            return []
+        picked: List[Dict[str, Any]] = []
+        seen = set()
+        for idx in raw_indices:
+            if isinstance(idx, int) and 0 <= idx < len(HR_CHECKLIST_ITEMS) and idx not in seen:
+                seen.add(idx)
+                picked.append(HR_CHECKLIST_ITEMS[idx])
+        return picked
+    except Exception:
+        return []
+
+
+def _merge_qa_items(
+    existing_answers: List[Dict[str, Any]],
+    new_items: List[Dict[str, Any]],
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    """Семантически объединяет новые Q&A-кандидаты с существующей базой через LLM (без keyword-матчинга)."""
+    client = None
+    model_name = ""
+    if isinstance(cfg, dict) and cfg.get("model_name"):
+        try:
+            client = llm.get_llm_client(cfg.get("lm_studio_url"))
+            model_name = str(cfg.get("model_name") or "").strip()
+        except Exception:
+            client = None
+    return llm.semantic_merge_new_qa_items(client, model_name, existing_answers, new_items)
 
 
 def process_uploaded_resume_stream(
@@ -1662,24 +1736,14 @@ def process_uploaded_resume_stream(
     yield {"type": "log", "text": f"[LLM 1/5] Профиль сохранён: {profile_json.get('resume_title') or 'OK'}"}
 
     yield {"type": "stage", "stage": "qa_hr", "label": "Генерация HR-вопросов и анкетного скрининга..."}
-    yield {"type": "log", "text": "[LLM 2/5] Формируем HR- и организационные вопросы..."}
+    yield {"type": "log", "text": "[LLM 2/5] Проверяем покрытие HR- и организационных вопросов..."}
     qa_data = _load_json(qa_path, {"answers": []})
     existing_answers = qa_data.get("answers", []) if isinstance(qa_data, dict) else []
-    existing_kw_sets = [
-        {str(k).strip().lower() for k in item.get("keywords", []) if str(k).strip()}
-        for item in existing_answers
-        if isinstance(item, dict)
-    ]
-
-    missing_hr_items = []
-    for item in HR_CHECKLIST_ITEMS:
-        item_kws = {k.strip().lower() for k in item.get("keywords", []) if k.strip()}
-        if not any(item_kws & ex for ex in existing_kw_sets):
-            missing_hr_items.append(item)
 
     qa_sys = (
         "Ты — карьерный агент. Формируешь компактную базу ответов Q&A для откликов на HH, Хабр, GetMatch, LinkedIn и зарубежных ATS. "
         "НИКОГДА не выдумывай зарплату, визовый статус, причины увольнения, готовность к тестовому/ИИ-ботам или срок выхода, если их прямо нет в резюме — для отсутствующих фактов ставь answer=\"\" и needs_review=true. "
+        "НИКОГДА не создавай дубль вопроса, ответ на который уже есть в существующей базе (даже на другом языке или другими словами). "
         "Ответы формулируй кратко (1–2 предложения). Отвечай СТРОГО валидным JSON."
     )
 
@@ -1687,35 +1751,35 @@ def process_uploaded_resume_stream(
     added_hr = 0
     needs_review_count = sum(1 for a in merged_answers if isinstance(a, dict) and a.get("needs_review"))
 
-    if missing_hr_items:
-        hr_chunk_size = 9
-        hr_chunks = [missing_hr_items[i:i + hr_chunk_size] for i in range(0, len(missing_hr_items), hr_chunk_size)]
-    else:
-        hr_chunks = [HR_CHECKLIST_ITEMS[:9]]
+    missing_hr_items = _select_missing_hr_checklist_items_with_llm(cfg, merged_answers, lang_norm)
+    hr_chunk_size = 9
+    hr_chunks = (
+        [missing_hr_items[i:i + hr_chunk_size] for i in range(0, len(missing_hr_items), hr_chunk_size)]
+        if missing_hr_items
+        else []
+    )
+
+    if not hr_chunks:
+        yield {"type": "log", "text": "[LLM 2/5] Все HR-темы уже покрыты существующей базой Q&A — новых вопросов не требуется"}
 
     for chunk_idx, chunk in enumerate(hr_chunks, 1):
-        existing_topics = [
-            ", ".join(str(k) for k in item.get("keywords", [])[:4])
-            for item in merged_answers
-            if isinstance(item, dict) and item.get("keywords")
-        ]
-        existing_text = "\n".join(f"- {t}" for t in existing_topics) if existing_topics else "(пока пусто)"
+        existing_text = llm._format_qa_entries_for_dedup(merged_answers, max_kw=5, max_ans_chars=160)
         checklist_text = "\n".join(
             f"- {item['topic']} (ключи: {', '.join(item['keywords'][:5])}; ориентир: {item['hint']})"
             for item in chunk
         )
         qa_hr_user = f"""Язык резюме: {lang_norm.upper()}. Пакет HR {chunk_idx}/{len(hr_chunks)}.
-УЖЕ ЕСТЬ В БАЗЕ (НЕ ДУБЛИРУЙ):
+УЖЕ ЕСТЬ В БАЗЕ (НЕ ДУБЛИРУЙ ПО СМЫСЛУ НИ ОДИН ИЗ ЭТИХ ОТВЕТОВ!):
 {existing_text}
 
-ЧЕКЛИСТ ЭТОГО ПАКЕТА:
+ЧЕКЛИСТ НЕДОСТАЮЩИХ ТЕМ ЭТОГО ПАКЕТА:
 {checklist_text}
 
 РЕЗЮМЕ:
 {resume_excerpt[:9000]}
 
 Задача:
-1) Для каждого пункта чеклиста выше (кроме уже имеющихся и кроме сугубо РФ-пунктов при EN-резюме поверх RU-базы) создай 1 элемент.
+1) Создай по 1 элементу ТОЛЬКО для тех пунктов чеклиста выше, которых реально НЕТ в существующей базе (и кроме сугубо РФ-пунктов при EN-резюме поверх RU-базы). Если всё уже покрыто — верни `"items": []`.
 2) Если факт точно есть в резюме — заполни краткий answer (1–2 предложения) и needs_review=false. Если нет — answer="" и needs_review=true.
 3) Укажи keywords (3–4 узкие фразы RU/EN) и source_questions (1–2 вопроса).
 
@@ -1741,32 +1805,30 @@ def process_uploaded_resume_stream(
                 allow_partial_items=True,
             )
             hr_items = qa_hr_json.get("items") if isinstance(qa_hr_json.get("items"), list) else []
-            merged_answers, chunk_added, needs_review_count = _merge_qa_items(merged_answers, hr_items)
-            added_hr += chunk_added
-            qa_data["answers"] = merged_answers
-            _save_json(qa_path, qa_data)
+            if hr_items:
+                merged_answers, chunk_added, needs_review_count = _merge_qa_items(merged_answers, hr_items, cfg=cfg)
+                added_hr += chunk_added
+                qa_data["answers"] = merged_answers
+                _save_json(qa_path, qa_data)
         except Exception as e:
             yield {"type": "log", "text": f"[Предупреждение HR {chunk_idx}/{len(hr_chunks)}] {e}"}
 
     yield {"type": "log", "text": f"[LLM 2/5] HR/анкетный блок готов: +{added_hr} вопросов"}
 
     yield {"type": "stage", "stage": "qa_exp", "label": "Генерация вопросов по стажу и стеку..."}
-    yield {"type": "log", "text": "[LLM 3/5] Формируем вопросы про стаж в годах и ключевой стек..."}
+    yield {"type": "log", "text": "[LLM 3/5] Проверяем пробелы по стажу в годах и ключевому стеку..."}
     exp_target = "3–4" if (lang_norm == "en" and len(merged_answers) >= 15) else "4–5"
-    current_topics_text = "\n".join(
-        "- " + ", ".join(str(k) for k in item.get("keywords", [])[:4])
-        for item in merged_answers
-        if isinstance(item, dict) and item.get("keywords")
-    ) or "(пока пусто)"
+    current_topics_text = llm._format_qa_entries_for_dedup(merged_answers, max_kw=5, max_ans_chars=160)
 
     qa_exp_user = f"""Язык резюме: {lang_norm.upper()}.
-УЖЕ СУЩЕСТВУЮЩИЕ ТЕМЫ В БАЗЕ (НЕ ДУБЛИРУЙ ИХ):
+УЖЕ СУЩЕСТВУЮЩИЕ ЗАПИСИ В БАЗЕ (СТРОГО НЕ ДУБЛИРУЙ ИХ ПО СМЫСЛУ!):
 {current_topics_text}
 
 РЕЗЮМЕ:
 {resume_excerpt[:9000]}
 
-Задача: сгенерируй ровно {exp_target} ОТДЕЛЬНЫХ вопроса про стаж в годах по ключевым языкам, фреймворкам и базам данных кандидата (например: "How many years of experience do you have with ...?", "Сколько лет коммерческого опыта с ...?").
+Задача: сгенерируй ДО {exp_target} ОТДЕЛЬНЫХ вопросов про стаж в годах ТОЛЬКО по тем ключевым языкам, фреймворкам и базам данных из резюме, для которых в базе выше ЕЩЁ НЕТ ответа о стаже/опыте.
+- Если все ключевые технологии кандидата уже покрыты записями выше (на русском или английском) — верни пустой список `{{"items": []}}`!
 - Ответ краткий и точный строго по датам/опыту из резюме (1–2 предложения, needs_review=false).
 - Укажи keywords (3–4 узких термина без общих слов "опыт"/"работа") и 1–2 source_questions.
 
@@ -1793,32 +1855,30 @@ def process_uploaded_resume_stream(
             allow_partial_items=True,
         )
         exp_items = qa_exp_json.get("items") if isinstance(qa_exp_json.get("items"), list) else []
-        merged_answers, added_exp, needs_review_count = _merge_qa_items(merged_answers, exp_items)
-        qa_data["answers"] = merged_answers
-        _save_json(qa_path, qa_data)
+        if exp_items:
+            merged_answers, added_exp, needs_review_count = _merge_qa_items(merged_answers, exp_items, cfg=cfg)
+            qa_data["answers"] = merged_answers
+            _save_json(qa_path, qa_data)
         yield {"type": "log", "text": f"[LLM 3/5] Вопросы по стажу готовы: +{added_exp}"}
     except Exception as e:
         yield {"type": "log", "text": f"[Предупреждение 3/5] {e}"}
 
     yield {"type": "stage", "stage": "qa_tech", "label": "Генерация проектных и технических вопросов..."}
-    yield {"type": "log", "text": "[LLM 4/5] Подбираем проектные, архитектурные и практические вопросы..."}
+    yield {"type": "log", "text": "[LLM 4/5] Проверяем пробелы по проектным и техническим вопросам..."}
     tech_target_range = "3–4" if (lang_norm == "en" and len(merged_answers) >= 15) else "4–6"
-    current_topics_text = "\n".join(
-        "- " + ", ".join(str(k) for k in item.get("keywords", [])[:4])
-        for item in merged_answers
-        if isinstance(item, dict) and item.get("keywords")
-    ) or "(пока пусто)"
+    current_topics_text = llm._format_qa_entries_for_dedup(merged_answers, max_kw=5, max_ans_chars=160)
 
     qa_tech_user = f"""Язык резюме: {lang_norm.upper()}.
-УЖЕ СУЩЕСТВУЮЩИЕ ТЕМЫ В БАЗЕ (НЕ ДУБЛИРУЙ ИХ):
+УЖЕ СУЩЕСТВУЮЩИЕ ЗАПИСИ В БАЗЕ (СТРОГО НЕ ДУБЛИРУЙ ИХ ПО СМЫСЛУ!):
 {current_topics_text}
 
 РЕЗЮМЕ:
 {resume_excerpt[:9000]}
 
-Задача: сгенерируй ровно {tech_target_range} практических технических и проектных вопросов, которые задают на откликах по этому резюме:
-1) Архитектура, highload, базы данных, интеграции/брокеры, DevOps/CI-CD (2–3 вопроса с примерами из проектов кандидата).
-2) Достижения, роль в команде/менторство и границы стека (1–2 вопроса строго по фактам резюме).
+Задача: сгенерируй ДО {tech_target_range} практических технических и проектных вопросов ТОЛЬКО по темам из резюме, которых ЕЩЁ НЕТ в базе выше:
+1) Архитектура, highload, базы данных, интеграции/брокеры, DevOps/CI-CD (с примерами из проектов кандидата).
+2) Достижения, роль в команде/менторство и границы стека (строго по фактам резюме).
+Если эти темы уже покрыты существующими карточками выше — верни пустой список `{{"items": []}}`!
 Ответ формулируй кратко (1–2 предложения, needs_review=false). Для каждого элемента укажи keywords (3–4 узкие фразы RU/EN) и 1–2 source_questions.
 
 Верни JSON:
@@ -1844,9 +1904,10 @@ def process_uploaded_resume_stream(
             allow_partial_items=True,
         )
         tech_items = qa_tech_json.get("items") if isinstance(qa_tech_json.get("items"), list) else []
-        merged_answers, added_tech, needs_review_count = _merge_qa_items(merged_answers, tech_items)
-        qa_data["answers"] = merged_answers
-        _save_json(qa_path, qa_data)
+        if tech_items:
+            merged_answers, added_tech, needs_review_count = _merge_qa_items(merged_answers, tech_items, cfg=cfg)
+            qa_data["answers"] = merged_answers
+            _save_json(qa_path, qa_data)
     except Exception as e:
         yield {"type": "log", "text": f"[Предупреждение 4/5] {e}"}
 

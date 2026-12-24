@@ -2399,6 +2399,573 @@ def test_phone_refill_not_blocked_by_s0_already_filled_and_native_phone_prefix_d
     print("✓ test_phone_refill_not_blocked_by_s0_already_filled_and_native_phone_prefix_detected")
 
 
+def test_date_placeholder_hint_hidden_file_and_datepicker_dismiss():
+    """
+    Регрессия кейса Emirates/Avature:
+    1) <input type="text" placeholder="dd/mm/yy"> всегда выводит placeholder='dd/mm/yy' (и до, и после ввода),
+       а также pattern и aria-describedby hint;
+    2) Условно скрытый input[type="file"] внутри контейнера с display:none НЕ попадает в элементы формы,
+       в то время как стилизованный скрытый input[type="file"] внутри видимого виджета сохраняется;
+    3) execute_text_fill закрывает всплывший #ui-datepicker-div через Escape с сохранением значения.
+    """
+    html = """
+    <html><body>
+      <form id="f">
+        <div class="field-visible">
+          <label for="dob">Date of Birth *</label>
+          <input id="dob" type="text" placeholder="dd/mm/yy" aria-describedby="dob-hint" required />
+          <div id="dob-hint">Format: DD/MM/YY</div>
+        </div>
+        <div id="ui-datepicker-div" style="display:none; position:absolute; top:120px; left:20px; width:240px; height:220px; background:#fff; border:1px solid #ccc;">
+          <a href="#">1</a><a href="#">2</a>
+        </div>
+        <div class="visible-upload">
+          <label for="cv-visible">Upload Resume *</label>
+          <input id="cv-visible" type="file" style="display:none;" required />
+        </div>
+        <div class="hidden-conditional" style="display:none;">
+          <label for="family-book">Please upload the document specified. *</label>
+          <input id="family-book" type="file" required />
+        </div>
+      </form>
+      <script>
+        const dob = document.getElementById('dob');
+        const dp = document.getElementById('ui-datepicker-div');
+        dob.addEventListener('focus', () => { dp.style.display = 'block'; });
+        document.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') dp.style.display = 'none';
+        });
+      </script>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1080, "height": 900})
+            page.set_content(html)
+            els, frame_map, _, _ = universal_agent.extract_semantic_state(page)
+            formatted = universal_agent.format_elements_for_llm(els)
+
+            dob_el = next(e for e in els if e.get("domKey") == "dob")
+            assert dob_el.get("placeholder") == "dd/mm/yy", dob_el
+            assert "Format: DD/MM/YY" in (dob_el.get("hint") or ""), dob_el
+            assert "placeholder='dd/mm/yy'" in formatted, formatted
+            assert "hint='Format: DD/MM/YY'" in formatted, formatted
+
+            file_keys = [e.get("domKey") for e in els if e.get("type") == "file"]
+            assert "cv-visible" in file_keys, f"Visible styled file input missing: {file_keys}"
+            assert "family-book" not in file_keys, f"Hidden conditional file input leaked: {file_keys}"
+
+            dob_loc = frame_map[dob_el["id"]].locator(f'[data-agent-id="{dob_el["id"]}"]').first
+            res = ats_action_skills.execute_text_fill(
+                page, frame_map[dob_el["id"]], dob_loc, dob_el["id"], dob_el, "24/05/90",
+                find_el_js=universal_agent._FIND_AGENT_EL_JS, url="https://example.test/register",
+            )
+            assert res.ok and res.status == "DONE", res
+            assert page.locator("#dob").input_value() == "24/05/90"
+            dp_disp = page.evaluate("() => window.getComputedStyle(document.getElementById('ui-datepicker-div')).display")
+            assert dp_disp == "none", f"Datepicker popup remained open: {dp_disp}"
+
+            # Даже после заполнения placeholder='dd/mm/yy' должен оставаться видимым в промпте LLM
+            els2, _, _, _ = universal_agent.extract_semantic_state(page)
+            formatted2 = universal_agent.format_elements_for_llm(els2)
+            assert "placeholder='dd/mm/yy'" in formatted2 and "[FILLED: '24/05/90']" in formatted2, formatted2
+        finally:
+            browser.close()
+    print("✓ test_date_placeholder_hint_hidden_file_and_datepicker_dismiss")
+
+
+def test_select2_async_searching_wait_and_multi_chip_verification():
+    """
+    Регрессия Select2 (Emirates Nationality):
+    1) _is_placeholder_or_empty_marker распознаёт 'Searching…' (с юникодным многоточием) и ждёт AJAX-опции;
+    2) select_dropdown_option выбирает 'Russian', верифицирует чип .select2-selection__choice ('× Russian' -> 'Russian')
+       и закрывает открытый список;
+    3) EXTRACT_DOM_JS читает чип и показывает [FILLED: 'Russian'] на Select2-комбобоксе и внутреннем search-инпуте.
+    """
+    from ats import dropdown_handler
+    html = """
+    <html><body>
+      <form>
+        <label id="nat-label">Nationality *</label>
+        <span class="select2 select2-container">
+          <span class="selection">
+            <span id="nat-combo" class="select2-selection select2-selection--multiple" role="combobox" aria-labelledby="nat-label" aria-expanded="false" aria-required="true">
+              <ul class="select2-selection__rendered" id="nat-rendered">
+                <li class="select2-search select2-search--inline">
+                  <input id="nat-search" class="select2-search__field" type="search" role="searchbox" autocomplete="off" placeholder="Select an option" aria-labelledby="nat-label" />
+                </li>
+              </ul>
+            </span>
+          </span>
+        </span>
+        <span id="s2-dd" class="select2-dropdown" style="display:none; position:absolute; top:80px; left:20px; width:300px; background:#fff; border:1px solid #ccc;">
+          <ul id="s2-results" role="listbox"></ul>
+        </span>
+      </form>
+      <script>
+        const combo = document.getElementById('nat-combo');
+        const search = document.getElementById('nat-search');
+        const dd = document.getElementById('s2-dd');
+        const ul = document.getElementById('s2-results');
+        const rendered = document.getElementById('nat-rendered');
+        const openDd = () => { dd.style.display = 'block'; combo.setAttribute('aria-expanded', 'true'); };
+        const closeDd = () => { dd.style.display = 'none'; combo.setAttribute('aria-expanded', 'false'); };
+        combo.addEventListener('click', openDd);
+        search.addEventListener('focus', openDd);
+        search.addEventListener('input', () => {
+          openDd();
+          ul.innerHTML = '<li role="option" class="select2-results__option loading-results">Searching…</li>';
+          const q = search.value.trim().toLowerCase();
+          setTimeout(() => {
+            const opts = ['Belorussian', 'Russian', 'Vietnamese'].filter(o => !q || o.toLowerCase().includes(q));
+            ul.innerHTML = opts.map(o => `<li role="option" class="select2-results__option">${o}</li>`).join('');
+            ul.querySelectorAll('li').forEach(li => {
+              li.addEventListener('click', () => {
+                const chip = document.createElement('li');
+                chip.className = 'select2-selection__choice';
+                chip.innerHTML = '<span class="select2-selection__choice__remove">×</span> ' + li.textContent;
+                rendered.insertBefore(chip, rendered.firstChild);
+                search.value = '';
+              });
+            });
+          }, 400);
+        });
+        document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDd(); });
+      </script>
+    </body></html>
+    """
+    assert dropdown_handler._is_placeholder_or_empty_marker("Searching…") is True
+    assert dropdown_handler._is_placeholder_or_empty_marker("Loading...") is True
+    assert dropdown_handler._is_placeholder_or_empty_marker("Russian") is False
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1080, "height": 900})
+            page.set_content(html)
+            els, frame_map, _, _ = universal_agent.extract_semantic_state(page)
+            nat_el = next(e for e in els if e.get("domKey") == "nat-combo")
+            nat_loc = frame_map[nat_el["id"]].locator(f'[data-agent-id="{nat_el["id"]}"]').first
+
+            meta = {}
+            ok, msg = dropdown_handler.select_dropdown_option(
+                active_page=page,
+                target_frame=frame_map[nat_el["id"]],
+                loc=nat_loc,
+                eid=nat_el["id"],
+                target_el=nat_el,
+                val_str="Russian",
+                find_el_js=universal_agent._FIND_AGENT_EL_JS,
+                llm_client=None,
+                meta_out=meta,
+            )
+            assert ok is True, f"Expected Select2 async pick OK, got ok={ok}, msg={msg}, meta={meta}"
+            assert "Russian" in msg, msg
+            dd_disp = page.evaluate("() => window.getComputedStyle(document.getElementById('s2-dd')).display")
+            assert dd_disp == "none", f"Select2 dropdown remained open after pick: {dd_disp}"
+
+            els_after, _, _, _ = universal_agent.extract_semantic_state(page)
+            nat_after = next(e for e in els_after if e.get("domKey") == "nat-combo")
+            search_after = next(e for e in els_after if e.get("domKey") == "nat-search")
+            assert nat_after.get("value") == "Russian", nat_after
+            assert search_after.get("value") == "Russian", search_after
+        finally:
+            browser.close()
+    print("✓ test_select2_async_searching_wait_and_multi_chip_verification")
+
+
+def test_vision_checkpoint_passes_placeholder_and_surfaces_unconfirmed_note():
+    """
+    Проверяет сквозную цепочку Vision Checkpoint -> VISION CHECKPOINT FEEDBACK:
+    1) verify_microbatch_visually передаёт placeholder='dd/mm/yy' и правило сверки формата в промпт Vision;
+    2) при статусе unconfirmed с note ('Неверный формат даты: нужен dd/mm/yy') ReAct-агент передаёт
+       точную причину Vision в VISION CHECKPOINT FEEDBACK на следующем шаге, исправляет дату и отправляет форму.
+    """
+    html = """
+    <html><body>
+      <form id="f" novalidate>
+        <label for="dob">Date of Birth *</label>
+        <input id="dob" type="text" placeholder="dd/mm/yy" required />
+        <div id="dob-err" role="alert" style="display:none;color:red;">The date must have this format: DD/MM/YY</div>
+        <button id="sub" type="submit">Next</button>
+      </form>
+      <div id="ok" style="display:none;"><h1>Application submitted</h1></div>
+      <script>
+        document.getElementById('f').addEventListener('submit', (e) => {
+          e.preventDefault();
+          const v = document.getElementById('dob').value.trim();
+          if (!/^\\d{2}\\/\\d{2}\\/\\d{2}$/.test(v)) {
+            document.getElementById('dob-err').style.display = 'block';
+            return;
+          }
+          document.getElementById('dob-err').style.display = 'none';
+          document.getElementById('f').style.display = 'none';
+          document.getElementById('ok').style.display = 'block';
+        });
+      </script>
+    </body></html>
+    """
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+        tf.write(b"%PDF-1.4 test")
+        pdf_path = tf.name
+
+    seen_vision_prompts = []
+    seen_react_user_prompts = []
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1080, "height": 900})
+                page.set_content(html)
+
+                # 1) Проверяем, что verify_microbatch_visually включает placeholder в промпт Vision
+                def fake_vision_call(client, model, messages, **kwargs):
+                    user_parts = messages[1]["content"]
+                    seen_vision_prompts.append(user_parts[0]["text"])
+                    return _make_llm_response({
+                        "page_state": "form",
+                        "items": [{
+                            "element_id": 1,
+                            "action": "TEXT_FILL",
+                            "field": "Date of Birth *",
+                            "status": "unconfirmed",
+                            "note": "Неверный формат даты: нужен dd/mm/yy",
+                        }],
+                        "form_scan": {"unfilled_fields": [], "visible_buttons": ["Next"], "observations": []},
+                    })
+
+                dummy_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **k: None)))
+                with patch("ats.form_auditor.safe_chat_completion", side_effect=fake_vision_call):
+                    rep = form_auditor.verify_microbatch_visually(
+                        page,
+                        [{
+                            "element_id": 1,
+                            "action_name": "TEXT_FILL",
+                            "field_label": "Date of Birth *",
+                            "intended_value": "24/05/1990",
+                            "placeholder": "dd/mm/yy",
+                            "dom_status": "DONE",
+                        }],
+                        dummy_client,
+                        vision_model="mock-vl",
+                    )
+                assert rep and rep["items"][0]["status"] == "unconfirmed"
+                assert "dd/mm/yy" in seen_vision_prompts[0], seen_vision_prompts[0]
+                assert "VALUE/FORMAT MISMATCH" in seen_vision_prompts[0], seen_vision_prompts[0]
+
+                # 2) Проверяем, что ReAct-цикл пробрасывает Vision note на следующий шаг и исправляет дату
+                page.set_content(html)
+                step_counter = [0]
+
+                def fake_react(client, model, messages, **kwargs):
+                    step_counter[0] += 1
+                    seen_react_user_prompts.append(messages[1]["content"])
+                    cur, _, _, _ = universal_agent.extract_semantic_state(page)
+                    dob = next(e for e in cur if e.get("domKey") == "dob")
+                    sub = next(e for e in cur if e.get("type") == "submit")
+                    if step_counter[0] == 1:
+                        return _make_llm_response({"thought": "Fill DOB", "action": "fill", "element_id": dob["id"], "value": "24/05/1990"})
+                    if step_counter[0] == 2:
+                        return _make_llm_response({"thought": "Fix DOB to dd/mm/yy", "action": "fill", "element_id": dob["id"], "value": "24/05/90"})
+                    return _make_llm_response({"thought": "Submit", "action": "click", "element_id": sub["id"], "is_advancing": True, "is_final_submit": True})
+
+                def fake_vis_checkpoint(pg, exec_items, *args, **kwargs):
+                    it = exec_items[0]
+                    if it.get("intended_value") == "24/05/1990":
+                        return {
+                            "page_state": "form",
+                            "items": [{
+                                "element_id": it["element_id"],
+                                "action": "TEXT_FILL",
+                                "field": "Date of Birth *",
+                                "status": "unconfirmed",
+                                "note": "Неверный формат даты: нужен dd/mm/yy",
+                            }],
+                            "form_scan": {"unfilled_fields": [], "visible_buttons": ["Next"], "observations": []},
+                        }
+                    return {
+                        "page_state": "form",
+                        "items": [{
+                            "element_id": it["element_id"],
+                            "action": "TEXT_FILL",
+                            "field": "Date of Birth *",
+                            "status": "confirmed",
+                            "note": "Дата 24/05/90 введена",
+                        }],
+                        "form_scan": {"unfilled_fields": [], "visible_buttons": ["Next"], "observations": []},
+                    }
+
+                def fake_proof(client, model_name, pg, vision_model="mock"):
+                    done = pg.evaluate("() => document.getElementById('ok').style.display === 'block'")
+                    return SimpleNamespace(
+                        is_confirmed=bool(done),
+                        proof_quote="Application submitted" if done else "none",
+                        audit_reason="OK" if done else "still on form",
+                        is_captcha=False,
+                        has_validation_errors=not done,
+                        is_pending=False,
+                    )
+
+                with patch("agents.universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("agents.universal_agent.get_llm_client", return_value=dummy_client), \
+                     patch("agents.universal_agent.safe_chat_completion", side_effect=fake_react), \
+                     patch("agents.universal_agent.verify_microbatch_visually", side_effect=fake_vis_checkpoint), \
+                     patch("agents.universal_agent.wait_for_page_hydration"), \
+                     patch("agents.universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch("agents.universal_agent.verify_submission_with_neural_proof", side_effect=fake_proof), \
+                     patch("agents.universal_agent._finalize_playbook_learning"), \
+                     patch("core.db.get_ats_playbook", return_value=None):
+                    ok, _ = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"email": "a@b.c", "name_en": "Aleksandr Lindemann"},
+                        cover_letter="Hi",
+                        pdf_path=pdf_path,
+                        vacancy_title="Senior Software Engineer",
+                        company="Emirates",
+                        max_steps=6,
+                        lang="en",
+                    )
+                assert ok is True
+                assert "Неверный формат даты: нужен dd/mm/yy" in seen_react_user_prompts[1], seen_react_user_prompts[1]
+            finally:
+                browser.close()
+    finally:
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+    print("✓ test_vision_checkpoint_passes_placeholder_and_surfaces_unconfirmed_note")
+
+
+def test_phone_separate_prefix_detection_and_duplicate_dial_code_stripping():
+    """
+    Проверяет распознавание и дедупликацию кода страны телефона:
+    1) Greenhouse-подобная глубокая структура (<fieldset class="phone-input"> -> .phone-input__country ->
+       React-Select #country + .phone-input__phone -> .iti -> #phone):
+       - ещё ДО заполнения #country получает isPhonePrefix=True ([PHONE_COUNTRY_PREFIX]),
+         а #phone получает hasSeparatePhonePrefix=True ([PHONE_LOCAL_ONLY]);
+       - при вводе '+84833018523', когда виджет авто-ставит '+84' в #country и оставляет '+84 833 018 523'
+         в #phone, execute_text_fill автоматически снимает дубль '+84' (оставляя '833 018 523' и '+84' в Country)
+         и возвращает intended_value='833018523'.
+    2) Отдельный <select> с выбранным '+84':
+       - '+84833018523' -> автоматически обрезается до '833018523' ДО ввода;
+       - локальный номер без '+' ('843018523') НЕ обрезается;
+       - при несовпадающем коде ('US +1') '+84833018523' НЕ обрезается.
+    3) Статический видимый префикс <span>+84</span> рядом с <input type="tel">:
+       - распознаётся как hasSeparatePhonePrefix=True, phonePrefixDialCode='+84', снимает '+84 '.
+    4) Обычное одиночное поле <input type="tel"> без префикса:
+       - '+84833018523' сохраняется целиком.
+    5) Rollback-guard: если виджет сбрасывает отдельный код страны при удалении '+84' из инпута,
+       execute_text_fill возвращает исходный '+84833018523'.
+    """
+    html = """
+    <html><body>
+      <!-- 1. Greenhouse-like deep phone fieldset -->
+      <fieldset class="phone-input">
+        <legend>Phone</legend>
+        <div class="phone-input__country">
+          <div class="select">
+            <div class="select__container">
+              <label for="gh-country">Country*</label>
+              <div class="select-shell">
+                <div>
+                  <div class="select__control">
+                    <div class="select__value-container">
+                      <div class="select__single-value" id="gh-cc-chip" style="display:none;"></div>
+                      <div class="select__input-container">
+                        <input id="gh-country" role="combobox" type="text" aria-autocomplete="list" value="" />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <input required tabindex="-1" aria-hidden="true" class="remix-requiredInput" value="" />
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="phone-input__phone">
+          <div class="text-input-wrapper">
+            <div class="input-wrapper">
+              <label for="gh-phone">Phone*</label>
+              <div class="iti">
+                <input id="gh-phone" type="tel" required value="" />
+              </div>
+            </div>
+          </div>
+        </div>
+      </fieldset>
+
+      <!-- 2. Native <select> + <input type="tel"> -->
+      <div class="flex gap-2" id="sel-wrap" style="margin-top:16px;">
+        <select id="sel-cc" aria-label="Phone country code">
+          <option value="+84" selected>VN +84</option>
+          <option value="+1">US +1</option>
+        </select>
+        <input id="sel-phone" type="tel" aria-label="Mobile phone" />
+      </div>
+
+      <!-- 3. Static addon prefix <span>+84</span> -->
+      <div class="input-group" id="static-wrap" style="margin-top:16px;">
+        <span class="addon">+84</span>
+        <input id="static-phone" type="tel" aria-label="Static prefix phone" />
+      </div>
+
+      <!-- 4. Standalone phone without any prefix -->
+      <div id="solo-wrap" style="margin-top:16px;">
+        <label for="solo-phone">Direct phone</label>
+        <input id="solo-phone" type="tel" />
+      </div>
+
+      <!-- 5. Widget that clears prefix if '+' is absent -->
+      <div class="phone-input" id="rollback-wrap" style="margin-top:16px;">
+        <span class="dial-code-chip" id="rb-chip">+84</span>
+        <input id="rb-phone" type="tel" aria-label="Strict prefix phone" />
+      </div>
+
+      <script>
+        const ghPhone = document.getElementById('gh-phone');
+        const ghChip = document.getElementById('gh-cc-chip');
+        ghPhone.addEventListener('input', () => {
+          const v = ghPhone.value.trim();
+          if (v.startsWith('+84')) {
+            ghChip.textContent = '+84';
+            ghChip.style.display = 'block';
+            const rest = v.slice(3).replace(/\\D/g, '');
+            if (rest.length === 9) {
+              ghPhone.value = '+84 ' + rest.slice(0,3) + ' ' + rest.slice(3,6) + ' ' + rest.slice(6);
+            }
+          } else {
+            const d = v.replace(/\\D/g, '');
+            if (d.length === 9) {
+              ghPhone.value = d.slice(0,3) + ' ' + d.slice(3,6) + ' ' + d.slice(6);
+            }
+          }
+        });
+
+        const rbPhone = document.getElementById('rb-phone');
+        const rbChip = document.getElementById('rb-chip');
+        rbPhone.addEventListener('input', () => {
+          if (rbPhone.value.trim().startsWith('+84')) {
+            rbChip.textContent = '+84';
+            rbChip.style.display = 'inline';
+          } else {
+            rbChip.textContent = '';
+            rbChip.style.display = 'none';
+          }
+        });
+      </script>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1100, "height": 900})
+            page.set_content(html)
+            els, fmap, _, _ = universal_agent.extract_semantic_state(page)
+            formatted = universal_agent.format_elements_for_llm(els)
+
+            # 1) Greenhouse: before filling
+            gh_c = next(e for e in els if e.get("domKey") == "gh-country")
+            gh_p = next(e for e in els if e.get("domKey") == "gh-phone")
+            assert gh_c.get("isPhonePrefix") is True, gh_c
+            assert gh_p.get("hasSeparatePhonePrefix") is True, gh_p
+            assert gh_p.get("phonePrefixDialCode") == "", gh_p
+            assert "[PHONE_COUNTRY_PREFIX" in formatted
+            assert "[PHONE_LOCAL_ONLY:" in formatted
+
+            # Greenhouse post-fill dedup: Country empty -> fill '+84833018523' -> Country='+84', Phone='833 018 523'
+            with patch.object(db, "record_action_strategy_outcome"), \
+                 patch.object(db, "get_preferred_strategies_for_domain", return_value=["S1_playwright_fill"]):
+                gh_loc = fmap[gh_p["id"]].locator(f'[data-agent-id="{gh_p["id"]}"]').first
+                res_gh = ats_action_skills.execute_text_fill(
+                    page, fmap[gh_p["id"]], gh_loc, gh_p["id"], gh_p, "+84833018523",
+                    find_el_js=universal_agent._FIND_AGENT_EL_JS,
+                    url="https://job-boards.greenhouse.io/incode/jobs/6222591004",
+                )
+            assert res_gh.ok and res_gh.intended_value == "833018523", res_gh
+            assert page.locator("#gh-cc-chip").inner_text().strip() == "+84"
+            assert page.locator("#gh-phone").input_value() == "833 018 523"
+
+            # Re-extract after fill: phonePrefixDialCode == '+84'
+            els_after, _, _, _ = universal_agent.extract_semantic_state(page)
+            gh_p2 = next(e for e in els_after if e.get("domKey") == "gh-phone")
+            assert gh_p2.get("phonePrefixDialCode") == "+84", gh_p2
+            assert "country code '+84' is already" in universal_agent.format_elements_for_llm([gh_p2])
+
+            # 2) Native <select> (+84 selected): pre-fill strips '+84', keeps local '843018523', skips mismatch '+1'
+            els, fmap, _, _ = universal_agent.extract_semantic_state(page)
+            sel_p = next(e for e in els if e.get("domKey") == "sel-phone")
+            assert sel_p.get("hasSeparatePhonePrefix") is True and sel_p.get("phonePrefixDialCode") == "+84", sel_p
+            sel_loc = fmap[sel_p["id"]].locator(f'[data-agent-id="{sel_p["id"]}"]').first
+            with patch.object(db, "record_action_strategy_outcome"), \
+                 patch.object(db, "get_preferred_strategies_for_domain", return_value=["S1_playwright_fill"]):
+                r_sel = ats_action_skills.execute_text_fill(
+                    page, fmap[sel_p["id"]], sel_loc, sel_p["id"], sel_p, "+84833018523",
+                    find_el_js=universal_agent._FIND_AGENT_EL_JS, url="https://example.test/apply",
+                )
+                assert r_sel.ok and r_sel.intended_value == "833018523", r_sel
+                assert page.locator("#sel-phone").input_value() == "833018523"
+
+                # Local number starting with '84' WITHOUT '+' must NOT be stripped
+                r_local84 = ats_action_skills.execute_text_fill(
+                    page, fmap[sel_p["id"]], sel_loc, sel_p["id"], sel_p, "843018523",
+                    find_el_js=universal_agent._FIND_AGENT_EL_JS, url="https://example.test/apply",
+                )
+                assert r_local84.ok and r_local84.intended_value == "843018523", r_local84
+                assert page.locator("#sel-phone").input_value() == "843018523"
+
+                # Mismatched country code (+1 selected, +84 passed) must NOT be stripped
+                page.locator("#sel-cc").select_option("+1")
+                r_mismatch = ats_action_skills.execute_text_fill(
+                    page, fmap[sel_p["id"]], sel_loc, sel_p["id"], sel_p, "+84833018523",
+                    find_el_js=universal_agent._FIND_AGENT_EL_JS, url="https://example.test/apply",
+                )
+                assert r_mismatch.ok and r_mismatch.intended_value == "+84833018523", r_mismatch
+                assert page.locator("#sel-phone").input_value() == "+84833018523"
+
+            # 3) Static addon <span>+84</span>
+            st_p = next(e for e in els if e.get("domKey") == "static-phone")
+            assert st_p.get("hasSeparatePhonePrefix") is True and st_p.get("phonePrefixDialCode") == "+84", st_p
+            st_loc = fmap[st_p["id"]].locator(f'[data-agent-id="{st_p["id"]}"]').first
+            with patch.object(db, "record_action_strategy_outcome"), \
+                 patch.object(db, "get_preferred_strategies_for_domain", return_value=["S1_playwright_fill"]):
+                r_st = ats_action_skills.execute_text_fill(
+                    page, fmap[st_p["id"]], st_loc, st_p["id"], st_p, "+84 833 018 523",
+                    find_el_js=universal_agent._FIND_AGENT_EL_JS, url="https://example.test/apply",
+                )
+            assert r_st.ok and r_st.intended_value == "833 018 523", r_st
+            assert page.locator("#static-phone").input_value() == "833 018 523"
+
+            # 4) Standalone phone without prefix -> keeps '+84833018523' untouched
+            solo_p = next(e for e in els if e.get("domKey") == "solo-phone")
+            assert solo_p.get("hasSeparatePhonePrefix") is False and solo_p.get("phonePrefixDialCode") == "", solo_p
+            solo_loc = fmap[solo_p["id"]].locator(f'[data-agent-id="{solo_p["id"]}"]').first
+            with patch.object(db, "record_action_strategy_outcome"), \
+                 patch.object(db, "get_preferred_strategies_for_domain", return_value=["S1_playwright_fill"]):
+                r_solo = ats_action_skills.execute_text_fill(
+                    page, fmap[solo_p["id"]], solo_loc, solo_p["id"], solo_p, "+84833018523",
+                    find_el_js=universal_agent._FIND_AGENT_EL_JS, url="https://example.test/apply",
+                )
+            assert r_solo.ok and r_solo.intended_value == "+84833018523", r_solo
+            assert page.locator("#solo-phone").input_value() == "+84833018523"
+
+            # 5) Rollback guard when stripping '+84' clears the paired dial-code chip
+            rb_p = next(e for e in els if e.get("domKey") == "rb-phone")
+            rb_loc = fmap[rb_p["id"]].locator(f'[data-agent-id="{rb_p["id"]}"]').first
+            with patch.object(db, "record_action_strategy_outcome"), \
+                 patch.object(db, "get_preferred_strategies_for_domain", return_value=["S1_playwright_fill"]):
+                r_rb = ats_action_skills.execute_text_fill(
+                    page, fmap[rb_p["id"]], rb_loc, rb_p["id"], rb_p, "+84833018523",
+                    find_el_js=universal_agent._FIND_AGENT_EL_JS, url="https://example.test/apply",
+                )
+            assert r_rb.ok and r_rb.intended_value == "+84833018523", r_rb
+            assert page.locator("#rb-phone").input_value() == "+84833018523"
+            assert page.locator("#rb-chip").inner_text().strip() == "+84"
+        finally:
+            browser.close()
+    print("✓ test_phone_separate_prefix_detection_and_duplicate_dial_code_stripping")
+
+
 if __name__ == "__main__":
     test_action_telemetry_sqlite_ranking()
     test_greenhouse_react_select_chip_and_keyboard_strategy()
@@ -2434,4 +3001,8 @@ if __name__ == "__main__":
     test_kv_cache_split_nav_vs_form_and_viewport_span_guard()
     test_vision_checkpoint_crops_empty_bottom_and_skips_zoom_for_plain_text()
     test_phone_refill_not_blocked_by_s0_already_filled_and_native_phone_prefix_detected()
+    test_date_placeholder_hint_hidden_file_and_datepicker_dismiss()
+    test_select2_async_searching_wait_and_multi_chip_verification()
+    test_vision_checkpoint_passes_placeholder_and_surfaces_unconfirmed_note()
+    test_phone_separate_prefix_detection_and_duplicate_dial_code_stripping()
     print("\n ALL ACTION SKILLS & MICROBATCH TESTS PASSED!")

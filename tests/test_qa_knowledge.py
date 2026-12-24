@@ -737,6 +737,273 @@ class TestQaKnowledgeAndPureLlm(unittest.TestCase):
         self.assertIn("с территории РФ", loc_instructions)
         self.assertIn("выбирай 'Да'", loc_instructions)
 
+    def test_answer_screening_question_skips_auto_learn_when_covered_by_existing_qa(self):
+        opt_resp = _make_resp(json.dumps({
+            "matched_qa_rules": ["QA#1: только удаленный формат"],
+            "covered_by_existing_qa": True,
+            "resume_facts_used": "",
+            "selected_index": 1,
+            "selected_option": "Нет",
+        }, ensure_ascii=False))
+        txt_resp = _make_resp(json.dumps({
+            "question_dimension": "зарплатные ожидания",
+            "matched_qa_rules": ["QA#16: от 150 000 руб"],
+            "covered_by_existing_qa": True,
+            "resume_facts_used": "",
+            "draft_check": "Ответ полностью покрыт QA#16.",
+            "answer": "От 150 000 руб на руки",
+        }, ensure_ascii=False))
+
+        with patch("core.llm.safe_chat_completion", side_effect=[opt_resp, txt_resp]), \
+             patch("core.llm.auto_learn_and_save_qa_answer") as mock_learn, \
+             patch("core.llm.log_question_to_queue"):
+            ans_opt = llm.answer_screening_question(
+                client=MagicMock(),
+                model_name="test-model",
+                question_text="Готовы ли вы к работе в офисе?",
+                options=["Да", "Нет"],
+                lang="ru",
+            )
+            ans_txt = llm.answer_screening_question(
+                client=MagicMock(),
+                model_name="test-model",
+                question_text="Укажите ожидаемый доход",
+                lang="ru",
+            )
+
+        self.assertEqual(ans_opt, "Нет")
+        self.assertEqual(ans_txt, "От 150 000 руб на руки")
+        mock_learn.assert_not_called()
+
+    def test_analyze_and_reply_hh_chat_skips_auto_learn_when_covered_by_existing_qa(self):
+        resp = _make_resp(json.dumps({
+            "is_rejection": False,
+            "is_canned_ack": False,
+            "is_interview_or_meeting": False,
+            "is_unknown_question": False,
+            "has_question": True,
+            "question_summary": "Уточнение зарплатных ожиданий",
+            "question_dimension": "зарплатные ожидания",
+            "matched_qa_rules": ["QA#16: от 150 000 руб"],
+            "covered_by_existing_qa": True,
+            "resume_facts_used": "",
+            "draft_check": "Покрыто QA#16",
+            "needs_reply": True,
+            "action_type": "send_text",
+            "selected_option": None,
+            "reply_text": "Рассматриваю от 150 000 руб на руки.",
+        }, ensure_ascii=False))
+        with patch("core.llm.safe_chat_completion", return_value=resp), \
+             patch("core.llm.auto_learn_and_save_qa_answer") as mock_learn, \
+             patch("core.llm.log_question_to_queue"):
+            res = llm.analyze_and_reply_hh_chat(
+                client=MagicMock(),
+                model_name="test-model",
+                vacancy_title="Senior Java",
+                company="Acme",
+                incoming_messages_text="Подскажите ваши ожидания по зарплате?",
+                auto_learn=True,
+            )
+        self.assertTrue(res["needs_reply"])
+        self.assertTrue(res["covered_by_existing_qa"])
+        mock_learn.assert_not_called()
+
+    def test_auto_learn_skip_action_and_shows_6_keywords_in_prompt(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            qa_path = os.path.join(tmpdir, "qa_answers.json")
+            initial = {
+                "answers": [
+                    {
+                        "keywords": [
+                            "years of experience with java",
+                            "years of spring boot",
+                            "years of microservices",
+                            "years of sql",
+                            "years of postgresql",
+                            "years of backend experience",
+                        ],
+                        "answer": "6 лет коммерческого опыта",
+                        "auto_learned": False,
+                        "source_questions": [],
+                    }
+                ],
+                "default_fallback": "Senior Java",
+            }
+            with open(qa_path, "w", encoding="utf-8") as f:
+                json.dump(initial, f, ensure_ascii=False)
+
+            captured = []
+
+            def fake_chat(client, **kwargs):
+                captured.append(kwargs["messages"][1]["content"])
+                return _make_resp(json.dumps({
+                    "should_save": True,
+                    "action": "skip",
+                    "merge_index": 0,
+                    "keywords": [],
+                    "concise_answer": "",
+                }))
+
+            with patch("core.llm.safe_chat_completion", side_effect=fake_chat):
+                saved = llm.auto_learn_and_save_qa_answer(
+                    client=MagicMock(),
+                    model_name="test-model",
+                    question_text="How many years of backend experience do you have?",
+                    answer_text="6 years",
+                    file_path=qa_path,
+                )
+
+            self.assertFalse(saved)
+            self.assertEqual(len(captured), 1)
+            self.assertIn("years of backend experience", captured[0])
+            with open(qa_path, "r", encoding="utf-8") as f:
+                after = json.load(f)
+            self.assertEqual(len(after["answers"]), 1)
+
+    def test_semantic_merge_new_qa_items_dedups_different_keywords_without_overwriting_manual(self):
+        existing = [
+            {
+                "keywords": ["зарплатные ожидания", "желаемый доход"],
+                "answer": "От 150 000 руб на руки",
+                "auto_learned": False,
+                "needs_review": False,
+                "source_questions": ["Какие ваши зарплатные ожидания?"],
+            }
+        ]
+        new_items = [
+            {
+                "keywords": ["salary expectations rub", "net salary rub"],
+                "answer": "200000",
+                "needs_review": False,
+                "source_questions": ["What is your expected salary in RUB?"],
+            },
+            {
+                "keywords": ["готовность к командировкам", "business trips"],
+                "answer": "Да, готов к редким командировкам",
+                "needs_review": False,
+                "source_questions": ["Готовы ли вы к командировкам?"],
+            },
+        ]
+
+        llm_resp = _make_resp(json.dumps({
+            "decisions": [
+                {"candidate_index": 0, "action": "merge", "target_index": 0},
+                {"candidate_index": 1, "action": "create", "target_index": None},
+            ]
+        }))
+        with patch("core.llm.safe_chat_completion", return_value=llm_resp):
+            merged, added, needs_rev = llm.semantic_merge_new_qa_items(
+                MagicMock(), "test-model", existing, new_items
+            )
+
+        self.assertEqual(added, 1)
+        self.assertEqual(needs_rev, 0)
+        self.assertEqual(len(merged), 2)
+        # Проверенный ручной ответ не перезаписан, но source_question добавлен
+        self.assertEqual(merged[0]["answer"], "От 150 000 руб на руки")
+        self.assertIn("What is your expected salary in RUB?", merged[0]["source_questions"])
+        self.assertEqual(merged[1]["answer"], "Да, готов к редким командировкам")
+
+    def test_deduplicate_qa_database_merges_groups_preserves_manual_and_creates_backup(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            qa_path = os.path.join(tmpdir, "qa_answers.json")
+            initial = {
+                "answers": [
+                    {
+                        "keywords": ["зарплатные ожидания", "salary"],
+                        "answer": "От 150 000 руб на руки / 2200 USD",
+                        "auto_learned": False,
+                        "needs_review": False,
+                        "source_questions": ["Какие ожидания по зп?"],
+                        "candidate_field": "salary_expectation_rub",
+                    },
+                    {
+                        "keywords": ["salary expectations rub", "зарплата рубли"],
+                        "answer": "150000",
+                        "auto_learned": True,
+                        "needs_review": False,
+                        "source_questions": ["Expected salary in RUB?"],
+                    },
+                    {
+                        "keywords": ["английский язык", "english level"],
+                        "answer": "B2",
+                        "auto_learned": False,
+                        "needs_review": False,
+                        "source_questions": [],
+                    },
+                ],
+                "default_fallback": "Senior Java",
+            }
+            with open(qa_path, "w", encoding="utf-8") as f:
+                json.dump(initial, f, ensure_ascii=False, indent=2)
+
+            dedup_resp = _make_resp(json.dumps({
+                "groups": [
+                    {
+                        "keep_index": 0,
+                        "remove_indices": [1, 99],
+                        "merged_answer": "От 150 000 руб на руки / 2200 USD",
+                        "merged_keywords": ["зарплатные ожидания", "salary expectations", "зарплата рубли"],
+                        "reason": "Дубли зарплатных ожиданий",
+                    }
+                ]
+            }, ensure_ascii=False))
+
+            with patch("core.llm.safe_chat_completion", return_value=dedup_resp):
+                res = llm.deduplicate_qa_database(MagicMock(), "test-model", file_path=qa_path)
+
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["before_count"], 3)
+            self.assertEqual(res["after_count"], 2)
+            self.assertEqual(res["removed_count"], 1)
+            self.assertTrue(res["backup_path"] and os.path.exists(res["backup_path"]))
+
+            with open(qa_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(len(saved["answers"]), 2)
+            self.assertFalse(saved["answers"][0]["auto_learned"])
+            self.assertEqual(saved["answers"][0]["candidate_field"], "salary_expectation_rub")
+            self.assertIn("Expected salary in RUB?", saved["answers"][0]["source_questions"])
+            self.assertEqual(saved["answers"][1]["answer"], "B2")
+
+    def test_date_of_birth_qa_priority_sync_and_context(self):
+        """Дата рождения берётся приоритетно из Q&A, синхронизируется с config.json и попадает в контекст кандидата."""
+        from pathlib import Path
+        from core import onboarding
+
+        qa_cfg = {
+            "answers": [
+                {
+                    "keywords": ["дата рождения", "date of birth", "dob"],
+                    "answer": "11.04.1990 (11 апреля 1990 года / April 11, 1990)",
+                    "auto_learned": False,
+                    "candidate_field": "date_of_birth",
+                }
+            ]
+        }
+        cand_stale = {"name": "Иван Иванов", "date_of_birth": "01.01.1985"}
+        self.assertEqual(
+            llm.get_candidate_date_of_birth(cand=cand_stale, qa_cfg=qa_cfg),
+            "11.04.1990 (11 апреля 1990 года / April 11, 1990)",
+        )
+        # Фолбэк на candidate['date_of_birth'], если в Q&A нет записи
+        self.assertEqual(
+            llm.get_candidate_date_of_birth(cand=cand_stale, qa_cfg={"answers": []}),
+            "01.01.1985",
+        )
+        ctx_en = llm.build_candidate_knowledge_context(cand={"name_en": "Ivan Ivanov", "date_of_birth": "11.04.1990"}, lang="en")
+        self.assertIn("Date of Birth: 11.04.1990", ctx_en)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            (tmp_path / "config.json").write_text(json.dumps({"candidate": {"name": "Иван"}}), encoding="utf-8")
+            onboarding.sync_qa_item_to_candidate(tmp_path, qa_cfg["answers"][0])
+            synced = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                synced["candidate"]["date_of_birth"],
+                "11.04.1990 (11 апреля 1990 года / April 11, 1990)",
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

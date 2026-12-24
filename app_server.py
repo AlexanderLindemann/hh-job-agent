@@ -1884,6 +1884,22 @@ def delete_qa_answer(req: QaDeleteRequest):
         return {"status": "ok", "answers": answers}
     return {"status": "error", "message": "Index out of range"}
 
+
+@app.post("/api/qa/deduplicate")
+def deduplicate_qa_answers():
+    qa_path = _data_path("qa_answers.json")
+    cfg = load_json_file(_data_path("config.json"), {})
+    model_name = str(cfg.get("model_name") or "").strip()
+    if not model_name:
+        return {"status": "error", "message": "Нейросеть не настроена. Подключите модель в настройках."}
+    try:
+        from core import llm
+        client = llm.get_llm_client(cfg.get("lm_studio_url"))
+        result = llm.deduplicate_qa_database(client, model_name, file_path=qa_path)
+        return result
+    except Exception as e:
+        return {"status": "error", "message": f"Не удалось объединить дубли: {e}"}
+
 @app.post("/api/open_url")
 def open_url(req: OpenUrlRequest):
     import webbrowser

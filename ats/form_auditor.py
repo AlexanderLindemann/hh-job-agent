@@ -1767,6 +1767,10 @@ def verify_microbatch_visually(
             c_act["selected_value"] = str(a["selected_value"])[:95]
         if a.get("available_options"):
             c_act["available_options"] = [str(o)[:60] for o in list(a["available_options"])[:18]]
+        if a.get("placeholder"):
+            c_act["placeholder"] = str(a["placeholder"])[:60]
+        if a.get("format_hint"):
+            c_act["format_hint"] = str(a["format_hint"])[:80]
         if (c_act["action"] and str(c_act["action"]).upper() == "UPLOAD_CV"):
             c_act["expected_file"] = os.path.basename(str(a.get("intended_value") or ""))[:120]
         compact_actions.append(c_act)
@@ -1819,7 +1823,9 @@ Check visually:
    - "form" if the application form is visible.
    - "other" otherwise.
 2. For each action in the batch, classify its visual state:
-   - CRITICAL VALIDATION ERROR & VALUE MISMATCH RULE: If ANY validation error message or red error border/text is visibly displayed under or beside a field (e.g., "Enter a valid phone number", "Invalid...", "Required"), OR if the value visibly displayed inside a `TEXT_FILL` input clearly disagrees with `intended_value` (for example, `intended_value` is local digits without `+`/country code, while the screenshot still shows the full `+CC...` prefix), you MUST classify that item as `"unconfirmed"` (NEVER `"confirmed"`!) and mention the visible error or mismatched value in `"note"`.
+   - CRITICAL VALIDATION ERROR & VALUE/FORMAT MISMATCH RULE:
+     * If the value visibly displayed inside a `TEXT_FILL`/`DATE_PICK` input clearly disagrees with `intended_value` (for example, `intended_value` is local digits without `+`/country code, while the screenshot still shows the full `+CC...` prefix), OR if a separate country-code field next to a phone input visibly displays a dial code (e.g. `+84`) AND the main phone input repeats that same `+84` prefix at the start, OR if `placeholder`/`format_hint` specifies an explicit input format mask (such as `dd/mm/yy` expecting a 2-digit year, `dd/mm/yyyy`, `mm/dd/yy`, `yyyy-mm-dd`) and the value currently inside the input violates that mask (e.g. 4-digit year `24/05/1990` inside a `dd/mm/yy` field expecting `24/05/90`), you MUST classify that item as `"unconfirmed"` (NEVER `"confirmed"`!) and state the exact required format or mismatch in `"note"`.
+     * If a red validation error message is visibly displayed under/beside a field: classify as `"unconfirmed"` whenever the field is still empty, disagrees with `intended_value`, or still violates the format described in the error/placeholder. HOWEVER, if the input box NOW visibly contains the exact `intended_value` AND strictly obeys the required format mask (e.g. the error from a previous submit says `DD/MM/YY` and the box NOW clearly shows `24/05/90` with a 2-digit year — a stale server-side error banner that only clears upon clicking Submit again), classify it as `"confirmed"` and note that the value is fixed and ready for re-submission!
    - "confirmed": clearly visible in screenshot, WITHOUT any validation error on that field, and filled with the intended value, selected, uploaded, or checked (or for `PAGE_SCROLL`, the target section/element is now clearly visible in frame). NOTE: Country / Phone code dropdowns often render ONLY a country flag icon and/or dial code (e.g. "[Country flag] +44" or "+1") without the full country word — if the flag and/or dial code match, mark it "confirmed"! For `DROPDOWN_PICK` / `AUTOCOMPLETE_PICK`: if `selected_value` is present (picked from a finite `available_options` list where `intended_value` did not appear verbatim) and the screenshot displays that `selected_value` in the field (including truncated ellipsis of a long option or valid fallback like `'Other'`), mark it `"confirmed"`. For checkboxes ("TOGGLE_CHECK"), ANY visible checkmark/tick (including thin yellow #FFC000, gray, or subtle SVG stroke) or visual difference vs BEFORE / UNCHECKED blank box is "confirmed".
    - "in_progress": dropdown/autocomplete list is currently open on screen awaiting option selection (list visible options in "visible_options").
    - "unconfirmed": CLEARLY VISIBLE in screenshot and either visually identical to an empty/unchecked baseline, displaying a DIFFERENT value than `intended_value`, or showing an active validation error message/border.
