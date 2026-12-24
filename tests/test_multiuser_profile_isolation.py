@@ -306,6 +306,39 @@ class TestMultiUserProfileIsolation(unittest.TestCase):
             )
         self.assertEqual(specs, ["gamedev", "c_plus_plus"])
 
+    def test_onboarding_queries_compaction_detects_long_and_duplicate_phrases(self):
+        from core import onboarding
+
+        bad_ru = [
+            "Java Kotlin Backend",
+            "Java Backend FinTech",
+            "Java Spring Boot микросервисы",
+            "Java разработчик highload",
+            "Java Backend AI LLM",
+        ]
+        bad_en = [
+            "Senior Java Backend Engineer",
+            "Java Spring Boot Microservices",
+            "Java Developer Kubernetes AWS",
+        ]
+        issues = onboarding._queries_need_compaction(bad_ru, bad_en, "Java Kotlin Backend")
+        self.assertTrue(any("длиннее 2 слов" in x for x in issues))
+        self.assertTrue(any("повтор базового слова" in x for x in issues))
+
+        good_java_issues = onboarding._queries_need_compaction(
+            ["Java", "Kotlin", "LLM", "AI Backend", "Spring AI"],
+            ["Java Developer", "Kotlin Developer", "LLM Engineer", "AI Backend"],
+            "Java",
+        )
+        self.assertEqual(good_java_issues, [])
+
+        good_unreal_issues = onboarding._queries_need_compaction(
+            ["Unreal Engine", "Gameplay Programmer", "UE5"],
+            ["Unreal Engine", "Gameplay Programmer", "C++ Game"],
+            "Unreal Engine",
+        )
+        self.assertEqual(good_unreal_issues, [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
