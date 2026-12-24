@@ -173,92 +173,109 @@ class TestOnboardingFlow(unittest.TestCase):
         doc_en.save(buf_en)
         en_b64 = base64.b64encode(buf_en.getvalue()).decode("ascii")
 
-        ru_responses = [
-            _make_fake_llm_response({
-                "resume_title": "Senior Java / Kotlin Backend Developer",
-                "resume_structured": "Java 21, Kotlin, Spring Boot, Kafka, PostgreSQL — 6 лет опыта.",
-                "vacancy_validation_prompt": "RU-критерии: Java/Kotlin Highload (7-10), без проверки удалёнки и загран-виз.",
-                "resume_short": "Senior Java/Kotlin разработчик с 6 годами опыта в highload.",
-                "cover_letter_template": "Здравствуйте! Направляю резюме на позицию Java/Kotlin.",
-                "cover_letter_tone": "Уверенный инженерный стиль",
-                "candidate": {"name": "Иван Петров", "email": "ivan@example.com", "city_ru": "Москва"},
-            }),
-            _make_fake_llm_response({
-                "items": [
-                    {
-                        "keywords": ["зарплата в рублях", "желаемый доход", "зарплатная вилка"],
-                        "answer": "",
-                        "needs_review": True,
-                        "source_questions": ["Какие ваши зарплатные ожидания?"],
-                    },
-                ]
-            }),
-            _make_fake_llm_response({"items": []}),
-            _make_fake_llm_response({
-                "items": [
-                    {
-                        "keywords": ["опыт java", "java experience", "spring boot"],
-                        "answer": "6 лет коммерческой разработки на Java и Spring Boot.",
-                        "needs_review": False,
-                        "source_questions": ["Сколько лет опыта с Java и Spring Boot?"],
-                    },
-                ]
-            }),
-            _make_fake_llm_response({"items": []}),
-            _make_fake_llm_response({
-                "target_query": "Java",
-                "search_queries": ["Java", "Kotlin", "Spring AI"],
-                "linkedin_queries": ["Java Developer"],
-                "city": "Москва",
-                "only_remote": False,
-            }),
-        ]
-
-        en_responses = [
-            _make_fake_llm_response({
-                "resume_title": "Senior Java/Kotlin Engineer",
-                "resume_structured": "6+ years in Java, Kotlin, Spring Boot, Kafka, AWS, LLM Agents.",
-                "vacancy_validation_prompt": "EN-критерии: Java/Kotlin + виза/Global Remote B2B + English B2 (без Native/C2).",
-                "resume_short": "Senior Java/Kotlin Engineer.",
-                "cover_letter_template": "Hello! Please find my CV attached.",
-                "cover_letter_tone": "Concise senior backend style",
-                "candidate": {"name_en": "Ivan Petrov"},
-            }),
-            _make_fake_llm_response({
-                "items": [
-                    {
-                        "keywords": ["visa sponsorship", "виза", "work authorization"],
-                        "answer": "",
-                        "needs_review": True,
-                        "source_questions": ["Do you require visa sponsorship?"],
-                    },
-                ]
-            }),
-            _make_fake_llm_response({"items": []}),
-            _make_fake_llm_response({
-                "items": [
-                    {
-                        "keywords": ["java experience", "java"],
-                        "answer": "6+ years of Java",
-                        "needs_review": False,
-                        "source_questions": ["Years of Java experience?"],
-                    },
-                ]
-            }),
-            _make_fake_llm_response({"items": []}),
-            _make_fake_llm_response({
+        def fake_safe_chat(client, **kwargs):
+            task = kwargs.get("task_name", "")
+            user_text = kwargs["messages"][1]["content"] if len(kwargs.get("messages", [])) > 1 else ""
+            if task == "qa_semantic_batch_merge":
+                # Если в кандидатах есть дубль Java — мержим в существующую запись, иначе создаём
+                if "C0. [java experience, java]" in user_text:
+                    return _make_fake_llm_response({
+                        "decisions": [{"candidate_index": 0, "action": "merge", "target_index": 1}]
+                    })
+                return _make_fake_llm_response({
+                    "decisions": [{"candidate_index": 0, "action": "create", "target_index": None}]
+                })
+            if '"missing_indices"' in user_text:
+                # При загрузке EN-резюме не хватает только визового пункта (индекс 9)
+                return _make_fake_llm_response({"missing_indices": [9]})
+            if "Язык резюме: RU" in user_text and "vacancy_validation_prompt" in user_text:
+                return _make_fake_llm_response({
+                    "resume_title": "Senior Java / Kotlin Backend Developer",
+                    "resume_structured": "Java 21, Kotlin, Spring Boot, Kafka, PostgreSQL — 6 лет опыта.",
+                    "vacancy_validation_prompt": "RU-критерии: Java/Kotlin Highload (7-10), без проверки удалёнки и загран-виз.",
+                    "resume_short": "Senior Java/Kotlin разработчик с 6 годами опыта в highload.",
+                    "cover_letter_template": "Здравствуйте! Направляю резюме на позицию Java/Kotlin.",
+                    "cover_letter_tone": "Уверенный инженерный стиль",
+                    "candidate": {"name": "Иван Петров", "email": "ivan@example.com", "city_ru": "Москва"},
+                })
+            if "Язык резюме: RU. Пакет HR 1/" in user_text:
+                return _make_fake_llm_response({
+                    "items": [
+                        {
+                            "keywords": ["зарплата в рублях", "желаемый доход", "зарплатная вилка"],
+                            "answer": "",
+                            "needs_review": True,
+                            "source_questions": ["Какие ваши зарплатные ожидания?"],
+                        },
+                    ]
+                })
+            if "Язык резюме: RU. Пакет HR 2/" in user_text:
+                return _make_fake_llm_response({"items": []})
+            if "Язык резюме: RU." in user_text and "про стаж в годах" in user_text:
+                return _make_fake_llm_response({
+                    "items": [
+                        {
+                            "keywords": ["опыт java", "java experience", "spring boot"],
+                            "answer": "6 лет коммерческой разработки на Java и Spring Boot.",
+                            "needs_review": False,
+                            "source_questions": ["Сколько лет опыта с Java и Spring Boot?"],
+                        },
+                    ]
+                })
+            if "Язык резюме: RU." in user_text and "технических и проектных" in user_text:
+                return _make_fake_llm_response({"items": []})
+            if "Язык резюме: RU." in user_text and "поисковых запросов" in user_text:
+                return _make_fake_llm_response({
+                    "target_query": "Java",
+                    "search_queries": ["Java", "Kotlin", "Spring AI"],
+                    "linkedin_queries": ["Java Developer"],
+                    "city": "Москва",
+                    "only_remote": False,
+                })
+            if "Язык резюме: EN" in user_text and "vacancy_validation_prompt" in user_text:
+                return _make_fake_llm_response({
+                    "resume_title": "Senior Java/Kotlin Engineer",
+                    "resume_structured": "6+ years in Java, Kotlin, Spring Boot, Kafka, AWS, LLM Agents.",
+                    "vacancy_validation_prompt": "EN-критерии: Java/Kotlin + виза/Global Remote B2B + English B2 (без Native/C2).",
+                    "resume_short": "Senior Java/Kotlin Engineer.",
+                    "cover_letter_template": "Hello! Please find my CV attached.",
+                    "cover_letter_tone": "Concise senior backend style",
+                    "candidate": {"name_en": "Ivan Petrov"},
+                })
+            if "Язык резюме: EN. Пакет HR 1/" in user_text:
+                return _make_fake_llm_response({
+                    "items": [
+                        {
+                            "keywords": ["visa sponsorship", "виза", "work authorization"],
+                            "answer": "",
+                            "needs_review": True,
+                            "source_questions": ["Do you require visa sponsorship?"],
+                        },
+                    ]
+                })
+            if "Язык резюме: EN." in user_text and "про стаж в годах" in user_text:
+                return _make_fake_llm_response({
+                    "items": [
+                        {
+                            "keywords": ["java experience", "java"],
+                            "answer": "6+ years of Java",
+                            "needs_review": False,
+                            "source_questions": ["Years of Java experience?"],
+                        },
+                    ]
+                })
+            if "Язык резюме: EN." in user_text and "технических и проектных" in user_text:
+                return _make_fake_llm_response({"items": []})
+            return _make_fake_llm_response({
                 "target_query": "Java",
                 "search_queries": ["Java", "Kotlin"],
                 "linkedin_queries": ["Senior Java Engineer", "Kotlin Backend"],
                 "city": "Remote",
                 "only_remote": True,
-            }),
-        ]
-
-        all_responses = iter(ru_responses + en_responses)
+            })
 
         with patch.object(app_server, "PROJECT_DIR", self.project_dir), \
-             patch("core.llm.safe_chat_completion", side_effect=lambda *a, **kw: next(all_responses)), \
+             patch("core.llm.safe_chat_completion", side_effect=fake_safe_chat), \
              patch("core.llm.hardware_inference_lock") as mock_lock:
             mock_lock.return_value.__enter__.return_value = None
             mock_lock.return_value.__exit__.return_value = False
@@ -678,6 +695,106 @@ class TestOnboardingFlow(unittest.TestCase):
             self.assertEqual(li_res["market_scope"], "rf_domestic")
             self.assertEqual(li_res["work_format"], "rf_domestic")
             self.assertFalse(li_res["has_visa_or_citizenship_barrier"])
+
+    def test_onboarding_skips_hr_chunks_when_all_topics_covered_and_sync_avoids_composite_dups(self):
+        onboarding.ensure_local_workspace_initialized(self.project_dir)
+        cfg = {
+            "lm_studio_url": "http://127.0.0.1:11434/v1",
+            "model_name": "qwen4-35b-a3b",
+            "vision_model": "qwen4-35b-a3b",
+        }
+        (self.project_dir / "config.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        initial_qa = {
+            "answers": [
+                {
+                    "keywords": ["город проживания", "локация", "current location"],
+                    "answer": "Для РФ: Россия; для зарубежных компаний: Вьетнам.",
+                    "auto_learned": False,
+                    "needs_review": False,
+                    "source_questions": [],
+                },
+                {
+                    "keywords": ["зарплатные ожидания", "salary expectations"],
+                    "answer": "От 150 000 руб на руки (или от 2 200 USD net).",
+                    "auto_learned": False,
+                    "needs_review": False,
+                    "source_questions": [],
+                },
+            ]
+        }
+        (self.project_dir / "qa_answers.json").write_text(json.dumps(initial_qa, ensure_ascii=False), encoding="utf-8")
+
+        # 1) _select_missing_hr_checklist_items_with_llm возвращает [] -> ни один HR-чанк не генерируется
+        with patch(
+            "core.llm.safe_chat_completion",
+            return_value=_make_fake_llm_response({"missing_indices": []}),
+        ):
+            missing = onboarding._select_missing_hr_checklist_items_with_llm(cfg, initial_qa["answers"], "en")
+        self.assertEqual(missing, [])
+
+        # 2) Синхронизация суб-полей city_en / salary_expectation_usd не плодит дубли и не затирает комбинированные ответы
+        qa_copy = json.loads(json.dumps(initial_qa))
+        changed_city = onboarding._sync_candidate_field_to_qa(qa_copy, "city_en", "Moscow")
+        changed_sal = onboarding._sync_candidate_field_to_qa(qa_copy, "salary_expectation_usd", "from 2200 USD")
+        self.assertFalse(changed_city)
+        self.assertFalse(changed_sal)
+        self.assertEqual(len(qa_copy["answers"]), 2)
+        self.assertIn("Вьетнам", qa_copy["answers"][0]["answer"])
+
+    def test_api_qa_deduplicate_endpoint_end_to_end(self):
+        onboarding.ensure_local_workspace_initialized(self.project_dir)
+        cfg = {
+            "lm_studio_url": "http://127.0.0.1:1235/v1",
+            "model_name": "qwen4-35b-a3b",
+            "vision_model": "qwen4-35b-a3b",
+        }
+        (self.project_dir / "config.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        qa_init = {
+            "answers": [
+                {
+                    "keywords": ["фио", "full name"],
+                    "answer": "Александр Линдеманн / Aleksandr Lindemann",
+                    "auto_learned": False,
+                    "needs_review": False,
+                    "source_questions": ["Ваше ФИО?"],
+                },
+                {
+                    "keywords": ["обращение", "preferred name"],
+                    "answer": "Александр Линдеманн",
+                    "auto_learned": True,
+                    "needs_review": False,
+                    "source_questions": ["Как к вам обращаться?"],
+                },
+            ]
+        }
+        (self.project_dir / "qa_answers.json").write_text(json.dumps(qa_init, ensure_ascii=False), encoding="utf-8")
+
+        dedup_llm_resp = _make_fake_llm_response({
+            "groups": [
+                {
+                    "keep_index": 0,
+                    "remove_indices": [1],
+                    "merged_answer": "Александр Линдеманн / Aleksandr Lindemann",
+                    "merged_keywords": ["фио", "full name", "обращение", "preferred name"],
+                    "reason": "Дубли ФИО и обращения",
+                }
+            ]
+        })
+
+        with patch.object(app_server, "PROJECT_DIR", self.project_dir), \
+             patch("core.llm.safe_chat_completion", return_value=dedup_llm_resp):
+            app_server._sync_profile_paths()
+            client = TestClient(app_server.app)
+            resp = client.post("/api/qa/deduplicate")
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["before_count"], 2)
+        self.assertEqual(body["after_count"], 1)
+        self.assertEqual(body["removed_count"], 1)
+        self.assertEqual(len(body["answers"]), 1)
+        self.assertIn("Как к вам обращаться?", body["answers"][0]["source_questions"])
 
 
 if __name__ == "__main__":

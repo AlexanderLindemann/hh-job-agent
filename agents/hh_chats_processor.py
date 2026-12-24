@@ -1935,16 +1935,18 @@ def process_unread_chats_phase(page, llm_client, model_name, resume_text, qa_cfg
                         print(f"   ✉{msg_label}")
                         try:
                             core_llm.log_question_to_queue(incoming_text[:200], final_reply_text, source="hh_chat_reply")
-                            q_for_learn = (q_summary or incoming_text[:300]).strip()
-                            core_llm.auto_learn_and_save_qa_answer(
-                                llm_client,
-                                model_name,
-                                q_for_learn,
-                                final_reply_text,
-                                candidate_cfg=candidate_cfg,
-                                qa_cfg=qa_cfg,
-                                chosen_option=final_reply_text if is_option_choice else None,
-                            )
+                            user_edited_reply = (final_reply_text != chosen_val)
+                            if user_edited_reply or analysis.get("covered_by_existing_qa") is not True:
+                                q_for_learn = (q_summary or incoming_text[:300]).strip()
+                                core_llm.auto_learn_and_save_qa_answer(
+                                    llm_client,
+                                    model_name,
+                                    q_for_learn,
+                                    final_reply_text,
+                                    candidate_cfg=candidate_cfg,
+                                    qa_cfg=qa_cfg,
+                                    chosen_option=final_reply_text if is_option_choice else None,
+                                )
                         except Exception:
                             pass
                         notify_user_macos("HH.ru ✉Ответ отправлен!", f"{co}: {final_reply_text[:60]}")
@@ -2478,16 +2480,18 @@ def _process_single_reminder_chat(
                     print(f"   ✉{msg_label}")
                     try:
                         core_llm.log_question_to_queue(incoming_text[:200], final_reply_text, source="hh_chat_reply")
-                        q_for_learn = (q_summary or incoming_text[:300]).strip()
-                        core_llm.auto_learn_and_save_qa_answer(
-                            llm_client,
-                            model_name,
-                            q_for_learn,
-                            final_reply_text,
-                            candidate_cfg=candidate_cfg,
-                            qa_cfg=qa_cfg,
-                            chosen_option=final_reply_text if is_option_choice else None,
-                        )
+                        user_edited_reply = (final_reply_text != chosen_val)
+                        if user_edited_reply or analysis.get("covered_by_existing_qa") is not True:
+                            q_for_learn = (q_summary or incoming_text[:300]).strip()
+                            core_llm.auto_learn_and_save_qa_answer(
+                                llm_client,
+                                model_name,
+                                q_for_learn,
+                                final_reply_text,
+                                candidate_cfg=candidate_cfg,
+                                qa_cfg=qa_cfg,
+                                chosen_option=final_reply_text if is_option_choice else None,
+                            )
                     except Exception:
                         pass
                     notify_user_macos("HH.ru ✉Ответ отправлен!", f"{co}: {final_reply_text[:60]}")

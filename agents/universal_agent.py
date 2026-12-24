@@ -167,6 +167,7 @@ EXTRACT_DOM_JS = """(startId) => {
     }
 
     const items = [];
+    const itemNodes = [];
     let idx = startId;
 
     function isNodeVisible(node) {
@@ -689,7 +690,7 @@ EXTRACT_DOM_JS = """(startId) => {
         const isOffScreenRect = (absRightPre <= -100 || absLeftPre >= (docWPre + 500) || absBottomPre <= -100);
 
         let hasVisibleLabel = false;
-        if (isToggle && (!isVis || rect.width <= 0 || rect.height <= 0 || isOffScreenRect)) {
+        if ((isToggle || isFile) && (!isVis || rect.width <= 0 || rect.height <= 0 || isOffScreenRect)) {
             const elRoot = el.getRootNode ? el.getRootNode() : document;
             if (el.id) {
                 const forSel = `label[for="${CSS.escape(el.id)}"]`;
@@ -699,6 +700,29 @@ EXTRACT_DOM_JS = """(startId) => {
             if (!hasVisibleLabel) {
                 const pLbl = el.closest('label');
                 if (pLbl && isNodeVisible(pLbl)) hasVisibleLabel = true;
+            }
+        }
+
+        // Условно скрытый input[type="file"] внутри секции с display:none / visibility:hidden / [hidden]
+        // (например, скрытое поле документа в Avature/Emirates) не должен попадать в список активных полей;
+        // при этом стилизованный скрытый input[type="file"] внутри ВИДИМОГО виджета/лейбла сохраняется.
+        if (isFile && !isVis && !hasVisibleLabel) {
+            let fileAncHidden = false;
+            let pFile = el.parentElement;
+            for (let d = 0; d < 10 && pFile && pFile !== document.body; d++) {
+                if (pFile.hasAttribute('hidden')) {
+                    fileAncHidden = true;
+                    break;
+                }
+                const pcs = window.getComputedStyle(pFile);
+                if (pcs.display === 'none' || pcs.visibility === 'hidden') {
+                    fileAncHidden = true;
+                    break;
+                }
+                pFile = pFile.parentElement;
+            }
+            if (fileAncHidden) {
+                continue;
             }
         }
 
@@ -749,7 +773,11 @@ EXTRACT_DOM_JS = """(startId) => {
         idx++;
         el.setAttribute('data-agent-id', String(idx));
 
-        let text = (el.innerText || el.textContent || el.getAttribute('value') || el.getAttribute('placeholder') || '').trim().replace(/\\s+/g, ' ');
+        let text = (
+            origTag === 'input' || origTag === 'textarea'
+                ? (el.value || el.getAttribute('placeholder') || '')
+                : (el.innerText || el.textContent || el.getAttribute('value') || el.getAttribute('placeholder') || '')
+        ).trim().replace(/\\s+/g, ' ');
         if (text.length > 80) text = text.slice(0, 80) + '...';
 
         let label = findFieldLabel(el);
@@ -764,16 +792,35 @@ EXTRACT_DOM_JS = """(startId) => {
         // Распознавание кастомных combobox / pickers (включая селекторы кода страны телефона и autocomplete select-инпуты)
         const placeholderRe = /^(select|choose|none|--|no selection|bitte wahlen|bitte wählen|выберите|выбрать|wybierz|sélectionner|seleccionar|kies|\\?)/i;
         const clsStr = (typeof el.className === 'string' ? el.className : '').toLowerCase();
-        const phoneWrap = el.closest('.iti, .react-tel-input, .PhoneInput, [class*="phone-input" i], [class*="tel-input" i], [class*="phone" i]');
-        let hasSiblingTelInput = Boolean(phoneWrap && phoneWrap.querySelector('input[type="tel"], input[name*="phone" i], input[id*="phone" i]'));
+        const phoneWrapSel = '.iti, .react-tel-input, .PhoneInput, [class*="phone-input" i], [class*="tel-input" i], [class*="phone" i]';
+        const telInputSel = 'input[type="tel"], input[name*="phone" i], input[id*="phone" i]';
+        const dialCodeRe = /(?:^|[\\s(])(\\+\\d{1,4})(?=[\\s)\\-:]|$)/;
+        // Обходим предков вверх (до 12 уровней, не выходя за form/main и <=4 контролов):
+        // на Greenhouse <div class="phone-input__country"> матчит [class*="phone-input"], но НЕ содержит
+        // <input type="tel">, который лежит на уровень выше в <fieldset class="phone-input">.
+        let hasSiblingTelInput = false;
+        let pWrap = el.parentElement;
+        for (let d = 0; d < 12 && pWrap && pWrap !== document.body && pWrap !== document.documentElement; d++) {
+            const pTag = (pWrap.tagName || '').toLowerCase();
+            if (pTag === 'form' || pTag === 'main') break;
+            if (countFormControls(pWrap) > 4) break;
+            const sibTel = pWrap.querySelector(telInputSel);
+            if (sibTel && sibTel !== el && pWrap.matches(phoneWrapSel)) {
+                hasSiblingTelInput = true;
+                break;
+            }
+            pWrap = pWrap.parentElement;
+        }
         // Универсальное структурное распознавание нативного <select> с диал-кодами (+1, +49, +381...)
         // рядом с <input type="tel"> в Tailwind/кастомных формах без спец-классов (.iti/.PhoneInput).
         let isNativePhonePrefixSelect = false;
-        if (origTag === 'select') {
+        if (!hasSiblingTelInput && origTag === 'select') {
             let pTel = el.parentElement;
-            for (let d = 0; d < 2 && pTel && pTel !== document.body; d++) {
-                if (countFormControls(pTel) <= 3 && pTel.querySelector('input[type="tel"]')) {
-                    const dialCodeOpts = Array.from(el.options || []).filter(o => /(?:^|\\s)\\+\\d{1,4}(?:\\s|$)/.test((o.text || o.value || '').trim()));
+            for (let d = 0; d < 4 && pTel && pTel !== document.body && pTel !== document.documentElement; d++) {
+                const pTag = (pTel.tagName || '').toLowerCase();
+                if (pTag === 'form' || pTag === 'main') break;
+                if (countFormControls(pTel) <= 3 && pTel.querySelector(telInputSel)) {
+                    const dialCodeOpts = Array.from(el.options || []).filter(o => dialCodeRe.test((o.text || o.value || '').trim()));
                     if (dialCodeOpts.length >= 2) {
                         hasSiblingTelInput = true;
                         isNativePhonePrefixSelect = true;
@@ -792,8 +839,10 @@ EXTRACT_DOM_JS = """(startId) => {
         const isAutocompleteSelectInput = Boolean(
             origTag === 'input' &&
             ['', 'text', 'search'].includes(typeLower) &&
-            el.getAttribute('autocomplete') === 'off' &&
-            placeholder && placeholderRe.test(placeholder.trim())
+            (
+                (el.getAttribute('autocomplete') === 'off' && placeholder && placeholderRe.test(placeholder.trim())) ||
+                Boolean(el.closest('.select2-selection, [role="combobox"]'))
+            )
         );
         const isCombobox = (
             el.getAttribute('aria-haspopup') === 'listbox' ||
@@ -839,22 +888,33 @@ EXTRACT_DOM_JS = """(startId) => {
                 }
             }
         } else if (isCombobox && origTag !== 'input') {
-            const dpAttr = el.getAttribute('data-placeholder');
-            const dpChild = el.querySelector('[data-placeholder]');
-            const dpChildVis = (dpChild && isNodeVisible(dpChild))
-                ? (dpChild.innerText || dpChild.textContent || '').trim().replace(/\\s+/g, ' ')
-                : '';
-            const hasPlaceholderAttr = (dpAttr !== null && (dpAttr === '' || dpAttr === text)) || (!!dpChildVis && dpChildVis === text);
-            if (hasPlaceholderAttr || !text || placeholderRe.test(text)) {
-                cbPlaceholder = text || cbPlaceholder;
-                val = '';
-            } else if (text) {
-                val = text;
+            const s2Choices = Array.from(el.querySelectorAll('.select2-selection__choice')).filter(isNodeVisible);
+            if (s2Choices.length > 0) {
+                const choiceVals = s2Choices
+                    .map(ch => (ch.innerText || ch.textContent || '').replace(/^[×x\u00d7]\\s*/, '').trim().replace(/\\s+/g, ' '))
+                    .filter(Boolean);
+                if (choiceVals.length > 0) {
+                    val = choiceVals.join(', ');
+                }
+            }
+            if (!val) {
+                const dpAttr = el.getAttribute('data-placeholder');
+                const dpChild = el.querySelector('[data-placeholder]');
+                const dpChildVis = (dpChild && isNodeVisible(dpChild))
+                    ? (dpChild.innerText || dpChild.textContent || '').trim().replace(/\\s+/g, ' ')
+                    : '';
+                const hasPlaceholderAttr = (dpAttr !== null && (dpAttr === '' || dpAttr === text)) || (!!dpChildVis && dpChildVis === text);
+                if (hasPlaceholderAttr || !text || placeholderRe.test(text)) {
+                    cbPlaceholder = text || cbPlaceholder;
+                    val = '';
+                } else if (text) {
+                    val = text;
+                }
             }
         } else if (isCombobox && origTag === 'input' && !val) {
-            const chipSel = '[class*="single-value" i], [class*="singleValue" i], [class*="selected-value" i], [class*="selectedValue" i], [class*="chip" i], .iti__selected-dial-code, .selected-flag[title]';
+            const chipSel = '[class*="single-value" i], [class*="singleValue" i], [class*="selected-value" i], [class*="selectedValue" i], [class*="chip" i], .select2-selection__choice, .iti__selected-dial-code, .selected-flag[title]';
             const ctrlRoots = [];
-            const explicitCtrl = el.closest('[class*="value-container" i], [class*="control" i], .iti, .react-tel-input, .PhoneInput');
+            const explicitCtrl = el.closest('[class*="value-container" i], [class*="control" i], .select2-selection, .select2-container, .iti, .react-tel-input, .PhoneInput');
             if (explicitCtrl && countFormControls(explicitCtrl) <= 2) ctrlRoots.push(explicitCtrl);
             let anc = el.parentElement;
             for (let depth = 0; depth < 4 && anc && anc !== document.body; depth++) {
@@ -864,11 +924,13 @@ EXTRACT_DOM_JS = """(startId) => {
                 anc = anc.parentElement;
             }
             for (const cbWrap of ctrlRoots) {
-                const chip = cbWrap.querySelector(chipSel);
-                if (chip && isNodeVisible(chip)) {
-                    const chipTxt = (chip.innerText || chip.textContent || chip.getAttribute('title') || '').trim().replace(/\\s+/g, ' ');
-                    if (chipTxt && !placeholderRe.test(chipTxt)) {
-                        val = chipTxt;
+                const chips = Array.from(cbWrap.querySelectorAll(chipSel)).filter(isNodeVisible);
+                if (chips.length > 0) {
+                    const chipTexts = chips
+                        .map(ch => (ch.innerText || ch.textContent || ch.getAttribute('title') || '').replace(/^[×x\u00d7]\\s*/, '').trim().replace(/\\s+/g, ' '))
+                        .filter(t => t && !placeholderRe.test(t));
+                    if (chipTexts.length > 0) {
+                        val = chipTexts.join(', ');
                         break;
                     }
                 }
@@ -878,7 +940,7 @@ EXTRACT_DOM_JS = """(startId) => {
             isPhoneCountryPicker ||
             isNativePhonePrefixSelect ||
             (isCombobox && hasSiblingTelInput) ||
-            (isCombobox && /^\\+\\d{1,4}$/.test(val))
+            (isCombobox && dialCodeRe.test(val))
         );
         if (isCombobox && val && error && el.validity && el.validity.valueMissing && error === el.validationMessage) {
             error = '';
@@ -1197,6 +1259,24 @@ EXTRACT_DOM_JS = """(startId) => {
         const inActiveModal = Boolean(activeModalRoot && activeModalRoot.contains(el));
         const inFloatingPortal = Boolean(activeModalRoot && el.closest('[role="listbox"], [role="menu"], [data-radix-popper-content-wrapper]'));
 
+        const patternAttr = (el.getAttribute('pattern') || '').trim().slice(0, 60);
+        let hintText = '';
+        const descIds = (el.getAttribute('aria-describedby') || '').trim();
+        if (descIds) {
+            const elRootDesc = el.getRootNode ? el.getRootNode() : document;
+            const descParts = [];
+            for (const dId of descIds.split(/\\s+/)) {
+                const dNode = _getByIdDeep(dId, elRootDesc);
+                if (dNode && isNodeVisible(dNode) && !isErrorLikeNode(dNode)) {
+                    const dt = (dNode.innerText || dNode.textContent || '').trim().replace(/\\s+/g, ' ');
+                    if (dt && dt !== error && dt !== label && dt.length <= 140) {
+                        descParts.push(dt);
+                    }
+                }
+            }
+            hintText = descParts.join(' ').slice(0, 120);
+        }
+
         items.push({
             id: idx,
             tag: tag,
@@ -1207,6 +1287,8 @@ EXTRACT_DOM_JS = """(startId) => {
             label: label,
             value: val,
             placeholder: cbPlaceholder,
+            pattern: patternAttr,
+            hint: hintText,
             maxLength: maxLen,
             domKey: domKey,
             expanded: isExpanded,
@@ -1223,6 +1305,8 @@ EXTRACT_DOM_JS = """(startId) => {
             fileContext: fileContext,
             isCombobox: isCombobox,
             isPhonePrefix: isPhonePrefix,
+            hasSeparatePhonePrefix: false,
+            phonePrefixDialCode: '',
             contenteditable: isContentEditable,
             options: options,
             inNavOrFooter: inNavOrFooter,
@@ -1231,6 +1315,77 @@ EXTRACT_DOM_JS = """(startId) => {
             y: absY,
             inViewport: inViewport
         });
+        itemNodes.push(el);
+    }
+
+    // Пост-проход: связываем поля телефона (type=tel / EXPECTS=PHONE) с отдельным селектором
+    // или статическим префиксом кода страны (+84, +1 и т.д.) в том же контейнере.
+    const postDialExtractRe = /(?:^|[\\s(])(\\+\\d{1,4})(?=[\\s)\\-:]|$)/;
+    const postExactDialRe = /^\\+\\d{1,4}$/;
+    for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.expects !== 'PHONE' && (it.type || '').toLowerCase() !== 'tel') continue;
+        const telNode = itemNodes[i];
+        if (!telNode) continue;
+
+        let pairedPrefix = false;
+        let pairedDial = '';
+
+        const telContainers = [];
+        let ancT = telNode.parentElement;
+        for (let d = 0; d < 12 && ancT && ancT !== document.body && ancT !== document.documentElement; d++) {
+            const aTag = (ancT.tagName || '').toLowerCase();
+            if (aTag === 'form' || aTag === 'main') break;
+            if (countFormControls(ancT) > 4) break;
+            telContainers.push(ancT);
+            ancT = ancT.parentElement;
+        }
+        for (let j = 0; j < items.length; j++) {
+            if (i === j || !items[j].isPhonePrefix) continue;
+            const prefNode = itemNodes[j];
+            if (!prefNode) continue;
+            if (telContainers.some(c => c.contains(prefNode))) {
+                pairedPrefix = true;
+                const candTexts = [
+                    items[j].value || '',
+                    items[j].text || '',
+                    prefNode.getAttribute('title') || '',
+                    prefNode.getAttribute('aria-label') || ''
+                ];
+                for (const ct of candTexts) {
+                    const m = postDialExtractRe.exec(String(ct).trim());
+                    if (m) {
+                        pairedDial = m[1];
+                        break;
+                    }
+                }
+                if (pairedDial) break;
+            }
+        }
+        if (!pairedDial) {
+            for (const c of telContainers) {
+                const isExplicitPhoneBox = c.matches('.iti, .react-tel-input, .PhoneInput, [class*="phone-input" i], [class*="tel-input" i]');
+                if (countFormControls(c) > 2 && !isExplicitPhoneBox) continue;
+                const staticNodes = c.querySelectorAll('.iti__selected-dial-code, [class*="dial-code" i], [class*="country-code" i], span, div, p, label');
+                for (const sn of staticNodes) {
+                    if (sn === telNode || sn.contains(telNode) || telNode.contains(sn)) continue;
+                    if (sn.closest('[role="listbox"], [role="option"], ul.iti__country-list')) continue;
+                    const isExplicitDialEl = sn.matches('.iti__selected-dial-code, [class*="dial-code" i], [class*="country-code" i]');
+                    if (sn.children && sn.children.length > 0 && !isExplicitDialEl) continue;
+                    if (!isNodeVisible(sn)) continue;
+                    const st = (sn.innerText || sn.textContent || '').trim();
+                    if (postExactDialRe.test(st)) {
+                        pairedPrefix = true;
+                        pairedDial = st;
+                        break;
+                    }
+                }
+                if (pairedDial) break;
+            }
+        }
+
+        it.hasSeparatePhonePrefix = pairedPrefix;
+        it.phonePrefixDialCode = pairedDial;
     }
 
     // Детект открытого выпадающего списка (dropdown/listbox/popover) и его прокручиваемости / поиска
@@ -1489,6 +1644,16 @@ def format_elements_for_llm(
                 parts.append("[COMBOBOX_PICKER: CLICK or SELECT to choose option]")
         if e.get("isPhonePrefix"):
             parts.append("[PHONE_COUNTRY_PREFIX: part of Phone field, NOT general address]")
+        if e.get("hasSeparatePhonePrefix"):
+            p_dial = (e.get("phonePrefixDialCode") or "").strip()
+            if p_dial:
+                parts.append(
+                    f"[PHONE_LOCAL_ONLY: country code '{p_dial}' is already in the separate prefix field — enter ONLY local digits without '{p_dial}']"
+                )
+            else:
+                parts.append(
+                    "[PHONE_LOCAL_ONLY: separate country code field exists — select country code there first, enter ONLY local digits here without +country code]"
+                )
         if e.get("visionConfirmed"):
             parts.append(f"[VISION_CONFIRMED: '{str(e['visionConfirmed'])[:35]}' — DO NOT RE-EDIT]")
         if (e.get("contenteditable")):
@@ -1499,8 +1664,19 @@ def format_elements_for_llm(
             parts.append(f"[FILE_UPLOAD_SECTION: \"{e['fileContext'][:120]}\"]")
         if e.get("maxLength"):
             parts.append(f"[MAX_LEN: {e['maxLength']}]")
+        is_text_like_input = (
+            (e.get("tag") or "").lower() in ("input", "textarea")
+            and (e.get("type") or "").lower() not in ("checkbox", "radio", "file", "submit", "button", "reset", "hidden")
+            and not e.get("isCombobox")
+        )
+        if is_text_like_input and e.get("placeholder"):
+            parts.append(f"placeholder='{str(e['placeholder'])[:50]}'")
+        if e.get("pattern"):
+            parts.append(f"pattern='{str(e['pattern'])[:50]}'")
+        if e.get("hint"):
+            parts.append(f"hint='{str(e['hint'])[:100]}'")
         if e.get("error"):
-            parts.append(f"[ERROR: '{e['error'][:50]}']")
+            parts.append(f"[ERROR: '{e['error'][:80]}']")
         if e.get("disabled"):
             parts.append("[DISABLED]")
         elif (
@@ -1545,8 +1721,15 @@ def format_elements_for_llm(
                 parts.append("[CHECKED]")
         val_cmp = str(e.get("value") or "").strip()
         txt_cmp = str(e.get("text") or "").strip()
+        ph_cmp = str(e.get("placeholder") or "").strip()
         is_select_with_opts = ((e.get("tag") or "").lower() == "select" and bool(e.get("options")))
-        if txt_cmp and txt_cmp != (e.get("label") or "").strip() and txt_cmp != val_cmp and not is_select_with_opts:
+        if (
+            txt_cmp
+            and txt_cmp != (e.get("label") or "").strip()
+            and txt_cmp != val_cmp
+            and not is_text_like_input
+            and not is_select_with_opts
+        ):
             parts.append(f"text='{txt_cmp[:50]}'")
         if e.get("options"):
             parts.append(f"options={e['options'][:18]}")
@@ -2345,6 +2528,7 @@ def run_universal_react_agent(
         load_qa_answers,
         get_candidate_phone_info,
         get_candidate_own_identifiers,
+        get_candidate_date_of_birth,
         _clean_cand_val,
     )
     own_ids = get_candidate_own_identifiers(candidate_cfg, cfg)
@@ -2375,7 +2559,8 @@ def run_universal_react_agent(
     github = own_ids["github"]
     portfolio = own_ids["portfolio"]
     cv_url = own_ids["cv_url"]
-    qa_cfg = load_qa_answers()
+    qa_cfg = qa_cfg if (isinstance(qa_cfg, dict) and isinstance(qa_cfg.get("answers"), list)) else load_qa_answers()
+    date_of_birth = get_candidate_date_of_birth(candidate_cfg, qa_cfg)
 
     dossier_context = build_candidate_knowledge_context(candidate_cfg, lang=effective_lang)
     qa_context = build_qa_knowledge_context(qa_cfg, lang=effective_lang, max_items=None)
@@ -2496,6 +2681,7 @@ def run_universal_react_agent(
     vision_confirmed_fields: Dict[str, str] = {}
     vision_confirmed_meta: Dict[str, Dict[str, Any]] = {}
     vision_unconfirmed_sigs: Set[str] = set()
+    vision_unconfirmed_notes: Dict[str, str] = {}
     checkbox_group_states: Dict[str, Dict[str, Any]] = {}
     vision_form_scan: Dict[str, List[str]] = {}
     cached_dropdown_options: Dict[str, List[str]] = {}
@@ -2682,12 +2868,16 @@ def run_universal_react_agent(
                     "y": v_y,
                 }
                 vision_unconfirmed_sigs.discard(sig_v)
+                vision_unconfirmed_notes.pop(sig_v, None)
                 if v_el.get("isPhonePrefix"):
                     vision_confirmed_fields["__phone_prefix__"] = conf_txt
             elif v_status == "unconfirmed":
                 vision_confirmed_fields.pop(sig_v, None)
                 vision_confirmed_meta.pop(sig_v, None)
                 vision_unconfirmed_sigs.add(sig_v)
+                v_note_txt = str(v_it.get("note") or "").strip()
+                if v_note_txt:
+                    vision_unconfirmed_notes[sig_v] = v_note_txt[:140]
                 for old_sig in list(vision_confirmed_meta.keys()):
                     meta_old = vision_confirmed_meta.get(old_sig) or {}
                     same_dom_key = bool(v_dom_key and meta_old.get("domKey") == v_dom_key)
@@ -2702,6 +2892,8 @@ def run_universal_react_agent(
                         vision_confirmed_fields.pop(old_sig, None)
                         vision_confirmed_meta.pop(old_sig, None)
                         vision_unconfirmed_sigs.add(old_sig)
+                        if v_note_txt:
+                            vision_unconfirmed_notes[old_sig] = v_note_txt[:140]
                 if v_el.get("isPhonePrefix"):
                     vision_confirmed_fields.pop("__phone_prefix__", None)
                 if matched_exec.get("dom_status") in ("DONE", "DOM_CHANGED"):
@@ -2918,10 +3110,11 @@ Respond strictly in valid JSON:
         return nav_sys
 
     def _get_form_system_prompt() -> str:
-        cache_key = ("form", effective_lang, vacancy_title, company, pdf_path, cover_letter)
+        cache_key = ("form", effective_lang, vacancy_title, company, pdf_path, cover_letter, date_of_birth)
         cached = _system_prompt_cache.get(cache_key)
         if cached is not None:
             return cached
+        dob_ref_line = f"- Date of Birth (from Q&A / Profile): {date_of_birth}\n" if date_of_birth else ""
         form_sys = f"""You are an autonomous job applicant agent acting on behalf of {name_en if not is_ru else name_ru}.
 Your goal is to apply for the vacancy "{vacancy_title}" at "{company}".
 IMPORTANT: The website, form labels, buttons, dropdown options, and notices may be in ANY language (English, Russian, German, Polish, French, Spanish, Dutch, etc.). Understand every element semantically regardless of language.
@@ -2932,7 +3125,7 @@ QUICK CONTACT REFERENCE (Current site language profile: {effective_lang.upper()}
 - Preferred Name for this form ({effective_lang.upper()}): First Name="{first_name}", Last Name="{last_name}", Full Name="{name_ru if is_ru else name_en}"
 - Email: {email}
 - Phone: {phone} (local digits without country code: {phone_digits})
-- Resume File (for upload): {pdf_path}
+{dob_ref_line}- Resume File (for upload): {pdf_path}
 - Resume / CV URL (Ссылка на резюме): {cv_url}
 - Portfolio / Website URL: {portfolio}
 - LinkedIn URL: {linkedin} | GitHub URL: {github}
@@ -3008,7 +3201,12 @@ DECISION RULES:
    - [EXPECTS: URL] & LINK FIELDS: Match the field's meaning! For a Resume/CV link ("Ссылка на резюме", "Resume link", "CV URL"), fill {cv_url or '(omit if optional and empty)'}. For LinkedIn, fill {linkedin or '(omit if optional and empty)'}. For GitHub / Social links ("Ссылки на соцсети"), fill {github or linkedin or '(omit if optional and empty)'}. For generic Website/Portfolio, fill {portfolio or '(omit if optional and empty)'}. NEVER write "yes"/"no".
    - [EXPECTS: RESUME_FILE]: Use action 'upload' to attach {pdf_path}. If the page has SEVERAL file-upload widgets ([EXPECTS: RESUME_FILE]), tell them apart by [FILE_UPLOAD_SECTION: ...]: the resume PDF goes into the section meant for resume/CV and NEVER into a "Cover letter"/"Motivation letter" widget!
    - [EXPECTS: EMAIL]: Fill {email}.
-   - [EXPECTS: PHONE]: Note that a `Country` / `Phone country code` combobox marked `[PHONE_COUNTRY_PREFIX]` right next to/above `Phone*` is the **phone number prefix**{f' (e.g., `{phone_country_label}`)' if phone_country_label else ''}, NOT a separate mailing address country! Select the candidate's matching phone country prefix{f' (`{phone_country_label}`)' if phone_country_label else ''} in that dropdown FIRST, and then fill {phone_digits} (local digits without repeating the dial code prefix if the prefix selector is separate, or {phone} if there is no separate prefix selector). Once `[PHONE_COUNTRY_PREFIX]` is `[FILLED: ...]` or `[VISION_CONFIRMED: ...]`, DO NOT re-select or touch it again!
+   - [EXPECTS: PHONE]: Note that a `Country` / `Phone country code` combobox/select marked `[PHONE_COUNTRY_PREFIX]` right next to/above `Phone*` is the **phone number prefix**{f' (e.g., `{phone_country_label}`)' if phone_country_label else ''}, NOT a separate mailing address country! Whenever `[PHONE_COUNTRY_PREFIX]` or `[PHONE_LOCAL_ONLY]` is present, select the candidate's matching phone country prefix{f' (`{phone_country_label}`)' if phone_country_label else ''} in `[PHONE_COUNTRY_PREFIX]` FIRST (if not yet filled) and enter ONLY `{phone_digits}` (local digits WITHOUT `+`/country code!) into the main phone field — NEVER repeat the country code (e.g. `+84`) inside the main phone field when a separate country code field exists! Use full `{phone}` ONLY when there is NO separate country code field. Once `[PHONE_COUNTRY_PREFIX]` is `[FILLED: ...]` or `[VISION_CONFIRMED: ...]`, DO NOT re-select or touch it again!
+   - DATE & FORMATTED INPUTS (CRITICAL): Use the candidate's EXACT Date of Birth from QUICK CONTACT REFERENCE / Q&A (never invent a date when Date of Birth is provided!). ALWAYS inspect `placeholder='...'`, `pattern='...'`, `hint='...'`, and any validation `[ERROR: ...]` on date/masked fields and convert the date to match the EXACT format mask (order, separator, and year digit count!):
+     * `dd/mm/yy` or `DD/MM/YY` -> **2-digit year** (e.g. `05/03/90`, NEVER 4-digit `05/03/1990`!).
+     * `dd/mm/yyyy` or `DD/MM/YYYY` -> 4-digit year (e.g. `05/03/1990`).
+     * `mm/dd/yy` -> `03/05/90`; `mm/dd/yyyy` -> `03/05/1990`; `yyyy-mm-dd` or `<input type='date'>` -> `1990-03-05`.
+     * Never ignore a `yy` vs `yyyy` distinction or separator (`/` vs `-` vs `.`)! If a field has an error mentioning a required format (e.g. `The date must have this format: DD/MM/YY`), immediately rewrite the value in that exact format.
 8. CONSENT CHECKBOXES: Check affirmative consent/privacy checkboxes; leave optional newsletter/marketing checkboxes unchecked.
 9. AVOID LOOPS & PROCEED TO SUBMIT:
    - If fields are marked `[FILLED: ...]`, `[CHECKED]`, or `[VISION_CONFIRMED: ...]`, DO NOT re-fill or re-select them! Only touch them if there is an active `[ERROR: ...]` or Vision explicitly reported `НЕ ПОДТВЕРЖДЕНО` on the previous step!
@@ -3454,8 +3652,10 @@ Respond strictly in valid JSON:
                     f"CONFIRMED [{e['id']}] '{e_lbl}' = {str(conf_val)[:60]} — already verified by the vision model, do NOT re-fill this field"
                 )
             elif e_sig in vision_unconfirmed_sigs:
+                v_note_fb = vision_unconfirmed_notes.get(e_sig) or ""
+                note_part = f" (Vision note: '{v_note_fb}')" if v_note_fb else ""
                 vision_feedback_lines.append(
-                    f"NOT CONFIRMED [{e['id']}] '{e_lbl}' — the vision model could not verify the value; re-check it on screen and fix it with a different strategy if needed"
+                    f"NOT CONFIRMED [{e['id']}] '{e_lbl}'{note_part} — the vision model could not verify the value; re-check it on screen and fix it with a different strategy or format if needed"
                 )
         for gk, g_state in checkbox_group_states.items():
             if str(g_state.get("status") or "").lower().strip() != "in_progress":
@@ -4231,6 +4431,8 @@ INTERACTIVE ELEMENTS:
                         "intended_value": res.intended_value,
                         "selected_value": res.selected_value,
                         "available_options": eff_avail_opts,
+                        "placeholder": str(f_el.get("placeholder") or ""),
+                        "format_hint": str(f_el.get("pattern") or f_el.get("hint") or ""),
                         "dom_status": res.status,
                         "detail": res.detail,
                         "strategy_id": res.strategy_id,
@@ -4247,6 +4449,8 @@ INTERACTIVE ELEMENTS:
                         "intended_value": res.intended_value,
                         "selected_value": res.selected_value,
                         "available_options": eff_avail_opts,
+                        "placeholder": str(f_el.get("placeholder") or ""),
+                        "format_hint": str(f_el.get("pattern") or f_el.get("hint") or ""),
                         "dom_status": res.status,
                         "detail": res.detail,
                         "strategy_id": res.strategy_id,
@@ -4682,6 +4886,8 @@ INTERACTIVE ELEMENTS:
                     single_executed_for_vision = [{
                         "element_id": eid, "action_name": fill_res.action_name,
                         "field_label": fill_res.field_label, "intended_value": fill_res.intended_value,
+                        "placeholder": str(target_el.get("placeholder") or ""),
+                        "format_hint": str(target_el.get("pattern") or target_el.get("hint") or ""),
                         "dom_status": fill_res.status, "detail": fill_res.detail,
                         "strategy_id": fill_res.strategy_id, "y": target_el.get("y"),
                     }]

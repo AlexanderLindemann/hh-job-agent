@@ -1244,17 +1244,18 @@ def _process_telegram_chat_dialogue(
 
         print(f"[@{clean_target}] Ответ отправлен и подтверждён в чате!")
         db.log_employer_question(q_summary, reply_text, source="telegram_chat")
-        try:
-            core_llm.auto_learn_and_save_qa_answer(
-                llm_client,
-                model_name,
-                q_summary,
-                reply_text,
-                candidate_cfg=candidate_cfg,
-                qa_cfg=qa_cfg,
-            )
-        except Exception:
-            pass
+        if analysis.get("covered_by_existing_qa") is not True:
+            try:
+                core_llm.auto_learn_and_save_qa_answer(
+                    llm_client,
+                    model_name,
+                    q_summary,
+                    reply_text,
+                    candidate_cfg=candidate_cfg,
+                    qa_cfg=qa_cfg,
+                )
+            except Exception:
+                pass
         _notify_telegram_event("Telegram Ответ отправлен", f"{open_info}: {q_summary[:70]}")
         base_state.update({
             "status": "replied",

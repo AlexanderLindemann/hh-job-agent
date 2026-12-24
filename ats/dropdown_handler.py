@@ -32,8 +32,10 @@ _NO_OPTIONS_MARKERS = (
     "no results",
     "nothing found",
     "no matches",
-    "loading...",
-    "загрузка...",
+    "loading",
+    "searching",
+    "загрузка",
+    "поиск",
     "нет вариантов",
     "ничего не найдено",
     "type to search",
@@ -41,7 +43,7 @@ _NO_OPTIONS_MARKERS = (
 
 
 def _is_placeholder_or_empty_marker(text: str) -> bool:
-    low = re.sub(r"\s+", " ", (text or "").strip()).lower()
+    low = re.sub(r"\s+", " ", (text or "").replace("\u2026", "...").strip()).lower()
     if not low:
         return True
     return any(m == low or low.startswith(m) for m in _NO_OPTIONS_MARKERS)
@@ -405,30 +407,33 @@ def select_dropdown_option(
                 // React-Select / custom wrapper chip: input.value часто пуст, а singleValue лежит на 1-3 уровня выше
                 // (.select__value-container / .select__control), а не внутри .select__input-container.
                 let hasChip = false;
-                // Multi-select (react-select): выбор рендерится чипами .multi-value / .multiValue, input.value остаётся пустым
-                const chipSel = '[class*="single-value" i], [class*="singleValue" i], [class*="selected-value" i], [class*="selectedValue" i], [class*="multi-value" i], [class*="multiValue" i], .iti__selected-dial-code, .selected-flag[title]';
+                // Multi-select (react-select / select2): выбор рендерится чипами .multi-value / .select2-selection__choice, input.value остаётся пустым
+                const chipSel = '[class*="single-value" i], [class*="singleValue" i], [class*="selected-value" i], [class*="selectedValue" i], [class*="multi-value" i], [class*="multiValue" i], .select2-selection__choice, .iti__selected-dial-code, .selected-flag[title]';
                 const controlRoots = [];
-                const explicitCtrl = el.closest('[class*="value-container" i], [class*="control" i], .iti, .react-tel-input, .PhoneInput');
+                const explicitCtrl = el.closest('[class*="value-container" i], [class*="control" i], .select2-selection, .select2-container, .iti, .react-tel-input, .PhoneInput');
                 if (explicitCtrl) controlRoots.push(explicitCtrl);
                 let anc = el.parentElement;
                 for (let depth = 0; depth < 4 && anc && anc !== document.body; depth++) {
                     controlRoots.push(anc);
                     anc = anc.parentElement;
                 }
-                // Чипы читаются ВСЕГДА: у multi-select (react-select) выбор виден только по чипам,
+                // Чипы читаются ВСЕГДА: у multi-select (react-select / select2) выбор виден только по чипам,
                 // а input.value и innerText триггера могут оставаться пустыми/плейсхолдером
                 {
                     for (const root of controlRoots) {
                         // Корень с другими полями формы (несколько [data-agent-id]) — чипы в нём
                         // принадлежат чужим полям: не читаем (защита от подмены текста триггера
-                        // чипами соседнего select, напр. у phone country-code picker)
+                        // чипами соседнего select, напр. у phone country-code picker).
+                        // Исключение: Select2-обёртка (.select2-selection / .select2-container),
+                        // внутри которой span[role=combobox] и input.select2-search__field — один контрол.
+                        const isSelfSelect2 = root.matches && root.matches('.select2-selection, .select2-container');
                         const otherIds = new Set(Array.from(root.querySelectorAll('[data-agent-id]')).map(n => n.getAttribute('data-agent-id')));
-                        if (otherIds.size > 1) continue;
+                        if (otherIds.size > 1 && !isSelfSelect2) continue;
                         const seen = new Set();
                         const chipTexts = [];
                         for (const chip of root.querySelectorAll(chipSel)) {
                             if (!isVis(chip)) continue;
-                            const cTxt = (chip.innerText || chip.textContent || chip.getAttribute('title') || '').trim().replace(/\\s+/g, ' ');
+                            const cTxt = (chip.innerText || chip.textContent || chip.getAttribute('title') || '').replace(/^[×x\u00d7]\\s*/, '').trim().replace(/\\s+/g, ' ');
                             if (!cTxt || placeholderRe.test(cTxt) || seen.has(cTxt)) continue;
                             seen.add(cTxt);
                             chipTexts.push(cTxt);
@@ -1255,14 +1260,14 @@ def select_dropdown_option(
         """Вводит поисковый запрос, ждёт появления асинхронного списка, изолирует его и собирает опции."""
         if not _type_search_query(query_str):
             return False, [], []
-        for attempt in range(5):
+        for attempt in range(8):
             _isolate_dropdown_container()
             collected = _collect_options_from_active_dropdown()
             real = [o for o in collected if not _is_placeholder_or_empty_marker(o)]
             if real:
                 return True, collected, real
-            if attempt < 4:
-                active_page.wait_for_timeout(250)
+            if attempt < 7:
+                active_page.wait_for_timeout(300)
         return True, [], []
 
     try:
@@ -1277,7 +1282,7 @@ def select_dropdown_option(
         search_used = False
         exact_idx = _find_exact_match_index(raw_collected, val_str) if real_options else None
 
-        if exact_idx is None and (not real_options or len(real_options) >= 15):
+        if exact_idx is None and (not real_options or len(real_options) >= 15 or dd_profile.get("scrollable") or _find_search_input()):
             typed_ok, filtered_collected, filtered_real = _search_and_collect(val_str)
             if not typed_ok:
                 filtered_collected, filtered_real = [], []
@@ -1295,9 +1300,15 @@ def select_dropdown_option(
                 exact_idx = _find_exact_match_index(raw_collected, val_str)
             elif typed_ok:
                 _clear_search_input_react_safe()
-                _isolate_dropdown_container()
-                raw_collected = _collect_options_from_active_dropdown()
-                real_options = [o for o in raw_collected if not _is_placeholder_or_empty_marker(o)]
+                raw_collected, real_options = [], []
+                for _clr_try in range(6):
+                    _isolate_dropdown_container()
+                    raw_collected = _collect_options_from_active_dropdown()
+                    real_options = [o for o in raw_collected if not _is_placeholder_or_empty_marker(o)]
+                    if real_options:
+                        break
+                    if _clr_try < 5:
+                        active_page.wait_for_timeout(250)
                 exact_idx = _find_exact_match_index(raw_collected, val_str)
 
                 if not real_options and before_st.get("isTextInput") and llm_client is not None:

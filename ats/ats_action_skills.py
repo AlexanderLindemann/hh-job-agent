@@ -254,6 +254,99 @@ def _read_text_value_in_dom(target_frame, eid: int, find_el_js: str) -> Optional
         return None
 
 
+def _dismiss_datepicker_popup_if_open(active_page, target_frame, eid: int, find_el_js: str) -> None:
+    """Закрывает всплывающий календарь (jQuery UI #ui-datepicker-div, flatpickr, react-datepicker и др.)
+    после ввода даты, чтобы попап не перекрывал поля ниже и не засорял DOM ссылками дней месяца.
+    Внутри модального окна bare Escape не нажимается (чтобы не закрыть модал) — кликаем по безопасной
+    неинтерактивной области панели модала."""
+    if not active_page:
+        return
+    try:
+        try:
+            active_page.wait_for_timeout(120)
+        except Exception:
+            pass
+        dp_state = target_frame.evaluate(
+            """(id) => {
+"""
+            + find_el_js
+            + """
+            const isVis = (n) => {
+                if (!n) return false;
+                const r = n.getBoundingClientRect();
+                if (r.width < 40 || r.height < 40) return false;
+                const cs = window.getComputedStyle(n);
+                return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0.05;
+            };
+            const el = _findAgentEl(id);
+            const popups = _queryAllDeep(
+                '#ui-datepicker-div, .ui-datepicker, [class*="datepicker" i], ' +
+                '[class*="flatpickr-calendar" i], [class*="daypicker" i], [class*="calendar-popup" i]'
+            ).filter(n => {
+                if (!n || n === el || (el && n.contains(el))) return false;
+                const tag = (n.tagName || '').toLowerCase();
+                if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'form') return false;
+                if (!isVis(n)) return false;
+                const pos = window.getComputedStyle(n).position;
+                return pos === 'absolute' || pos === 'fixed' || n.id === 'ui-datepicker-div' || n.classList.contains('open');
+            });
+            const hasDpClass = !!(el && (el.classList.contains('hasDatepicker') || (el.getAttribute('type') || '').toLowerCase() === 'date'));
+            if (!popups.length && !hasDpClass) return {open: false};
+            if (el && window.jQuery && typeof window.jQuery(el).datepicker === 'function') {
+                try { window.jQuery(el).datepicker('hide'); } catch (e) {}
+            }
+            if (!popups.length) return {open: false};
+            const inModal = !!(el && el.closest('dialog[open], [aria-modal="true"], [role="dialog"]'));
+            if (inModal) {
+                const modal = el.closest('dialog[open], [aria-modal="true"], [role="dialog"]');
+                let clickTarget = el.parentElement;
+                while (clickTarget && clickTarget !== modal && clickTarget !== document.body) {
+                    const tag = (clickTarget.tagName || '').toLowerCase();
+                    if (['div', 'section', 'form', 'fieldset'].includes(tag)) break;
+                    clickTarget = clickTarget.parentElement;
+                }
+                if (clickTarget && clickTarget !== document.body) {
+                    const opts = {bubbles: true, cancelable: true};
+                    clickTarget.dispatchEvent(new MouseEvent('mousedown', opts));
+                    clickTarget.dispatchEvent(new MouseEvent('mouseup', opts));
+                    clickTarget.dispatchEvent(new MouseEvent('click', opts));
+                }
+                return {open: true, mode: 'modal-click'};
+            }
+            return {open: true, mode: 'escape'};
+        }""",
+            eid,
+        )
+        if isinstance(dp_state, dict) and dp_state.get("open") and dp_state.get("mode") == "escape":
+            # Нажимаем Escape ДО blur(), пока фокус на поле ввода (jQuery UI Datepicker слушает keydown на input),
+            # а если календарь остался открыт (например, сторонний виджет), закрываем безопасным кликом по body.
+            active_page.keyboard.press("Escape")
+            try:
+                active_page.wait_for_timeout(80)
+                still_open = target_frame.evaluate(
+                    """() => {
+                        const d = document.getElementById('ui-datepicker-div');
+                        if (!d) return false;
+                        const cs = window.getComputedStyle(d);
+                        return cs.display !== 'none' && cs.visibility !== 'hidden';
+                    }"""
+                )
+                if still_open:
+                    target_frame.evaluate(
+                        """() => {
+                            const opts = {bubbles: true, cancelable: true};
+                            document.body.dispatchEvent(new MouseEvent('mousedown', opts));
+                            document.body.dispatchEvent(new MouseEvent('mouseup', opts));
+                            document.body.dispatchEvent(new MouseEvent('click', opts));
+                        }"""
+                    )
+                    active_page.wait_for_timeout(60)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def _safe_blur_element(target_frame, eid: int, find_el_js: str) -> None:
     """Безопасно снимает фокус с поля (change + blur) без кликов по другим частям страницы.
 
@@ -286,6 +379,142 @@ def _safe_blur_element(target_frame, eid: int, find_el_js: str) -> None:
         )
     except Exception:
         pass
+
+
+_DIAL_CODE_EXTRACT_RE = re.compile(r"(?:^|[\s(])(\+\d{1,4})(?=[\s)\-:]|$)")
+
+
+def _strip_redundant_dial_code(phone_val: str, dial_code: str) -> str:
+    """Убирает дублирующий международный префикс (+CC) из номера телефона,
+    если такой же код страны уже отображается в отдельном поле/префиксе кода страны."""
+    raw = str(phone_val or "").strip()
+    code_digits = re.sub(r"\D+", "", str(dial_code or ""))
+    if not raw or not code_digits or len(code_digits) > 4:
+        return raw
+    # Снимаем только явный международный префикс '+CC...' — локальные номера без '+' не трогаем
+    # (локальный номер может законно начинаться с тех же цифр, напр. 84... во Вьетнаме).
+    m = re.match(rf"^\+\s*\(?{re.escape(code_digits)}\)?[\s\-]*", raw)
+    if not m:
+        return raw
+    stripped = raw[m.end():].strip()
+    if len(re.sub(r"\D+", "", stripped)) < 5:
+        return raw
+    return stripped
+
+
+def _read_paired_phone_prefix_code(target_frame, eid: int, find_el_js: str) -> str:
+    """Читает текущий отображаемый код страны (например, '+84') из отдельного поля/префикса
+    рядом с целевым телефонным полем в живом DOM. Возвращает '' если отдельного кода нет."""
+    if not target_frame:
+        return ""
+    try:
+        raw_code = target_frame.evaluate(
+            """(id) => {
+"""
+            + find_el_js
+            + """
+            const el = _findAgentEl(id);
+            if (!el) return '';
+            const isVis = (n) => {
+                if (!n) return false;
+                try {
+                    if (typeof n.checkVisibility === 'function') {
+                        return n.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+                    }
+                } catch (e) {}
+                const r = n.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return false;
+                const cs = window.getComputedStyle(n);
+                return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0.05;
+            };
+            const isHiddenComp = (n) => {
+                if (!n) return false;
+                if (n.getAttribute('aria-hidden') === 'true') return true;
+                const cls = (typeof n.className === 'string' ? n.className : '').toLowerCase();
+                return cls.includes('requiredinput');
+            };
+            const countCtrls = (node) => {
+                if (!node) return 0;
+                const ns = Array.from(node.querySelectorAll(
+                    'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), textarea, select, [role="combobox"]'
+                ));
+                return ns.filter(n => !isHiddenComp(n)).length;
+            };
+            const dialRe = /(?:^|[\\s(])(\\+\\d{1,4})(?=[\\s)\\-:]|$)/;
+            const exactDialRe = /^\\+\\d{1,4}$/;
+            const phoneWrapSel = '.iti, .react-tel-input, .PhoneInput, [class*="phone-input" i], [class*="tel-input" i], [class*="phone" i]';
+
+            let cur = el.parentElement;
+            for (let d = 0; d < 12 && cur && cur !== document.body && cur !== document.documentElement; d++) {
+                const cTag = (cur.tagName || '').toLowerCase();
+                if (cTag === 'form' || cTag === 'main') break;
+                const cCnt = countCtrls(cur);
+                if (cCnt > 4) break;
+
+                const isExplicitPhoneBox = cur.matches(phoneWrapSel);
+
+                // 1. Видимые <select> с диал-кодами
+                const selects = Array.from(cur.querySelectorAll('select')).filter(s => s !== el && isVis(s));
+                for (const s of selects) {
+                    const opts = Array.from(s.options || []);
+                    const hasDialOpts = isExplicitPhoneBox || opts.filter(o => dialRe.test((o.text || o.value || '').trim())).length >= 2;
+                    if (!hasDialOpts) continue;
+                    const selOpt = s.options[s.selectedIndex];
+                    if (selOpt && !selOpt.disabled && s.value) {
+                        const txt = (selOpt.text || selOpt.value || '').trim();
+                        const m = dialRe.exec(txt);
+                        if (m) return m[1];
+                    }
+                }
+
+                // 2. Видимые комбобоксы / чипы / индикаторы выбранного кода страны
+                const chipNodes = Array.from(cur.querySelectorAll(
+                    '[class*="single-value" i], [class*="singleValue" i], [class*="selected-value" i], ' +
+                    '[class*="selectedValue" i], .iti__selected-dial-code, .iti__selected-country, ' +
+                    '.iti__selected-flag, [class*="dial-code" i], [class*="country-code" i], ' +
+                    '[role="combobox"], [aria-haspopup="listbox"]'
+                ));
+                for (const cn of chipNodes) {
+                    if (cn === el || cn.contains(el) || el.contains(cn)) continue;
+                    if (cn.closest('[role="listbox"], [role="option"], ul.iti__country-list')) continue;
+                    if (!isVis(cn)) continue;
+                    const cands = [
+                        (cn.value || ''),
+                        (cn.innerText || cn.textContent || ''),
+                        (cn.getAttribute('title') || ''),
+                        (cn.getAttribute('aria-label') || '')
+                    ];
+                    for (const rawT of cands) {
+                        const t = String(rawT || '').trim().replace(/\\s+/g, ' ');
+                        if (!t || t.length > 80) continue;
+                        const m = dialRe.exec(t);
+                        if (m) return m[1];
+                    }
+                }
+
+                // 3. Статический видимый префикс (+84) в ближайшей обёртке
+                if (cCnt <= 2 || isExplicitPhoneBox) {
+                    const addonNodes = cur.querySelectorAll('span, div, p, label');
+                    for (const an of addonNodes) {
+                        if (an === el || an.contains(el) || el.contains(an)) continue;
+                        if (an.closest('[role="listbox"], [role="option"], ul.iti__country-list')) continue;
+                        if (an.children && an.children.length > 0) continue;
+                        if (!isVis(an)) continue;
+                        const t = (an.innerText || an.textContent || '').trim();
+                        if (exactDialRe.test(t)) return t;
+                    }
+                }
+
+                cur = cur.parentElement;
+            }
+            return '';
+        }""",
+            eid,
+        )
+        m = _DIAL_CODE_EXTRACT_RE.search(str(raw_code or "").strip())
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
 
 
 def _exact_already_filled_match(target_el: dict, actual: Optional[str], expected: str) -> bool:
@@ -357,6 +586,23 @@ def execute_text_fill(
             detail=f"Cannot fill <{f_tag}> (use click/select/check)",
         )
 
+    is_phone_field = (
+        (target_el.get("type") or "").lower() == "tel"
+        or (target_el.get("expects") or "").upper() == "PHONE"
+    )
+    raw_orig_val = new_val
+    stripped_dial_code = ""
+    if is_phone_field and new_stripped.startswith("+"):
+        live_dial = _read_paired_phone_prefix_code(target_frame, eid, find_el_js) or str(
+            target_el.get("phonePrefixDialCode") or ""
+        ).strip()
+        if live_dial:
+            cand_local = _strip_redundant_dial_code(new_val, live_dial)
+            if cand_local != new_stripped:
+                new_val = cand_local
+                new_stripped = cand_local
+                stripped_dial_code = live_dial
+
     cur_dom_val = _read_text_value_in_dom(target_frame, eid, find_el_js)
     if not force_retry and cur_dom_val is not None and cur_dom_val and new_stripped and _exact_already_filled_match(target_el, cur_dom_val, new_stripped):
         _safe_blur_element(target_frame, eid, find_el_js)
@@ -370,6 +616,52 @@ def execute_text_fill(
             detail="already has value",
         )
 
+    def _apply_fill_strategy(strat_id: str, val_to_write: str) -> None:
+        if strat_id == "S1_playwright_fill":
+            loc.fill(val_to_write, timeout=3000)
+        elif strat_id == "S2_click_type":
+            loc.click(timeout=2000)
+            try:
+                loc.press("ControlOrMeta+a")
+                loc.press("Backspace")
+            except Exception:
+                pass
+            if len(val_to_write) > 120 or target_el.get("contenteditable"):
+                active_page.keyboard.insert_text(val_to_write)
+            else:
+                loc.type(val_to_write, delay=15, timeout=5000)
+            try:
+                target_frame.evaluate(
+                    "(id) => {\n" + find_el_js + "\n_findAgentEl(id)?.dispatchEvent(new Event('change', {bubbles: true}));\n}",
+                    eid,
+                )
+            except Exception:
+                pass
+        elif strat_id == "S3_react_setter":
+            target_frame.evaluate(
+                """([id, v]) => {
+"""
+                + find_el_js
+                + """
+                const el = _findAgentEl(id);
+                if (!el) return;
+                if (el.isContentEditable) {
+                    el.focus();
+                    el.innerText = v;
+                } else {
+                    const proto = (el.tagName || '').toLowerCase() === 'textarea'
+                        ? window.HTMLTextAreaElement?.prototype
+                        : window.HTMLInputElement?.prototype;
+                    const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                    if (setter) setter.call(el, v);
+                    else el.value = v;
+                }
+                el.dispatchEvent(new Event('input', {bubbles: true}));
+                el.dispatchEvent(new Event('change', {bubbles: true}));
+            }""",
+                [eid, val_to_write],
+            )
+
     strategies = resolve_strategy_order(url, action_name, sig, session_failed_strategies)
     last_err = ""
     last_strat = strategies[0] if strategies else "S1_playwright_fill"
@@ -377,50 +669,7 @@ def execute_text_fill(
     for sid in strategies:
         last_strat = sid
         try:
-            if sid == "S1_playwright_fill":
-                loc.fill(new_val, timeout=3000)
-            elif sid == "S2_click_type":
-                loc.click(timeout=2000)
-                try:
-                    loc.press("ControlOrMeta+a")
-                    loc.press("Backspace")
-                except Exception:
-                    pass
-                if len(new_val) > 120 or target_el.get("contenteditable"):
-                    active_page.keyboard.insert_text(new_val)
-                else:
-                    loc.type(new_val, delay=15, timeout=5000)
-                try:
-                    target_frame.evaluate(
-                        "(id) => {\n" + find_el_js + "\n_findAgentEl(id)?.dispatchEvent(new Event('change', {bubbles: true}));\n}",
-                        eid,
-                    )
-                except Exception:
-                    pass
-            elif sid == "S3_react_setter":
-                target_frame.evaluate(
-                    """([id, v]) => {
-"""
-                    + find_el_js
-                    + """
-                    const el = _findAgentEl(id);
-                    if (!el) return;
-                    if (el.isContentEditable) {
-                        el.focus();
-                        el.innerText = v;
-                    } else {
-                        const proto = (el.tagName || '').toLowerCase() === 'textarea'
-                            ? window.HTMLTextAreaElement?.prototype
-                            : window.HTMLInputElement?.prototype;
-                        const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                        if (setter) setter.call(el, v);
-                        else el.value = v;
-                    }
-                    el.dispatchEvent(new Event('input', {bubbles: true}));
-                    el.dispatchEvent(new Event('change', {bubbles: true}));
-                }""",
-                    [eid, new_val],
-                )
+            _apply_fill_strategy(sid, new_val)
         except Exception as e_fill:
             last_err = str(e_fill)[:80]
             _record_strategy_outcome(
@@ -428,15 +677,70 @@ def execute_text_fill(
             )
             continue
 
+        _dismiss_datepicker_popup_if_open(active_page, target_frame, eid, find_el_js)
         _safe_blur_element(target_frame, eid, find_el_js)
         try:
             active_page.wait_for_timeout(100)
         except Exception:
             pass
         after_val = _read_text_value_in_dom(target_frame, eid, find_el_js)
+
+        if is_phone_field:
+            if stripped_dial_code:
+                # Защита от виджетов, которые сбрасывают отдельный код страны при вводе без '+CC'
+                post_dial_check = _read_paired_phone_prefix_code(target_frame, eid, find_el_js)
+                if not post_dial_check:
+                    try:
+                        _apply_fill_strategy(sid, raw_orig_val)
+                        _safe_blur_element(target_frame, eid, find_el_js)
+                        active_page.wait_for_timeout(100)
+                        after_val = _read_text_value_in_dom(target_frame, eid, find_el_js)
+                        new_val = raw_orig_val
+                        new_stripped = raw_orig_val.strip()
+                        stripped_dial_code = ""
+                    except Exception:
+                        pass
+            elif after_val and after_val.lstrip().startswith("+"):
+                # Кейс Greenhouse / intl-tel-input: ввод '+84833018523' автоматически заполнил
+                # отдельное поле Country кодом '+84', оставив дублирующий '+84' в основном поле Phone.
+                post_dial = _read_paired_phone_prefix_code(target_frame, eid, find_el_js)
+                if post_dial:
+                    dedup_local = _strip_redundant_dial_code(new_val, post_dial)
+                    if dedup_local == new_stripped:
+                        dedup_local = _strip_redundant_dial_code(after_val, post_dial)
+                    if dedup_local != new_stripped and dedup_local != after_val.strip():
+                        try:
+                            _apply_fill_strategy(sid, dedup_local)
+                            _safe_blur_element(target_frame, eid, find_el_js)
+                            active_page.wait_for_timeout(120)
+                            after_val2 = _read_text_value_in_dom(target_frame, eid, find_el_js)
+                            post_dial2 = _read_paired_phone_prefix_code(target_frame, eid, find_el_js)
+                            if (
+                                post_dial2 == post_dial
+                                and after_val2
+                                and not after_val2.lstrip().startswith("+")
+                                and _values_match(target_el, action_name, after_val2, dedup_local)
+                            ):
+                                new_val = dedup_local
+                                new_stripped = dedup_local
+                                after_val = after_val2
+                                stripped_dial_code = post_dial
+                            else:
+                                _apply_fill_strategy(sid, new_val)
+                                _safe_blur_element(target_frame, eid, find_el_js)
+                                active_page.wait_for_timeout(100)
+                                after_val = _read_text_value_in_dom(target_frame, eid, find_el_js)
+                        except Exception:
+                            pass
+
         ok_match = _values_match(target_el, action_name, after_val, new_stripped)
         if ok_match:
             _record_strategy_outcome(url, action_name, sid, sig, True, "", session_failed_strategies)
+            done_detail = (
+                f"{new_stripped[:24]} (без дубля {stripped_dial_code})"
+                if stripped_dial_code
+                else new_stripped[:35]
+            )
             return ActionResult(
                 status="DONE",
                 action_name=action_name,
@@ -444,7 +748,7 @@ def execute_text_fill(
                 field_label=label,
                 intended_value=new_val,
                 strategy_id=sid,
-                detail=new_stripped[:35],
+                detail=done_detail,
             )
         last_err = f"value after fill was '{(after_val or '')[:30]}'"
         _record_strategy_outcome(url, action_name, sid, sig, False, last_err, session_failed_strategies)

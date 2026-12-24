@@ -30,6 +30,8 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
   const [newQuestion, setNewQuestion] = useState('')
   const [newAnswer, setNewAnswer] = useState('')
   const [isSubmittingNew, setIsSubmittingNew] = useState(false)
+  const [isDeduplicating, setIsDeduplicating] = useState(false)
+  const [dedupNotice, setDedupNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
 
   useEffect(() => {
     if (initialItems && initialItems.length > 0) {
@@ -146,6 +148,54 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
     }
   }
 
+  const handleDeduplicate = async () => {
+    if (isDeduplicating || items.length < 2) return
+    setIsDeduplicating(true)
+    setDedupNotice(null)
+    try {
+      const res = await apiFetch('/api/qa/deduplicate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      })
+      const ct = res.headers.get('content-type') || ''
+      if (!res.ok || !ct.includes('application/json')) {
+        throw new Error(`Ошибка сервера (${res.status})`)
+      }
+      const data = await res.json()
+      if (data.status === 'ok') {
+        if (Array.isArray(data.answers)) {
+          setItems(data.answers)
+          if (onUpdateItems) onUpdateItems(data.answers)
+          setEditedAnswers({})
+        }
+        const removed = Number(data.removed_count || 0)
+        if (removed > 0) {
+          setDedupNotice({
+            kind: 'ok',
+            text: `Объединено дублей: ${removed} (осталось ${data.after_count} из ${data.before_count})`,
+          })
+        } else {
+          setDedupNotice({
+            kind: 'ok',
+            text: 'Дублей не найдено',
+          })
+        }
+      } else {
+        setDedupNotice({
+          kind: 'error',
+          text: data.message || 'Не удалось объединить дубли',
+        })
+      }
+    } catch (e: any) {
+      setDedupNotice({
+        kind: 'error',
+        text: e?.message || 'Не удалось объединить дубли',
+      })
+    } finally {
+      setIsDeduplicating(false)
+    }
+  }
+
   const handleAddNewSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!newQuestion.trim() || !newAnswer.trim()) return
@@ -256,7 +306,7 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 flex-1 max-w-md justify-end">
+        <div className="flex items-center gap-2 flex-1 max-w-xl justify-end">
           <div className="relative flex-1">
             <input
               type="text"
@@ -278,6 +328,15 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
 
           <button
             type="button"
+            onClick={handleDeduplicate}
+            disabled={isDeduplicating || items.length < 2}
+            className="px-3 py-1 text-xs font-medium bg-neutral-950 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 rounded-none transition-colors shrink-0 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+          >
+            {isDeduplicating ? 'Поиск дублей...' : 'Объединить дубли'}
+          </button>
+
+          <button
+            type="button"
             onClick={() => setIsAdding(!isAdding)}
             className={`px-3 py-1 text-xs font-medium rounded-none transition-colors shrink-0 ${
               isAdding
@@ -289,6 +348,27 @@ export const QuestionsAnswersView: React.FC<QuestionsAnswersViewProps> = ({
           </button>
         </div>
       </div>
+
+      {dedupNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`flex items-center justify-between gap-3 px-4 py-1.5 text-xs font-mono border-b border-neutral-850 shrink-0 ${
+            dedupNotice.kind === 'error'
+              ? 'bg-red-950/30 text-red-300'
+              : 'bg-neutral-900/60 text-neutral-300'
+          }`}
+        >
+          <span>{dedupNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setDedupNotice(null)}
+            className="text-[11px] text-neutral-500 hover:text-white cursor-pointer"
+          >
+            Скрыть
+          </button>
+        </div>
+      )}
 
       {isAdding && (
         <form

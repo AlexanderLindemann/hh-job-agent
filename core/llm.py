@@ -1692,6 +1692,20 @@ def save_qa_answer(
         print(f"Ошибка сохранения в qa_answers.json: {e}")
 
 
+def _format_qa_entries_for_dedup(existing_items: list, max_kw: int = 6, max_ans_chars: int = 240) -> str:
+    """Компактная, но информативная сводка всех записей Q&A для семантической дедупликации LLM."""
+    lines = []
+    for idx, it in enumerate(existing_items or []):
+        if not isinstance(it, dict):
+            continue
+        kws = ", ".join(str(k).strip() for k in (it.get("keywords") or [])[:max_kw] if str(k).strip())
+        ans_short = str(it.get("answer", "")).strip().replace("\n", " ")[:max_ans_chars]
+        origin = "auto" if it.get("auto_learned") else "manual"
+        rev_tag = ", needs_review" if it.get("needs_review") else ""
+        lines.append(f"{idx}. [{kws}] ({origin}{rev_tag}) -> {ans_short}")
+    return "\n".join(lines) if lines else "(база пока пуста)"
+
+
 def auto_learn_and_save_qa_answer(
     client,
     model_name: str,
@@ -1706,11 +1720,11 @@ def auto_learn_and_save_qa_answer(
     100% семантическое автообучение базы Q&A через LLM (без keyword-фильтров):
     - Оценивает вопрос и ответ: относится ли вопрос к профилю/условиям/опыту/предпочтениям кандидата
       (а не к одноразовому согласию GDPR/капче/приветствию).
-    - Сверяет со всеми текущими записями qa_answers.json:
-      * Если похожая тема уже есть -> объединяет вопрос с существующей записью (сохраняя проверенный ответ
-        пользователя и добавляя исходный вопрос в source_questions).
-      * Если тема новая -> создаёт лаконичную универсальную запись с меткой auto_learned=True,
-        чтобы пользователь мог проверить и при необходимости отредактировать её в UI.
+    - Сверяет со всеми текущими записями qa_answers.json (до 6 ключевых фраз + ответ + статус manual/auto):
+      * Если факт уже полностью покрыт существующей записью (или комбинацией записей) -> пропускает (skip).
+      * Если это та же тема новой формулировкой -> объединяет с существующей записью (сохраняя проверенный
+        ответ пользователя и добавляя исходный вопрос в source_questions).
+      * Если тема действительно новая -> создаёт лаконичную универсальную запись с меткой auto_learned=True.
     """
     q_clean = re.sub(r'\s+', ' ', str(question_text or "")).strip()
     a_clean = re.sub(r'\s+', ' ', str(answer_text or chosen_option or "")).strip()
@@ -1728,12 +1742,7 @@ def auto_learn_and_save_qa_answer(
         if any(str(sq).strip().lower() == q_low for sq in it.get("source_questions", [])):
             return False
 
-    existing_summary = []
-    for idx, it in enumerate(existing_items):
-        kws = ", ".join(str(k) for k in (it.get("keywords") or [])[:3])
-        ans_short = str(it.get("answer", "")).strip().replace("\n", " ")[:180]
-        existing_summary.append(f"{idx}. [{kws}] -> {ans_short}")
-    existing_block = "\n".join(existing_summary) if existing_summary else "(база пока пуста)"
+    existing_block = _format_qa_entries_for_dedup(existing_items, max_kw=6, max_ans_chars=220)
 
     learn_prompt = f"""Проанализируй вопрос работодателя/формы и ответ, который был дан от имени кандидата.
 
@@ -1743,30 +1752,27 @@ def auto_learn_and_save_qa_answer(
 СУЩЕСТВУЮЩИЕ ЗАПИСИ БАЗЫ Q&A (индекс 0..{max(len(existing_items) - 1, 0)}):
 {existing_block}
 
-ЗАДАЧА:
-1. Определи, является ли это УНИВЕРСАЛЬНЫМ переиспользуемым фактом о кандидате (опыт, стек, навыки, зарплата, формат работы, контакты, локация, сроки, отношение к тестовым/ИИ-интервью/оформлению/релокации и т.п.):
-   - `should_save`: `false`, если это:
-     * технический чекбокс согласия на обработку персональных данных / GDPR / политику конфиденциальности, капча, ввод пароля;
-     * ситуативная реплика вежливости или статуса («Здравствуйте, сейчас напишу», «Вопросов нет, ожидаю обратную связь», «Принял, заполню форму и буду ждать звонка от <имя>», «Ошибок в вакансии не обнаружил»);
-     * разовый контекстный ответ под конкретную вакансию/компанию/рекрутера (имя конкретного рекрутера/бота, разовый бюджет/сроки пилота, согласие на нестандартную сдельную оплату или отсутствие оклада в 1-й месяц конкретной компании, отказ от офиса в одном конкретном городе, если общий отказ от офиса уже есть в базе);
-     * ответ на теоретический экзаменационный/тестовый вопрос или практический кейс (жизненный цикл Spring-бина, SQL/алгоритм, архитектура конкретной задачи парсинга);
-     * громоздкая «простыня»-ответ сразу на большой блок разнородных скрининговых вопросов (если почти все факты уже есть в базе);
-     * прямой дубль факта, который уже полностью покрыт одной из существующих записей без новой информации;
-     * ответ по локации/стране/городу/контактам, если в базе уже есть правило с разделением для РФ и зарубежных вакансий (не создавай противоречащих дублей).
-   - `should_save`: `true` только для новых устойчивых переиспользуемых фактов о кандидате (включая ответы «Да»/«Нет» на закрытые вопросы — тогда сформулируй из пары «вопрос + Да/Нет» полноценный понятный факт!).
-2. Если `should_save` == `true`, СТРОГО проверь СУЩЕСТВУЮЩИЕ ЗАПИСИ БАЗЫ Q&A выше:
-   - Устанавливай `"action": "merge"` и `"merge_index": <int>` ТОЛЬКО если существующая запись отвечает на **ТОТ ЖЕ конкретный вопрос и тот же аспект** (её `answer` уже прямо отвечает на ВОПРОС выше)!
-   - ЗАПРЕЩЕНО объединять (`merge`) разные аспекты одной широкой темы! Например:
-     * Вопрос про СРОК / КОЛИЧЕСТВО ЛЕТ опыта с технологией НЕ объединяй с записью, где указано только количество проектов без срока!
-     * Вопрос про конкретный мессенджер/канал связи (например MAX) НЕ объединяй с ФИО или с другим каналом!
-   - Если точной совпадающей по аспекту записи в базе нет -> установи `"action": "create"`, `"merge_index": null`.
+ЗАДАЧА (ПРИОРИТЕТ — НЕ ДОПУСКАТЬ ДУБЛЕЙ В БАЗЕ!):
+1. Сначала проверь, ЕСТЬ ЛИ УЖЕ ОТВЕТ на этот вопрос (по смыслу, на любом языке RU/EN, даже если формулировка чуть шире или уже) в СУЩЕСТВУЮЩИХ ЗАПИСЯХ БАЗЫ Q&A выше:
+   - `should_save`: `false` (действие `"skip"`), если:
+     * смысл ответа УЖЕ полностью покрыт одной или несколькими существующими записями базы (например: повтор вопроса про зарплату в RUB/USD/EUR, образование/вуз/год выпуска, ФИО/обращение, телефон, город/локацию, релокацию, удалённый формат, уровень английского, стаж в годах по Java/backend/PostgreSQL/Kafka/Docker/K8s/Redis/LLM, микросервисы, техлидство — НЕ создавай вторую карточку!);
+     * это технический чекбокс согласия на обработку персональных данных / GDPR / политику конфиденциальности, капча, ввод пароля;
+     * это ситуативная реплика вежливости или статуса («Здравствуйте, сейчас напишу», «Вопросов нет, ожидаю обратную связь», «Принял, заполню форму и буду ждать звонка от <имя>», «Ошибок в вакансии не обнаружил»);
+     * это разовый контекстный ответ под конкретную вакансию/компанию/рекрутера (имя конкретного рекрутера/бота, разовый бюджет/сроки пилота, согласие на нестандартную сдельную оплату или отсутствие оклада в 1-й месяц конкретной компании, отказ от офиса в одном конкретном городе, если общий отказ от офиса уже есть в базе);
+     * это ответ на теоретический экзаменационный/тестовый вопрос или практический кейс (жизненный цикл Spring-бина, SQL/алгоритм, архитектура конкретной задачи парсинга);
+     * это громоздкая «простыня»-ответ сразу на большой блок разнородных скрининговых вопросов;
+     * это ответ по локации/стране/городу/контактам/зарплате, если в базе уже есть правило (особенно с разделением для РФ и зарубежных вакансий — не создавай противоречащих дублей!).
+   - `should_save`: `true` ТОЛЬКО если вопрос фиксирует ценный устойчивый переиспользуемый факт о кандидате (включая ответы «Да»/«Нет» на закрытые вопросы — тогда сформулируй из пары «вопрос + Да/Нет» полноценный понятный факт).
+2. Если `should_save` == `true`, выбери `"action"`:
+   - `"merge"` + `"merge_index": <int>` — если существующая запись отвечает на **ту же тему и тот же аспект** (её `answer` уже даёт ответ на ВОПРОС, но новая формулировка/язык полезна как `source_question` или синоним). При этом НЕ объединяй принципиально разные аспекты (например: вопрос про срок/годы опыта не склеивай с записью, где указано только количество проектов; запрет отдельного мессенджера MAX не склеивай с ФИО).
+   - `"create"` + `"merge_index": null` — ТОЛЬКО если в базе реально НЕТ записи, покрывающей этот факт или политику кандидата! Если сомневаешься между `"create"` и уже существующей записью — выбирай `"should_save": false` (или `"merge"`), НЕ плоди дубль!
 3. Поле `"keywords"`: 1-3 конкретные (НЕ общие вроде «связь» или «опыт работы») ключевые формулировки (в нижнем регистре, RU и/или EN), точно отражающие суть и аспект вопроса.
-4. Поле `"concise_answer"`: один лаконичный, самодостаточный ответ-факт от 1-го лица (1-2 коротких предложения, до ~220 символов) без воды, без имён конкретных рекрутеров/компаний, без длинных тире («—») и без точки в конце; НЕ додумывай и не добавляй в `concise_answer` факты (например, страну или город), которых не было в `ДАННЫЙ ОТВЕТ` (если `action == "create"`, именно он сохранится в базу для последующего просмотра/правки пользователем).
+4. Поле `"concise_answer"`: один лаконичный, самодостаточный ответ-факт от 1-го лица (1-2 коротких предложения, до ~220 символов) без воды, без имён конкретных рекрутеров/компаний, без длинных тире («—») и без точки в конце; НЕ додумывай факты (например, страну или город), которых не было в `ДАННЫЙ ОТВЕТ`.
 
 Ответь СТРОГО валидным JSON:
 {{
   "should_save": true/false,
-  "action": "merge" | "create",
+  "action": "skip" | "merge" | "create",
   "merge_index": <int или null>,
   "keywords": ["тема 1", "topic 2"],
   "concise_answer": "лаконичный ответ-факт"
@@ -1777,11 +1783,11 @@ def auto_learn_and_save_qa_answer(
             client,
             model=model_name,
             messages=[
-                {"role": "system", "content": "Ты аналитик базы знаний кандидата. Всегда возвращай строго валидный JSON без пояснений."},
+                {"role": "system", "content": "Ты строгий редактор базы знаний кандидата. Твоя главная задача — не допускать дубликатов и противоречий. Всегда возвращай строго валидный JSON без пояснений."},
                 {"role": "user", "content": learn_prompt},
             ],
             temperature=0.0,
-            max_tokens=320,
+            max_tokens=700,
             task_name="auto_learn_qa",
         )
         msg = resp.choices[0].message
@@ -1792,6 +1798,8 @@ def auto_learn_and_save_qa_answer(
             return False
 
         action = str(parsed.get("action") or "create").lower().strip()
+        if action == "skip":
+            return False
         merge_idx = parsed.get("merge_index")
         kws = [str(k).lower().strip() for k in (parsed.get("keywords") or []) if str(k).strip()]
         concise_ans = clean_screening_answer(parsed.get("concise_answer") or a_clean)
@@ -1825,6 +1833,397 @@ def auto_learn_and_save_qa_answer(
     except Exception as e_learn:
         print(f"Ошибка семантического автообучения Q&A: {e_learn}")
         return False
+
+
+def semantic_merge_new_qa_items(
+    client,
+    model_name: str,
+    existing_answers: List[Dict[str, Any]],
+    new_items: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    """
+    100% семантическое слияние пачки новых Q&A-кандидатов с существующей базой через LLM (без keyword-матчинга).
+    - Для каждого кандидата LLM решает: skip (уже покрыто базой), merge (добавить формулировки/синонимы
+      к существующей записи без перезаписи проверенного ответа) или create (действительно новая тема).
+    - При пустой базе дедуплицирует только внутри новой пачки (или безопасно добавляет уникальные записи).
+    - При сбое LLM при непустой базе НЕ подменяет решение keyword-эвристикой — безопасно пропускает пачку.
+    """
+    merged = [dict(x) for x in (existing_answers or []) if isinstance(x, dict)]
+    clean_candidates: List[Dict[str, Any]] = []
+    for raw in (new_items or []):
+        if not isinstance(raw, dict):
+            continue
+        kws = [str(k).strip().lower() for k in (raw.get("keywords") or []) if str(k).strip()]
+        if not kws:
+            continue
+        ans = str(raw.get("answer") or "").strip()
+        needs_rev = bool(raw.get("needs_review")) or not ans
+        src_qs = [str(q).strip() for q in (raw.get("source_questions") or []) if str(q).strip()][:5]
+        clean_candidates.append({
+            "keywords": kws[:8],
+            "answer": ans,
+            "auto_learned": True,
+            "needs_review": needs_rev,
+            "source_questions": src_qs,
+        })
+
+    if not clean_candidates:
+        needs_rev_cnt = sum(1 for item in merged if item.get("needs_review"))
+        return merged, 0, needs_rev_cnt
+
+    if not merged and (len(clean_candidates) == 1 or not client or not model_name):
+        merged.extend(clean_candidates)
+        needs_rev_cnt = sum(1 for item in merged if item.get("needs_review"))
+        return merged, len(clean_candidates), needs_rev_cnt
+
+    if not client or not model_name:
+        needs_rev_cnt = sum(1 for item in merged if item.get("needs_review"))
+        return merged, 0, needs_rev_cnt
+
+    existing_block = _format_qa_entries_for_dedup(merged, max_kw=6, max_ans_chars=220)
+    cand_lines = []
+    for ci, cand in enumerate(clean_candidates):
+        kws_str = ", ".join(cand["keywords"][:6])
+        ans_str = (cand["answer"] or "(пусто, needs_review)").replace("\n", " ")[:220]
+        sq_str = "; ".join(cand["source_questions"][:2])
+        cand_lines.append(f"C{ci}. [{kws_str}] -> {ans_str}" + (f" | Q: {sq_str}" if sq_str else ""))
+    cand_block = "\n".join(cand_lines)
+
+    prompt = f"""Сверь список НОВЫХ КАНДИДАТОВ Q&A с СУЩЕСТВУЮЩЕЙ БАЗОЙ Q&A и прими семантическое решение по КАЖДОМУ кандидату (C0..C{len(clean_candidates) - 1}).
+
+СУЩЕСТВУЮЩАЯ БАЗА Q&A (индексы 0..{max(len(merged) - 1, 0)}):
+{existing_block}
+
+НОВЫЕ КАНДИДАТЫ ДЛЯ ДОБАВЛЕНИЯ:
+{cand_block}
+
+ПРАВИЛА (СТРОГО БЕЗ ДУБЛЕЙ И ПРОТИВОРЕЧИЙ!):
+1. `"skip"` (`target_index: <int или null>`):
+   - Если тема/вопрос кандидата УЖЕ покрыт по смыслу одной из существующих записей базы (на русском ИЛИ английском, даже с другими словами/ключами — например: зарплата в RUB/USD/EUR, образование/вуз/степень/год выпуска, ФИО/обращение, телефон, город/локация, релокация, удалённый формат, стаж в годах по Java/backend/PostgreSQL/Kafka/Docker/K8s/Redis/LLM, микросервисы, архитектура, роль в команде).
+   - ИЛИ если кандидат повторяет другого кандидата из этой же пачки с меньшим индексом.
+2. `"merge"` (`target_index: <int>`):
+   - Если кандидат описывает ТУ ЖЕ тему, что и существующая запись `target_index`, и стоит добавить его `source_questions` / 1–2 узких синонима (либо заполнить пустой `answer`, если у `target_index` стоит `needs_review`).
+3. `"create"` (`target_index: null`):
+   - ТОЛЬКО если тема кандидата действительно НОВАЯ и отсутствует в существующей базе и среди предыдущих кандидатов текущей пачки.
+
+Верни СТРОГО валидный JSON со списком `decisions` (по одному на каждого кандидата 0..{len(clean_candidates) - 1}):
+{{
+  "decisions": [
+    {{"candidate_index": 0, "action": "skip" | "merge" | "create", "target_index": null}}
+  ]
+}}"""
+
+    added_count = 0
+    try:
+        resp = safe_chat_completion(
+            client,
+            model=model_name,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "Ты строгий семантический дедупликатор базы знаний Q&A. Не допускай дублей и противоречий. Отвечай только валидным JSON.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.0,
+            max_tokens=1500,
+            task_name="qa_semantic_batch_merge",
+        )
+        msg = resp.choices[0].message if getattr(resp, "choices", None) else None
+        raw_content = (getattr(msg, "content", None) or "") if msg else ""
+        raw_reasoning = (getattr(msg, "reasoning_content", None) or "") if msg else ""
+        parsed = parse_general_json(raw_content) or parse_general_json(raw_reasoning)
+        decisions = parsed.get("decisions") if isinstance(parsed, dict) and isinstance(parsed.get("decisions"), list) else None
+        if decisions is None:
+            if not merged:
+                merged.extend(clean_candidates)
+                added_count = len(clean_candidates)
+            else:
+                print("[QA Semantic Merge] Невалидный JSON от LLM — пропускаю пачку без создания дублей.")
+            needs_rev_cnt = sum(1 for item in merged if item.get("needs_review"))
+            return merged, added_count, needs_rev_cnt
+
+        seen_cand = set()
+        for dec in decisions:
+            if not isinstance(dec, dict):
+                continue
+            ci = dec.get("candidate_index")
+            if not isinstance(ci, int) or ci < 0 or ci >= len(clean_candidates) or ci in seen_cand:
+                continue
+            seen_cand.add(ci)
+            cand = clean_candidates[ci]
+            action = str(dec.get("action") or "skip").strip().lower()
+            t_idx = dec.get("target_index")
+
+            if action == "merge" and isinstance(t_idx, int) and 0 <= t_idx < len(merged):
+                target = merged[t_idx]
+                if target.get("needs_review") and cand.get("answer") and not cand.get("needs_review"):
+                    target["answer"] = cand["answer"]
+                    target["needs_review"] = False
+                ex_kws = [str(k).strip().lower() for k in (target.get("keywords") or []) if str(k).strip()]
+                max_kw = 6 if not target.get("auto_learned") else 8
+                for kw in cand["keywords"]:
+                    if kw not in ex_kws and len(target.get("keywords", [])) < max_kw:
+                        target.setdefault("keywords", []).append(kw)
+                        ex_kws.append(kw)
+                ex_srcs = target.setdefault("source_questions", [])
+                ex_srcs_low = {str(s).strip().lower() for s in ex_srcs}
+                for sq in cand["source_questions"]:
+                    if sq.lower() not in ex_srcs_low:
+                        ex_srcs.append(sq)
+                        ex_srcs_low.add(sq.lower())
+            elif action == "create":
+                merged.append(cand)
+                added_count += 1
+    except Exception as e_sem:
+        print(f"[QA Semantic Merge] Ошибка LLM при слиянии новых Q&A ({e_sem})")
+        if not merged:
+            merged.extend(clean_candidates)
+            added_count = len(clean_candidates)
+
+    needs_rev_cnt = sum(1 for item in merged if item.get("needs_review"))
+    return merged, added_count, needs_rev_cnt
+
+
+def deduplicate_qa_database(
+    client,
+    model_name: str,
+    file_path: Optional[str] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """
+    100% семантическая ревизия и объединение дублирующихся карточек в qa_answers.json через LLM.
+    - Перед перезаписью создаёт резервную копию в data_backups/.
+    - При слиянии сохраняет приоритет проверенных ручных ответов (auto_learned=False),
+      правила разделения РФ/зарубеж, привязки candidate_field и объединяет source_questions.
+    - Никаких keyword-эвристик: группировку дублей выполняет строго LLM.
+    """
+    target_path = file_path or _get_data_file("qa_answers.json")
+    data = load_qa_answers(target_path)
+    answers = data.get("answers", []) if isinstance(data, dict) else []
+    before_count = len(answers)
+
+    if before_count < 2:
+        return {
+            "status": "ok",
+            "before_count": before_count,
+            "after_count": before_count,
+            "removed_count": 0,
+            "merged_groups": [],
+            "backup_path": None,
+            "answers": answers,
+        }
+
+    if not client or not model_name:
+        return {
+            "status": "error",
+            "message": "Локальная нейросеть не настроена.",
+            "before_count": before_count,
+            "after_count": before_count,
+            "removed_count": 0,
+            "merged_groups": [],
+            "answers": answers,
+        }
+
+    entries_block = _format_qa_entries_for_dedup(answers, max_kw=6, max_ans_chars=280)
+    dedup_prompt = f"""Проведи аудит базы знаний кандидата Q&A (индексы 0..{before_count - 1}) и найди ВСЕ группы повторяющихся, дублирующихся или сильно пересекающихся карточек, отвечающих на один и тот же вопрос / факт о кандидате.
+
+ТЕКУЩАЯ БАЗА Q&A:
+{entries_block}
+
+ПРАВИЛА ОБЪЕДИНЕНИЯ:
+1. Объединяй в одну группу карточки, которые отвечают на ОДИН И ТОТ ЖЕ вопрос/факт (включая RU+EN дубли, разные формулировки зарплаты, образования/вуза/года окончания, ФИО/обращения, телефона, города/локации, релокации, стажа по одной и той же технологии, описания одного и того же проекта/опыта).
+2. НЕ объединяй принципиально разные вопросы (например: готовность к командировкам vs релокация, воинский учёт vs гражданство, отказ от тестовых vs отказ от ИИ-рекрутера, разные несвязанные технологии).
+3. Внутри каждой группы:
+   - `keep_index`: предпочитай проверенную ручную запись `(manual)` с наиболее полным и точным ответом.
+   - `remove_indices`: индексы остальных дублей этой группы (НЕ включай туда `keep_index`; один индекс не может встречаться в двух группах).
+   - `merged_answer`: итоговый чистый, самодостаточный, непротиворечивый ответ, сохраняющий все важные детали и правила разделения (например РФ vs зарубежные вакансии). Если ответ `keep_index` уже идеален и полон — можно вернуть его без изменений (или пустую строку `""`).
+   - `merged_keywords`: 3–6 точных ключевых фраз (RU и EN, нижний регистр) БЕЗ мусорных/посторонних слов.
+   - `reason`: короткая причина объединения (до 80 символов).
+4. Если дубликатов нет — верни `{{"groups": []}}`.
+
+Ответь СТРОГО валидным JSON:
+{{
+  "groups": [
+    {{
+      "keep_index": 0,
+      "remove_indices": [10],
+      "merged_answer": "итоговый ответ или пустая строка",
+      "merged_keywords": ["ключ 1", "keyword 2"],
+      "reason": "Дубли по теме ..."
+    }}
+  ]
+}}"""
+
+    try:
+        resp = safe_chat_completion(
+            client,
+            model=model_name,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "Ты эксперт по качеству базы знаний кандидата. Находишь и аккуратно объединяешь смысловые дубли в Q&A без потери важных фактов и правил. Всегда возвращай строго валидный JSON.",
+                },
+                {"role": "user", "content": dedup_prompt},
+            ],
+            temperature=0.0,
+            max_tokens=4096,
+            task_name="qa_semantic_deduplicate",
+        )
+        msg = resp.choices[0].message if getattr(resp, "choices", None) else None
+        raw_content = (getattr(msg, "content", None) or "") if msg else ""
+        raw_reasoning = (getattr(msg, "reasoning_content", None) or "") if msg else ""
+        parsed = parse_general_json(raw_content) or parse_general_json(raw_reasoning)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("groups"), list):
+            return {
+                "status": "error",
+                "message": "Нейросеть вернула некорректный формат ответа при поиске дублей.",
+                "before_count": before_count,
+                "after_count": before_count,
+                "removed_count": 0,
+                "merged_groups": [],
+                "answers": answers,
+            }
+
+        raw_groups = parsed["groups"]
+        used_indices = set()
+        valid_groups = []
+        for g in raw_groups:
+            if not isinstance(g, dict):
+                continue
+            keep_idx = g.get("keep_index")
+            rem_list = g.get("remove_indices")
+            if not isinstance(keep_idx, int) or not (0 <= keep_idx < before_count):
+                continue
+            if not isinstance(rem_list, list) or not rem_list:
+                continue
+            clean_rem = []
+            for r in rem_list:
+                if isinstance(r, int) and 0 <= r < before_count and r != keep_idx and r not in used_indices and r not in clean_rem:
+                    clean_rem.append(r)
+            if not clean_rem or keep_idx in used_indices:
+                continue
+            used_indices.add(keep_idx)
+            used_indices.update(clean_rem)
+            valid_groups.append({
+                "keep_index": keep_idx,
+                "remove_indices": clean_rem,
+                "merged_answer": str(g.get("merged_answer") or "").strip(),
+                "merged_keywords": [str(k).strip().lower() for k in (g.get("merged_keywords") or []) if str(k).strip()],
+                "reason": str(g.get("reason") or "").strip(),
+            })
+
+        if not valid_groups:
+            return {
+                "status": "ok",
+                "before_count": before_count,
+                "after_count": before_count,
+                "removed_count": 0,
+                "merged_groups": [],
+                "backup_path": None,
+                "answers": answers,
+            }
+
+        updated = [dict(it) for it in answers]
+        removed_set = set()
+        applied_summary = []
+
+        for g in valid_groups:
+            keep_idx = g["keep_index"]
+            rem_indices = g["remove_indices"]
+            group_entries = [updated[keep_idx]] + [updated[r] for r in rem_indices]
+
+            target = dict(updated[keep_idx])
+            if g["merged_answer"]:
+                target["answer"] = g["merged_answer"]
+            if g["merged_keywords"]:
+                target["keywords"] = list(dict.fromkeys(g["merged_keywords"]))[:10]
+            else:
+                merged_kws = []
+                for ent in group_entries:
+                    for kw in (ent.get("keywords") or []):
+                        kw_s = str(kw).strip().lower()
+                        if kw_s and kw_s not in merged_kws:
+                            merged_kws.append(kw_s)
+                target["keywords"] = merged_kws[:10]
+
+            # Если хотя бы одна карточка в группе подтверждена вручную — сохраняем статус manual
+            has_manual = any(not ent.get("auto_learned") for ent in group_entries)
+            target["auto_learned"] = not has_manual
+            target["needs_review"] = not bool(str(target.get("answer") or "").strip())
+
+            # Сохраняем привязку candidate_field, если была
+            if not target.get("candidate_field"):
+                for ent in group_entries:
+                    if ent.get("candidate_field"):
+                        target["candidate_field"] = ent["candidate_field"]
+                        break
+
+            # Объединяем source_questions без дублей
+            merged_sqs = []
+            seen_sq = set()
+            for ent in group_entries:
+                for sq in (ent.get("source_questions") or []):
+                    sq_s = str(sq).strip()
+                    if sq_s and sq_s.lower() not in seen_sq:
+                        seen_sq.add(sq_s.lower())
+                        merged_sqs.append(sq_s)
+            target["source_questions"] = merged_sqs
+
+            updated[keep_idx] = target
+            removed_set.update(rem_indices)
+            applied_summary.append({
+                "kept_title": (target.get("keywords") or [""])[0],
+                "merged_count": len(rem_indices) + 1,
+                "removed_count": len(rem_indices),
+                "reason": g["reason"],
+            })
+
+        final_answers = [item for idx, item in enumerate(updated) if idx not in removed_set]
+        backup_path = None
+
+        if not dry_run:
+            try:
+                base_dir = os.path.dirname(os.path.abspath(target_path))
+                backup_dir = os.path.join(base_dir, "data_backups")
+                os.makedirs(backup_dir, exist_ok=True)
+                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                backup_path = os.path.join(backup_dir, f"qa_answers_before_dedup_{ts}.json")
+                with open(backup_path, "w", encoding="utf-8") as bf:
+                    json.dump(data, bf, ensure_ascii=False, indent=2)
+            except Exception as e_bk:
+                print(f"[QA Dedup] Не удалось создать бэкап: {e_bk}")
+
+            new_data = dict(data)
+            new_data["answers"] = final_answers
+            with open(target_path, "w", encoding="utf-8") as f:
+                json.dump(new_data, f, ensure_ascii=False, indent=2)
+            invalidate_runtime_caches()
+            print(
+                f"[QA Dedup] Объединено дублей: {len(removed_set)} "
+                f"({before_count} -> {len(final_answers)}, групп: {len(applied_summary)})"
+            )
+
+        return {
+            "status": "ok",
+            "before_count": before_count,
+            "after_count": len(final_answers),
+            "removed_count": len(removed_set),
+            "merged_groups": applied_summary,
+            "backup_path": backup_path,
+            "answers": final_answers,
+        }
+    except Exception as e_dedup:
+        print(f"[QA Dedup] Ошибка семантической дедупликации Q&A: {e_dedup}")
+        return {
+            "status": "error",
+            "message": f"Ошибка анализа дублей: {e_dedup}",
+            "before_count": before_count,
+            "after_count": before_count,
+            "removed_count": 0,
+            "merged_groups": [],
+            "answers": answers,
+        }
 
 
 QA_DATABASE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "qa_answers.json")
@@ -2377,12 +2776,16 @@ def ask_user_or_refine_answer(client, model_name, question_text, draft_answer, o
 
         ans = clean_screening_answer(ans)
         print(f"Сформирован ответ: \"{ans}\"")
-        if is_personal_candidate_question(question_text):
-            kw = extract_keywords_from_question(question_text)
-            if kw:
-                save_qa_answer(kw, ans)
-        else:
-            print("Вопрос технический/по коду — в базу личных знаний qa_answers.json не сохраняем.")
+        try:
+            auto_learn_and_save_qa_answer(
+                client,
+                model_name,
+                question_text,
+                ans,
+                qa_cfg=qa_cfg,
+            )
+        except Exception:
+            pass
         return ans
     except Exception as e:
         print(f"Ошибка обработки тезиса: {e}")
@@ -2581,6 +2984,29 @@ def get_candidate_phone_info(cand: Optional[dict] = None, lang: str = "en") -> d
     }
 
 
+def get_candidate_date_of_birth(cand: Optional[dict] = None, qa_cfg: Optional[dict] = None) -> str:
+    """Возвращает дату рождения кандидата с приоритетом базы Q&A («Вопросы и ответы») и фолбэком в config.json['candidate']."""
+    eff_qa = qa_cfg if isinstance(qa_cfg, dict) and isinstance(qa_cfg.get("answers"), list) else load_qa_answers()
+    answers = eff_qa.get("answers", []) if isinstance(eff_qa, dict) else []
+    dob_exact_kws = {"дата рождения", "date of birth", "birth date", "birthday", "dob"}
+    fallback_ans = ""
+    for item in answers:
+        if not isinstance(item, dict):
+            continue
+        ans = str(item.get("answer") or "").strip()
+        if not ans or _is_config_placeholder(ans):
+            continue
+        if str(item.get("candidate_field") or "").strip() == "date_of_birth":
+            return ans
+        kws = {str(k).strip().lower() for k in (item.get("keywords") or []) if str(k).strip()}
+        if kws & dob_exact_kws and not fallback_ans:
+            fallback_ans = ans
+    if fallback_ans:
+        return fallback_ans
+    eff_cand = cand if isinstance(cand, dict) else get_candidate_profile()
+    return _clean_cand_val(eff_cand, "date_of_birth", "birth_date", "dob")
+
+
 def get_candidate_own_identifiers(cand: Optional[dict] = None, cfg: Optional[dict] = None) -> dict:
     """Возвращает собственные email, telegram-ники и контакты кандидата строго из config.json."""
     eff_cfg = cfg if isinstance(cfg, dict) else _load_config_cached()
@@ -2776,6 +3202,7 @@ def build_candidate_knowledge_context(cand=None, lang="ru", resume_text: str = "
                 "Location" if is_en else "Локация",
             ),
             ("citizenship" if is_en else "citizenship_ru", "Citizenship" if is_en else "Гражданство"),
+            ("date_of_birth", "Date of Birth" if is_en else "Дата рождения"),
             ("work_authorization", "Work Authorization" if is_en else "Разрешение на работу"),
             ("english_level", "English" if is_en else "Английский"),
             ("current_employer", "Current company" if is_en else "Текущая компания"),
@@ -3203,12 +3630,13 @@ INSTRUCTIONS (for HTML input type="number"):
 ROLE: You represent candidate {cand_en_label}. Select strictly one option index from the numbered list as valid JSON based on Q&A and resume.
 INSTRUCTIONS:
 1. Carefully scan ALL `[QA#...]` entries in the Q&A KNOWLEDGE BASE (especially MANDATORY CANDIDATE RULES) and the Structured Resume (using CURRENT DATE to calculate exact years from resume date ranges).
-2. First list matched `[QA#N]` rules/facts in `matched_qa_rules` and relevant resume dates/facts in `resume_facts_used`. Obey any candidate rule/refusal/restriction in Q&A strictly.
+2. First list matched `[QA#N]` rules/facts in `matched_qa_rules`, set `covered_by_existing_qa` to `true` if the answer is already covered by existing Q&A entries or standard resume facts (so no new Q&A entry is needed), and list relevant resume dates/facts in `resume_facts_used`. Obey any candidate rule/refusal/restriction in Q&A strictly.
 3. Even for simple binary options like 'Yes'/'No' or 'Да'/'Нет', deduce the truthful answer strictly from the Q&A base and resume (e.g. choose 'No' if Q&A states the candidate declines test tasks, AI interviews, or a channel, or lacks a skill/permit; choose 'Yes' if Q&A/resume confirms it).
 4. CRITICAL: Do NOT copy free-form answer sentences from Q&A if they are not in the numbered options list. Map the candidate's Q&A/resume position to the SINGLE best matching option index by semantic meaning.
 5. Output strictly valid JSON:
 {{
   "matched_qa_rules": ["QA#N: brief rule/fact"],
+  "covered_by_existing_qa": true/false,
   "resume_facts_used": "relevant resume dates/facts or empty string",
   "selected_index": <int or null>,
   "selected_option": "<exact text of the chosen option or null>"
@@ -3223,12 +3651,13 @@ INSTRUCTIONS:
 РОЛЬ: Ты представляешь соискателя {cand_ru_label}. Выбирай строго один индекс и точный вариант из нумерованного списка в формате JSON на основе базы Q&A и резюме.
 ИНСТРУКЦИЯ:
 1. Внимательно просмотри ВСЕ пункты `[QA#...]` (особенно ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА СОИСКАТЕЛЯ) и Структурированное резюме (учитывай СЕГОДНЯШНЮЮ ДАТУ для расчёта стажа по датам резюме).
-2. Сначала выпиши подходящие правила/факты в `matched_qa_rules` и факты/даты резюме в `resume_facts_used`. Строго соблюдай любые запреты и отказы соискателя из Q&A.
+2. Сначала выпиши подходящие правила/факты в `matched_qa_rules`, поставь `covered_by_existing_qa: true`, если ответ уже покрыт существующей базой Q&A или фактами резюме (новая карточка Q&A не нужна), и выпиши факты/даты резюме в `resume_facts_used`. Строго соблюдай любые запреты и отказы соискателя из Q&A.
 3. Даже если вариантов всего два («Да» / «Нет»), выведи решение строго из фактов базы Q&A и резюме (например: если в Q&A указано, что кандидат НЕ делает тестовые задания, НЕ проходит ИИ-интервью, НЕ использует канал/формат или не имеет опыта с технологией — выбирай «Нет» / отрицательный вариант; если технология/формат подтверждены — выбирай «Да» / подходящий вариант).
 4. КРИТИЧЕСКИ ВАЖНО: НЕ копируй длинный свободный текст из базы Q&A! Сопоставь смысл позиции соискателя из Q&A с нумерованным списком и выбери ОДИН наиболее подходящий индекс (например, если в Q&A указан только удаленный формат, а вариант [2] — «Нет, рассматриваю только полностью удаленную работу», выбирай индекс 2). Верни null только если ни один вариант не подходит по фактам.
 5. Ответь строго валидным JSON:
 {{
   "matched_qa_rules": ["QA#N: суть правила/факта"],
+  "covered_by_existing_qa": true/false,
   "resume_facts_used": "даты и факты из резюме или пустая строка",
   "selected_index": <целое число или null>,
   "selected_option": "<точный текст выбранного варианта или null>"
@@ -3251,6 +3680,8 @@ INSTRUCTIONS:
             choice = resp.choices[0]
             content = choice.message.content or ""
             reasoning = getattr(choice.message, "reasoning_content", "") or ""
+            opt_parsed = parse_general_json(content) or parse_general_json(reasoning)
+            opt_covered_by_qa = isinstance(opt_parsed, dict) and (opt_parsed.get("covered_by_existing_qa") is True)
             matched_opt, picked, explicit_null = _extract_option_from_llm_output(content, reasoning, options)
 
             if not matched_opt and picked and not explicit_null:
@@ -3265,18 +3696,19 @@ INSTRUCTIONS:
 
             if matched_opt:
                 log_question_to_queue(question_text, matched_opt, source="llm_semantic_option_pick")
-                try:
-                    auto_learn_and_save_qa_answer(
-                        client,
-                        model_name,
-                        question_text,
-                        matched_opt,
-                        candidate_cfg=cand,
-                        qa_cfg=qa_cfg,
-                        chosen_option=matched_opt,
-                    )
-                except Exception:
-                    pass
+                if not opt_covered_by_qa:
+                    try:
+                        auto_learn_and_save_qa_answer(
+                            client,
+                            model_name,
+                            question_text,
+                            matched_opt,
+                            candidate_cfg=cand,
+                            qa_cfg=qa_cfg,
+                            chosen_option=matched_opt,
+                        )
+                    except Exception:
+                        pass
                 return matched_opt
             print(f"[LLM Option] Модель вернула ответ '{picked}', не найденный среди вариантов {options}. Пропускаем без гадания.")
         except Exception as e_opt:
@@ -3290,7 +3722,7 @@ INSTRUCTIONS:
 ROLE: You represent candidate {cand_en_label}. Ground your answer strictly in Q&A rules and Structured Resume and output valid JSON only.
 STEP-BY-STEP GROUNDING REQUIREMENTS (OUTPUT AS STRICT JSON):
 1. `question_dimension`: Identify the EXACT aspect/value being asked (e.g., exact years/duration of experience with a specific tech, direct personal contact field, refusal of a channel/condition, salary expectation).
-2. `matched_qa_rules`: Scan ALL `[QA#...]` entries above (especially MANDATORY CANDIDATE RULES) and list every applicable entry (including refusals, directives, and contacts if a directive asks to provide contacts).
+2. `matched_qa_rules` and `covered_by_existing_qa`: Scan ALL `[QA#...]` entries above (especially MANDATORY CANDIDATE RULES) and list every applicable entry (including refusals, directives, and contacts if a directive asks to provide contacts). Set `covered_by_existing_qa` to `true` if existing Q&A entries or resume facts already cover this question (no new Q&A card needed), otherwise `false`.
 3. `resume_facts_used`: If the question asks about experience, duration, or a technology, extract exact dates/facts from the Structured Resume (calculating duration against CURRENT DATE) or note that the technology is absent from the resume.
 4. `draft_check`: Verify BEFORE writing `answer`:
    - If a matched Q&A entry contains a policy/refusal or meta-instruction (e.g., "cannot use this channel, offer known contacts"), OBEY and EXECUTE it using real candidate contacts/data — NEVER agree contrary to Q&A and NEVER paste the meta-instruction text verbatim!
@@ -3302,6 +3734,7 @@ Output strictly valid JSON:
 {{
   "question_dimension": "exact aspect asked",
   "matched_qa_rules": ["QA#N: brief rule/fact"],
+  "covered_by_existing_qa": true/false,
   "resume_facts_used": "resume dates/facts or empty string",
   "draft_check": "brief verification",
   "answer": "final clean text value for the field"
@@ -3316,7 +3749,7 @@ Output strictly valid JSON:
 РОЛЬ: Ты представляешь соискателя {cand_ru_label}. Строго опирайся на правила Q&A и резюме. Отвечай только валидным JSON.
 АЛГОРИТМ ПРОВЕРЕННОГО ОТВЕТА (ВЫПОЛНЯЙ ПО ШАГАМ В СТРОГОМ JSON):
 1. `question_dimension`: Точно определи, ЧТО ИМЕННО спрашивает поле/вопрос (например: конкретный срок/годы опыта по технологии, анкетное поле ФИО/контакта, отношение к формату/каналу связи, зарплата).
-2. `matched_qa_rules`: Просмотри ВСЕ пункты `[QA#...]` выше (особенно ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА СОИСКАТЕЛЯ) и выпиши подходящие правила, запреты, директивы и факты (включая контакты, если правило требует предложить контакты).
+2. `matched_qa_rules` и `covered_by_existing_qa`: Просмотри ВСЕ пункты `[QA#...]` выше (особенно ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА СОИСКАТЕЛЯ) и выпиши подходящие правила, запреты, директивы и факты (включая контакты, если правило требует предложить контакты). Поставь `covered_by_existing_qa: true`, если ответ уже покрыт существующей базой Q&A или стандартными фактами резюме (новая карточка в Q&A не нужна), иначе `false`.
 3. `resume_facts_used`: Если спрашивают про опыт, стаж или технологию — выпиши точные факты и даты из резюме (вычисли срок относительно СЕГОДНЯШНЕЙ ДАТЫ) либо укажи, что технологии нет в резюме.
 4. `draft_check`: Проверь себя ДО написания `answer`:
    - Если в `matched_qa_rules` есть запрет, отказ или мета-инструкция (например, «не могу связаться этим способом, предложи известные контакты соискателя из базы знаний») — СТРОГО выполни её, подставив реальные данные/контакты кандидата. НЕ соглашайся вопреки Q&A и НЕ копируй саму инструкцию дословно!
@@ -3328,6 +3761,7 @@ Output strictly valid JSON:
 {{
   "question_dimension": "какой именно аспект/значение запрашивается",
   "matched_qa_rules": ["QA#N: суть правила/факта"],
+  "covered_by_existing_qa": true/false,
   "resume_facts_used": "даты и факты из резюме или пустая строка",
   "draft_check": "короткая проверка соблюдения правил и полноты ответа",
   "answer": "готовый текст ответа для поля ввода"
@@ -3337,6 +3771,7 @@ Output strictly valid JSON:
 {job_context_ru}"""
 
     ans = ""
+    covered_by_existing_qa = False
     try:
         resp = safe_chat_completion(
             client,
@@ -3355,6 +3790,7 @@ Output strictly valid JSON:
         parsed = parse_general_json(content) or parse_general_json(reasoning)
         if isinstance(parsed, dict) and parsed.get("answer") is not None:
             ans = str(parsed.get("answer") or "").strip()
+            covered_by_existing_qa = parsed.get("covered_by_existing_qa") is True
         else:
             if content:
                 content = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL).strip()
@@ -3379,17 +3815,18 @@ Output strictly valid JSON:
     if not final_ans:
         return ""
 
-    try:
-        auto_learn_and_save_qa_answer(
-            client,
-            model_name,
-            question_text,
-            final_ans,
-            candidate_cfg=cand,
-            qa_cfg=qa_cfg,
-        )
-    except Exception:
-        pass
+    if not covered_by_existing_qa:
+        try:
+            auto_learn_and_save_qa_answer(
+                client,
+                model_name,
+                question_text,
+                final_ans,
+                candidate_cfg=cand,
+                qa_cfg=qa_cfg,
+            )
+        except Exception:
+            pass
     log_question_to_queue(question_text, final_ans, source="llm_semantic_generated")
     return final_ans
 
@@ -4963,7 +5400,7 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
 5. has_question (bool): Задал ли работодатель / рекрутер / бот вопрос, попросил контакт/переход в мессенджер или предложил этап (включая ИИ-интервью / тестовое задание)? Если да -> `true`.
 6. question_summary (str): Кратко суть сообщения, предложения или вопроса работодателя.
 7. question_dimension (str): ТОЧНО сформулируй, какой именно аспект или действие запрашивается (например: «срок/количество лет опыта с технологией», «предложение связаться через мессенджер», «зарплатные ожидания»).
-8. matched_qa_rules (list[str]): ОБЯЗАТЕЛЬНО просмотри ВСЕ пункты `[QA#...]` выше (особенно ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА СОИСКАТЕЛЯ) и выпиши номера и суть ВСЕХ записей, относящихся к этому сообщению, каналу связи, запрету, условию или технологии (плюс контакты кандидата, если правило требует предложить контакты). Если релевантных записей нет -> `[]`.
+8. matched_qa_rules (list[str]) и covered_by_existing_qa (bool): ОБЯЗАТЕЛЬНО просмотри ВСЕ пункты `[QA#...]` выше (особенно ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА СОИСКАТЕЛЯ) и выпиши номера и суть ВСЕХ записей, относящихся к этому сообщению, каналу связи, запрету, условию или технологии (плюс контакты кандидата, если правило требует предложить контакты). Если релевантных записей нет -> `[]`. Поставь `covered_by_existing_qa: true`, если ответ уже полностью следует из существующей базы Q&A или резюме (новая карточка Q&A не нужна), иначе `false`.
 9. resume_facts_used (str): Если спрашивают про опыт, срок или технологию — выпиши точные факты и даты из резюме (вычислив срок относительно СЕГОДНЯШНЕЙ ДАТЫ из досье), либо прямо укажи, что технология отсутствует в резюме; иначе `""`.
 10. draft_check (str): Короткая самопроверка ПЕРЕД написанием `reply_text`:
    - Если в `matched_qa_rules` есть запрет, отказ или директива/мета-инструкция (например: «не могу связаться этим способом, предложи известные контакты соискателя из базы знаний») — ты ОБЯЗАН строго выполнить её: отказаться от недоступного канала/условия и подставить реальные контакты соискателя из базы знаний ({tg_example_hint}). КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО соглашаться вопреки правилу Q&A или копировать саму инструкцию дословно!
@@ -4989,6 +5426,7 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
   "question_summary": "суть сообщения / вопроса",
   "question_dimension": "какой именно аспект/действие запрашивается",
   "matched_qa_rules": ["QA#N: суть правила/факта"],
+  "covered_by_existing_qa": true/false,
   "resume_facts_used": "даты и факты из резюме или пустая строка",
   "draft_check": "проверка выполнения правил Q&A и полноты ответа",
   "needs_reply": true/false,
@@ -5108,19 +5546,20 @@ def analyze_and_reply_hh_chat(client, model_name, vacancy_title, company, incomi
             if data.get("needs_reply") and data.get("reply_text"):
                 if auto_learn:
                     log_question_to_queue(incoming_messages_text[:200], data["reply_text"], source="hh_chat_reply")
-                    try:
-                        q_for_learn = (data.get("question_summary") or incoming_messages_text[:300]).strip()
-                        auto_learn_and_save_qa_answer(
-                            client,
-                            model_name,
-                            q_for_learn,
-                            data["reply_text"],
-                            candidate_cfg=cand,
-                            qa_cfg=qa_cfg,
-                            chosen_option=data.get("selected_option"),
-                        )
-                    except Exception:
-                        pass
+                    if data.get("covered_by_existing_qa") is not True:
+                        try:
+                            q_for_learn = (data.get("question_summary") or incoming_messages_text[:300]).strip()
+                            auto_learn_and_save_qa_answer(
+                                client,
+                                model_name,
+                                q_for_learn,
+                                data["reply_text"],
+                                candidate_cfg=cand,
+                                qa_cfg=qa_cfg,
+                                chosen_option=data.get("selected_option"),
+                            )
+                        except Exception:
+                            pass
             return data
     except Exception as e:
         print(f"Ошибка вызова LLM для анализа чата: {e}")
@@ -5258,7 +5697,7 @@ def analyze_and_reply_telegram_chat(
 8. "addressed_msg_id" (str или null): ID (`mid`) последнего сообщения, адресованного лично соискателю (если есть в заголовке сообщения `mid=...`), иначе `null`.
 9. "question_summary" (str): Краткая суть обращения/вопроса (1 предложение).
 10. "question_dimension" (str): Точный аспект или действие, которое запрашивается (например: срок/количество лет опыта с технологией, переход в мессенджер, зарплатная вилка).
-11. "matched_qa_rules" (list[str]): Просмотри ВСЕ пункты `[QA#...]` выше (особенно ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА СОИСКАТЕЛЯ) и выпиши номера и суть подходящих правил, запретов, директив и фактов (включая контакты, если правило требует предложить контакты).
+11. "matched_qa_rules" (list[str]) и "covered_by_existing_qa" (bool): Просмотри ВСЕ пункты `[QA#...]` выше (особенно ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА СОИСКАТЕЛЯ) и выпиши номера и суть подходящих правил, запретов, директив и фактов (включая контакты, если правило требует предложить контакты). Поставь `"covered_by_existing_qa": true`, если ответ уже покрыт базой Q&A или фактами резюме (новая карточка Q&A не нужна), иначе `false`.
 12. "resume_facts_used" (str): Точные факты и даты из резюме (с расчётом срока относительно СЕГОДНЯШНЕЙ ДАТЫ из досье) или отметка об отсутствии технологии в резюме; иначе `""`.
 13. "draft_check" (str): Короткая проверка ПЕРЕД написанием `reply_text`:
     - Если в `matched_qa_rules` есть запрет, отказ или мета-инструкция (например, «предложи известные контакты соискателя из базы знаний») — строго выполни её, подставив реальные контакты/данные соискателя. НЕ соглашайся вопреки Q&A и НЕ копируй саму инструкцию дословно!
@@ -5282,6 +5721,7 @@ def analyze_and_reply_telegram_chat(
   "question_summary": "краткая суть",
   "question_dimension": "какой именно аспект/действие запрашивается",
   "matched_qa_rules": ["QA#N: суть правила/факта"],
+  "covered_by_existing_qa": true/false,
   "resume_facts_used": "даты и факты из резюме или пустая строка",
   "draft_check": "проверка выполнения правил и полноты ответа",
   "reason": "краткое обоснование",
@@ -5331,18 +5771,19 @@ def analyze_and_reply_telegram_chat(
                 data["needs_reply"] = False
 
             if auto_learn and data.get("needs_reply") and data.get("reply_text"):
-                try:
-                    q_for_learn = (data.get("question_summary") or incoming_messages_text[:300]).strip()
-                    auto_learn_and_save_qa_answer(
-                        client,
-                        model_name,
-                        q_for_learn,
-                        data["reply_text"],
-                        candidate_cfg=cand,
-                        qa_cfg=qa_cfg,
-                    )
-                except Exception:
-                    pass
+                if data.get("covered_by_existing_qa") is not True:
+                    try:
+                        q_for_learn = (data.get("question_summary") or incoming_messages_text[:300]).strip()
+                        auto_learn_and_save_qa_answer(
+                            client,
+                            model_name,
+                            q_for_learn,
+                            data["reply_text"],
+                            candidate_cfg=cand,
+                            qa_cfg=qa_cfg,
+                        )
+                    except Exception:
+                        pass
             return data
         print(f"Не удалось распарсить JSON анализа Telegram-чата (finish={choice.finish_reason}, content={content[:150]!r}, reasoning_len={len(reasoning)})")
     except Exception as e:
