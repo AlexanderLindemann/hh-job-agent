@@ -2076,7 +2076,13 @@ def get_preferred_strategies_for_domain(
 
 
 def format_action_telemetry_for_prompt(url_or_domain: Optional[str]) -> str:
-    """Короткая сводка успешных и провальных стратегий действий для промпта планировщика."""
+    """Короткая сводка проверенных рабочих стратегий действий для промпта планировщика.
+
+    Выводит только действия с хотя бы одной подтверждённой рабочей стратегией (succ > 0):
+    показ чисто провальных внутренних стратегий (0 ok / N fail) в промпте планировщика
+    провоцирует LLM пропускать обязательные поля/загрузки резюме, хотя перебором стратегий
+    автоматически управляет исполнитель через get_preferred_strategies_for_domain().
+    """
     domain, ats_family = normalize_ats_domain_and_family(url_or_domain)
     if not domain or domain == "about":
         return "None"
@@ -2088,7 +2094,7 @@ def format_action_telemetry_for_prompt(url_or_domain: Optional[str]) -> str:
             FROM ats_action_telemetry
             WHERE domain = ? OR (ats_family != '' AND ats_family = ? AND domain = '__ats_family__')
             GROUP BY action_name, strategy_id
-            HAVING (succ + fail) > 0
+            HAVING succ > 0
             ORDER BY action_name, succ DESC, fail ASC
             """,
             (domain, ats_family or ""),
@@ -2105,8 +2111,11 @@ def format_action_telemetry_for_prompt(url_or_domain: Optional[str]) -> str:
         fail = int(r["fail"] or 0)
         by_action.setdefault(act, []).append(f"{sid} ({succ} ok / {fail} fail)")
 
-    lines = [f"- {act}: {', '.join(items[:4])}" for act, items in by_action.items()]
-    return "\n".join(lines[:6])
+    lines = [
+        "Note: Internal strategy selection/retries are handled automatically by the executor — NEVER skip a required field or CV upload based on telemetry."
+    ]
+    lines.extend(f"- {act}: {', '.join(items[:4])}" for act, items in by_action.items())
+    return "\n".join(lines[:7])
 
 
 

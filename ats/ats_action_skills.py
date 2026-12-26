@@ -1272,15 +1272,63 @@ def execute_option_or_nav_click(
     )
 
 
+_FILE_WIDGET_RECT_HELPER_JS = """
+const _fileWidgetRect = (el) => {
+    if (!el || !el.getBoundingClientRect) return null;
+    const toAbs = (r) => ({
+        x: Math.round(r.x + window.scrollX),
+        y: Math.round(r.y + window.scrollY),
+        w: Math.round(r.width || 0),
+        h: Math.round(r.height || 0),
+    });
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) return toAbs(r);
+    if (el.id) {
+        try {
+            const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+            if (lbl) {
+                const lr = lbl.getBoundingClientRect();
+                const lcs = window.getComputedStyle(lbl);
+                if (lr.width > 0 && lr.height > 0 && lcs.display !== 'none' && lcs.visibility !== 'hidden') {
+                    return toAbs(lr);
+                }
+            }
+        } catch (_) {}
+    }
+    let anc = el.parentElement;
+    for (let i = 0; i < 6 && anc && anc !== document.body && anc !== document.documentElement; i++) {
+        if ((anc.tagName || '').toLowerCase() === 'form') break;
+        const ar = anc.getBoundingClientRect();
+        const cs = window.getComputedStyle(anc);
+        if (ar.width > 0 && ar.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden') {
+            return toAbs(ar);
+        }
+        anc = anc.parentElement;
+    }
+    return null;
+};
+"""
+
+
 def _capture_file_input_rect(loc) -> Optional[Dict[str, int]]:
-    """Абсолютная позиция элемента на странице — якорь для верификации чипа после attach (до re-render)."""
+    """Абсолютная позиция виджета загрузки на странице — якорь для верификации чипа после attach.
+
+    Для скрытых `input[type="file"]` (`display: none` / `0x0`, как в Phenom/Clarivate и React dropzone)
+    поднимается к видимому `label[for=id]` или ближайшему видимому контейнеру-виджету (до 6 предков),
+    а при отсутствии видимого прямоугольника возвращает None (никогда не `{x: 0, y: 0}`).
+    """
     try:
         rect = loc.evaluate(
-            "el => { const r = el.getBoundingClientRect(); return { x: Math.round(r.x + window.scrollX), y: Math.round(r.y + window.scrollY) }; }",
+            f"el => {{{_FILE_WIDGET_RECT_HELPER_JS} return _fileWidgetRect(el); }}",
             timeout=1500,
         )
         if isinstance(rect, dict) and rect.get("y") is not None:
-            return {"x": int(rect["x"]), "y": int(rect["y"])}
+            return {
+                "x": int(rect["x"]),
+                "y": int(rect["y"]),
+                "w": int(rect.get("w") or 0),
+                "h": int(rect.get("h") or 0),
+            }
     except Exception:
         pass
     return None
@@ -1316,17 +1364,20 @@ def _file_input_near_scan_y(active_page, target_el: dict):
         return None
     try:
         idx = active_page.evaluate(
-            """(scanY) => {
+            f"""(scanY) => {{
+                {_FILE_WIDGET_RECT_HELPER_JS}
                 const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
                 let best = -1, bestDist = Infinity;
-                inputs.forEach((el, i) => {
-                    const r = el.getBoundingClientRect();
-                    const y = r.y + window.scrollY;
-                    const dist = Math.abs(y - scanY);
-                    if (dist < bestDist) { bestDist = dist; best = i; }
-                });
+                inputs.forEach((el, i) => {{
+                    const wr = _fileWidgetRect(el);
+                    const ry = wr ? wr.y : (el.getBoundingClientRect().y + window.scrollY);
+                    const dist = Math.abs(ry - scanY);
+                    if (dist < bestDist) {{ bestDist = dist; best = i; }}
+                }});
                 return bestDist <= 400 ? best : -1;
-            }""", int(y))
+            }}""",
+            int(y),
+        )
     except Exception:
         return None
     if idx is None or int(idx) < 0:
@@ -1380,13 +1431,30 @@ def _await_upload_dom_confirmation(
     if anchor_rect is None and input_locator is not None:
         anchor_rect = _capture_file_input_rect(input_locator)
 
+    file_inputs_count = 0
+    try:
+        file_inputs_count = int(
+            page.evaluate("() => document.querySelectorAll('input[type=\"file\"]').length") or 0
+        )
+    except Exception:
+        file_inputs_count = 0
+
     def _chip_state():
         chip = _chip_rect_for(page, basename)
         if not isinstance(chip, dict):
             return "missing", None
         if anchor_rect is None:
             return "ok", chip
-        near = abs(chip["x"] - anchor_rect["x"]) <= 600 and abs(chip["y"] - anchor_rect["y"]) <= 300
+        dx = abs(chip["x"] - anchor_rect["x"])
+        dy = abs(chip["y"] - anchor_rect["y"])
+        # На широких dropzone-карточках кнопка загрузки может стоять справа (x≈713), а чип имени файла —
+        # слева в той же горизонтальной полосе (x≈84), поэтому по X допускаем ширину контейнера (≤950px),
+        # сохраняя жёсткую вертикальную изоляцию между соседними виджетами (Resume vs Cover Letter: |dy|≤300px).
+        near = dx <= 950 and dy <= 300
+        # Если на странице ровно один input[type="file"], чип с точным basename не может принадлежать
+        # другому виджету загрузки — допускаем увеличенный вертикальный отступ (например, список загруженных файлов ниже карточки).
+        if not near and file_inputs_count == 1 and dy <= 650:
+            near = True
         return ("ok" if near else "far"), chip
 
     def _files_ok(timeout: int = 1500):
@@ -1673,17 +1741,20 @@ def _upload_strategy_s4(active_page, target_frame, loc, eid, target_el, upload_p
         return None
     try:
         idx = active_page.evaluate(
-            """(anchor) => {
+            f"""(anchor) => {{
+                {_FILE_WIDGET_RECT_HELPER_JS}
                 const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
                 let best = -1, bestDist = Infinity;
-                inputs.forEach((el, i) => {
+                inputs.forEach((el, i) => {{
+                    const wr = _fileWidgetRect(el);
                     const r = el.getBoundingClientRect();
-                    const x = r.x + window.scrollX, y = r.y + window.scrollY;
+                    const x = wr ? wr.x : (r.x + window.scrollX);
+                    const y = wr ? wr.y : (r.y + window.scrollY);
                     const dist = Math.hypot(x - anchor.x, y - anchor.y);
-                    if (dist < bestDist) { bestDist = dist; best = i; }
-                });
+                    if (dist < bestDist) {{ bestDist = dist; best = i; }}
+                }});
                 return best;
-            }""",
+            }}""",
             anchor,
         )
     except Exception:

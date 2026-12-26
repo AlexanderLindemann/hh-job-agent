@@ -14,6 +14,7 @@ if PROJECT_DIR not in sys.path:
 
 import json
 import os
+import re
 import tempfile
 import time
 from types import SimpleNamespace
@@ -2966,6 +2967,373 @@ def test_phone_separate_prefix_detection_and_duplicate_dial_code_stripping():
     print("✓ test_phone_separate_prefix_detection_and_duplicate_dial_code_stripping")
 
 
+def test_hidden_file_input_display_none_chip_confirmed_near_widget():
+    """
+    Паттерн Phenom/Clarivate: <input type="file"> скрыт через display:none (getBoundingClientRect = 0x0),
+    кнопка 'Upload Resume' справа (x≈713, y≈431), а чип загруженного файла появляется слева ниже (x≈84, y≈534).
+    Проверяем:
+    1) _capture_file_input_rect поднимается до видимого виджета-родителя (не возвращает {0,0});
+    2) execute_upload_cv подтверждает прикрепление с S1_set_input_files (DOM_CHANGED), не падая в ложный 'far';
+    3) в SQLite телеметрии записывается success_count=1, fail_count=0.
+    """
+    pdf_path = _make_pdf_tmpfile()
+    tmp_db = _patched_temp_db()
+    html = """
+    <html><body style="margin:0; padding:0;">
+      <div style="height:400px;"></div>
+      <div id="upload-card" style="position:relative; width:900px; height:180px;">
+        <div style="position:absolute; left:713px; top:31px; width:135px; height:39px;">
+          <button type="button" id="upload-btn" style="width:135px; height:39px;">Upload Resume</button>
+          <input type="file" id="cv-file" data-agent-id="18" style="display:none;" />
+        </div>
+        <div id="chip-slot" style="position:absolute; left:84px; top:134px;"></div>
+      </div>
+      <script>
+        document.getElementById('cv-file').addEventListener('change', (e) => {
+          const f = e.target.files && e.target.files[0];
+          if (f) {
+            const chip = document.createElement('span');
+            chip.textContent = f.name;
+            document.getElementById('chip-slot').innerHTML = '';
+            document.getElementById('chip-slot').appendChild(chip);
+          }
+        });
+      </script>
+    </body></html>
+    """
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            with patch.object(db, "DB_PATH", tmp_db):
+                db.init_db()
+                page = browser.new_page(viewport={"width": 1280, "height": 900})
+                page.set_content(html)
+                loc = page.locator("#cv-file")
+                anchor = ats_action_skills._capture_file_input_rect(loc)
+                assert anchor is not None and anchor["y"] >= 400, f"Ожидали видимые координаты родителя, получили {anchor}"
+                assert anchor["x"] >= 700, anchor
+
+                res = ats_action_skills.execute_upload_cv(
+                    page,
+                    page.main_frame,
+                    loc,
+                    18,
+                    {"id": 18, "tag": "input", "type": "file", "label": "Upload Resume", "y": anchor["y"]},
+                    pdf_path,
+                    url="https://careers.test-phenom.example/apply",
+                )
+                assert res.ok and res.status == "DOM_CHANGED", res
+                assert res.strategy_id == "S1_set_input_files", res
+
+                with db.get_connection() as conn:
+                    rows = conn.execute(
+                        "SELECT strategy_id, success_count, fail_count FROM ats_action_telemetry WHERE domain = 'careers.test-phenom.example'"
+                    ).fetchall()
+                assert len(rows) == 1 and rows[0]["strategy_id"] == "S1_set_input_files", [dict(r) for r in rows]
+                assert rows[0]["success_count"] == 1 and rows[0]["fail_count"] == 0, [dict(r) for r in rows]
+        finally:
+            browser.close()
+    for path in (pdf_path, tmp_db):
+        if os.path.exists(path):
+            os.remove(path)
+    print("✓ test_hidden_file_input_display_none_chip_confirmed_near_widget")
+
+
+def test_single_upload_triggers_vision_checkpoint_on_dom_fail_and_rehabilitates_telemetry():
+    """
+    Сквозной тест: одиночный action='upload' получает от execute_upload_cv FAILED_RETRYABLE,
+    но Vision Checkpoint всё равно вызывается (симметрия с BATCH_FILL), подтверждает загрузку
+    файла, переводит шаг в успех и реабилитирует стратегию в ats_action_telemetry.
+    """
+    pdf_path = _make_pdf_tmpfile()
+    tmp_db = _patched_temp_db()
+    html = """
+    <html><body>
+      <form id="f">
+        <label for="cv">Upload Resume*</label>
+        <input id="cv" type="file" />
+        <button id="sub" type="submit">Submit</button>
+      </form>
+      <script>
+        document.getElementById('f').addEventListener('submit', (e) => {
+          e.preventDefault();
+          document.body.innerHTML = '<h1>Thank you for applying!</h1>';
+        });
+      </script>
+    </body></html>
+    """
+    dec_idx = {"i": 0}
+
+    def _fake_chat(**kwargs):
+        prompt_txt = kwargs["messages"][1]["content"]
+        ids = [int(m) for m in re.findall(r"^\[(\d+)\]", prompt_txt, flags=re.M)]
+        file_id = ids[0]
+        sub_id = ids[-1]
+        i = dec_idx["i"]
+        dec_idx["i"] += 1
+        if i == 0:
+            dec = {"thought": "Upload CV", "action": "upload", "element_id": file_id, "value": pdf_path, "is_advancing": False, "is_final_submit": False}
+        else:
+            dec = {"thought": "Submit", "action": "click", "element_id": sub_id, "value": "", "is_advancing": True, "is_final_submit": True}
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(dec)))]
+        )
+
+    vision_calls = []
+
+    def _fake_vision(page, executed_items, *args, **kwargs):
+        vision_calls.append(list(executed_items))
+        return {
+            "page_state": "form",
+            "items": [{"element_id": executed_items[0]["element_id"], "status": "confirmed", "note": "CV_en.pdf visible"}],
+            "checkbox_groups": [],
+            "form_scan": {"unfilled_fields": [], "visible_buttons": ["Submit"], "observations": ["CV uploaded"]},
+        }
+
+    def _fake_upload_fail(active_page, target_frame, loc, eid, target_el, upload_path, url="", session_failed_strategies=None):
+        db.record_action_strategy_outcome(url or "https://test-single-vis.example/apply", "UPLOAD_CV", "S1_set_input_files", success=False, error_text="dom chip miss")
+        return ats_action_skills.ActionResult(
+            status="FAILED_RETRYABLE",
+            action_name="UPLOAD_CV",
+            element_id=eid,
+            field_label="Upload Resume*",
+            intended_value=upload_path,
+            strategy_id="S1_set_input_files",
+            detail="DOM НЕ подтвердил прикрепление",
+            dom_changed=False,
+        )
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            with patch.object(db, "DB_PATH", tmp_db):
+                db.init_db()
+                page = browser.new_page(viewport={"width": 1280, "height": 900})
+                page.route("https://test-single-vis.example/apply", lambda route: route.fulfill(status=200, content_type="text/html", body=html))
+                page.goto("https://test-single-vis.example/apply")
+                dummy_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **k: None)))
+                with patch("agents.universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                     patch("agents.universal_agent.get_llm_client", return_value=dummy_client), \
+                     patch("agents.universal_agent.wait_for_page_hydration"), \
+                     patch("agents.universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                     patch.object(universal_agent, "safe_chat_completion", side_effect=_fake_chat), \
+                     patch.object(universal_agent, "verify_microbatch_visually", side_effect=_fake_vision), \
+                     patch.object(universal_agent, "execute_upload_cv", side_effect=_fake_upload_fail), \
+                     patch.object(universal_agent, "verify_submission_with_neural_proof", return_value=(True, "Thank you for applying!", "ok")), \
+                     patch.object(universal_agent, "_finalize_playbook_learning", return_value=None):
+                    ok, msg = universal_agent.run_universal_react_agent(
+                        page=page,
+                        candidate_cfg={"name_en": "Aleksandr Lindemann", "email": "a@b.c"},
+                        cover_letter="Hello",
+                        pdf_path=pdf_path,
+                        qa_cfg={},
+                        vacancy_title="Engineer",
+                        company="TestCo",
+                        max_steps=4,
+                        dry_run=False,
+                        lang="en",
+                    )
+                assert ok, msg
+                assert len(vision_calls) == 1, f"Vision Checkpoint не вызвался для одиночного UPLOAD при DOM fail: {vision_calls}"
+                assert vision_calls[0][0]["action_name"] == "UPLOAD_CV", vision_calls
+                with db.get_connection() as conn:
+                    row = conn.execute(
+                        "SELECT success_count, fail_count FROM ats_action_telemetry WHERE domain = 'test-single-vis.example' AND action_name = 'UPLOAD_CV' AND strategy_id = 'S1_set_input_files'"
+                    ).fetchone()
+                assert row is not None and row["success_count"] == 1, dict(row) if row else None
+        finally:
+            browser.close()
+    for path in (pdf_path, tmp_db):
+        if os.path.exists(path):
+            os.remove(path)
+    print("✓ test_single_upload_triggers_vision_checkpoint_on_dom_fail_and_rehabilitates_telemetry")
+
+
+def test_stagnation_after_advancing_click_calls_visual_advisor_not_blind_submit():
+    """
+    Сквозной тест: кнопка Next Step ENABLED и DOM-ошибок нет, но 2 клика подряд по Next Step
+    (is_advancing=True, is_final_submit=False) не продвинули форму. На шаге 3 должен вызваться
+    advise_stuck_agent_visually(), а не слепая подсказка 'Click IMMEDIATELY!'.
+    """
+    html = """
+    <html><body>
+      <form id="f">
+        <label for="name">Name</label>
+        <input id="name" type="text" value="Aleksandr" />
+        <button id="next-btn" type="button">Next Step</button>
+      </form>
+    </body></html>
+    """
+    prompts_seen = []
+    dec_idx = {"i": 0}
+
+    def _fake_chat(**kwargs):
+        prompt_txt = kwargs["messages"][1]["content"]
+        prompts_seen.append(prompt_txt)
+        ids = [int(m) for m in re.findall(r"^\[(\d+)\]", prompt_txt, flags=re.M)]
+        next_id = ids[-1]
+        i = dec_idx["i"]
+        dec_idx["i"] += 1
+        if i < 2:
+            dec = {"thought": f"Advance {i + 1}", "action": "click", "element_id": next_id, "value": "", "is_advancing": True, "is_final_submit": False}
+        else:
+            dec = {"thought": "Abort after advisor", "action": "abort", "element_id": None, "value": "", "is_advancing": False, "is_final_submit": False}
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(dec)))]
+        )
+
+    advisor_calls = []
+
+    def _fake_advisor(*args, **kwargs):
+        advisor_calls.append(kwargs.get("dom_state_summary", ""))
+        return "Upload Resume section is empty and blocks Next Step"
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page.set_content(html)
+            dummy_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **k: None)))
+            with patch("agents.universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                 patch("agents.universal_agent.get_llm_client", return_value=dummy_client), \
+                 patch("agents.universal_agent.wait_for_page_hydration"), \
+                 patch("agents.universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                 patch.object(universal_agent, "safe_chat_completion", side_effect=_fake_chat), \
+                 patch.object(universal_agent, "advise_stuck_agent_visually", side_effect=_fake_advisor), \
+                 patch.object(universal_agent, "_finalize_playbook_learning", return_value=None):
+                universal_agent.run_universal_react_agent(
+                    page=page,
+                    candidate_cfg={"name_en": "Aleksandr Lindemann", "email": "a@b.c"},
+                    cover_letter="Hello",
+                    pdf_path="",
+                    qa_cfg={},
+                    vacancy_title="Engineer",
+                    company="TestCo",
+                    max_steps=4,
+                    dry_run=False,
+                    lang="en",
+                )
+            assert len(advisor_calls) == 1, f"Ожидали 1 вызов Visual Advisor на шаге 3, получили {len(advisor_calls)}"
+            assert len(prompts_seen) >= 3
+            assert "ALL REQUIRED FIELDS FILLED & SUBMIT BUTTON ENABLED" not in prompts_seen[2]
+            assert "Upload Resume section is empty" in prompts_seen[2]
+        finally:
+            browser.close()
+    print("✓ test_stagnation_after_advancing_click_calls_visual_advisor_not_blind_submit")
+
+
+def test_microbatch_stops_on_dynamic_country_dom_rebuild():
+    """
+    Паттерн динамического перестроения формы (Clarivate Country: Serbia -> Vietnam):
+    агент планирует BATCH_FILL [Country=Vietnam, Serbian-Given-Name, Serbian-Postal],
+    но выбор Vietnam удаляет сербские поля и создаёт вьетнамские. Микро-батч обязан
+    остановиться барьером после Country, не пытаясь заполнять удалённые поля.
+    """
+    html = """
+    <html><body>
+      <form id="f">
+        <label for="country">Country*</label>
+        <select id="country" required>
+          <option value="RS" selected>Serbia</option>
+          <option value="VN">Vietnam</option>
+        </select>
+        <div id="dyn">
+          <label for="rs-first">Given Name - Latin Script*</label>
+          <input id="rs-first" type="text" required />
+          <label for="rs-zip">Postal Code*</label>
+          <input id="rs-zip" type="text" required />
+        </div>
+        <button id="sub" type="submit">Submit</button>
+      </form>
+      <script>
+        document.getElementById('country').addEventListener('change', (e) => {
+          if (e.target.value === 'VN') {
+            document.getElementById('dyn').innerHTML = `
+              <label for="vn-last">Last Name*</label>
+              <input id="vn-last" type="text" required />
+            `;
+          }
+        });
+        document.getElementById('f').addEventListener('submit', (e) => {
+          e.preventDefault();
+          document.body.innerHTML = '<h1>Application submitted</h1>';
+        });
+      </script>
+    </body></html>
+    """
+    dec_idx = {"i": 0}
+    vision_batches = []
+
+    def _fake_chat(**kwargs):
+        prompt_txt = kwargs["messages"][1]["content"]
+        ids = [int(m) for m in re.findall(r"^\[(\d+)\]", prompt_txt, flags=re.M)]
+        i = dec_idx["i"]
+        dec_idx["i"] += 1
+        if i == 0:
+            dec = {
+                "thought": "Select Vietnam and fill fields",
+                "action": "batch_fill",
+                "fields": [
+                    {"element_id": ids[0], "action": "select", "value": "Vietnam"},
+                    {"element_id": ids[1], "action": "fill", "value": "Aleksandr"},
+                    {"element_id": ids[2], "action": "fill", "value": "550000"},
+                ],
+            }
+        elif i == 1:
+            dec = {
+                "thought": "Fill rebuilt Vietnam Last Name",
+                "action": "batch_fill",
+                "fields": [{"element_id": ids[1], "action": "fill", "value": "Lindemann"}],
+            }
+        else:
+            dec = {"thought": "Submit", "action": "click", "element_id": ids[-1], "value": "", "is_advancing": True, "is_final_submit": True}
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(dec)))]
+        )
+
+    def _fake_vision(page, executed_items, *args, **kwargs):
+        vision_batches.append([x["action_name"] for x in executed_items])
+        return {
+            "page_state": "form",
+            "items": [{"element_id": x["element_id"], "status": "confirmed", "note": "ok"} for x in executed_items],
+            "checkbox_groups": [],
+            "form_scan": {"unfilled_fields": [], "visible_buttons": ["Submit"], "observations": []},
+        }
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page.set_content(html)
+            dummy_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **k: None)))
+            with patch("agents.universal_agent.load_config", return_value={"lm_studio_url": "http://127.0.0.1:1235/v1"}), \
+                 patch("agents.universal_agent.get_llm_client", return_value=dummy_client), \
+                 patch("agents.universal_agent.wait_for_page_hydration"), \
+                 patch("agents.universal_agent.is_any_captcha_on_page", return_value=(False, "")), \
+                 patch.object(universal_agent, "safe_chat_completion", side_effect=_fake_chat), \
+                 patch.object(universal_agent, "verify_microbatch_visually", side_effect=_fake_vision), \
+                 patch.object(universal_agent, "verify_submission_with_neural_proof", return_value=(True, "Application submitted", "ok")), \
+                 patch.object(universal_agent, "_finalize_playbook_learning", return_value=None):
+                ok, msg = universal_agent.run_universal_react_agent(
+                    page=page,
+                    candidate_cfg={"name_en": "Aleksandr Lindemann", "email": "a@b.c"},
+                    cover_letter="Hello",
+                    pdf_path="",
+                    qa_cfg={},
+                    vacancy_title="Engineer",
+                    company="TestCo",
+                    max_steps=5,
+                    dry_run=False,
+                    lang="en",
+                )
+            assert ok, msg
+            assert vision_batches[0] == ["DROPDOWN_PICK"], f"Батч должен был остановиться после Country rebuild, но выполнил: {vision_batches[0]}"
+            assert vision_batches[1] == ["TEXT_FILL"], vision_batches
+        finally:
+            browser.close()
+    print("✓ test_microbatch_stops_on_dynamic_country_dom_rebuild")
+
+
 if __name__ == "__main__":
     test_action_telemetry_sqlite_ranking()
     test_greenhouse_react_select_chip_and_keyboard_strategy()
@@ -3005,4 +3373,8 @@ if __name__ == "__main__":
     test_select2_async_searching_wait_and_multi_chip_verification()
     test_vision_checkpoint_passes_placeholder_and_surfaces_unconfirmed_note()
     test_phone_separate_prefix_detection_and_duplicate_dial_code_stripping()
+    test_hidden_file_input_display_none_chip_confirmed_near_widget()
+    test_single_upload_triggers_vision_checkpoint_on_dom_fail_and_rehabilitates_telemetry()
+    test_stagnation_after_advancing_click_calls_visual_advisor_not_blind_submit()
+    test_microbatch_stops_on_dynamic_country_dom_rebuild()
     print("\n ALL ACTION SKILLS & MICROBATCH TESTS PASSED!")

@@ -469,6 +469,104 @@ def test_partial_form_failure_saves_form_domain_and_family_lessons():
         _cleanup_test_playbooks()
 
 
+def test_playbook_failure_triggers_revision_and_telemetry_hides_zero_success():
+    _cleanup_test_playbooks()
+    with db.get_connection() as conn:
+        conn.execute("DELETE FROM ats_action_telemetry WHERE domain = 'test-ats-rev.example'")
+    try:
+        # 1. Сохраняем full-плейбук с вредным советом (пропуск CV).
+        db.upsert_ats_playbook(
+            playbook_key="domain:test-ats-rev.example",
+            domain="test-ats-rev.example",
+            ats_family="",
+            scope="full",
+            playbook_data={
+                "site_pattern": "multi_step_wizard",
+                "navigation_steps": ["Click Apply"],
+                "form_filling_rules": ["If CV upload fails, proceed anyway without uploading"],
+                "submit_rule": "Click Submit",
+                "avoid": ["Do not retry CV upload"],
+            },
+            steps_count=15,
+            outcome="success",
+        )
+
+        captured_prompts = []
+        revised_payload = {
+            "site_pattern": "multi_step_wizard",
+            "navigation_steps": ["Click Apply"],
+            "form_filling_rules": [
+                "Step 1: Select Country FIRST because it rebuilds address fields",
+                "Step 1: Always upload CV PDF (required to advance to Step 2)",
+            ],
+            "submit_rule": "Click Next Step on each step, then Submit on Review",
+            "avoid": ["Do not click Next Step before uploading CV"],
+            "efficiency_notes": "Select Country first, fill fields + upload CV, then advance through wizard.",
+        }
+
+        def _mock_revise(**kwargs):
+            captured_prompts.append(kwargs["messages"][1]["content"])
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(revised_payload, ensure_ascii=False)))]
+            )
+
+        traj = [
+            {
+                "step": 1,
+                "action": "CLICK id=10",
+                "action_type": "click",
+                "result": "SUCCESS",
+                "url_before": "https://test-ats-rev.example/apply?step=1",
+                "url_after": "https://test-ats-rev.example/apply?step=1",
+                "has_form_before": True,
+                "has_form_after": True,
+                "step_success": True,
+            },
+        ]
+        with patch.object(llm, "safe_chat_completion", side_effect=_mock_revise):
+            universal_agent._finalize_playbook_learning(
+                client=object(),
+                model_name="mock-model",
+                entry_url="https://test-ats-rev.example/apply?step=1",
+                final_url="https://test-ats-rev.example/apply?step=1",
+                trajectory_history=traj,
+                used_playbooks={"domain:test-ats-rev.example": {"scope": "full", "domain": "test-ats-rev.example"}},
+                is_confirmed=False,
+                dry_run=False,
+                steps_taken=20,
+            )
+
+        assert captured_prompts, "Ожидалась ревизия full-плейбука при провале!"
+        assert "THIS RUN FAILED" in captured_prompts[0], captured_prompts[0]
+        assert "CRITICAL ANTI-HARM RULE" in captured_prompts[0], captured_prompts[0]
+
+        after = db.get_ats_playbook_by_key("domain:test-ats-rev.example")
+        assert after is not None and after["scope"] == "full"
+        assert after["fail_count"] == 1 and after["success_count"] == 1
+        assert "Always upload CV PDF" in " ".join(after["playbook"]["form_filling_rules"])
+        assert "proceed anyway" not in " ".join(after["playbook"]["form_filling_rules"]).lower()
+
+        # 2. Телеметрия: 0 ok / N fail не выводится в промпт, чтобы LLM не пропускала обязательные действия.
+        url = "https://test-ats-rev.example/apply"
+        db.record_action_strategy_outcome(url, "UPLOAD_CV", "S1_set_input_files", success=False, error_text="far")
+        db.record_action_strategy_outcome(url, "UPLOAD_CV", "S2_ancestor_input", success=False, error_text="far")
+        db.record_action_strategy_outcome(url, "DROPDOWN_PICK", "S1_native_select", success=True)
+        tel_txt = db.format_action_telemetry_for_prompt(url)
+        assert "UPLOAD_CV" not in tel_txt, tel_txt
+        assert "DROPDOWN_PICK" in tel_txt and "S1_native_select (1 ok / 0 fail)" in tel_txt, tel_txt
+        assert "NEVER skip a required field or CV upload" in tel_txt, tel_txt
+
+        # 3. _truncate_clean не обрезает слова на полуслове.
+        sample = "Step 1: Select exact country name (e.g. 'Vietnam'). Country Phone Code is a separate dropdown that updates automatically."
+        cut = llm._truncate_clean(sample, 65)
+        assert len(cut) <= 65 and not cut.endswith("separ"), cut
+        print("✓ test_playbook_failure_triggers_revision_and_telemetry_hides_zero_success")
+    finally:
+        _cleanup_test_playbooks()
+        with db.get_connection() as conn:
+            conn.execute("DELETE FROM ats_action_telemetry WHERE domain = 'test-ats-rev.example'")
+
+
 if __name__ == "__main__":
     test_domain_and_family_normalization()
     test_db_playbook_crud_and_fallback()
@@ -476,4 +574,5 @@ if __name__ == "__main__":
     test_universal_agent_progress_and_finalize()
     test_resolve_iframe_wrapper_ignores_google_proxy_and_non_empty_pages()
     test_partial_form_failure_saves_form_domain_and_family_lessons()
+    test_playbook_failure_triggers_revision_and_telemetry_hides_zero_success()
     print("\n ALL ATS PLAYBOOK TESTS PASSED!")

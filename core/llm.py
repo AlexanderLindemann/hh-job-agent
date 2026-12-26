@@ -6307,16 +6307,28 @@ def llm_triage_telegram_posts(
         print(f"[LLM Error in llm_triage_telegram_posts]: {e}")
         return {"is_error": True, "items": [], "error": str(e)}
 
-def _clean_playbook_list(items: Any, max_items: int = 4, max_item_len: int = 180) -> List[str]:
+def _truncate_clean(text: str, max_len: int) -> str:
+    """Обрезает строку по границе предложения/запятой/пробела без обрубков на полуслове."""
+    s = re.sub(r'\s+', ' ', str(text or "").strip().replace("\n", " "))
+    if len(s) <= max_len:
+        return s
+    cut = s[:max_len]
+    for sep in (". ", "; ", ", ", " "):
+        pos = cut.rfind(sep)
+        if pos >= int(max_len * 0.6):
+            return cut[:pos].rstrip(" ,;:-") + ("." if sep == ". " else "")
+    return cut.rstrip(" ,;:-")
+
+
+def _clean_playbook_list(items: Any, max_items: int = 4, max_item_len: int = 240) -> List[str]:
     """Нормализует список строковых правил плейбука без временных data-agent-id."""
     if not isinstance(items, list):
         return []
     cleaned: List[str] = []
     for raw in items:
-        s = str(raw or "").strip().replace("\n", " ")
-        s = re.sub(r'\s+', ' ', s)
+        s = _truncate_clean(str(raw or ""), max_item_len)
         if s and s.lower() not in ("none", "n/a", "-"):
-            cleaned.append(s[:max_item_len])
+            cleaned.append(s)
         if len(cleaned) >= max_items:
             break
     return cleaned
@@ -6410,7 +6422,13 @@ def distill_ats_playbook(
         efficiency_lines.append(f"- Current run steps: {steps_taken} (outcome={metrics.get('outcome', scope)})")
     if prev_avg:
         cmp_hint = ""
-        if steps_taken and float(steps_taken) < float(prev_avg):
+        if str(metrics.get("outcome") or "").lower() == "fail":
+            cmp_hint = (
+                " -> WARNING: THIS RUN FAILED (outcome=fail) WHILE USING THE PREVIOUS PLAYBOOK! "
+                "Audit every rule in PREVIOUS PLAYBOOK and REMOVE or FIX any misleading/harmful rule "
+                "that caused skipped fields, skipped CV uploads, repeated clicks, or wasted steps!"
+            )
+        elif steps_taken and float(steps_taken) < float(prev_avg):
             cmp_hint = " -> CURRENT RUN WAS FASTER/MORE OPTIMAL! Keep its shorter path and drop obsolete slow rules."
         elif steps_taken and float(steps_taken) > float(prev_avg):
             cmp_hint = " -> CURRENT RUN TOOK MORE STEPS! Identify what caused extra steps/errors and fix/avoid it."
@@ -6444,6 +6462,9 @@ RULES:
 2. If the form is ALREADY open on the entry page (direct_form), set "navigation_steps": [] — NEVER put the Submit button in navigation_steps.
 3. Pay special attention to any FAILED=[...] field errors, Vision observations (e.g. 'Отправляем...' loading state, validation errors, overlays), or [NOOP/STEP] retries: turn them into explicit rules in "form_filling_rules", "submit_rule", or "avoid" so the next run does NOT repeat them!
 4. Keep every rule concise, concrete, and language-accurate (preserve exact visible button/label/option text observed).
+5. CRITICAL ANTI-HARM RULE: NEVER advise skipping or ignoring a required field, consent checkbox, or CV/resume upload — even if a low-level DOM check logged a warning/failure! If Vision confirmed an upload or field succeeded despite a DOM warning, record that the upload/field IS required and works normally — NEVER write "skip upload", "proceed anyway without uploading", or "do not retry upload".
+6. DYNAMIC REBUILD RULE: If changing a controlling dropdown/select (e.g., Country, Location, Category) dynamically changes or resets other form fields below it, explicitly instruct to select that controlling field FIRST before filling dependent fields.
+7. MULTI-STEP WIZARDS: Cover the key requirements for EACH wizard step (Step 1, Step 2, Step 3, ...) concisely instead of spending all rules on Step 1 alone.
 
 Respond strictly in valid JSON:
 {{
@@ -6474,12 +6495,12 @@ Respond strictly in valid JSON:
             return None
 
         playbook = {
-            "site_pattern": str(parsed.get("site_pattern") or "").strip()[:80],
+            "site_pattern": _truncate_clean(str(parsed.get("site_pattern") or ""), 80),
             "navigation_steps": _clean_playbook_list(parsed.get("navigation_steps"), max_items=3),
-            "form_filling_rules": _clean_playbook_list(parsed.get("form_filling_rules"), max_items=6) if scope == "full" else _clean_playbook_list(parsed.get("form_filling_rules"), max_items=2),
-            "submit_rule": (str(parsed.get("submit_rule") or "").strip()[:240] if scope == "full" else ""),
-            "avoid": _clean_playbook_list(parsed.get("avoid"), max_items=4),
-            "efficiency_notes": (str(parsed.get("efficiency_notes") or "").strip()[:220] if scope == "full" else ""),
+            "form_filling_rules": _clean_playbook_list(parsed.get("form_filling_rules"), max_items=8) if scope == "full" else _clean_playbook_list(parsed.get("form_filling_rules"), max_items=3),
+            "submit_rule": (_truncate_clean(str(parsed.get("submit_rule") or ""), 260) if scope == "full" else ""),
+            "avoid": _clean_playbook_list(parsed.get("avoid"), max_items=5),
+            "efficiency_notes": (_truncate_clean(str(parsed.get("efficiency_notes") or ""), 300) if scope == "full" else ""),
         }
         if not any([
             playbook["navigation_steps"],
@@ -6521,11 +6542,11 @@ def format_ats_playbook_for_prompt(playbook_record: Optional[Dict[str, Any]], ma
         lines.append(f"- Pattern: {pb['site_pattern']}")
     for step_hint in (pb.get("navigation_steps") or [])[:3]:
         lines.append(f"- Navigation hint: {step_hint}")
-    for form_hint in (pb.get("form_filling_rules") or [])[:6]:
+    for form_hint in (pb.get("form_filling_rules") or [])[:8]:
         lines.append(f"- Form hint: {form_hint}")
     if pb.get("submit_rule"):
         lines.append(f"- Submit hint: {pb['submit_rule']}")
-    for av in (pb.get("avoid") or [])[:4]:
+    for av in (pb.get("avoid") or [])[:5]:
         lines.append(f"- Avoid: {av}")
     if pb.get("efficiency_notes"):
         lines.append(f"- Optimal flow: {pb['efficiency_notes']}")
