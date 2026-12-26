@@ -1239,12 +1239,42 @@ EXTRACT_DOM_JS = """(startId) => {
         ).trim().slice(0, 80);
 
         const curScrollY = window.scrollY || window.pageYOffset || 0;
-        const absY = Math.round(rect.top + curScrollY);
+        let effRect = rect;
+        if (isFile && (rect.width <= 0 || rect.height <= 0)) {
+            let fileVisRect = null;
+            if (el.id) {
+                try {
+                    const fLbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                    if (fLbl) {
+                        const flr = fLbl.getBoundingClientRect();
+                        const flcs = window.getComputedStyle(fLbl);
+                        if (flr.width > 0 && flr.height > 0 && flcs.display !== 'none' && flcs.visibility !== 'hidden') {
+                            fileVisRect = flr;
+                        }
+                    }
+                } catch (_) {}
+            }
+            if (!fileVisRect) {
+                let fAnc = el.parentElement;
+                for (let fi = 0; fi < 6 && fAnc && fAnc !== document.body && fAnc !== document.documentElement; fi++) {
+                    if ((fAnc.tagName || '').toLowerCase() === 'form') break;
+                    const far = fAnc.getBoundingClientRect();
+                    const fcs = window.getComputedStyle(fAnc);
+                    if (far.width > 0 && far.height > 0 && fcs.display !== 'none' && fcs.visibility !== 'hidden') {
+                        fileVisRect = far;
+                        break;
+                    }
+                    fAnc = fAnc.parentElement;
+                }
+            }
+            if (fileVisRect) effRect = fileVisRect;
+        }
+        const absY = Math.round(effRect.top + curScrollY);
         const inViewport = (
-            rect.top >= -50 &&
-            rect.bottom <= (window.innerHeight + 50) &&
-            rect.right >= 0 &&
-            rect.left <= (window.innerWidth + 50)
+            effRect.top >= -50 &&
+            effRect.bottom <= (window.innerHeight + 50) &&
+            effRect.right >= 0 &&
+            effRect.left <= (window.innerWidth + 50)
         );
 
         let href = '';
@@ -2317,6 +2347,23 @@ def _finalize_playbook_learning(
                     for e in trajectory_history
                 ):
                     db.record_ats_playbook_outcome(pb_key, "partial", steps_count=0)
+                elif pb_scope == "full" and not dry_run and trajectory_history:
+                    # Провал прогона, который использовал существующий full-плейбук:
+                    # запускаем ревизию плейбука через LLM, чтобы вычистить вредные/устаревшие советы
+                    # (например, совет пропускать обязательное поле или загрузку резюме),
+                    # сохраняя scope='full' и увеличивая fail_count.
+                    existing_full = db.get_ats_playbook_by_key(pb_key)
+                    if existing_full and existing_full.get("playbook"):
+                        pb_dom = meta.get("domain") or existing_full.get("domain") or ""
+                        pb_fam = existing_full.get("ats_family") or ""
+                        revised = _upsert_distilled(
+                            pb_key, pb_dom, pb_fam,
+                            "full", trajectory_history, "fail",
+                            entry_url, final_url,
+                        )
+                        if revised is not None:
+                            continue
+                    db.record_ats_playbook_outcome(pb_key, "fail", steps_count=steps_taken)
                 else:
                     db.record_ats_playbook_outcome(pb_key, "fail", steps_count=steps_taken)
     except Exception as e_learn:
@@ -2871,6 +2918,24 @@ def run_universal_react_agent(
                 vision_unconfirmed_notes.pop(sig_v, None)
                 if v_el.get("isPhonePrefix"):
                     vision_confirmed_fields["__phone_prefix__"] = conf_txt
+                # Если DOM-проверка сочла действие неудачным (например, скрытый file-input без чипа в DOM),
+                # но Vision визуально подтвердил успех — реабилитируем стратегию в сессии и телеметрии БД,
+                # чтобы рабочие стратегии не копили ложные 0 ok / N fail.
+                if matched_exec.get("dom_status") not in ("DONE", "DOM_CHANGED"):
+                    rehab_act = matched_exec.get("action_name") or ""
+                    rehab_sid = matched_exec.get("strategy_id") or ""
+                    if rehab_act and rehab_sid and rehab_sid not in ("guard", "exception", "all"):
+                        session_failed_strategies.get((sig_v, rehab_act), set()).discard(rehab_sid)
+                        try:
+                            db.record_action_strategy_outcome(
+                                active_page.url,
+                                rehab_act,
+                                rehab_sid,
+                                success=True,
+                                error_text="",
+                            )
+                        except Exception:
+                            pass
             elif v_status == "unconfirmed":
                 vision_confirmed_fields.pop(sig_v, None)
                 vision_confirmed_meta.pop(sig_v, None)
@@ -3698,7 +3763,17 @@ Respond strictly in valid JSON:
 
         ready_to_submit_notice = ""
         if stagnation_streak >= 2 and stagnation_streak % 2 == 0:
-            if not unfilled_req_sorted and not error_items and enabled_submit_candidates and not last_submit_rejected:
+            already_tried_advancing_without_progress = any(
+                ev.get("action_type") in ("click", "submit") and not ev.get("is_progress")
+                for ev in trajectory_history[-stagnation_streak:]
+            )
+            if (
+                not unfilled_req_sorted
+                and not error_items
+                and enabled_submit_candidates
+                and not last_submit_rejected
+                and not already_tried_advancing_without_progress
+            ):
                 ready_btn = enabled_submit_candidates[0]
                 ready_lbl = (ready_btn.get("label") or ready_btn.get("text") or "Submit")[:45]
                 ready_to_submit_notice = (
@@ -3828,7 +3903,7 @@ Respond strictly in valid JSON:
         page_h1_str, page_text_snippet = _extract_visible_text_and_h1_deep(active_page)
 
         current_playbook_rec = _get_playbook_for_url(active_page.url)
-        playbook_context = format_ats_playbook_for_prompt(current_playbook_rec)
+        playbook_context = format_ats_playbook_for_prompt(current_playbook_rec, max_chars=2200)
         telemetry_context = db.format_action_telemetry_for_prompt(active_page.url)
 
         has_file_upload = any(
@@ -4276,6 +4351,16 @@ INTERACTIVE ELEMENTS:
             executed_for_vision: List[Dict[str, Any]] = []
             batch_stopped_reason = ""
 
+            mb_initial_control_count = None
+            try:
+                mb_initial_control_count = int(
+                    active_page.evaluate(
+                        "() => document.querySelectorAll('input:not([type=\"hidden\"]), select, textarea').length"
+                    ) or 0
+                )
+            except Exception:
+                mb_initial_control_count = None
+
             for mb_idx, item in enumerate(microbatch_items):
                 f_eid = item.get("element_id")
                 f_val = item.get("value", "")
@@ -4500,6 +4585,55 @@ INTERACTIVE ELEMENTS:
                     if not keep_going_after_upload:
                         batch_stopped_reason = f"{res.action_name} triggered DOM barrier"
                         break
+                elif res.ok and res.action_name in ("DROPDOWN_PICK", "AUTOCOMPLETE_PICK", "OPTION_CLICK"):
+                    # Динамическая перестройка формы после выбора селекта/опции (например, Country: Serbia -> Vietnam
+                    # удаляет/заменяет поля адреса и имени, либо Country -> City открывает новый зависимый селект):
+                    # проверяем структурно, живы ли оставшиеся элементы батча и не изменился ли состав контролов формы.
+                    rem_items = microbatch_items[mb_idx + 1:]
+                    if rem_items:
+                        try:
+                            active_page.wait_for_timeout(150)
+                            rem_main_eids = [
+                                int(r_it["element_id"])
+                                for r_it in rem_items
+                                if r_it.get("element_id") in frame_map
+                                and frame_map[r_it["element_id"]] == active_page.main_frame
+                            ]
+                            if rem_main_eids:
+                                dom_state_after_pick = active_page.evaluate(
+                                    """(args) => {
+""" + _FIND_AGENT_EL_JS + """
+                                        const ids = args.ids || [];
+                                        let allLive = true;
+                                        for (const id of ids) {
+                                            const el = _findAgentEl(id);
+                                            if (!el || !el.isConnected || el.disabled) {
+                                                allLive = false;
+                                                break;
+                                            }
+                                            const cs = window.getComputedStyle(el);
+                                            if (cs.display === 'none' || cs.visibility === 'hidden') {
+                                                allLive = false;
+                                                break;
+                                            }
+                                        }
+                                        const ctrlCnt = document.querySelectorAll('input:not([type="hidden"]), select, textarea').length;
+                                        return { allLive, ctrlCnt };
+                                    }""",
+                                    {"ids": rem_main_eids},
+                                )
+                                if isinstance(dom_state_after_pick, dict):
+                                    all_live = bool(dom_state_after_pick.get("allLive", True))
+                                    new_cnt = int(dom_state_after_pick.get("ctrlCnt") or 0)
+                                    cnt_changed = (
+                                        mb_initial_control_count is not None
+                                        and abs(new_cnt - mb_initial_control_count) >= 1
+                                    )
+                                    if (not all_live) or cnt_changed:
+                                        batch_stopped_reason = f"{res.action_name} rebuilt form DOM"
+                                        break
+                        except Exception:
+                            pass
 
             if batch_stopped_reason:
                 print(f"  [MICRO-BATCH] Пауза чанка ({batch_stopped_reason}) для обновления DOM/Vision")
@@ -4915,32 +5049,40 @@ INTERACTIVE ELEMENTS:
         target_meta = _extract_element_meta(target_el)
         step_action_type = "submit" if is_final_submit else action
 
-        if step_success:
-            single_vis_summary = ""
-            if single_executed_for_vision and not is_advancing_button and active_page.url == step_url_before:
-                single_vis_summary, conf_res = _apply_vision_checkpoint(
-                    single_executed_for_vision,
-                    elements,
-                    before_crop_bytes=sg_before_bytes,
-                    focus_clip=sg_focus_clip,
-                    focus_scroll_top=sg_focus_sy,
-                    unchecked_ref_bytes=sg_unchecked_ref,
+        # Всегда запускаем Vision Checkpoint для одиночных form-действий (upload / fill / select / check),
+        # даже если DOM-проверка вернула FAILED_RETRYABLE (симметрично с BATCH_FILL):
+        # на сайтах со скрытыми/кастомными виджетами Vision может подтвердить реальный успех на экране
+        # (например, прикреплённый файл CV_en.pdf при сбое DOM-чипа) или сразу дать визуальный контекст сбоя.
+        single_vis_summary = ""
+        if single_executed_for_vision and not is_advancing_button and active_page.url == step_url_before:
+            single_vis_summary, conf_res = _apply_vision_checkpoint(
+                single_executed_for_vision,
+                elements,
+                before_crop_bytes=sg_before_bytes,
+                focus_clip=sg_focus_clip,
+                focus_scroll_top=sg_focus_sy,
+                unchecked_ref_bytes=sg_unchecked_ref,
+            )
+            if conf_res is not None:
+                _, proof_q = conf_res
+                record_step(
+                    step, thought, f"{action.upper()} id={eid}", "CONFIRMED", single_vis_summary,
+                    action_type=step_action_type, url_before=step_url_before, url_after=active_page.url,
+                    has_form_before=has_form_inputs, errors_before=cur_errors_count,
+                    element_meta=target_meta, step_success=True, confirmed_submission=True,
                 )
-                if conf_res is not None:
-                    _, proof_q = conf_res
-                    record_step(
-                        step, thought, f"{action.upper()} id={eid}", "CONFIRMED", single_vis_summary,
-                        action_type=step_action_type, url_before=step_url_before, url_after=active_page.url,
-                        has_form_before=has_form_inputs, errors_before=cur_errors_count,
-                        element_meta=target_meta, step_success=True, confirmed_submission=True,
-                    )
-                    _finalize_playbook_learning(
-                        client=client, model_name=model_name,
-                        entry_url=entry_url, final_url=active_page.url,
-                        trajectory_history=trajectory_history, used_playbooks=used_playbooks,
-                        is_confirmed=True, dry_run=dry_run, steps_taken=step,
-                    )
-                    return True, f"Отправлено и подтверждено нейросетью: {proof_q}"
+                _finalize_playbook_learning(
+                    client=client, model_name=model_name,
+                    entry_url=entry_url, final_url=active_page.url,
+                    trajectory_history=trajectory_history, used_playbooks=used_playbooks,
+                    is_confirmed=True, dry_run=dry_run, steps_taken=step,
+                )
+                return True, f"Отправлено и подтверждено нейросетью: {proof_q}"
+            if (not step_success) and (target_sig in vision_confirmed_fields):
+                step_success = True
+                err_msg = ""
+
+        if step_success:
             if not (is_final_submit and not dry_run):
                 record_step(
                     step, thought, f"{action.upper()} id={eid} val={val!r}" if val else f"{action.upper()} id={eid}",
@@ -4963,6 +5105,31 @@ INTERACTIVE ELEMENTS:
                     last_submit_rejected = False
                     last_submit_had_validation_errors = False
                     last_submit_diff_texts = []
+                    # Многошаговые SPA-визарды (Phenom/Workday/SmartRecruiters) при клике Next Step
+                    # часто делают асинхронный POST-запрос (1-3с), временно переводя кнопку в disabled
+                    # или показывая спиннер до смены шага. Дожидаемся завершения перехода, чтобы
+                    # следующий шаг не сканировал устаревший DOM предыдущего этапа.
+                    if action == "click" and active_page.url == step_url_before:
+                        try:
+                            active_page.wait_for_timeout(350)
+                            adv_deadline = time.monotonic() + 4.0
+                            while time.monotonic() < adv_deadline and active_page.url == step_url_before:
+                                still_busy = bool(active_page.evaluate(
+                                    """(id) => {
+""" + _FIND_AGENT_EL_JS + """
+                                        const el = _findAgentEl(id);
+                                        if (!el || !el.isConnected) return false;
+                                        const btnBusy = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
+                                        const hasSpinner = document.querySelectorAll('[role="progressbar"], [aria-busy="true"]').length > 0;
+                                        return btnBusy || hasSpinner;
+                                    }""",
+                                    eid,
+                                ))
+                                if not still_busy:
+                                    break
+                                active_page.wait_for_timeout(300)
+                        except Exception:
+                            pass
             else:
                 last_action = action
                 last_submit_rejected = False
@@ -5154,12 +5321,12 @@ INTERACTIVE ELEMENTS:
                     )
         else:
             record_step(
-                step, thought, f"{action.upper()} id={eid}", f"FAILED: {err_msg}", latest_vision_observation,
+                step, thought, f"{action.upper()} id={eid}", f"FAILED: {err_msg}", single_vis_summary or latest_vision_observation,
                 action_type=step_action_type, url_before=step_url_before, url_after=active_page.url,
                 has_form_before=has_form_inputs, errors_before=cur_errors_count,
                 element_meta=target_meta, step_success=False, opened_new_tab=opened_new_tab_this_step,
             )
-            latest_vision_observation = ""
+            latest_vision_observation = single_vis_summary
             last_action = action
 
         last_url = active_page.url
