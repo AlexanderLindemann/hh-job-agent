@@ -1405,6 +1405,25 @@ def handle_linkedin_easy_apply(page, candidate_cfg, qa_cfg, llm_client, model_na
 
     print(f"[Easy Apply] Начинаем пошаговое прохождение формы для {company} - {vacancy_title} (Язык: {lang.upper()})...")
 
+    from ats.form_auditor import (
+        build_modal_auditor_system_prompt,
+        extract_modal_fields_state,
+        process_and_fill_step_neural,
+        neural_select_modal_action_button,
+    )
+
+    cfg_local = load_json(CONFIG_PATH, {})
+    v_model = cfg_local.get("vision_model") or model_name or "qwen2.5-vl-7b-instruct"
+    static_system_prompt = build_modal_auditor_system_prompt(
+        candidate_cfg=candidate_cfg,
+        resume_text=resume_text,
+        qa_cfg=qa_cfg,
+        lang=lang,
+    )
+    session_failed_strategies = {}
+    prev_step_sig = None
+    same_step_repairs = 0
+
     for step_num in range(1, max_steps + 1):
         time.sleep(1.2)
 
@@ -1429,18 +1448,36 @@ def handle_linkedin_easy_apply(page, candidate_cfg, qa_cfg, llm_client, model_na
         print(f"[Easy Apply] Шаг {step_num}...")
         step_logs.append(f"• Шаг {step_num}: открыта страница формы Easy Apply")
 
+        # Определяем шаг выбора резюме строго структурно (только видимые карточки резюме или standalone радио рядом с file-инпутом),
+        # НЕ затрагивая обычные радио-вопросы скрининга внутри fieldset / role="radiogroup".
         resume_check = page.evaluate("""(root) => {
-            const radios = Array.from(root.querySelectorAll('input[type="radio"]'));
-            const cards = Array.from(root.querySelectorAll('[data-test-document-upload-card], .jobs-document-upload-redesign, .jobs-document-upload'));
-            const checkedRadio = root.querySelector('input[type="radio"]:checked');
-            const selectedCard = root.querySelector('.jobs-document-upload-redesign--selected, [data-test-document-upload-card][aria-checked="true"], [data-test-document-upload-card].is-selected');
-            
-            const hasExisting = radios.length > 0 || cards.length > 0;
-            const isSelected = !!checkedRadio || !!selectedCard;
+            const isVis = (el) => {
+                if (!el) return false;
+                const cs = window.getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+                const r = el.getBoundingClientRect();
+                return (el.offsetParent !== null || cs.position === 'fixed') && (r.width > 0 || r.height > 0);
+            };
+            const cards = Array.from(root.querySelectorAll('[data-test-document-upload-card], .jobs-document-upload-redesign, .jobs-document-upload')).filter(isVis);
+            const fileInputs = Array.from(root.querySelectorAll('input[type="file"]')).filter(fi => {
+                const wrap = fi.closest('div, section, form') || fi.parentElement;
+                return isVis(fi) || (wrap && isVis(wrap));
+            });
+            const standaloneRadios = Array.from(root.querySelectorAll('input[type="radio"]')).filter(
+                r => isVis(r) && !r.closest('fieldset, [role="radiogroup"]')
+            );
+            const hasResumeCards = cards.length > 0 || (fileInputs.length > 0 && standaloneRadios.length > 0);
+            const checkedCardRadio = (cards.length > 0 ? cards.map(c => c.querySelector('input[type="radio"]:checked')).find(Boolean) : null)
+                || standaloneRadios.find(r => r.checked);
+            const selectedCard = cards.find(c =>
+                c.classList.contains('jobs-document-upload-redesign--selected') ||
+                c.classList.contains('is-selected') ||
+                c.getAttribute('aria-checked') === 'true'
+            );
             return {
-                has_existing: hasExisting,
-                is_selected: isSelected,
-                count: radios.length || cards.length
+                has_existing: hasResumeCards,
+                is_selected: !!(checkedCardRadio || selectedCard),
+                count: cards.length || standaloneRadios.length
             };
         }""", modal)
 
@@ -1450,14 +1487,15 @@ def handle_linkedin_easy_apply(page, candidate_cfg, qa_cfg, llm_client, model_na
             else:
                 print(f"  [Easy Apply] Выбираем верхнее резюме из {resume_check.get('count')} доступных...")
                 page.evaluate("""(root) => {
-                    const firstRadio = root.querySelector('input[type="radio"]');
+                    const firstCard = root.querySelector('[data-test-document-upload-card], .jobs-document-upload-redesign, .jobs-document-upload');
+                    const firstRadio = (firstCard && firstCard.querySelector('input[type="radio"]')) ||
+                        Array.from(root.querySelectorAll('input[type="radio"]')).find(r => !r.closest('fieldset, [role="radiogroup"]'));
                     if (firstRadio) {
                         firstRadio.click();
                         firstRadio.checked = true;
                         firstRadio.dispatchEvent(new Event('change', { bubbles: true }));
                         return;
                     }
-                    const firstCard = root.querySelector('[data-test-document-upload-card], .jobs-document-upload-redesign, .jobs-document-upload');
                     if (firstCard) firstCard.click();
                 }""", modal)
                 page.wait_for_timeout(300)
@@ -1472,9 +1510,29 @@ def handle_linkedin_easy_apply(page, candidate_cfg, qa_cfg, llm_client, model_na
                     except Exception as e_file:
                         print(f"  [Easy Apply] Ошибка прикрепления резюме: {e_file}")
 
-        cfg_local = load_json(CONFIG_PATH, {})
-        v_model = cfg_local.get("vision_model", "qwen2.5-vl-7b-instruct")
-        from ats.form_auditor import process_and_fill_step_neural
+        cur_fields_snap = extract_modal_fields_state(page, modal)
+        cur_step_sig = tuple(
+            (f.get("kind"), f.get("id") or f.get("name") or "", (f.get("question") or "").strip().lower()[:60])
+            for f in cur_fields_snap if not f.get("disabled")
+        )
+        only_errors_mode = False
+        if prev_step_sig is not None and cur_step_sig and cur_step_sig == prev_step_sig:
+            has_live_err = any(
+                f.get("validation_error") or f.get("aria_invalid") or (f.get("required") and not f.get("value"))
+                for f in cur_fields_snap if not f.get("disabled")
+            )
+            if has_live_err and same_step_repairs < 2:
+                same_step_repairs += 1
+                only_errors_mode = True
+                print(f"[Easy Apply] После нажатия кнопки перехода появились ошибки валидации на том же экране — точечный ремонт ({same_step_repairs}/2)...")
+                step_logs.append(f"• Точечный ремонт ошибок после клика перехода ({same_step_repairs}/2)")
+            else:
+                print(f"[Easy Apply] Форма не перешла на следующий шаг (повтор экрана без прогресса).")
+                discard_easy_apply_modal(page)
+                return False, f"Шаг {step_num}: форма не продвинулась после нажатия кнопки перехода", step_logs
+        else:
+            prev_step_sig = cur_step_sig
+            same_step_repairs = 0
 
         is_step_valid, audit_msg, audit_step_logs = process_and_fill_step_neural(
             page=page,
@@ -1486,7 +1544,10 @@ def handle_linkedin_easy_apply(page, candidate_cfg, qa_cfg, llm_client, model_na
             resume_text=resume_text,
             step_num=step_num,
             vision_model=v_model,
-            lang=lang
+            lang=lang,
+            system_prompt=static_system_prompt,
+            session_failed_strategies=session_failed_strategies,
+            only_error_fields=only_errors_mode,
         )
         step_logs.extend(audit_step_logs)
 
@@ -1508,7 +1569,6 @@ def handle_linkedin_easy_apply(page, candidate_cfg, qa_cfg, llm_client, model_na
             modal
         )
 
-        from ats.form_auditor import neural_select_modal_action_button
         action_btn, action_type, act_reason = neural_select_modal_action_button(
             page=page,
             modal=modal,
@@ -1542,8 +1602,6 @@ def handle_linkedin_easy_apply(page, candidate_cfg, qa_cfg, llm_client, model_na
                 step_logs.append("Вакансия успешно отправлена (Application submitted).")
                 return True, "Отклик успешно отправлен через LinkedIn Easy Apply", step_logs
 
-            cfg_local = load_json(CONFIG_PATH, {})
-            v_model = cfg_local.get("vision_model", "qwen2.5-vl-7b-instruct")
             is_sub, proof, reason = audit_submission_visual_proof(page, llm_client, vision_model=v_model, text_model=model_name)
             if is_sub and proof.lower() != "none":
                 print(f"[Easy Apply] Вакансия успешно отправлена (подтверждено Vision: '{proof}')!")

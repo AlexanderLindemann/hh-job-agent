@@ -16,7 +16,7 @@ import io
 import re
 import json
 import time
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Tuple, Optional, Set
 
 from core.llm import (
     safe_chat_completion,
@@ -26,19 +26,154 @@ from core.llm import (
 )
 from ats.vision_inspector import prepare_high_quality_screenshot_b64
 
+MODAL_ANSWER_BATCH_SIZE = 5
+MODAL_FILL_CHUNK_SIZE = 3
+MODAL_MAX_CHUNK_RETRIES = 2
+
+_MODAL_FIND_EL_JS = """
+const _findAgentEl = (id, root = document) => {
+    if (!root) return null;
+    const direct = root.querySelector(`[data-agent-id='${id}']`);
+    if (direct) return direct;
+    const nodes = root.querySelectorAll('*');
+    for (const n of nodes) {
+        if (n.shadowRoot) {
+            const found = _findAgentEl(id, n.shadowRoot);
+            if (found) return found;
+        }
+    }
+    return null;
+};
+const _getAllRoots = (startRoot = document) => {
+    const roots = [];
+    const queue = [startRoot];
+    while (queue.length) {
+        const r = queue.shift();
+        if (!r) continue;
+        roots.push(r);
+        try {
+            const allNodes = r.querySelectorAll('*');
+            for (const n of allNodes) {
+                if (n.shadowRoot) queue.push(n.shadowRoot);
+            }
+        } catch(e) {}
+    }
+    return roots;
+};
+const _queryAllDeep = (selector, startRoot = document) => {
+    const out = [];
+    const seen = new Set();
+    for (const r of _getAllRoots(startRoot)) {
+        try {
+            for (const el of r.querySelectorAll(selector)) {
+                if (!seen.has(el)) {
+                    seen.add(el);
+                    out.push(el);
+                }
+            }
+        } catch(e) {}
+    }
+    return out;
+};
+const _getByIdDeep = (id, preferredRoot = null) => {
+    if (!id) return null;
+    if (preferredRoot && typeof preferredRoot.getElementById === 'function') {
+        const hit = preferredRoot.getElementById(id);
+        if (hit) return hit;
+    }
+    const docHit = document.getElementById(id);
+    if (docHit) return docHit;
+    for (const r of _getAllRoots(document)) {
+        if (typeof r.getElementById === 'function') {
+            const hit = r.getElementById(id);
+            if (hit) return hit;
+        }
+    }
+    return null;
+};
+"""
+
 def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
     """
     Извлекает структурное состояние всех интерактивных элементов на текущем экране шага:
-    - Текстовые поля и числа (input)
-    - Радиокнопки и группы (fieldset / radiogroup)
+    - Текстовые поля, числа и combobox/typeahead (input / combobox)
+    - Радиокнопки и группы (fieldset / radiogroup / standalone resume cards)
     - Выпадающие списки (select)
     - Текстовые блоки (textarea)
     - Чекбоксы (checkbox)
-    Возвращает список элементов без какой-либо фильтрации по ключевым словам.
+    Присваивает каждому элементу последовательный data-agent-id, считывает структурные
+    ограничения (max_length, счетчики символов вида 0/20, inputMode, pattern, min/max,
+    placeholder, hint, живые ошибки валидации) и сортирует поля строго сверху вниз
+    в визуальном порядке модального окна.
     """
     js_extract = """(container) => {
         const root = container || document.querySelector('dialog[open], dialog, [role="dialog"], .jobs-easy-apply-modal') || document.body;
         const items = [];
+
+        // Сбрасываем устаревшие data-agent-id внутри модального окна для чистой нумерации
+        try {
+            root.querySelectorAll('[data-agent-id]').forEach(n => n.removeAttribute('data-agent-id'));
+        } catch (e) {}
+
+        let nextAgentId = 1;
+        function tagEl(el) {
+            if (!el) return null;
+            const existing = el.getAttribute('data-agent-id');
+            if (existing) return parseInt(existing, 10);
+            const id = nextAgentId++;
+            el.setAttribute('data-agent-id', String(id));
+            return id;
+        }
+
+        function isElemVisible(el) {
+            if (!el) return false;
+            const cs = window.getComputedStyle(el);
+            if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+            const r = el.getBoundingClientRect();
+            return (el.offsetParent !== null || cs.position === 'fixed') && (r.width > 0 || r.height > 0 || el.offsetWidth > 0 || el.offsetHeight > 0);
+        }
+
+        function findModalScroller(rRoot) {
+            if (!rRoot) return null;
+            const candidates = [rRoot, ...Array.from(rRoot.querySelectorAll('*'))];
+            let best = null;
+            let bestOverflow = 0;
+            for (const el of candidates) {
+                try {
+                    const cs = window.getComputedStyle(el);
+                    const oy = cs.overflowY;
+                    if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && el.scrollHeight > el.clientHeight + 4 && el.clientHeight >= 120) {
+                        const ov = el.scrollHeight - el.clientHeight;
+                        if (ov > bestOverflow) {
+                            bestOverflow = ov;
+                            best = el;
+                        }
+                    }
+                } catch (e) {}
+            }
+            return best;
+        }
+
+        const scroller = findModalScroller(root);
+        const scrollerRect = scroller ? scroller.getBoundingClientRect() : null;
+        const scrollerTop = scroller ? scroller.scrollTop : 0;
+
+        function getGeom(el) {
+            const r = el.getBoundingClientRect();
+            const yOff = scroller && scrollerRect
+                ? Math.round(r.top - scrollerRect.top + scrollerTop)
+                : Math.round(r.top + (window.scrollY || window.pageYOffset || 0));
+            const xOff = Math.round(r.left);
+            return { y_offset: yOff, x_offset: xOff, height: Math.max(0, Math.round(r.height)) };
+        }
+
+        function getFieldWrapper(el) {
+            return (
+                el.closest('.fb-dash-form-element, .fb-form-element, div[data-test-form-element], .jobs-easy-apply-form-section__grouping, .form-group, .form-row, fieldset') ||
+                el.parentElement?.parentElement ||
+                el.parentElement
+            );
+        }
 
         function resolveQuestionText(el) {
             let q = "";
@@ -52,8 +187,11 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
                 const ariaLbl = el.getAttribute('aria-labelledby');
                 if (ariaLbl) {
                     try {
-                        const elLbl = root.querySelector('#' + CSS.escape(ariaLbl));
-                        if (elLbl && elLbl.innerText) q = elLbl.innerText.trim();
+                        const parts = ariaLbl.trim().split(/\\s+/).map(aid => {
+                            const n = root.querySelector('#' + CSS.escape(aid)) || document.getElementById(aid);
+                            return n && n.innerText ? n.innerText.trim() : '';
+                        }).filter(Boolean);
+                        if (parts.length) q = parts.join(' ');
                     } catch (e) {}
                 }
             }
@@ -62,7 +200,7 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
                 if (wrapping && wrapping.innerText) q = wrapping.innerText.trim();
             }
             if (!q) {
-                const p = el.closest('.fb-dash-form-element, .fb-form-element, div[data-test-form-element], .jobs-easy-apply-form-section__grouping, .form-group, .form-row');
+                const p = getFieldWrapper(el);
                 if (p) {
                     const lbl = p.querySelector('label, .fb-dash-form-element__label, .fb-form-element-label, span.t-14, span.t-bold, legend');
                     if (lbl && lbl.innerText) q = lbl.innerText.trim();
@@ -83,8 +221,11 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
             const ariaLbl = fs.getAttribute('aria-labelledby');
             if (ariaLbl) {
                 try {
-                    const el = root.querySelector('#' + CSS.escape(ariaLbl));
-                    if (el && el.innerText) q = el.innerText.trim();
+                    const parts = ariaLbl.trim().split(/\\s+/).map(aid => {
+                        const n = root.querySelector('#' + CSS.escape(aid)) || document.getElementById(aid);
+                        return n && n.innerText ? n.innerText.trim() : '';
+                    }).filter(Boolean);
+                    if (parts.length) q = parts.join(' ');
                 } catch (e) {}
             }
             if (!q) {
@@ -113,14 +254,11 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
             let rLbl = "";
             const normQ = (qText || "").toLowerCase().trim();
 
-            // 1. Wrapping label if text is distinct from question
             const wrapping = r.closest('label');
             if (wrapping && wrapping.innerText) {
                 const t = wrapping.innerText.trim();
                 if (t && (!normQ || !t.toLowerCase().includes(normQ))) rLbl = t;
             }
-
-            // 2. Explicit label[for="r.id"]
             if (!rLbl && r.id) {
                 try {
                     const lbl = root.querySelector('label[for="' + CSS.escape(r.id) + '"]');
@@ -130,8 +268,6 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
                     }
                 } catch (e) {}
             }
-
-            // 3. Sibling container or element (e.g. parent's nextElementSibling, common in LinkedIn/Tailwind)
             if (!rLbl && r.parentElement) {
                 const sib = r.parentElement.nextElementSibling || r.nextElementSibling;
                 if (sib && sib.innerText) {
@@ -139,8 +275,6 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
                     if (t && (!normQ || !t.toLowerCase().includes(normQ))) rLbl = t;
                 }
             }
-
-            // 4. Option wrapper component (e.g. [componentkey], .aaaivr, li, div)
             if (!rLbl) {
                 const optWrapper = r.closest('[componentkey], div[class*="radio" i], li, div');
                 if (optWrapper) {
@@ -153,50 +287,183 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
                     }
                 }
             }
-
-            // 5. Document upload card title (LinkedIn resume radio buttons)
             if (!rLbl) {
                 const cardTitle = r.closest('div, li')?.querySelector('.jobs-document-upload__title, [data-test-document-upload-card-title]');
                 if (cardTitle && cardTitle.innerText) rLbl = cardTitle.innerText.trim();
             }
-
-            // 6. r.value if non-empty and not generic 'on'
             if (!rLbl && r.value && r.value !== 'on') rLbl = r.value;
-
-            // 7. aria-label ONLY if it does not repeat the question text
             if (!rLbl) {
                 const aria = r.getAttribute('aria-label') || '';
                 if (aria && (!normQ || !aria.toLowerCase().includes(normQ))) {
                     rLbl = aria;
                 }
             }
-
-            // 8. Parent text fallback if distinct
             if (!rLbl && r.parentElement && r.parentElement.innerText) {
                 const t = r.parentElement.innerText.trim();
                 if (t && (!normQ || !t.toLowerCase().includes(normQ))) rLbl = t;
             }
-
             return rLbl.replace(/\\s+/g, ' ').slice(0, 150);
         }
 
-        // 1. Обычные инпуты (текст, числа, телефон, почта)
-        const inputs = Array.from(root.querySelectorAll('input:not([type="hidden"]):not([type="file"]):not([type="radio"]):not([type="checkbox"])'));
+        function extractFieldConstraints(el, questionText) {
+            const wrap = getFieldWrapper(el);
+            const val = (el.value !== undefined && el.value !== null) ? String(el.value) : '';
+
+            // 1. max_length: HTML attribute + structural character counter (e.g. '0/20', '175/20')
+            let maxLen = null;
+            if (typeof el.maxLength === 'number' && el.maxLength > 0 && el.maxLength < 500000) {
+                maxLen = el.maxLength;
+            }
+            const dataMax = el.getAttribute('data-max-length') || el.getAttribute('aria-valuemax');
+            if (!maxLen && dataMax && /^\\d+$/.test(dataMax.trim())) {
+                const parsed = parseInt(dataMax.trim(), 10);
+                if (parsed > 0 && parsed < 500000) maxLen = parsed;
+            }
+
+            let counterText = '';
+            if (wrap) {
+                const counterRe = /^(?:0|[1-9]\\d*)\\s*\\/\\s*([1-9]\\d*)$/;
+                const nodes = Array.from(wrap.querySelectorAll('span, p, div, small'));
+                for (const n of nodes) {
+                    if (n.closest('label, legend, select, option')) continue;
+                    if (!isElemVisible(n)) continue;
+                    const txt = (n.innerText || n.textContent || '').trim();
+                    if (!txt || txt.length > 24) continue;
+                    const m = counterRe.exec(txt);
+                    if (m) {
+                        const curNum = parseInt(txt.split('/')[0].trim(), 10);
+                        const limNum = parseInt(m[1], 10);
+                        const cls = ((typeof n.className === 'string' ? n.className : '') + ' ' + (n.id || '')).toLowerCase();
+                        const hasCounterHint = cls.includes('count') || cls.includes('limit') || cls.includes('char') || cls.includes('length') || cls.includes('feedback');
+                        if (limNum >= 1 && limNum <= 50000 && (curNum === val.length || hasCounterHint)) {
+                            counterText = txt;
+                            if (!maxLen || limNum < maxLen) maxLen = limNum;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            const minLen = (typeof el.minLength === 'number' && el.minLength > 0) ? el.minLength : null;
+            const minAttr = (el.getAttribute('min') || '').trim();
+            const maxAttr = (el.getAttribute('max') || '').trim();
+            const stepAttr = (el.getAttribute('step') || '').trim();
+            const pattern = (el.getAttribute('pattern') || '').trim().slice(0, 120);
+            const inputMode = (el.inputMode || el.getAttribute('inputmode') || '').trim().slice(0, 40);
+            const placeholder = (el.getAttribute('placeholder') || '').trim().slice(0, 120);
+
+            // 2. Live DOM validation error
+            const errorParts = [];
+            const seenErr = new Set();
+            const addErr = (t) => {
+                const clean = String(t || '').replace(/\\s+/g, ' ').trim();
+                if (clean && clean.length >= 2 && !seenErr.has(clean.toLowerCase())) {
+                    seenErr.add(clean.toLowerCase());
+                    errorParts.push(clean.slice(0, 180));
+                }
+            };
+
+            const ariaInvalid = el.getAttribute('aria-invalid') === 'true';
+            const errSel = '.artdeco-inline-feedback--error, [data-test-form-element-error-message], .fb-form-element--error .artdeco-inline-feedback__message, [role="alert"], .inline-error, p[id*="error" i], span[id*="error" i], div[class*="error-message" i]';
+            if (wrap) {
+                const errNodes = Array.from(wrap.querySelectorAll(errSel));
+                for (const en of errNodes) {
+                    if (!isElemVisible(en)) continue;
+                    // Не подмешиваем чужую ошибку из соседнего поля, если wrap содержит >1 контролов
+                    const ownCtrl = en.closest('.fb-dash-form-element, .fb-form-element, div[data-test-form-element], .form-group');
+                    if (ownCtrl && ownCtrl !== wrap && !ownCtrl.contains(el)) continue;
+                    addErr(en.innerText || en.textContent || '');
+                }
+            }
+
+            // 3. Helper / hint text (aria-describedby & non-error hint containers)
+            const hintParts = [];
+            const seenHint = new Set();
+            const normQ = (questionText || '').toLowerCase().trim();
+            const addHint = (t) => {
+                const clean = String(t || '').replace(/\\s+/g, ' ').trim();
+                if (!clean || clean.length < 2) return;
+                const low = clean.toLowerCase();
+                if (seenErr.has(low) || seenHint.has(low) || (normQ && low === normQ)) return;
+                seenHint.add(low);
+                hintParts.push(clean.slice(0, 140));
+            };
+
+            const descBy = el.getAttribute('aria-describedby') || '';
+            if (descBy) {
+                for (const aid of descBy.trim().split(/\\s+/)) {
+                    try {
+                        const dn = root.querySelector('#' + CSS.escape(aid)) || document.getElementById(aid);
+                        if (!dn || !isElemVisible(dn)) continue;
+                        const dCls = ((typeof dn.className === 'string' ? dn.className : '') + ' ' + (dn.id || '')).toLowerCase();
+                        const isErrNode = dn.matches(errSel) || dCls.includes('error') || dn.getAttribute('role') === 'alert';
+                        if (isErrNode) addErr(dn.innerText || dn.textContent || '');
+                        else addHint(dn.innerText || dn.textContent || '');
+                    } catch (e) {}
+                }
+            }
+            if (wrap) {
+                const hintNodes = Array.from(wrap.querySelectorAll('.fb-dash-form-element__hint, [class*="helper-text" i], [class*="field-hint" i], [class*="form-hint" i]'));
+                for (const hn of hintNodes) {
+                    if (!isElemVisible(hn) || hn.matches(errSel)) continue;
+                    addHint(hn.innerText || hn.textContent || '');
+                }
+            }
+
+            if (maxLen && val.length > maxLen) {
+                addErr(`Character limit exceeded (${val.length}/${maxLen})`);
+            }
+            if (el.willValidate && el.validity && !el.validity.valid && !el.validity.valueMissing && el.validationMessage) {
+                addErr(el.validationMessage);
+            }
+
+            return {
+                max_length: maxLen,
+                min_length: minLen,
+                char_count: val.length,
+                counter_text: counterText,
+                min: minAttr,
+                max: maxAttr,
+                step: stepAttr,
+                pattern: pattern,
+                input_mode: inputMode,
+                placeholder: placeholder,
+                hint: hintParts.join(' | ').slice(0, 180),
+                aria_invalid: ariaInvalid,
+                validation_error: errorParts.join(' | ').slice(0, 240),
+            };
+        }
+
+        // 1. Текстовые/числовые/combobox инпуты
+        const inputs = Array.from(root.querySelectorAll('input:not([type="hidden"]):not([type="file"]):not([type="radio"]):not([type="checkbox"]):not([type="submit"]):not([type="button"])'));
         inputs.forEach((el, idx) => {
-            if (!el.offsetParent && el.offsetWidth === 0 && el.offsetHeight === 0) return;
+            if (!isElemVisible(el)) return;
             const q = resolveQuestionText(el);
             const isReq = el.hasAttribute('required') || q.includes('*') || el.getAttribute('aria-required') === 'true';
+            const role = (el.getAttribute('role') || '').toLowerCase();
+            const isCombo = role === 'combobox' ||
+                !!el.getAttribute('aria-autocomplete') ||
+                el.getAttribute('aria-haspopup') === 'listbox' ||
+                !!el.closest('[data-test-single-typeahead-entity-form-component], .basic-typeahead');
+            const aid = tagEl(el);
+            const c = extractFieldConstraints(el, q);
+            const g = getGeom(el);
             items.push({
                 index: idx,
-                kind: 'input',
+                agent_id: aid,
+                kind: isCombo ? 'combobox' : 'input',
+                is_combobox: isCombo,
                 tag: 'input',
                 type: el.getAttribute('type') || 'text',
+                role: role,
                 id: el.id || '',
                 name: el.name || '',
                 question: q,
                 value: (el.value || '').trim(),
                 required: isReq,
-                disabled: el.disabled
+                disabled: el.disabled,
+                ...c,
+                ...g,
             });
         });
 
@@ -204,23 +471,30 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
         const processedRadios = new Set();
         const fieldsets = Array.from(root.querySelectorAll('fieldset, div[role="radiogroup"]'));
         fieldsets.forEach((fs, fs_idx) => {
-            if (!fs.offsetParent && fs.offsetWidth === 0 && fs.offsetHeight === 0) return;
+            if (!isElemVisible(fs)) return;
             const q = resolveRadioGroupQuestion(fs);
             const radios = Array.from(fs.querySelectorAll('input[type="radio"]'));
             if (radios.length === 0) return;
 
             let selectedValue = '';
             const opts = [];
+            const optMeta = [];
             const gName = radios[0] ? (radios[0].name || '') : '';
             radios.forEach(r => {
                 processedRadios.add(r);
+                const rAid = tagEl(r);
                 const rLbl = resolveRadioOptionLabel(r, q);
                 opts.push(rLbl);
+                optMeta.push({ label: rLbl, agent_id: rAid, checked: !!r.checked });
                 if (r.checked) selectedValue = rLbl;
             });
 
+            const c = extractFieldConstraints(fs, q);
+            const g = getGeom(fs);
+            const primaryAid = optMeta.length ? optMeta[0].agent_id : tagEl(fs);
             items.push({
                 index: items.length,
+                agent_id: primaryAid,
                 fs_index: fs_idx,
                 kind: 'radio',
                 tag: 'fieldset',
@@ -229,7 +503,12 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
                 question: q,
                 value: selectedValue,
                 options: opts,
-                required: q.includes('*') || fs.getAttribute('aria-required') === 'true'
+                option_agent_ids: optMeta,
+                required: q.includes('*') || fs.getAttribute('aria-required') === 'true',
+                disabled: radios.every(r => r.disabled),
+                is_resume_group: !!fs.querySelector('[data-test-document-upload-card], .jobs-document-upload__title'),
+                ...c,
+                ...g,
             });
         });
 
@@ -238,7 +517,7 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
         if (standaloneRadios.length > 0) {
             const radioGroups = new Map();
             standaloneRadios.forEach(r => {
-                if (!r.offsetParent && r.offsetWidth === 0 && r.offsetHeight === 0) return;
+                if (!isElemVisible(r)) return;
                 const gName = r.name || 'resume_radios';
                 if (!radioGroups.has(gName)) radioGroups.set(gName, []);
                 radioGroups.get(gName).push(r);
@@ -246,19 +525,26 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
 
             radioGroups.forEach((rList, gName) => {
                 let q = 'Resume / CV';
-                const header = root.querySelector('h3, .jobs-easy-apply-form-section__title, legend');
+                const header = Array.from(root.querySelectorAll('h3, .jobs-easy-apply-form-section__title, legend')).find(isElemVisible);
                 if (header && header.innerText) q = header.innerText.trim();
 
                 let selectedVal = '';
                 const opts = [];
+                const optMeta = [];
                 rList.forEach(r => {
+                    const rAid = tagEl(r);
                     const rLbl = resolveRadioOptionLabel(r, q);
                     opts.push(rLbl);
+                    optMeta.push({ label: rLbl, agent_id: rAid, checked: !!r.checked });
                     if (r.checked) selectedVal = rLbl;
                 });
 
+                const g = getGeom(rList[0]);
+                const c = extractFieldConstraints(rList[0], q);
+                const isResumeCard = rList.some(r => !!r.closest('[data-test-document-upload-card], .jobs-document-upload-redesign, .jobs-document-upload'));
                 items.push({
                     index: items.length,
+                    agent_id: optMeta.length ? optMeta[0].agent_id : null,
                     kind: 'radio',
                     tag: 'radio_group',
                     type: 'radio',
@@ -266,7 +552,12 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
                     question: q,
                     value: selectedVal,
                     options: opts,
-                    required: true
+                    option_agent_ids: optMeta,
+                    required: true,
+                    disabled: rList.every(r => r.disabled),
+                    is_resume_group: isResumeCard || gName === 'resume_radios',
+                    ...c,
+                    ...g,
                 });
             });
         }
@@ -274,51 +565,73 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
         // 3. Выпадающие списки (select)
         const selects = Array.from(root.querySelectorAll('select'));
         selects.forEach((sel, idx) => {
-            if (!sel.offsetParent && sel.offsetWidth === 0 && sel.offsetHeight === 0) return;
+            if (!isElemVisible(sel)) return;
             const q = resolveQuestionText(sel);
             const selectedOpt = sel.options[sel.selectedIndex];
             const val = selectedOpt ? selectedOpt.text.trim() : '';
-            const cleanVal = val.toLowerCase().includes('select') ? '' : val;
-            const opts = Array.from(sel.options).map(o => o.text.trim()).filter(t => t && !t.toLowerCase().includes('select'));
-
+            const cleanVal = (!sel.value || (selectedOpt && selectedOpt.disabled) || /^select\\b/i.test(val)) ? '' : val;
+            const opts = Array.from(sel.options)
+                .filter(o => !o.disabled)
+                .map(o => o.text.trim())
+                .filter(t => t && !/^select\\b/i.test(t));
+            const aid = tagEl(sel);
+            const c = extractFieldConstraints(sel, q);
+            const g = getGeom(sel);
             items.push({
                 index: idx,
+                agent_id: aid,
                 kind: 'select',
                 tag: 'select',
                 type: 'select',
                 id: sel.id || '',
+                name: sel.name || '',
                 question: q,
                 value: cleanVal,
                 options: opts,
-                required: sel.hasAttribute('required') || q.includes('*')
+                required: sel.hasAttribute('required') || q.includes('*') || sel.getAttribute('aria-required') === 'true',
+                disabled: sel.disabled,
+                ...c,
+                ...g,
             });
         });
 
         // 4. Текстовые блоки (textarea)
         const textareas = Array.from(root.querySelectorAll('textarea'));
         textareas.forEach((ta, idx) => {
-            if (!ta.offsetParent && ta.offsetWidth === 0 && ta.offsetHeight === 0) return;
+            if (!isElemVisible(ta)) return;
             const q = resolveQuestionText(ta);
+            const aid = tagEl(ta);
+            const c = extractFieldConstraints(ta, q);
+            const g = getGeom(ta);
             items.push({
                 index: idx,
+                agent_id: aid,
                 kind: 'textarea',
                 tag: 'textarea',
                 type: 'textarea',
                 id: ta.id || '',
+                name: ta.name || '',
                 question: q,
                 value: (ta.value || '').trim(),
-                required: ta.hasAttribute('required') || q.includes('*')
+                required: ta.hasAttribute('required') || q.includes('*') || ta.getAttribute('aria-required') === 'true',
+                disabled: ta.disabled,
+                ...c,
+                ...g,
             });
         });
 
         // 5. Чекбоксы (checkbox)
         const checkboxes = Array.from(root.querySelectorAll('input[type="checkbox"]'));
         checkboxes.forEach((cb, idx) => {
-            if (!cb.offsetParent && cb.offsetWidth === 0 && cb.offsetHeight === 0) return;
+            if (!isElemVisible(cb)) return;
             const q = resolveQuestionText(cb);
             const isReq = cb.hasAttribute('required') || q.includes('*') || cb.getAttribute('aria-required') === 'true';
+            const aid = tagEl(cb);
+            const c = extractFieldConstraints(cb, q);
+            const g = getGeom(cb);
             items.push({
                 index: idx,
+                agent_id: aid,
                 kind: 'checkbox',
                 tag: 'input',
                 type: 'checkbox',
@@ -327,58 +640,363 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
                 question: q,
                 value: cb.checked ? 'Checked' : 'Unchecked',
                 checked: cb.checked,
-                required: isReq
+                required: isReq,
+                disabled: cb.disabled,
+                ...c,
+                ...g,
             });
         });
 
+        // Сортируем строго сверху вниз (визуальный порядок формы), чтобы батчи и скролл шли последовательно
+        items.sort((a, b) => (a.y_offset - b.y_offset) || (a.x_offset - b.x_offset));
+        items.forEach((it, i) => { it.index = i; });
         return items;
     }"""
     try:
-        return page.evaluate(js_extract, modal)
+        return page.evaluate(js_extract, modal) or []
     except Exception as e:
         print(f"[Form Auditor] Ошибка извлечения полей шага: {e}")
         return []
 
-def neural_audit_step_fields(
-    fields_to_verify: List[Dict[str, Any]],
+
+def get_modal_scroll_metrics(page, modal) -> Dict[str, Any]:
+    """Возвращает метрики скроллируемого контейнера модального окна."""
+    js_metrics = """(container) => {
+        const root = container || document.querySelector('dialog[open], dialog, [role="dialog"], .jobs-easy-apply-modal') || document.body;
+        const candidates = [root, ...Array.from(root.querySelectorAll('*'))];
+        let best = null;
+        let bestOverflow = 0;
+        for (const el of candidates) {
+            try {
+                const cs = window.getComputedStyle(el);
+                const oy = cs.overflowY;
+                if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && el.scrollHeight > el.clientHeight + 4 && el.clientHeight >= 120) {
+                    const ov = el.scrollHeight - el.clientHeight;
+                    if (ov > bestOverflow) {
+                        bestOverflow = ov;
+                        best = el;
+                    }
+                }
+            } catch (e) {}
+        }
+        if (!best) {
+            const vh = window.innerHeight || 800;
+            return { has_scroller: false, scrollTop: window.scrollY || 0, scrollHeight: document.body?.scrollHeight || vh, clientHeight: vh };
+        }
+        return {
+            has_scroller: true,
+            scrollTop: Math.round(best.scrollTop),
+            scrollHeight: Math.round(best.scrollHeight),
+            clientHeight: Math.round(best.clientHeight)
+        };
+    }"""
+    try:
+        return page.evaluate(js_metrics, modal) or {"has_scroller": False, "scrollTop": 0, "scrollHeight": 800, "clientHeight": 800}
+    except Exception:
+        return {"has_scroller": False, "scrollTop": 0, "scrollHeight": 800, "clientHeight": 800}
+
+
+def scroll_modal_to_eids(page, modal, agent_ids: List[int]) -> Dict[str, Any]:
+    """
+    Прокручивает внутренний скроллируемый контейнер модального окна так, чтобы все поля
+    текущего блока (вместе с подписями сверху и ошибками снизу) оказались в видимой зоне.
+    """
+    valid_ids = [int(x) for x in (agent_ids or []) if x is not None]
+    if not page or not valid_ids:
+        return {"scrolled": False}
+    js_scroll = """([container, ids]) => {
+        const root = container || document.querySelector('dialog[open], dialog, [role="dialog"], .jobs-easy-apply-modal') || document.body;
+        const candidates = [root, ...Array.from(root.querySelectorAll('*'))];
+        let scroller = null;
+        let bestOverflow = 0;
+        for (const el of candidates) {
+            try {
+                const cs = window.getComputedStyle(el);
+                const oy = cs.overflowY;
+                if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && el.scrollHeight > el.clientHeight + 4 && el.clientHeight >= 120) {
+                    const ov = el.scrollHeight - el.clientHeight;
+                    if (ov > bestOverflow) {
+                        bestOverflow = ov;
+                        scroller = el;
+                    }
+                }
+            } catch (e) {}
+        }
+
+        const els = [];
+        for (const id of ids) {
+            const el = root.querySelector(`[data-agent-id="${id}"]`) || document.querySelector(`[data-agent-id="${id}"]`);
+            if (el) els.push(el);
+        }
+        if (!els.length) return { scrolled: false };
+
+        if (!scroller) {
+            try { els[0].scrollIntoView({ block: 'center', behavior: 'auto' }); } catch (e) {}
+            return { scrolled: true, has_scroller: false, scrollTop: Math.round(window.scrollY || 0) };
+        }
+
+        const sRect = scroller.getBoundingClientRect();
+        let minTop = Infinity;
+        let maxBot = -Infinity;
+        for (const el of els) {
+            const wrap = el.closest('.fb-dash-form-element, .fb-form-element, div[data-test-form-element], .jobs-easy-apply-form-section__grouping, fieldset') || el;
+            const r = wrap.getBoundingClientRect();
+            const relTop = r.top - sRect.top + scroller.scrollTop;
+            const relBot = r.bottom - sRect.top + scroller.scrollTop;
+            if (relTop < minTop) minTop = relTop;
+            if (relBot > maxBot) maxBot = relBot;
+        }
+        const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        const span = maxBot - minTop;
+        let targetTop = minTop - 28;
+        if (span < scroller.clientHeight - 80) {
+            targetTop = minTop - Math.min(48, Math.round((scroller.clientHeight - span) * 0.22));
+        }
+        targetTop = Math.max(0, Math.min(maxScroll, Math.round(targetTop)));
+        scroller.scrollTop = targetTop;
+        return {
+            scrolled: true,
+            has_scroller: true,
+            scrollTop: Math.round(scroller.scrollTop),
+            scrollHeight: Math.round(scroller.scrollHeight),
+            clientHeight: Math.round(scroller.clientHeight)
+        };
+    }"""
+    try:
+        res = page.evaluate(js_scroll, [modal, valid_ids]) or {"scrolled": False}
+        page.wait_for_timeout(160)
+        return res
+    except Exception:
+        return {"scrolled": False}
+
+
+def chunk_fields_for_answering(fields: List[Dict[str, Any]], batch_size: int = MODAL_ANSWER_BATCH_SIZE) -> List[List[Dict[str, Any]]]:
+    """Разбивает поля шага на пачки по 4–5 вопросов для стабильных ответов локальной LLM."""
+    eff_size = max(1, int(batch_size or MODAL_ANSWER_BATCH_SIZE))
+    return [fields[i:i + eff_size] for i in range(0, len(fields), eff_size)]
+
+
+def chunk_fields_for_viewport_filling(
+    fields: List[Dict[str, Any]],
+    max_chunk_size: int = MODAL_FILL_CHUNK_SIZE,
+    max_vertical_span: int = 420,
+) -> List[List[Dict[str, Any]]]:
+    """
+    Группирует отсортированные сверху вниз поля в визуальные блоки для вставки и Vision-проверки:
+    не более `max_chunk_size` полей (по умолчанию 3) и с высотой охвата <= `max_vertical_span`,
+    чтобы весь блок гарантированно помещался в один кадр модального окна без обрезки.
+    """
+    if not fields:
+        return []
+    eff_size = max(1, int(max_chunk_size or MODAL_FILL_CHUNK_SIZE))
+    eff_span = max(180, int(max_vertical_span or 420))
+    chunks: List[List[Dict[str, Any]]] = []
+    cur: List[Dict[str, Any]] = []
+    cur_top = 0
+
+    for f in fields:
+        y = int(f.get("y_offset") or 0)
+        h = max(36, int(f.get("height") or 48))
+        if not cur:
+            cur = [f]
+            cur_top = y
+            continue
+        projected_span = (y + h) - cur_top
+        if len(cur) >= eff_size or (y > cur_top and projected_span > eff_span):
+            chunks.append(cur)
+            cur = [f]
+            cur_top = y
+        else:
+            cur.append(f)
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def read_modal_chunk_validation_state(
+    page,
+    modal,
+    chunk_fields: List[Dict[str, Any]],
+) -> Dict[int, Dict[str, Any]]:
+    """
+    Читает живое состояние DOM и валидации для полей текущего блока после вставки + blur:
+    фактическое значение, aria-invalid, видимые ошибки валидации, переполнение max_length
+    и незаполненные обязательные поля.
+    """
+    if not page or not chunk_fields:
+        return {}
+    specs = []
+    for f in chunk_fields:
+        specs.append({
+            "index": int(f.get("index", 0)),
+            "agent_id": f.get("agent_id"),
+            "kind": f.get("kind", "input"),
+            "required": bool(f.get("required", False)),
+            "max_length": f.get("max_length"),
+            "option_agent_ids": [o.get("agent_id") for o in (f.get("option_agent_ids") or []) if o.get("agent_id") is not None],
+        })
+    js_probe = """([container, specs]) => {
+        const root = container || document.querySelector('dialog[open], dialog, [role="dialog"], .jobs-easy-apply-modal') || document.body;
+        const errSel = '.artdeco-inline-feedback--error, [data-test-form-element-error-message], .fb-form-element--error .artdeco-inline-feedback__message, [role="alert"], .inline-error, p[id*="error" i], span[id*="error" i], div[class*="error-message" i]';
+        const isVis = (n) => {
+            if (!n) return false;
+            const cs = window.getComputedStyle(n);
+            if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+            const r = n.getBoundingClientRect();
+            return r.width > 0 || r.height > 0;
+        };
+        const out = {};
+        for (const sp of specs) {
+            const aid = sp.agent_id;
+            const el = aid != null
+                ? (root.querySelector(`[data-agent-id="${aid}"]`) || document.querySelector(`[data-agent-id="${aid}"]`))
+                : null;
+            if (!el) {
+                out[sp.index] = { found: false, actual_value: '', validation_error: '', aria_invalid: false, is_empty_required: false };
+                continue;
+            }
+            const wrap = el.closest('.fb-dash-form-element, .fb-form-element, div[data-test-form-element], .jobs-easy-apply-form-section__grouping, .form-group, .form-row, fieldset') || el.parentElement;
+            let actualVal = '';
+            let isEmpty = false;
+            if (sp.kind === 'checkbox') {
+                actualVal = el.checked ? 'Checked' : 'Unchecked';
+                isEmpty = sp.required && !el.checked;
+            } else if (sp.kind === 'radio') {
+                let checkedEl = null;
+                for (const oAid of (sp.option_agent_ids || [])) {
+                    const r = root.querySelector(`[data-agent-id="${oAid}"]`) || document.querySelector(`[data-agent-id="${oAid}"]`);
+                    if (r && r.checked) { checkedEl = r; break; }
+                }
+                if (!checkedEl && wrap) checkedEl = wrap.querySelector('input[type="radio"]:checked');
+                if (checkedEl) {
+                    const lbl = checkedEl.closest('label') || (checkedEl.id ? root.querySelector('label[for="' + CSS.escape(checkedEl.id) + '"]') : null);
+                    actualVal = ((lbl && lbl.innerText) || checkedEl.value || 'Selected').trim();
+                }
+                isEmpty = sp.required && !checkedEl;
+            } else if (sp.kind === 'select') {
+                const opt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+                const txt = opt ? (opt.text || opt.value || '').trim() : '';
+                actualVal = (!el.value || (opt && opt.disabled) || /^select\\b/i.test(txt)) ? '' : txt;
+                isEmpty = sp.required && !actualVal;
+            } else {
+                actualVal = String(el.value || '').trim();
+                isEmpty = sp.required && !actualVal;
+            }
+
+            const errs = [];
+            const seen = new Set();
+            const addErr = (t) => {
+                const clean = String(t || '').replace(/\\s+/g, ' ').trim();
+                if (clean && clean.length >= 2 && !seen.has(clean.toLowerCase())) {
+                    seen.add(clean.toLowerCase());
+                    errs.push(clean.slice(0, 180));
+                }
+            };
+            const ariaInvalid = el.getAttribute('aria-invalid') === 'true';
+            if (wrap) {
+                for (const en of Array.from(wrap.querySelectorAll(errSel))) {
+                    if (!isVis(en)) continue;
+                    const ownCtrl = en.closest('.fb-dash-form-element, .fb-form-element, div[data-test-form-element], .form-group');
+                    if (ownCtrl && ownCtrl !== wrap && !ownCtrl.contains(el)) continue;
+                    addErr(en.innerText || en.textContent || '');
+                }
+                // Проверяем визуальный счетчик символов (например '175/20')
+                const counterRe = /^(?:0|[1-9]\\d*)\\s*\\/\\s*([1-9]\\d*)$/;
+                for (const cn of Array.from(wrap.querySelectorAll('span, p, div, small'))) {
+                    if (cn.closest('label, legend, select, option') || !isVis(cn)) continue;
+                    const t = (cn.innerText || cn.textContent || '').trim();
+                    const m = counterRe.exec(t);
+                    if (m) {
+                        const curN = parseInt(t.split('/')[0].trim(), 10);
+                        const limN = parseInt(m[1], 10);
+                        if (limN > 0 && curN > limN && (curN === actualVal.length || curN === String(el.value || '').length)) {
+                            addErr(`Character limit exceeded (${curN}/${limN})`);
+                        }
+                    }
+                }
+            }
+            const rawLen = (sp.kind === 'input' || sp.kind === 'textarea' || sp.kind === 'combobox') ? String(el.value || '').length : actualVal.length;
+            if (sp.max_length && rawLen > sp.max_length) {
+                addErr(`Character limit exceeded (${rawLen}/${sp.max_length})`);
+            }
+            if (el.willValidate && el.validity && !el.validity.valid && !el.validity.valueMissing && el.validationMessage) {
+                addErr(el.validationMessage);
+            }
+            out[sp.index] = {
+                found: true,
+                actual_value: actualVal,
+                char_length: rawLen,
+                max_length: sp.max_length || null,
+                aria_invalid: ariaInvalid,
+                validation_error: errs.join(' | ').slice(0, 240),
+                is_empty_required: isEmpty,
+            };
+        }
+        return out;
+    }"""
+    try:
+        raw = page.evaluate(js_probe, [modal, specs]) or {}
+        return {int(k): v for k, v in raw.items()}
+    except Exception:
+        return {}
+
+
+def _format_field_for_llm_prompt(f: Dict[str, Any]) -> str:
+    idx = f.get("index", 0)
+    q_str = f.get("question") or f"Question #{idx + 1}"
+    v_str = f.get("value") or "(EMPTY / NOT ANSWERED)"
+    k_str = f.get("kind", "input")
+    t_str = f.get("type") or k_str
+    req_str = " [REQUIRED]" if f.get("required") else " [Optional]"
+
+    constraints = []
+    if f.get("max_length"):
+        constraints.append(f"MAX_LENGTH: {f['max_length']} chars (STRICT: answer MUST be <= {f['max_length']} characters!)")
+    if f.get("min_length"):
+        constraints.append(f"min_length: {f['min_length']}")
+    if f.get("input_mode"):
+        constraints.append(f"input_mode: {f['input_mode']}")
+    if f.get("pattern"):
+        constraints.append(f"pattern: {f['pattern']}")
+    if f.get("min") or f.get("max"):
+        constraints.append(f"range: {f.get('min', '')}..{f.get('max', '')}")
+    if f.get("placeholder"):
+        constraints.append(f"placeholder: \"{f['placeholder']}\"")
+    if f.get("hint"):
+        constraints.append(f"hint: \"{f['hint']}\"")
+    if f.get("validation_error"):
+        constraints.append(f"CURRENT_VALIDATION_ERROR: \"{f['validation_error']}\"")
+    elif f.get("aria_invalid"):
+        constraints.append("CURRENT_VALIDATION_ERROR: field is marked invalid")
+
+    opts_str = f"\n  Available Choices: {json.dumps(f.get('options', []), ensure_ascii=False)}" if f.get("options") else ""
+    c_str = f"\n  Constraints: {' | '.join(constraints)}" if constraints else ""
+    return (
+        f"Field #{idx} ({k_str}, type={t_str}){req_str}:\n"
+        f"  Question: \"{q_str}\"{opts_str}{c_str}\n"
+        f"  Current Answer: \"{v_str}\""
+    )
+
+
+def build_modal_auditor_system_prompt(
     candidate_cfg: dict,
     resume_text: str,
     qa_cfg: dict,
-    llm_client,
-    model_name: str,
-    lang: str = "en"
-) -> Tuple[bool, List[Dict[str, Any]], str]:
+    lang: str = "en",
+) -> str:
     """
-    100% НЕЙРОСЕТЕВАЯ СЕМАНТИЧЕСКАЯ ВЕРИФИКАЦИЯ (AI-First, БЕЗ ключевых слов):
-    Нейросеть (Qwen 3.5 9B) сопоставляет семантику каждого вопроса и текущего ответа
-    с резюме кандидата, досье соискателя и проверенной базой знаний qa_answers.json.
-    
-    Если ответ отсутствует, неполон или противоречит истине соискателя (например, 0 лет Java,
-    отказ от удаленки, искажение визового статуса, пустые поля), нейросеть формирует
-    точный корректирующий ответ для каждого поля.
+    Строит статический KV-кэшируемый system-промпт с досье, резюме, базой Q&A и правилами форматов.
+    Переиспользуется между пачками вопросов, ретраями ошибок и шагами одной вакансии
+    для мгновенного попадания в KV prefix cache локальной модели.
     """
-    if not llm_client or not model_name or not fields_to_verify:
-        return True, [], "Нейросетевая проверка пропущена (нет клиента или пустой список полей)"
+    from core.llm import load_qa_answers, get_structured_resume_context, get_candidate_phone_info, _clean_cand_val
 
-    from core.llm import load_qa_answers, get_structured_resume_context
-    qa_cfg = load_qa_answers()
-    cand = candidate_cfg.get("candidate", candidate_cfg)
+    qa_data = load_qa_answers() if not qa_cfg else qa_cfg
+    cand = candidate_cfg.get("candidate", candidate_cfg) if isinstance(candidate_cfg, dict) else {}
     dossier = build_candidate_knowledge_context(cand, lang=lang, resume_text=resume_text)
-    qa_context = build_qa_knowledge_context(qa_cfg, lang=lang, max_items=None)
+    qa_context = build_qa_knowledge_context(qa_data, lang=lang, max_items=None)
     structured_resume = get_structured_resume_context(lang=lang, resume_text=resume_text)
 
-    pairs_text = []
-    for idx, f in enumerate(fields_to_verify):
-        q_str = f.get("question") or f"Question #{idx+1}"
-        v_str = f.get("value") or "(EMPTY / NOT ANSWERED)"
-        k_str = f.get("kind", "input")
-        opts_str = f" [Available Choices: {json.dumps(f.get('options', []), ensure_ascii=False)}]" if f.get("options") else ""
-        req_str = " [REQUIRED]" if f.get("required") else " [Optional]"
-        pairs_text.append(f"Field #{idx} ({k_str}){req_str}:\n  Question: \"{q_str}\"{opts_str}\n  Current Answer: \"{v_str}\"")
-
-    formatted_pairs = "\n\n".join(pairs_text)
-
-    from core.llm import get_candidate_phone_info, _clean_cand_val
     phone_info = get_candidate_phone_info(candidate_cfg, lang=lang)
     cc_label = phone_info.get("country_code_label") or phone_info.get("dial_code") or "matching candidate phone country code"
     local_num = phone_info.get("local_digits") or phone_info.get("raw") or ""
@@ -402,9 +1020,8 @@ def neural_audit_step_fields(
             + "\n   - Spaces or formatting differences in the phone number are completely acceptable and MUST NOT be flagged as an error!"
         )
 
-    prompt = f"""You are a strict, objective HR Application Compliance Auditor with full semantic reasoning.
-Examine the questions and answers currently entered on this step of a job application form.
-Verify that EVERY answer is 100% compliant, truthful, logical, and fully consistent with the Candidate Resume, Candidate Profile, and Verified Q&A Knowledge Base.
+    return f"""You are a strict, objective HR Application Form Filler & Compliance Auditor with full semantic reasoning.
+Your job is to inspect job application form fields and produce accurate, format-compliant, concise answers strictly grounded in the Candidate Profile, Resume, and Verified Q&A Knowledge Base.
 
 === CANDIDATE DOSSIER & PROFILE ===
 {dossier}
@@ -415,46 +1032,193 @@ Verify that EVERY answer is 100% compliant, truthful, logical, and fully consist
 === VERIFIED Q&A KNOWLEDGE BASE (ALL ENTRIES, PRIMARY SOURCE OF TRUTH) ===
 {qa_context}
 
-=== QUESTIONS & CURRENT VALUES ON THIS STEP ===
+CORE RULES:
+1. NO HEURISTICS OR KEYWORDS: Analyze the true semantic meaning and expected input format of every field.
+2. FIELD SIZE, LENGTH & FORMAT COMPLIANCE (CRITICAL!):
+   - ALWAYS obey `MAX_LENGTH` strictly: if `MAX_LENGTH: N chars` is shown, your `correct_value` MUST be <= N characters! Never write long sentences into short inputs.
+   - For single-line screening inputs asking for years of experience, counts, age, or numeric amounts: output ONLY a clean concise number (e.g. "5", "0", "3", "2200") — never verbose explanations.
+   - On LinkedIn Easy Apply, single-line inputs asking for Expected Salary, Current Salary, Notice Period, or Experience are VERY OFTEN backed by numeric-only validators (rejecting text, currency words, or ranges like "1-2 weeks" with "Invalid input"). If a field has `input_mode=numeric/decimal`, `type=number`, `MAX_LENGTH <= 20`, or a validation error, output ONLY pure digits (e.g. "2200" for USD salary, "14" for notice period in days or "2" in weeks if specified, "0" if candidate has no experience or does not disclose current salary and a number is mandatory).
+   - For `select` and `radio` fields: output the EXACT matching option string from `Available Choices`.
+   - For `combobox` / autocomplete fields (e.g. City / Location): output a clean, standard city/location name (e.g. "Da Nang, Vietnam" or "Moscow, Russia").
+   - For `checkbox` fields: consents, privacy/GDPR, and truthfulness certifications must be "Checked"; optional newsletter/company follow checkboxes must be "Unchecked".
+{phone_rule}
+4. If a pre-filled field is already valid, truthful, and error-free, do NOT include it in `corrections`.
+5. Set `"is_new_qa_fact": true` ONLY when you synthesized a genuinely new reusable fact about the candidate that is NOT already covered by the Verified Q&A Knowledge Base above; otherwise set `"is_new_qa_fact": false`.
+6. Output strictly valid JSON only, with no markdown fences or commentary."""
+
+
+def neural_audit_step_fields(
+    fields_to_verify: List[Dict[str, Any]],
+    candidate_cfg: dict,
+    resume_text: str,
+    qa_cfg: dict,
+    llm_client,
+    model_name: str,
+    lang: str = "en",
+    system_prompt: Optional[str] = None,
+    batch_size: int = MODAL_ANSWER_BATCH_SIZE,
+) -> Tuple[bool, List[Dict[str, Any]], str]:
+    """
+    100% НЕЙРОСЕТЕВОЕ ПАКЕТНОЕ ЗАПОЛНЕНИЕ И СЕМАНТИЧЕСКАЯ ВЕРИФИКАЦИЯ (AI-First):
+    Разбивает поля шага на пачки по 4–5 вопросов и опрашивает локальную LLM с единым
+    KV-кэшируемым system-промптом, передавая все структурные ограничения (max_length,
+    placeholder, input_mode, pattern, hint, текущие ошибки валидации и списки опций).
+    """
+    if not llm_client or not model_name or not fields_to_verify:
+        return True, [], "Нейросетевая проверка пропущена (нет клиента или пустой список полей)"
+
+    eff_system_prompt = system_prompt or build_modal_auditor_system_prompt(
+        candidate_cfg=candidate_cfg,
+        resume_text=resume_text,
+        qa_cfg=qa_cfg,
+        lang=lang,
+    )
+
+    batches = chunk_fields_for_answering(fields_to_verify, batch_size=batch_size)
+    all_corrections: List[Dict[str, Any]] = []
+    summaries: List[str] = []
+    overall_valid = True
+
+    for b_idx, batch in enumerate(batches, 1):
+        if len(batches) > 1:
+            print(f"  [Пакет ответов {b_idx}/{len(batches)}] Отправляем {len(batch)} вопросов в локальную LLM...")
+        formatted_pairs = "\n\n".join(_format_field_for_llm_prompt(f) for f in batch)
+        user_prompt = f"""Examine the following batch of form fields ({len(batch)} fields) and decide which fields need to be filled or corrected.
+
+=== FORM FIELDS (BATCH {b_idx}/{len(batches)}) ===
 {formatted_pairs}
 
-RULES:
-1. NO HEURISTICS OR KEYWORDS: Analyze the semantic meaning of each question in its real context.
-2. Check for contradictions or empty required fields:
-   - Does any answer contradict the candidate's verified experience, skills, stack, work format, location, or constraints?
-   - Is any required field empty or not answered?
-   - For choices/options (radio/select), select the EXACT matching choice string from the provided 'Available Choices' list.
-   - For checkboxes: privacy terms, truthfulness certifications, and consents must be 'Checked'; optional newsletter/company subscription ('follow') must be 'Unchecked'.
-{phone_rule}
-4. If ALL fields are completely valid, logical, and consistent with the candidate's truth:
-   {{"all_valid": true, "corrections": [], "audit_summary": "All fields verified and 100% compliant with candidate profile and Q&A."}}
-5. If ANY field is incorrect, contradictory, missing, or empty:
-   {{"all_valid": false, "corrections": [{{"field_index": <int>, "question": "<question text>", "wrong_value": "<current answer>", "correct_value": "<exact truth based on resume/QA/options>", "reason": "<precise explanation of discrepancy>"}}], "audit_summary": "<concise summary of findings>"}}
+RESPONSE FORMAT (strict JSON only):
+- If ALL fields in this batch are already validly filled, error-free, and consistent with the candidate profile:
+  {{"all_valid": true, "corrections": [], "audit_summary": "Batch verified."}}
+- If ANY field is empty (and required), contradictory, exceeds MAX_LENGTH, or has a validation error:
+  {{"all_valid": false, "corrections": [{{"field_index": <exact Field # int>, "question": "<question text>", "wrong_value": "<current answer>", "correct_value": "<exact concise format-compliant answer>", "reason": "<brief explanation>", "is_new_qa_fact": false}}], "audit_summary": "<concise summary>"}}"""
 
-Respond strictly in valid JSON only:"""
+        try:
+            raw_res = safe_chat_completion(
+                client=llm_client,
+                model=model_name,
+                messages=[
+                    {"role": "system", "content": eff_system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0.1,
+                task_name="form_semantic_audit",
+            )
+            content = raw_res.choices[0].message.content if hasattr(raw_res, "choices") else str(raw_res)
+            data = parse_general_json(content)
+            if isinstance(data, dict):
+                b_valid = bool(data.get("all_valid", True))
+                b_corrs = data.get("corrections") or []
+                if b_corrs:
+                    overall_valid = False
+                    all_corrections.extend(b_corrs)
+                elif not b_valid:
+                    overall_valid = False
+                if data.get("audit_summary"):
+                    summaries.append(str(data["audit_summary"]))
+        except Exception as e:
+            print(f"[Form Auditor] Ошибка LLM-аудита (пакет {b_idx}/{len(batches)}): {e}")
+
+    return overall_valid, all_corrections, " | ".join(summaries) if summaries else "Семантический аудит завершен"
+
+
+def neural_repair_chunk_fields(
+    failed_items: List[Dict[str, Any]],
+    candidate_cfg: dict,
+    resume_text: str,
+    qa_cfg: dict,
+    llm_client,
+    model_name: str,
+    lang: str = "en",
+    system_prompt: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Точечный LLM-ремонт ТОЛЬКО тех полей текущего блока, которые получили ошибку валидации DOM,
+    переполнение max_length или статус unconfirmed от Vision Checkpoint.
+    Передаёт точный текст ошибки, наблюдение Vision и историю отвергнутых значений.
+    """
+    if not llm_client or not model_name or not failed_items:
+        return []
+
+    eff_system_prompt = system_prompt or build_modal_auditor_system_prompt(
+        candidate_cfg=candidate_cfg,
+        resume_text=resume_text,
+        qa_cfg=qa_cfg,
+        lang=lang,
+    )
+
+    items_desc = []
+    for item in failed_items:
+        f = item["field"]
+        idx = f.get("index", 0)
+        lines = [
+            f"Field #{idx} ({f.get('kind', 'input')}, type={f.get('type', 'text')}):",
+            f"  Question: \"{f.get('question', '')}\"",
+            f"  Previous Rejected Value: \"{item.get('previous_value', '')}\"",
+            f"  Previously Tried Values (DO NOT REPEAT): {json.dumps(item.get('attempt_history', []), ensure_ascii=False)}",
+        ]
+        if f.get("options"):
+            lines.append(f"  Available Choices: {json.dumps(f.get('options', []), ensure_ascii=False)}")
+        if f.get("max_length"):
+            lines.append(f"  STRICT MAX_LENGTH: {f['max_length']} chars")
+        if f.get("placeholder"):
+            lines.append(f"  Placeholder: \"{f['placeholder']}\"")
+        if f.get("input_mode"):
+            lines.append(f"  input_mode: {f['input_mode']}")
+        if f.get("hint"):
+            lines.append(f"  Hint: \"{f['hint']}\"")
+        if item.get("dom_error"):
+            lines.append(f"  DOM Validation Error: \"{item['dom_error']}\"")
+        if item.get("vision_note"):
+            lines.append(f"  Vision Auditor Observation: \"{item['vision_note']}\"")
+        items_desc.append("\n".join(lines))
+
+    user_prompt = f"""The form REJECTED or FAILED TO CONFIRM the following field(s) in the current visible chunk.
+Fix EACH field so that the form accepts it with ZERO validation errors!
+
+=== FAILING FIELDS TO REPAIR ===
+{chr(10).join(items_desc)}
+
+DIAGNOSTIC REPAIR RULES:
+1. If a text/phrase answer (such as "2200 USD net per month", "1-2 weeks", "Prefer not to disclose", "Not disclosed") triggered "Invalid input", "Enter a decimal number", "Enter a whole number", or a red border on a LinkedIn Easy Apply input:
+   -> The field ONLY accepts a PURE NUMBER (digits only, NO words, NO currency symbols, NO hyphens/ranges)!
+   -> Examples: Expected Salary -> "2200"; Current Salary (if text rejected and field is required) -> "2000" or "0"; Notice Period -> "14" (days) or "2" (weeks, matching the question wording or simple integer "14"); Years of experience -> "5" or "0".
+2. If a field triggered a character limit / counter error (e.g. "175/20" or "Character limit exceeded"):
+   -> Produce an ultra-concise value strictly shorter than the limit (e.g. "3" or "5").
+3. If a combobox / dropdown / radio failed to confirm:
+   -> Choose an exact option from Available Choices or a cleaner shorter query for autocomplete.
+4. NEVER repeat any value from `Previously Tried Values`.
+
+Respond strictly in valid JSON:
+{{
+  "repairs": [
+    {{
+      "field_index": <exact Field # int>,
+      "correct_value": "<new corrected value>",
+      "reason": "<short explanation of how this fixes the error>"
+    }}
+  ]
+}}"""
 
     try:
         raw_res = safe_chat_completion(
             client=llm_client,
             model=model_name,
             messages=[
-                {"role": "system", "content": "You are a strict HR compliance auditor. Output strictly valid JSON."},
-                {"role": "user", "content": prompt}
+                {"role": "system", "content": eff_system_prompt},
+                {"role": "user", "content": user_prompt},
             ],
             temperature=0.1,
-            task_name="form_semantic_audit"
+            task_name="form_chunk_repair",
         )
         content = raw_res.choices[0].message.content if hasattr(raw_res, "choices") else str(raw_res)
         data = parse_general_json(content)
-        if isinstance(data, dict):
-            all_valid = data.get("all_valid", True)
-            corrections = data.get("corrections", [])
-            summary = data.get("audit_summary", "Audit finished")
-            return all_valid, corrections, summary
+        if isinstance(data, dict) and isinstance(data.get("repairs"), list):
+            return data["repairs"]
     except Exception as e:
-        print(f"[Form Auditor] Ошибка LLM-аудита: {e}")
-
-    return True, [], "Семантический аудит завершен"
+        print(f"[Form Auditor] Ошибка LLM-ремонта блока: {e}")
+    return []
 
 def audit_step_visually(
     page,
@@ -927,6 +1691,309 @@ def apply_correction_to_dom(page, modal, field_info: Dict[str, Any], correct_val
 
     return False
 
+def _build_skill_target_el(field_info: Dict[str, Any], *, override_label: Optional[str] = None, override_type: Optional[str] = None) -> Dict[str, Any]:
+    """Строит словарь target_el, совместимый с контрактом ats/ats_action_skills.py."""
+    kind = field_info.get("kind", "input")
+    f_type = override_type or field_info.get("type") or ("checkbox" if kind == "checkbox" else "text")
+    f_tag = field_info.get("tag") or ("select" if kind == "select" else ("textarea" if kind == "textarea" else "input"))
+    if kind == "radio":
+        f_tag = "input"
+        f_type = "radio"
+    q_lbl = override_label if override_label is not None else (field_info.get("question") or "")
+    expects = ""
+    if f_type == "tel" or "phone" in (field_info.get("id") or "").lower() or "phone" in (field_info.get("name") or "").lower():
+        expects = "PHONE"
+    return {
+        "tag": f_tag,
+        "type": f_type,
+        "role": field_info.get("role") or ("combobox" if kind == "combobox" else ""),
+        "label": q_lbl,
+        "text": q_lbl,
+        "placeholder": field_info.get("placeholder") or "",
+        "error": field_info.get("validation_error") or "",
+        "isCombobox": kind == "combobox",
+        "expects": expects,
+        "maxLength": field_info.get("max_length"),
+        "groupKey": field_info.get("name") or "",
+        "domKey": field_info.get("id") or field_info.get("name") or "",
+    }
+
+
+def _match_radio_option_meta(field_info: Dict[str, Any], correct_value: str) -> Optional[Dict[str, Any]]:
+    """Находит наиболее подходящую радио-опцию среди option_agent_ids (exact -> substring -> yes/no)."""
+    opt_meta = field_info.get("option_agent_ids") or []
+    if not opt_meta:
+        return None
+    target_norm = re.sub(r"\s+", " ", str(correct_value or "").strip()).lower()
+    if not target_norm:
+        return None
+    for om in opt_meta:
+        lbl = re.sub(r"\s+", " ", str(om.get("label") or "").strip()).lower()
+        if lbl == target_norm:
+            return om
+    for om in opt_meta:
+        lbl = re.sub(r"\s+", " ", str(om.get("label") or "").strip()).lower()
+        if lbl and (target_norm in lbl or lbl in target_norm):
+            return om
+    if target_norm in ("yes", "да", "true", "1"):
+        for om in opt_meta:
+            lbl = str(om.get("label") or "").strip().lower()
+            if lbl in ("yes", "да") or lbl.startswith("yes ") or lbl.startswith("да "):
+                return om
+    if target_norm in ("no", "нет", "false", "0"):
+        for om in opt_meta:
+            lbl = str(om.get("label") or "").strip().lower()
+            if lbl in ("no", "нет") or lbl.startswith("no ") or lbl.startswith("нет "):
+                return om
+    return None
+
+
+def apply_field_with_action_skills(
+    page,
+    modal,
+    field_info: Dict[str, Any],
+    correct_value: str,
+    *,
+    llm_client=None,
+    model_name: str = "qwen/qwen3.5-9b",
+    candidate_context: str = "",
+    qa_context: str = "",
+    force_retry: bool = False,
+    session_failed_strategies: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+) -> Tuple[bool, Any, Optional[int]]:
+    """
+    Применяет значение в поле модального окна, переиспользуя проверенные Action-модули
+    из ats/ats_action_skills.py (execute_text_fill, execute_dropdown_or_autocomplete,
+    execute_toggle_check) с мульти-стратегиями и DOM-верификацией.
+    Возвращает `(ok, ActionResult, target_agent_id)`.
+    """
+    from ats.ats_action_skills import (
+        ActionResult,
+        execute_text_fill,
+        execute_toggle_check,
+        execute_dropdown_or_autocomplete,
+    )
+
+    kind = field_info.get("kind", "input")
+    q = (field_info.get("question") or "").strip()
+    aid = field_info.get("agent_id")
+    page_url = ""
+    try:
+        page_url = page.url or ""
+    except Exception:
+        page_url = ""
+
+    if aid is None:
+        ok_fb = apply_correction_to_dom(page, modal, field_info, correct_value)
+        res_fb = ActionResult(
+            status="DONE" if ok_fb else "FAILED_RETRYABLE",
+            action_name="TEXT_FILL",
+            element_id=None,
+            field_label=q,
+            intended_value=str(correct_value),
+            strategy_id="legacy_dom_fallback",
+            detail=str(correct_value)[:35] if ok_fb else "missing agent_id",
+        )
+        return ok_fb, res_fb, None
+
+    try:
+        if kind in ("input", "textarea"):
+            target_el = _build_skill_target_el(field_info)
+            loc = page.locator(f'[data-agent-id="{aid}"]').first
+            res = execute_text_fill(
+                active_page=page,
+                target_frame=page.main_frame,
+                loc=loc,
+                eid=int(aid),
+                target_el=target_el,
+                value=str(correct_value),
+                find_el_js=_MODAL_FIND_EL_JS,
+                url=page_url,
+                action_name="TEXT_FILL",
+                force_retry=force_retry,
+                session_failed_strategies=session_failed_strategies,
+            )
+            print(res.format_log_line())
+            return res.ok, res, int(aid)
+
+        if kind in ("select", "combobox"):
+            act_name = "AUTOCOMPLETE_PICK" if kind == "combobox" else "DROPDOWN_PICK"
+            target_el = _build_skill_target_el(field_info)
+            loc = page.locator(f'[data-agent-id="{aid}"]').first
+            res = execute_dropdown_or_autocomplete(
+                active_page=page,
+                target_frame=page.main_frame,
+                loc=loc,
+                eid=int(aid),
+                target_el=target_el,
+                value=str(correct_value),
+                find_el_js=_MODAL_FIND_EL_JS,
+                llm_client=llm_client,
+                model_name=model_name,
+                candidate_context=candidate_context,
+                qa_context=qa_context,
+                url=page_url,
+                action_name=act_name,
+                keep_open_on_in_progress=False,
+                session_failed_strategies=session_failed_strategies,
+            )
+            print(res.format_log_line())
+            if not res.ok and kind == "select":
+                ok_fb = apply_correction_to_dom(page, modal, field_info, correct_value)
+                if ok_fb:
+                    res = ActionResult(
+                        status="DONE",
+                        action_name=act_name,
+                        element_id=int(aid),
+                        field_label=q,
+                        intended_value=str(correct_value),
+                        strategy_id="S_native_select_fallback",
+                        detail=str(correct_value)[:35],
+                        selected_value=str(correct_value),
+                    )
+                    print(res.format_log_line())
+                    return True, res, int(aid)
+            return res.ok, res, int(aid)
+
+        if kind == "radio":
+            chosen_opt = _match_radio_option_meta(field_info, correct_value)
+            if chosen_opt and chosen_opt.get("agent_id") is not None:
+                opt_aid = int(chosen_opt["agent_id"])
+                opt_lbl = str(chosen_opt.get("label") or correct_value)
+                target_el = _build_skill_target_el(field_info, override_label=f"{q}: {opt_lbl}", override_type="radio")
+                loc = page.locator(f'[data-agent-id="{opt_aid}"]').first
+                res = execute_toggle_check(
+                    active_page=page,
+                    target_frame=page.main_frame,
+                    loc=loc,
+                    eid=opt_aid,
+                    target_el=target_el,
+                    want_checked=True,
+                    find_el_js=_MODAL_FIND_EL_JS,
+                    url=page_url,
+                    force_retry=force_retry,
+                    session_failed_strategies=session_failed_strategies,
+                )
+                res.intended_value = opt_lbl
+                res.selected_value = opt_lbl
+                print(res.format_log_line())
+                return res.ok, res, opt_aid
+            ok_fb = apply_correction_to_dom(page, modal, field_info, correct_value)
+            res_fb = ActionResult(
+                status="DONE" if ok_fb else "FAILED_RETRYABLE",
+                action_name="TOGGLE_CHECK",
+                element_id=int(aid),
+                field_label=q,
+                intended_value=str(correct_value),
+                selected_value=str(correct_value) if ok_fb else "",
+                strategy_id="radio_fallback",
+                detail=str(correct_value)[:35] if ok_fb else "radio option not matched",
+            )
+            print(res_fb.format_log_line())
+            return ok_fb, res_fb, int(aid)
+
+        if kind == "checkbox":
+            should_check = str(correct_value).strip().lower() in ("checked", "true", "yes", "да", "1")
+            target_el = _build_skill_target_el(field_info, override_type="checkbox")
+            loc = page.locator(f'[data-agent-id="{aid}"]').first
+            res = execute_toggle_check(
+                active_page=page,
+                target_frame=page.main_frame,
+                loc=loc,
+                eid=int(aid),
+                target_el=target_el,
+                want_checked=should_check,
+                find_el_js=_MODAL_FIND_EL_JS,
+                url=page_url,
+                force_retry=force_retry,
+                session_failed_strategies=session_failed_strategies,
+            )
+            print(res.format_log_line())
+            return res.ok, res, int(aid)
+    except Exception as e_skill:
+        print(f"  [Form Auditor] Ошибка Action Skill для '{q[:35]}': {e_skill}")
+        ok_fb = apply_correction_to_dom(page, modal, field_info, correct_value)
+        res_fb = ActionResult(
+            status="DONE" if ok_fb else "FAILED_RETRYABLE",
+            action_name="TEXT_FILL",
+            element_id=int(aid) if aid is not None else None,
+            field_label=q,
+            intended_value=str(correct_value),
+            strategy_id="exception_fallback",
+            detail=str(e_skill)[:60],
+        )
+        return ok_fb, res_fb, int(aid) if aid is not None else None
+
+    return False, ActionResult(
+        status="FAILED_RETRYABLE",
+        action_name="TEXT_FILL",
+        element_id=int(aid) if aid is not None else None,
+        field_label=q,
+        intended_value=str(correct_value),
+        strategy_id="unknown_kind",
+        detail=f"unsupported kind={kind}",
+    ), int(aid) if aid is not None else None
+
+
+def _build_field_format_hint(field_info: Dict[str, Any]) -> str:
+    """Формирует краткую подсказку формата/размера поля для Vision Checkpoint."""
+    parts = []
+    if field_info.get("max_length"):
+        parts.append(f"max_length={field_info['max_length']} chars")
+    if field_info.get("input_mode"):
+        parts.append(f"inputmode={field_info['input_mode']}")
+    if field_info.get("pattern"):
+        parts.append(f"pattern={field_info['pattern']}")
+    if field_info.get("hint"):
+        parts.append(str(field_info["hint"])[:50])
+    return "; ".join(parts)[:80]
+
+
+def _field_action_name(kind: str) -> str:
+    if kind == "combobox":
+        return "AUTOCOMPLETE_PICK"
+    if kind == "select":
+        return "DROPDOWN_PICK"
+    if kind in ("radio", "checkbox"):
+        return "TOGGLE_CHECK"
+    return "TEXT_FILL"
+
+
+def _match_vision_item_for_field(
+    vis_items: List[Dict[str, Any]],
+    field_info: Dict[str, Any],
+    target_aid: Optional[int],
+) -> Optional[Dict[str, Any]]:
+    """Сопоставляет строку ответа verify_microbatch_visually с конкретным полем блока."""
+    cand_ids = set()
+    if target_aid is not None:
+        cand_ids.add(int(target_aid))
+    if field_info.get("agent_id") is not None:
+        cand_ids.add(int(field_info["agent_id"]))
+    for om in (field_info.get("option_agent_ids") or []):
+        if om.get("agent_id") is not None:
+            cand_ids.add(int(om["agent_id"]))
+    for it in vis_items:
+        if not isinstance(it, dict):
+            continue
+        it_id = it.get("element_id")
+        if it_id is not None:
+            try:
+                if int(it_id) in cand_ids:
+                    return it
+            except Exception:
+                pass
+    q_low = (field_info.get("question") or "").strip().lower()
+    if q_low:
+        for it in vis_items:
+            if not isinstance(it, dict):
+                continue
+            f_low = str(it.get("field") or "").strip().lower()
+            if f_low and (f_low in q_low or q_low in f_low):
+                return it
+    return None
+
+
 def ensure_modal_scrolled_and_ready(page, modal):
     """
     Прокручивает модальное окно Easy Apply для полной инициализации всех динамических карточек
@@ -950,6 +2017,7 @@ def ensure_modal_scrolled_and_ready(page, modal):
     except Exception:
         pass
 
+
 def audit_and_verify_step_fields(
     page,
     container,
@@ -960,167 +2028,451 @@ def audit_and_verify_step_fields(
     resume_text: str,
     step_num: int = 1,
     vision_model: str = "qwen2.5-vl-7b-instruct",
-    lang: str = "en"
+    lang: str = "en",
+    system_prompt: Optional[str] = None,
+    session_failed_strategies: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+    only_error_fields: bool = False,
 ) -> Tuple[bool, str, List[str]]:
     """
-    ГЛАВНЫЙ НЕЙРОСЕТЕВОЙ АУДИТОР ШАГА (100% AI-First: Semantic LLM + Computer Vision):
-    1. Извлекает все поля шага без эвристик.
-    2. Выполняет семантическую LLM-проверку соответствия резюме и qa_answers.json (Qwen 3.5 9B).
-    3. Если найдены пустые поля или противоречия, автоматически применяет точные исправления в DOM.
-    4. Проводит мультимодальный визуальный аудит скриншота через компьютерное зрение (Qwen2.5-VL).
-    5. Подтверждает отсутствие красных рамок, ошибок валидации и пропусков.
-    6. Только при взаимном одобрении Семантики и Зрения дает добро на переход к следующему шагу.
+    ПАКЕТНЫЙ НЕЙРОСЕТЕВОЙ ЗАПОЛНИТЕЛЬ И ВИЗУАЛЬНЫЙ ВЕРИФИКАТОР ШАГА (LinkedIn Easy Apply / Modals):
+    1. Извлекает все поля шага сверху вниз с data-agent-id и ограничениями (max_length, счетчики
+       символов 0/20, input_mode, placeholder, hint, combobox, живые ошибки валидации).
+    2. Запрашивает ответы у локальной LLM пачками по 5 вопросов с единым KV-кэшируемым
+       system-промптом (и заранее укорачивает значения, превышающие max_length).
+    3. Делит поля на визуальные блоки по 3 поля (в пределах видимой высоты модала):
+       для каждого блока скроллит модал к нему, вставляет значения через Action-модули
+       ats/ats_action_skills.py, проверяет DOM-валидацию и запускает Vision Checkpoint
+       (verify_microbatch_visually) — точно как на сторонних ATS.
+    4. При обнаружении ошибки валидации DOM или unconfirmed от Vision выполняет точечный
+       ремонт (до 2 попыток на блок), передавая LLM точный текст ошибки и историю попыток.
+    5. После подтверждения всех блоков проверяет, не появились ли динамически раскрытые
+       условные поля, и сохраняет в Q&A только подтверждённые новые факты.
     """
     step_logs: List[str] = []
-    print(f"\n [AI-Аудит шага {step_num}] Запуск глубокой нейросетевой верификации (Семантика + Компьютерное зрение)...")
-    step_logs.append(f"[Шаг {step_num}] Запуск семантического и визуального аудита формы...")
+    eff_vision_model = vision_model or model_name
+    if session_failed_strategies is None:
+        session_failed_strategies = {}
+
+    print(f"\n[AI-Аудит шага {step_num}] Пакетное заполнение и визуальная верификация (LLM + Vision: {eff_vision_model})...")
+    step_logs.append(f"[Шаг {step_num}] Запуск пакетного заполнения и визуальной верификации...")
 
     ensure_modal_scrolled_and_ready(page, container)
 
     fields = extract_modal_fields_state(page, container)
     if not fields:
         print(f"[AI-Аудит шага {step_num}] На экране нет интерактивных вопросов (шаг ознакомления/Review).")
-        is_clean, vis_errs, vis_summary = audit_step_visually(page, llm_client, vision_model, container=container)
+        is_clean, vis_errs, vis_summary = audit_step_visually(page, llm_client, eff_vision_model, container=container)
         if not is_clean:
             step_logs.append(f"Зрение выявило ошибку на экране Review: {'; '.join(vis_errs)}")
             return False, f"Визуальные ошибки на шаге Review: {'; '.join(vis_errs)}", step_logs
         return True, "Шаг без полей успешно верифицирован", step_logs
 
-    print(f"[AI-Аудит шага {step_num}] Обнаружено {len(fields)} полей/вопросов на текущем экране.")
+    active_fields = [f for f in fields if not f.get("disabled")]
+    if only_error_fields:
+        active_fields = [
+            f for f in active_fields
+            if f.get("validation_error") or f.get("aria_invalid") or (f.get("required") and not f.get("value"))
+        ]
+        if not active_fields:
+            return True, "Ошибочных полей на шаге не обнаружено", step_logs
 
-    print(f"[Семантика шага {step_num}] Смысловой аудит всех полей против резюме и базы Q&A...")
-    all_valid, corrections, summary = neural_audit_step_fields(
-        fields_to_verify=fields,
+    print(f"[AI-Аудит шага {step_num}] Обнаружено {len(active_fields)} активных полей (сверху вниз).")
+
+    eff_system_prompt = system_prompt or build_modal_auditor_system_prompt(
         candidate_cfg=candidate_cfg,
         resume_text=resume_text,
         qa_cfg=qa_cfg,
-        llm_client=llm_client,
-        model_name=model_name,
-        lang=lang
+        lang=lang,
     )
+    cand_ctx_short = ""
+    qa_ctx_short = ""
+    try:
+        from core.llm import load_qa_answers
+        qa_loaded = load_qa_answers() if not qa_cfg else qa_cfg
+        cand_obj = candidate_cfg.get("candidate", candidate_cfg) if isinstance(candidate_cfg, dict) else {}
+        cand_ctx_short = build_candidate_knowledge_context(cand_obj, lang=lang, resume_text=resume_text)[:1500]
+        qa_ctx_short = build_qa_knowledge_context(qa_loaded, lang=lang, max_items=40)[:1500]
+    except Exception:
+        pass
 
-    if not all_valid and corrections:
-        print(f"[Семантика шага {step_num}] Выявлено {len(corrections)} смысловых несоответствий. Применяем правки...")
-        kind_order = {"select": 0, "radio": 1, "input": 2, "textarea": 3, "checkbox": 4}
-        def get_kind(corr):
+    verified_new_qa_items: List[Tuple[Dict[str, Any], str]] = []
+
+    def _run_fields_pipeline(target_fields: List[Dict[str, Any]], pass_label: str = "") -> Tuple[bool, str]:
+        if not target_fields:
+            return True, "OK"
+
+        # 1. Пакетное планирование ответов (по 5 вопросов за запрос, с KV-кэшем)
+        print(f"[Семантика шага {step_num}{pass_label}] Пакетный анализ {len(target_fields)} полей (пачками по {MODAL_ANSWER_BATCH_SIZE})...")
+        _, corrections, _ = neural_audit_step_fields(
+            fields_to_verify=target_fields,
+            candidate_cfg=candidate_cfg,
+            resume_text=resume_text,
+            qa_cfg=qa_cfg,
+            llm_client=llm_client,
+            model_name=model_name,
+            lang=lang,
+            system_prompt=eff_system_prompt,
+            batch_size=MODAL_ANSWER_BATCH_SIZE,
+        )
+
+        # Индексируем запланированные значения по field["index"]
+        field_by_idx = {int(f["index"]): f for f in target_fields}
+        planned_by_idx: Dict[int, Dict[str, Any]] = {}
+        for corr in (corrections or []):
+            if not isinstance(corr, dict):
+                continue
             f_idx = corr.get("field_index")
-            if f_idx is not None and 0 <= f_idx < len(fields):
-                return fields[f_idx].get("kind", "input")
-            return "input"
-        corrections.sort(key=lambda c: kind_order.get(get_kind(c), 2))
-
-        for corr in corrections:
-            f_idx = corr.get("field_index")
-            q_corr = corr.get("question", "")
-            correct_val = corr.get("correct_value", "")
-            reason = corr.get("reason", "Не соответствует резюме соискателя")
-
+            q_corr = str(corr.get("question") or "").strip().lower()
+            correct_val = corr.get("correct_value")
+            if correct_val is None or str(correct_val).strip() == "":
+                continue
             target_f = None
-            if f_idx is not None and 0 <= f_idx < len(fields):
-                target_f = fields[f_idx]
-            else:
-                target_f = next((f for f in fields if q_corr.lower() in f.get("question", "").lower() or f.get("question", "").lower() in q_corr.lower()), None)
+            if isinstance(f_idx, int) and f_idx in field_by_idx:
+                target_f = field_by_idx[f_idx]
+            elif q_corr:
+                target_f = next(
+                    (f for f in target_fields if q_corr in (f.get("question") or "").lower() or (f.get("question") or "").lower() in q_corr),
+                    None,
+                )
+            if target_f is not None:
+                planned_by_idx[int(target_f["index"])] = {
+                    "value": str(correct_val).strip(),
+                    "reason": str(corr.get("reason") or "").strip(),
+                    "is_new_qa_fact": bool(corr.get("is_new_qa_fact", False)),
+                }
 
-            if target_f and correct_val:
-                print(f"  [Нейро-исправление] '{target_f.get('question')[:40]}' -> '{correct_val}' ({reason})")
-                apply_correction_to_dom(page, container, target_f, correct_val)
-                step_logs.append(f"• Исправлено поле '{target_f.get('question')[:30]}': '{correct_val}' ({reason})")
-                try:
-                    from core.llm import auto_learn_and_save_qa_answer
-                    q_for_learn = str(target_f.get("question") or "").strip()
-                    if q_for_learn and target_f.get("kind") != "checkbox":
-                        auto_learn_and_save_qa_answer(
-                            llm_client,
-                            model_name,
-                            q_for_learn,
-                            str(correct_val),
-                            candidate_cfg=candidate_cfg,
-                            qa_cfg=qa_cfg,
-                            chosen_option=str(correct_val) if target_f.get("kind") in ("radio", "select") else None,
-                        )
-                except Exception:
-                    pass
+        # Проактивная проверка max_length ДО ввода: если LLM вернула длиннее лимита — сразу просим укоротить
+        overflow_pre_repairs = []
+        for idx_k, plan in list(planned_by_idx.items()):
+            f_obj = field_by_idx.get(idx_k)
+            max_l = f_obj.get("max_length") if f_obj else None
+            if max_l and len(plan["value"]) > int(max_l):
+                overflow_pre_repairs.append({
+                    "field": f_obj,
+                    "previous_value": plan["value"],
+                    "attempt_history": [plan["value"]],
+                    "dom_error": f"Character limit exceeded before input ({len(plan['value'])}/{max_l}). Must be <= {max_l} chars.",
+                    "vision_note": "",
+                })
+        if overflow_pre_repairs:
+            print(f"  [Лимит длины] {len(overflow_pre_repairs)} ответ(ов) превышают max_length — укорачиваем через LLM до ввода...")
+            pre_fixes = neural_repair_chunk_fields(
+                failed_items=overflow_pre_repairs,
+                candidate_cfg=candidate_cfg,
+                resume_text=resume_text,
+                qa_cfg=qa_cfg,
+                llm_client=llm_client,
+                model_name=model_name,
+                lang=lang,
+                system_prompt=eff_system_prompt,
+            )
+            for pf in pre_fixes:
+                if isinstance(pf, dict) and isinstance(pf.get("field_index"), int) and pf["field_index"] in planned_by_idx:
+                    nv = str(pf.get("correct_value") or "").strip()
+                    if nv:
+                        planned_by_idx[pf["field_index"]]["value"] = nv
 
-        page.wait_for_timeout(300)
+        # 2. Делим поля на визуальные блоки по 3 поля под видимый экран модального окна
+        scroll_metrics = get_modal_scroll_metrics(page, container)
+        modal_vh = int(scroll_metrics.get("clientHeight") or 600)
+        max_span = max(260, min(460, int(modal_vh * 0.72)))
+        chunks = chunk_fields_for_viewport_filling(
+            target_fields,
+            max_chunk_size=MODAL_FILL_CHUNK_SIZE,
+            max_vertical_span=max_span,
+        )
+        print(f"[Заполнение шага {step_num}{pass_label}] Разбито на {len(chunks)} визуальных блок(ов) (по ≤{MODAL_FILL_CHUNK_SIZE} полей).")
 
-        for f in fields:
-            if f.get("kind") == "input":
-                q_lbl = (f.get("question") or "").lower()
-                f_id = f.get("id")
-                inp = None
-                if f_id:
-                    inp = container.query_selector(f'input[id="{f_id}"]')
-                if not inp:
-                    inputs = container.query_selector_all('input:not([type="hidden"]):not([type="file"]):not([type="radio"]):not([type="checkbox"])')
-                    idx = f.get("index", 0)
-                    if idx < len(inputs):
-                        inp = inputs[idx]
-                if inp and inp.is_visible():
-                    curr_v = (inp.input_value() or "").strip()
-                    is_phone_field = any(pk in q_lbl for pk in ["phone", "mobile", "телефон"]) or inp.get_attribute("type") == "tel" or "phone" in (f_id or "").lower()
-                    if is_phone_field:
-                        from core.llm import get_candidate_phone_info
-                        p_info = get_candidate_phone_info(candidate_cfg, lang=lang)
-                        target_digits = p_info.get("local_digits") or p_info.get("full_digits") or ""
-                        clean_digits = re.sub(r'\D', '', curr_v)
-                        if target_digits:
-                            needs_restore = (not curr_v) or (target_digits not in clean_digits and not (len(target_digits) >= 7 and clean_digits.endswith(target_digits[-7:])))
-                            if needs_restore:
-                                inp.click()
-                                inp.fill("")
-                                inp.fill(target_digits)
-                                try:
-                                    inp.dispatch_event("input")
-                                    inp.dispatch_event("change")
-                                    inp.dispatch_event("blur")
-                                except Exception:
-                                    pass
-                                print(f"  [Авто-восстановление] Восстановлен телефон ({lang.upper()}): '{target_digits}'")
+        kind_order = {"select": 0, "combobox": 0, "radio": 1, "input": 2, "textarea": 3, "checkbox": 4}
+        attempt_history_by_idx: Dict[int, List[str]] = {}
 
-    print(f"[Зрение шага {step_num}] Проверка экрана через компьютерное зрение Qwen2.5-VL...")
-    page.wait_for_timeout(400)
-    is_vis_clean, vis_errs, vis_summary = audit_step_visually(page, llm_client, vision_model, container=container)
+        for c_idx, chunk in enumerate(chunks, 1):
+            chunk_eids = [int(f["agent_id"]) for f in chunk if f.get("agent_id") is not None]
+            scroll_info = scroll_modal_to_eids(page, container, chunk_eids)
+            scroll_tag = f" | скролл {scroll_info.get('scrollTop', 0)}/{scroll_info.get('scrollHeight', 0)}px" if scroll_info.get("has_scroller") else ""
+            print(f"\n[Шаг {step_num}{pass_label} | Блок {c_idx}/{len(chunks)}] Полей: {len(chunk)}{scroll_tag}")
 
-    if not is_vis_clean and vis_errs:
-        print(f"[Зрение шага {step_num}] Компьютерное зрение обнаружило визуальные дефекты: {'; '.join(vis_errs)}")
-        step_logs.append(f"Компьютерное зрение зафиксировало визуальные ошибки: {'; '.join(vis_errs)} ({vis_summary})")
-        
-        recovered = False
-        err_str = " ".join(vis_errs).lower()
-        if any(w in err_str for w in ["phone", "телефон", "mobile"]):
-            from core.llm import get_candidate_phone_info
-            p_info = get_candidate_phone_info(candidate_cfg, lang=lang)
-            target_digits = p_info.get("local_digits") or p_info.get("full_digits") or ""
-            phone_inputs = container.query_selector_all('input[type="tel"], input[id*="phone" i], input[name*="phone" i], input:not([type="hidden"])')
-            for p_inp in phone_inputs:
-                if target_digits and p_inp.is_visible():
-                    p_inp.click()
-                    p_inp.fill("")
-                    p_inp.fill(target_digits)
-                    try:
-                        p_inp.dispatch_event("input")
-                        p_inp.dispatch_event("change")
-                        p_inp.dispatch_event("blur")
-                    except Exception:
-                        pass
-                    print(f"  [Зрение-восстановление] Заполнен телефон ({lang.upper()}): '{target_digits}'")
-                    recovered = True
+            # Применяем запланированные правки в блоке через Action Skills (select/combobox/radio сначала)
+            ordered_chunk = sorted(chunk, key=lambda f: kind_order.get(f.get("kind", "input"), 2))
+            skill_results: Dict[int, Tuple[Any, Optional[int], str]] = {}
+
+            for f in ordered_chunk:
+                f_idx = int(f["index"])
+                plan = planned_by_idx.get(f_idx)
+                if plan:
+                    val_to_set = plan["value"]
+                    attempt_history_by_idx.setdefault(f_idx, [])
+                    if val_to_set not in attempt_history_by_idx[f_idx]:
+                        attempt_history_by_idx[f_idx].append(val_to_set)
+                    print(f"  [Заполнение] '{(f.get('question') or '')[:48]}' -> '{val_to_set[:60]}'")
+                    _, act_res, used_aid = apply_field_with_action_skills(
+                        page=page,
+                        modal=container,
+                        field_info=f,
+                        correct_value=val_to_set,
+                        llm_client=llm_client,
+                        model_name=model_name,
+                        candidate_context=cand_ctx_short,
+                        qa_context=qa_ctx_short,
+                        force_retry=bool(f.get("validation_error") or f.get("aria_invalid")),
+                        session_failed_strategies=session_failed_strategies,
+                    )
+                    skill_results[f_idx] = (act_res, used_aid, val_to_set)
+                    step_logs.append(f"• Блок {c_idx}: '{(f.get('question') or '')[:32]}' -> '{val_to_set[:40]}'")
+                else:
+                    # Поле уже было заполнено и признано валидным — всё равно фиксируем для Vision Checkpoint
+                    cur_v = str(f.get("value") or "")
+                    used_aid = f.get("agent_id")
+                    if f.get("kind") == "radio":
+                        checked_opt = next((o for o in (f.get("option_agent_ids") or []) if o.get("checked")), None)
+                        if checked_opt and checked_opt.get("agent_id") is not None:
+                            used_aid = checked_opt["agent_id"]
+                    skill_results[f_idx] = (None, used_aid, cur_v)
+
+            # Цикл проверки блока (DOM + Vision Checkpoint) и точечного ремонта при ошибке
+            for attempt in range(MODAL_MAX_CHUNK_RETRIES + 1):
+                page.wait_for_timeout(250)
+                scroll_modal_to_eids(page, container, chunk_eids)
+                dom_states = read_modal_chunk_validation_state(page, container, chunk)
+
+                # Формируем список действий для verify_microbatch_visually
+                executed_actions: List[Dict[str, Any]] = []
+                focus_eids: List[int] = []
+                for f in chunk:
+                    f_idx = int(f["index"])
+                    act_res, used_aid, intended_v = skill_results.get(f_idx, (None, f.get("agent_id"), str(f.get("value") or "")))
+                    d_st = dom_states.get(f_idx, {})
+                    eff_aid = used_aid if used_aid is not None else f.get("agent_id")
+                    if eff_aid is not None:
+                        focus_eids.append(int(eff_aid))
+                    has_dom_err = bool(d_st.get("validation_error") or d_st.get("aria_invalid") or d_st.get("is_empty_required"))
+                    if act_res is not None:
+                        dom_status = "FAILED_RETRYABLE" if has_dom_err else act_res.status
+                        sel_val = act_res.selected_value
+                    else:
+                        dom_status = "FAILED_RETRYABLE" if has_dom_err else "DONE"
+                        sel_val = intended_v if f.get("kind") in ("select", "radio", "combobox") else ""
+
+                    act_entry: Dict[str, Any] = {
+                        "element_id": int(eff_aid) if eff_aid is not None else None,
+                        "action_name": _field_action_name(f.get("kind", "input")),
+                        "field_label": (f.get("question") or "")[:95],
+                        "intended_value": intended_v,
+                        "dom_status": dom_status,
+                    }
+                    if sel_val:
+                        act_entry["selected_value"] = sel_val
+                    if f.get("options"):
+                        act_entry["available_options"] = f["options"][:18]
+                    if f.get("placeholder"):
+                        act_entry["placeholder"] = f["placeholder"]
+                    fmt_hint = _build_field_format_hint(f)
+                    if fmt_hint:
+                        act_entry["format_hint"] = fmt_hint
+                    executed_actions.append(act_entry)
+
+                # Снимаем focus_clip (модал уже прокручен к блоку!) и запускаем Vision Checkpoint
+                focus_sy, focus_clip = compute_focus_clip_for_eids(page, focus_eids) if focus_eids else (None, None)
+                vis_report = verify_microbatch_visually(
+                    page=page,
+                    executed_actions=executed_actions,
+                    llm_client=llm_client,
+                    vision_model=eff_vision_model,
+                    focus_clip=focus_clip,
+                    focus_scroll_top=focus_sy,
+                )
+                if vis_report:
+                    rep_txt = format_microbatch_vision_report(vis_report)
+                    if rep_txt:
+                        print(rep_txt)
+
+                vis_items = (vis_report.get("items") or []) if isinstance(vis_report, dict) else []
+                chunk_failures: List[Dict[str, Any]] = []
+
+                for f in chunk:
+                    f_idx = int(f["index"])
+                    act_res, used_aid, intended_v = skill_results.get(f_idx, (None, f.get("agent_id"), str(f.get("value") or "")))
+                    d_st = dom_states.get(f_idx, {})
+                    dom_err = str(d_st.get("validation_error") or "").strip()
+                    aria_inv = bool(d_st.get("aria_invalid"))
+                    empty_req = bool(d_st.get("is_empty_required"))
+                    skill_failed = (act_res is not None and not act_res.ok)
+
+                    v_item = _match_vision_item_for_field(vis_items, f, used_aid)
+                    v_status = str(v_item.get("status") or "").lower().strip() if isinstance(v_item, dict) else ""
+                    v_note = str(v_item.get("note") or "").strip() if isinstance(v_item, dict) else ""
+
+                    # Фильтр ложных срабатываний Vision на шаге выбора уже отмеченного резюме
+                    if f.get("is_resume_group") and not dom_err and not aria_inv and not empty_req:
+                        if v_status == "unconfirmed" and any(w in v_note.lower() for w in ("upload", "загруз", "резюме", "resume")):
+                            v_status = "confirmed"
+
+                    # Если мы в режиме ремонта после клика Next (only_error_fields=True), значение поля
+                    # реально изменено на новое (прошло max_length и подтверждено Vision), а DOM всё ещё
+                    # держит ровно тот же старый текст ошибки (баннер сбрасывается только повторным кликом Next) —
+                    # пропускаем этот устаревший баннер, чтобы позволить повторную отправку.
+                    pre_edit_err = str(f.get("validation_error") or "").strip()
+                    pre_edit_val = str(f.get("value") or "").strip()
+                    actual_now = str(d_st.get("actual_value") or "").strip()
+                    has_len_overflow = bool(d_st.get("max_length") and int(d_st.get("char_length") or 0) > int(d_st["max_length"]))
+                    is_stale_submit_banner = (
+                        only_error_fields
+                        and bool(pre_edit_err)
+                        and dom_err == pre_edit_err
+                        and bool(actual_now)
+                        and actual_now != pre_edit_val
+                        and not empty_req
+                        and not has_len_overflow
+                        and not skill_failed
+                        and v_status == "confirmed"
+                    )
+
+                    is_bad = False
+                    reasons = []
+                    if dom_err and not is_stale_submit_banner:
+                        is_bad = True
+                        reasons.append(f"DOM: {dom_err}")
+                    elif aria_inv and not is_stale_submit_banner:
+                        is_bad = True
+                        reasons.append("DOM: aria-invalid=true")
+                    if empty_req:
+                        is_bad = True
+                        reasons.append("DOM: обязательное поле пусто")
+                    if skill_failed and not actual_now:
+                        is_bad = True
+                        reasons.append(f"Skill: {act_res.detail}")
+                    if v_status == "unconfirmed":
+                        is_bad = True
+                        reasons.append(f"Vision: {v_note or 'не подтверждено'}")
+
+                    if is_bad:
+                        chunk_failures.append({
+                            "field": f,
+                            "previous_value": intended_v or str(d_st.get("actual_value") or ""),
+                            "attempt_history": list(attempt_history_by_idx.get(f_idx, [])),
+                            "dom_error": dom_err or ("Required field is empty" if empty_req else ("aria-invalid=true" if aria_inv else "")),
+                            "vision_note": v_note if v_status == "unconfirmed" else "",
+                            "summary": "; ".join(reasons),
+                        })
+
+                if not chunk_failures:
+                    print(f"[Шаг {step_num}{pass_label} | Блок {c_idx}/{len(chunks)}] Подтверждено (DOM + Vision).")
+                    step_logs.append(f"[Шаг {step_num}] Блок {c_idx}/{len(chunks)} подтверждён (DOM + Vision).")
+                    # Запоминаем подтверждённые новые факты для пост-шагового Q&A-обучения
+                    for f in chunk:
+                        f_idx = int(f["index"])
+                        plan = planned_by_idx.get(f_idx)
+                        _, _, final_v = skill_results.get(f_idx, (None, None, ""))
+                        if plan and plan.get("is_new_qa_fact") and final_v and f.get("kind") != "checkbox":
+                            verified_new_qa_items.append((f, final_v))
                     break
 
-        page.wait_for_timeout(500)
-        if recovered:
-            print(f"[Зрение шага {step_num}] Повторная проверка экрана после устранения дефекта...")
-            is_vis_clean, vis_errs, vis_summary = audit_step_visually(page, llm_client, vision_model, container=container)
-            if is_vis_clean:
-                print(f"[Зрение шага {step_num}] Дефект успешно устранен! Экран визуально чист.")
-                step_logs.append("Визуальный дефект успешно устранен и подтвержден зрением.")
+                fail_summary = "; ".join(
+                    f"'{(cf['field'].get('question') or '')[:45]}': {cf['summary']}" for cf in chunk_failures
+                )
+                print(f"[Шаг {step_num}{pass_label} | Блок {c_idx}/{len(chunks)}] Найдены ошибки ({attempt + 1}/{MODAL_MAX_CHUNK_RETRIES + 1}): {fail_summary}")
+                step_logs.append(f"Блок {c_idx} ошибки: {fail_summary}")
 
-        if not is_vis_clean and vis_errs:
-            print(f"[Зрение шага {step_num}] Ошибки не удалось устранить: {'; '.join(vis_errs)}")
-            return False, f"Визуальные ошибки валидации: {'; '.join(vis_errs)}", step_logs
+                if attempt >= MODAL_MAX_CHUNK_RETRIES:
+                    return False, f"Ошибки валидации в блоке {c_idx}/{len(chunks)}: {fail_summary}"
 
-    print(f"[Верификация шага {step_num}] ПОЛНОЕ СООТВЕТСТВИЕ ПОДТВЕРЖДЕНО! Семантика и Компьютерное зрение дали добро.")
-    step_logs.append(f"[Шаг {step_num}] Все {len(fields)} полей успешно верифицированы нейросетью и компьютерным зрением.")
+                # Запускаем точечный LLM-ремонт ТОЛЬКО проблемных полей блока
+                print(f"  [Точечный ремонт] Запрашиваем исправленный формат для {len(chunk_failures)} поля(ей)...")
+                repairs = neural_repair_chunk_fields(
+                    failed_items=chunk_failures,
+                    candidate_cfg=candidate_cfg,
+                    resume_text=resume_text,
+                    qa_cfg=qa_cfg,
+                    llm_client=llm_client,
+                    model_name=model_name,
+                    lang=lang,
+                    system_prompt=eff_system_prompt,
+                )
+                if not repairs:
+                    return False, f"Не удалось получить исправление от LLM: {fail_summary}"
+
+                applied_any = False
+                for rep in repairs:
+                    if not isinstance(rep, dict):
+                        continue
+                    r_idx = rep.get("field_index")
+                    r_val = str(rep.get("correct_value") or "").strip()
+                    r_reason = str(rep.get("reason") or "").strip()
+                    target_cf = next((cf for cf in chunk_failures if int(cf["field"]["index"]) == r_idx), None)
+                    if not target_cf and len(chunk_failures) == 1:
+                        target_cf = chunk_failures[0]
+                    if target_cf and r_val:
+                        tf = target_cf["field"]
+                        tf_idx = int(tf["index"])
+                        attempt_history_by_idx.setdefault(tf_idx, [])
+                        if r_val not in attempt_history_by_idx[tf_idx]:
+                            attempt_history_by_idx[tf_idx].append(r_val)
+                        print(f"  [Ремонт поля] '{(tf.get('question') or '')[:45]}' -> '{r_val}' ({r_reason[:70]})")
+                        _, act_res, used_aid = apply_field_with_action_skills(
+                            page=page,
+                            modal=container,
+                            field_info=tf,
+                            correct_value=r_val,
+                            llm_client=llm_client,
+                            model_name=model_name,
+                            candidate_context=cand_ctx_short,
+                            qa_context=qa_ctx_short,
+                            force_retry=True,
+                            session_failed_strategies=session_failed_strategies,
+                        )
+                        skill_results[tf_idx] = (act_res, used_aid, r_val)
+                        if tf_idx in planned_by_idx:
+                            planned_by_idx[tf_idx]["value"] = r_val
+                        step_logs.append(f"• Ремонт '{(tf.get('question') or '')[:32]}' -> '{r_val}' ({r_reason[:50]})")
+                        applied_any = True
+
+                if not applied_any:
+                    return False, f"Ремонт не применил ни одного изменения: {fail_summary}"
+
+        return True, "OK"
+
+    # Основной проход по полям шага
+    seen_sigs = {(f.get("kind"), f.get("id") or f.get("name") or "", (f.get("question") or "").strip().lower()) for f in active_fields}
+    ok_main, err_main = _run_fields_pipeline(active_fields)
+    if not ok_main:
+        print(f"[AI-Аудит шага {step_num}] Шаг не прошёл верификацию: {err_main}")
+        return False, err_main, step_logs
+
+    # Проверка динамически раскрывшихся условных полей (макс. 1 доп. проход)
+    if not only_error_fields:
+        post_fields = [f for f in extract_modal_fields_state(page, container) if not f.get("disabled")]
+        newly_revealed = [
+            f for f in post_fields
+            if (f.get("kind"), f.get("id") or f.get("name") or "", (f.get("question") or "").strip().lower()) not in seen_sigs
+            and (f.get("validation_error") or f.get("aria_invalid") or (f.get("required") and not f.get("value")))
+        ]
+        if newly_revealed:
+            print(f"[AI-Аудит шага {step_num}] Обнаружено {len(newly_revealed)} новых условных полей после заполнения — обрабатываем...")
+            ok_extra, err_extra = _run_fields_pipeline(newly_revealed, pass_label=" [доп. поля]")
+            if not ok_extra:
+                return False, err_extra, step_logs
+
+    # Пост-верификационное пополнение базы Q&A (только для новых подтверждённых фактов, не более 3 на шаг)
+    if verified_new_qa_items:
+        from core.llm import auto_learn_and_save_qa_answer
+        for f_qa, val_qa in verified_new_qa_items[:3]:
+            try:
+                q_for_learn = str(f_qa.get("question") or "").strip()
+                if q_for_learn:
+                    auto_learn_and_save_qa_answer(
+                        llm_client,
+                        model_name,
+                        q_for_learn,
+                        str(val_qa),
+                        candidate_cfg=candidate_cfg,
+                        qa_cfg=qa_cfg,
+                        chosen_option=str(val_qa) if f_qa.get("kind") in ("radio", "select") else None,
+                    )
+            except Exception:
+                pass
+
+    print(f"[Верификация шага {step_num}] ВСЕ БЛОКИ ПОДТВЕРЖДЕНЫ (DOM + Vision)! Готовы к переходу.")
+    step_logs.append(f"[Шаг {step_num}] Все {len(active_fields)} полей успешно заполнены и подтверждены зрением.")
     return True, "Все поля подтверждены нейросетью и зрением", step_logs
 
 process_and_fill_step_neural = audit_and_verify_step_fields
