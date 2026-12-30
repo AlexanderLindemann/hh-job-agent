@@ -480,21 +480,23 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
             const opts = [];
             const optMeta = [];
             const gName = radios[0] ? (radios[0].name || '') : '';
-            radios.forEach(r => {
+            const groupAid = tagEl(fs);
+            radios.forEach((r, rIdx) => {
                 processedRadios.add(r);
                 const rAid = tagEl(r);
                 const rLbl = resolveRadioOptionLabel(r, q);
                 opts.push(rLbl);
-                optMeta.push({ label: rLbl, agent_id: rAid, checked: !!r.checked });
+                optMeta.push({ label: rLbl, agent_id: rAid, opt_index: rIdx, checked: !!r.checked });
                 if (r.checked) selectedValue = rLbl;
             });
 
             const c = extractFieldConstraints(fs, q);
             const g = getGeom(fs);
-            const primaryAid = optMeta.length ? optMeta[0].agent_id : tagEl(fs);
+            const primaryAid = optMeta.length ? optMeta[0].agent_id : groupAid;
             items.push({
                 index: items.length,
                 agent_id: primaryAid,
+                group_agent_id: groupAid,
                 fs_index: fs_idx,
                 kind: 'radio',
                 tag: 'fieldset',
@@ -531,11 +533,11 @@ def extract_modal_fields_state(page, modal) -> List[Dict[str, Any]]:
                 let selectedVal = '';
                 const opts = [];
                 const optMeta = [];
-                rList.forEach(r => {
+                rList.forEach((r, rIdx) => {
                     const rAid = tagEl(r);
                     const rLbl = resolveRadioOptionLabel(r, q);
                     opts.push(rLbl);
-                    optMeta.push({ label: rLbl, agent_id: rAid, checked: !!r.checked });
+                    optMeta.push({ label: rLbl, agent_id: rAid, opt_index: rIdx, checked: !!r.checked });
                     if (r.checked) selectedVal = rLbl;
                 });
 
@@ -830,6 +832,8 @@ def read_modal_chunk_validation_state(
         specs.append({
             "index": int(f.get("index", 0)),
             "agent_id": f.get("agent_id"),
+            "group_agent_id": f.get("group_agent_id"),
+            "name": f.get("name") or "",
             "kind": f.get("kind", "input"),
             "required": bool(f.get("required", False)),
             "max_length": f.get("max_length"),
@@ -845,17 +849,52 @@ def read_modal_chunk_validation_state(
             const r = n.getBoundingClientRect();
             return r.width > 0 || r.height > 0;
         };
+        const findByAid = (aid) => {
+            if (aid == null) return null;
+            return root.querySelector(`[data-agent-id="${aid}"]`) || document.querySelector(`[data-agent-id="${aid}"]`);
+        };
+        const resolveRadioText = (checkedEl) => {
+            if (!checkedEl) return '';
+            const lbl = checkedEl.closest('label') || (checkedEl.id ? root.querySelector('label[for="' + CSS.escape(checkedEl.id) + '"]') : null);
+            const lblTxt = lbl ? (lbl.innerText || '').trim() : '';
+            if (lblTxt) return lblTxt;
+            let cur = checkedEl.parentElement;
+            for (let d = 0; d < 4 && cur && cur !== root; d++) {
+                if (cur.querySelectorAll('input[type="radio"]').length !== 1) break;
+                const t = (cur.innerText || '').replace(/\\s+/g, ' ').trim();
+                if (t && t.length < 120) return t;
+                cur = cur.parentElement;
+            }
+            if (checkedEl.value && checkedEl.value !== 'on') return String(checkedEl.value).trim();
+            return 'Selected';
+        };
         const out = {};
         for (const sp of specs) {
-            const aid = sp.agent_id;
-            const el = aid != null
-                ? (root.querySelector(`[data-agent-id="${aid}"]`) || document.querySelector(`[data-agent-id="${aid}"]`))
-                : null;
+            let el = findByAid(sp.agent_id);
+            let radioWrap = null;
+            if (sp.kind === 'radio') {
+                radioWrap = findByAid(sp.group_agent_id);
+                if (!el && sp.option_agent_ids) {
+                    for (const oAid of sp.option_agent_ids) {
+                        const cand = findByAid(oAid);
+                        if (cand) { el = cand; break; }
+                    }
+                }
+                if (!el && sp.name) {
+                    try {
+                        el = root.querySelector(`input[type="radio"][name="${CSS.escape(sp.name)}"]`)
+                            || document.querySelector(`input[type="radio"][name="${CSS.escape(sp.name)}"]`);
+                    } catch (e) {}
+                }
+                if (!el && radioWrap) {
+                    el = radioWrap.querySelector('input[type="radio"]') || radioWrap;
+                }
+            }
             if (!el) {
                 out[sp.index] = { found: false, actual_value: '', validation_error: '', aria_invalid: false, is_empty_required: false };
                 continue;
             }
-            const wrap = el.closest('.fb-dash-form-element, .fb-form-element, div[data-test-form-element], .jobs-easy-apply-form-section__grouping, .form-group, .form-row, fieldset') || el.parentElement;
+            const wrap = radioWrap || el.closest('.fb-dash-form-element, .fb-form-element, div[data-test-form-element], .jobs-easy-apply-form-section__grouping, .form-group, .form-row, fieldset') || el.parentElement;
             let actualVal = '';
             let isEmpty = false;
             if (sp.kind === 'checkbox') {
@@ -864,13 +903,18 @@ def read_modal_chunk_validation_state(
             } else if (sp.kind === 'radio') {
                 let checkedEl = null;
                 for (const oAid of (sp.option_agent_ids || [])) {
-                    const r = root.querySelector(`[data-agent-id="${oAid}"]`) || document.querySelector(`[data-agent-id="${oAid}"]`);
+                    const r = findByAid(oAid);
                     if (r && r.checked) { checkedEl = r; break; }
+                }
+                if (!checkedEl && sp.name) {
+                    try {
+                        checkedEl = root.querySelector(`input[type="radio"][name="${CSS.escape(sp.name)}"]:checked`)
+                            || document.querySelector(`input[type="radio"][name="${CSS.escape(sp.name)}"]:checked`);
+                    } catch (e) {}
                 }
                 if (!checkedEl && wrap) checkedEl = wrap.querySelector('input[type="radio"]:checked');
                 if (checkedEl) {
-                    const lbl = checkedEl.closest('label') || (checkedEl.id ? root.querySelector('label[for="' + CSS.escape(checkedEl.id) + '"]') : null);
-                    actualVal = ((lbl && lbl.innerText) || checkedEl.value || 'Selected').trim();
+                    actualVal = resolveRadioText(checkedEl);
                 }
                 isEmpty = sp.required && !checkedEl;
             } else if (sp.kind === 'select') {
@@ -1188,7 +1232,8 @@ DIAGNOSTIC REPAIR RULES:
    -> Produce an ultra-concise value strictly shorter than the limit (e.g. "3" or "5").
 3. If a combobox / dropdown / radio failed to confirm:
    -> Choose an exact option from Available Choices or a cleaner shorter query for autocomplete.
-4. NEVER repeat any value from `Previously Tried Values`.
+   -> CRITICAL TRUTHFULNESS RULE for binary Yes/No radio or checkbox questions: NEVER flip a factually TRUE answer about the candidate (e.g. "Yes" -> "No" or "No" -> "Yes") into a FALSE/contradictory answer just because a UI click failed! Only change a Yes/No choice if the previous value actually contradicted the Candidate Dossier, Resume, or Verified Q&A Knowledge Base.
+4. NEVER repeat a rejected text/numeric format value from `Previously Tried Values` (for binary Yes/No radio/checkbox fields where the candidate's true factual answer has not changed and there is no semantic contradiction, you MAY keep the truthful value so the UI retries clicking it).
 
 Respond strictly in valid JSON:
 {{
@@ -1860,6 +1905,54 @@ def apply_field_with_action_skills(
             if chosen_opt and chosen_opt.get("agent_id") is not None:
                 opt_aid = int(chosen_opt["agent_id"])
                 opt_lbl = str(chosen_opt.get("label") or correct_value)
+                opt_idx = chosen_opt.get("opt_index")
+                # Если React/SDUI ранее пересоздал <input type="radio"> без data-agent-id,
+                # восстанавливаем data-agent-id на живом элементе группы до вызова execute_toggle_check.
+                try:
+                    page.evaluate(
+                        """([modalRoot, optAid, groupAid, gName, optIdx, optLbl]) => {
+"""
+                        + _MODAL_FIND_EL_JS
+                        + """
+                        if (_findAgentEl(optAid)) return true;
+                        const root = modalRoot || document;
+                        let radios = [];
+                        if (gName) {
+                            try {
+                                radios = Array.from(root.querySelectorAll(`input[type="radio"][name="${CSS.escape(gName)}"]`));
+                            } catch (e) {}
+                        }
+                        if (!radios.length && groupAid != null) {
+                            const grp = _findAgentEl(groupAid);
+                            if (grp) radios = Array.from(grp.querySelectorAll('input[type="radio"]'));
+                        }
+                        if (!radios.length) return false;
+                        const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                        const target = norm(optLbl);
+                        let cand = (typeof optIdx === 'number' && optIdx >= 0 && optIdx < radios.length) ? radios[optIdx] : null;
+                        if (target) {
+                            const byTxt = radios.find(r => {
+                                let cur = r.parentElement;
+                                for (let d = 0; d < 4 && cur && cur !== root; d++) {
+                                    if (cur.querySelectorAll('input[type="radio"]').length !== 1) break;
+                                    const t = norm(cur.innerText || cur.textContent || '');
+                                    if (t) return t === target;
+                                    cur = cur.parentElement;
+                                }
+                                return norm(r.value) === target;
+                            });
+                            if (byTxt) cand = byTxt;
+                        }
+                        if (cand) {
+                            cand.setAttribute('data-agent-id', String(optAid));
+                            return true;
+                        }
+                        return false;
+                    }""",
+                        [modal, opt_aid, field_info.get("group_agent_id"), field_info.get("name") or "", opt_idx, opt_lbl],
+                    )
+                except Exception:
+                    pass
                 target_el = _build_skill_target_el(field_info, override_label=f"{q}: {opt_lbl}", override_type="radio")
                 loc = page.locator(f'[data-agent-id="{opt_aid}"]').first
                 res = execute_toggle_check(
@@ -2187,7 +2280,11 @@ def audit_and_verify_step_fields(
         attempt_history_by_idx: Dict[int, List[str]] = {}
 
         for c_idx, chunk in enumerate(chunks, 1):
-            chunk_eids = [int(f["agent_id"]) for f in chunk if f.get("agent_id") is not None]
+            chunk_eids = [
+                int(f["group_agent_id"] if f.get("group_agent_id") is not None else f["agent_id"])
+                for f in chunk
+                if (f.get("group_agent_id") is not None or f.get("agent_id") is not None)
+            ]
             scroll_info = scroll_modal_to_eids(page, container, chunk_eids)
             scroll_tag = f" | скролл {scroll_info.get('scrollTop', 0)}/{scroll_info.get('scrollHeight', 0)}px" if scroll_info.get("has_scroller") else ""
             print(f"\n[Шаг {step_num}{pass_label} | Блок {c_idx}/{len(chunks)}] Полей: {len(chunk)}{scroll_tag}")
@@ -2346,6 +2443,13 @@ def audit_and_verify_step_fields(
                         reasons.append(f"Vision: {v_note or 'не подтверждено'}")
 
                     if is_bad:
+                        is_pure_ui_toggle_fail = (
+                            f.get("kind") in ("radio", "checkbox")
+                            and bool(intended_v)
+                            and not dom_err
+                            and not aria_inv
+                            and (skill_failed or empty_req or v_status == "unconfirmed")
+                        )
                         chunk_failures.append({
                             "field": f,
                             "previous_value": intended_v or str(d_st.get("actual_value") or ""),
@@ -2353,6 +2457,7 @@ def audit_and_verify_step_fields(
                             "dom_error": dom_err or ("Required field is empty" if empty_req else ("aria-invalid=true" if aria_inv else "")),
                             "vision_note": v_note if v_status == "unconfirmed" else "",
                             "summary": "; ".join(reasons),
+                            "pure_ui_toggle_fail": is_pure_ui_toggle_fail,
                         })
 
                 if not chunk_failures:
@@ -2376,43 +2481,27 @@ def audit_and_verify_step_fields(
                 if attempt >= MODAL_MAX_CHUNK_RETRIES:
                     return False, f"Ошибки валидации в блоке {c_idx}/{len(chunks)}: {fail_summary}"
 
-                # Запускаем точечный LLM-ремонт ТОЛЬКО проблемных полей блока
-                print(f"  [Точечный ремонт] Запрашиваем исправленный формат для {len(chunk_failures)} поля(ей)...")
-                repairs = neural_repair_chunk_fields(
-                    failed_items=chunk_failures,
-                    candidate_cfg=candidate_cfg,
-                    resume_text=resume_text,
-                    qa_cfg=qa_cfg,
-                    llm_client=llm_client,
-                    model_name=model_name,
-                    lang=lang,
-                    system_prompt=eff_system_prompt,
-                )
-                if not repairs:
-                    return False, f"Не удалось получить исправление от LLM: {fail_summary}"
-
+                # Если сбой исключительно технический (UI-клик radio/checkbox не сработал при отсутствии
+                # ошибок валидации DOM) — на 1-й попытке повторяем клик по ТОМУ ЖЕ правдивому значению
+                # через альтернативную стратегию/DOM-фолбэк, не заставляя LLM менять правдивый ответ Yes<->No.
+                ui_only_failures = [cf for cf in chunk_failures if cf.get("pure_ui_toggle_fail")]
+                llm_failures = [cf for cf in chunk_failures if not cf.get("pure_ui_toggle_fail")]
                 applied_any = False
-                for rep in repairs:
-                    if not isinstance(rep, dict):
-                        continue
-                    r_idx = rep.get("field_index")
-                    r_val = str(rep.get("correct_value") or "").strip()
-                    r_reason = str(rep.get("reason") or "").strip()
-                    target_cf = next((cf for cf in chunk_failures if int(cf["field"]["index"]) == r_idx), None)
-                    if not target_cf and len(chunk_failures) == 1:
-                        target_cf = chunk_failures[0]
-                    if target_cf and r_val:
-                        tf = target_cf["field"]
+
+                if attempt == 0 and ui_only_failures:
+                    for cf in ui_only_failures:
+                        tf = cf["field"]
                         tf_idx = int(tf["index"])
-                        attempt_history_by_idx.setdefault(tf_idx, [])
-                        if r_val not in attempt_history_by_idx[tf_idx]:
-                            attempt_history_by_idx[tf_idx].append(r_val)
-                        print(f"  [Ремонт поля] '{(tf.get('question') or '')[:45]}' -> '{r_val}' ({r_reason[:70]})")
-                        _, act_res, used_aid = apply_field_with_action_skills(
+                        same_val = str(cf.get("previous_value") or "").strip()
+                        if not same_val:
+                            llm_failures.append(cf)
+                            continue
+                        print(f"  [Повтор UI-клика] '{(tf.get('question') or '')[:45]}' -> '{same_val}' (сохраняем правдивый ответ)")
+                        ok_retry, act_res, used_aid = apply_field_with_action_skills(
                             page=page,
                             modal=container,
                             field_info=tf,
-                            correct_value=r_val,
+                            correct_value=same_val,
                             llm_client=llm_client,
                             model_name=model_name,
                             candidate_context=cand_ctx_short,
@@ -2420,11 +2509,75 @@ def audit_and_verify_step_fields(
                             force_retry=True,
                             session_failed_strategies=session_failed_strategies,
                         )
-                        skill_results[tf_idx] = (act_res, used_aid, r_val)
-                        if tf_idx in planned_by_idx:
-                            planned_by_idx[tf_idx]["value"] = r_val
-                        step_logs.append(f"• Ремонт '{(tf.get('question') or '')[:32]}' -> '{r_val}' ({r_reason[:50]})")
+                        if not ok_retry:
+                            ok_fb = apply_correction_to_dom(page, container, tf, same_val)
+                            if ok_fb:
+                                from ats.ats_action_skills import ActionResult
+                                act_res = ActionResult(
+                                    status="DONE",
+                                    action_name="TOGGLE_CHECK",
+                                    element_id=used_aid,
+                                    field_label=(tf.get("question") or ""),
+                                    intended_value=same_val,
+                                    selected_value=same_val,
+                                    strategy_id="S_dom_radio_fallback",
+                                    detail=same_val[:35],
+                                )
+                        skill_results[tf_idx] = (act_res, used_aid, same_val)
+                        step_logs.append(f"• Повтор клика '{(tf.get('question') or '')[:32]}' -> '{same_val}'")
                         applied_any = True
+                else:
+                    llm_failures = chunk_failures
+
+                if llm_failures:
+                    # Запускаем точечный LLM-ремонт ТОЛЬКО проблемных полей блока
+                    print(f"  [Точечный ремонт] Запрашиваем исправленный формат для {len(llm_failures)} поля(ей)...")
+                    repairs = neural_repair_chunk_fields(
+                        failed_items=llm_failures,
+                        candidate_cfg=candidate_cfg,
+                        resume_text=resume_text,
+                        qa_cfg=qa_cfg,
+                        llm_client=llm_client,
+                        model_name=model_name,
+                        lang=lang,
+                        system_prompt=eff_system_prompt,
+                    )
+                    if not repairs and not applied_any:
+                        return False, f"Не удалось получить исправление от LLM: {fail_summary}"
+
+                    for rep in (repairs or []):
+                        if not isinstance(rep, dict):
+                            continue
+                        r_idx = rep.get("field_index")
+                        r_val = str(rep.get("correct_value") or "").strip()
+                        r_reason = str(rep.get("reason") or "").strip()
+                        target_cf = next((cf for cf in llm_failures if int(cf["field"]["index"]) == r_idx), None)
+                        if not target_cf and len(llm_failures) == 1:
+                            target_cf = llm_failures[0]
+                        if target_cf and r_val:
+                            tf = target_cf["field"]
+                            tf_idx = int(tf["index"])
+                            attempt_history_by_idx.setdefault(tf_idx, [])
+                            if r_val not in attempt_history_by_idx[tf_idx]:
+                                attempt_history_by_idx[tf_idx].append(r_val)
+                            print(f"  [Ремонт поля] '{(tf.get('question') or '')[:45]}' -> '{r_val}' ({r_reason[:70]})")
+                            _, act_res, used_aid = apply_field_with_action_skills(
+                                page=page,
+                                modal=container,
+                                field_info=tf,
+                                correct_value=r_val,
+                                llm_client=llm_client,
+                                model_name=model_name,
+                                candidate_context=cand_ctx_short,
+                                qa_context=qa_ctx_short,
+                                force_retry=True,
+                                session_failed_strategies=session_failed_strategies,
+                            )
+                            skill_results[tf_idx] = (act_res, used_aid, r_val)
+                            if tf_idx in planned_by_idx:
+                                planned_by_idx[tf_idx]["value"] = r_val
+                            step_logs.append(f"• Ремонт '{(tf.get('question') or '')[:32]}' -> '{r_val}' ({r_reason[:50]})")
+                            applied_any = True
 
                 if not applied_any:
                     return False, f"Ремонт не применил ни одного изменения: {fail_summary}"

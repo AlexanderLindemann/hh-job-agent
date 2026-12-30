@@ -550,6 +550,273 @@ class TestLinkedInEasyApplyChunked(unittest.TestCase):
             finally:
                 b.close()
 
+    def test_sdui_react_remounting_radio_buttons_both_blocks_confirmed(self):
+        """
+        Регрессия LinkedIn SDUI (Forte Group Step 3):
+        Скрытый 0x0 opacity:0 pointer-events:none <input type='radio'> с пустым <label for=...>
+        и текстом опции в соседнем <p>Yes</p>/<p>No</p>, который при клике размонтируется React'ом
+        и заменяется новым <input id='_r_remount_N_' checked> БЕЗ data-agent-id.
+        Проверяем оба блока (4 поля: input, select, radio #1 в блоке 1/2, radio #2 в блоке 2/2):
+        - execute_toggle_check восстанавливает data-agent-id и возвращает DONE (не None);
+        - read_modal_chunk_validation_state возвращает реальный текст опции ('Yes' / 'No');
+        - neural_repair_chunk_fields НЕ вызывается и не переворачивает Yes -> No;
+        - блок 2/2 ('Are you located in European Union?*') тоже успешно заполняется.
+        """
+        sdui_html = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>LinkedIn SDUI Radio Remount</title>
+<style>
+  .jobs-easy-apply-modal { position: fixed; top: 20px; left: 50%; transform: translateX(-50%); width: 560px; background: #fff; border: 1px solid #ccc; }
+  .modal-body { padding: 16px; overflow-y: auto; height: 320px; }
+  .fb-dash-form-element { margin-bottom: 18px; }
+  .sdui-radio-input { display: block; width: 0; height: 0; opacity: 0; pointer-events: none; margin: 0; padding: 0; }
+  .sdui-radio-label { display: inline-block; width: 18px; height: 18px; border: 2px solid #666; border-radius: 50%; cursor: pointer; vertical-align: middle; }
+  .sdui-opt-row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+  .step { display: none; }
+  .step.active { display: block; }
+  #submitted-banner { display: none; font-size: 20px; color: green; }
+</style>
+</head>
+<body>
+<div id="submitted-banner">Application submitted!</div>
+<div class="jobs-easy-apply-modal" role="dialog" aria-modal="true" id="ea-modal">
+  <div class="modal-body">
+    <div class="step active" id="step-1">
+      <div class="fb-dash-form-element">
+        <label for="java-yrs">How many years of work experience do you have with Java?</label>
+        <input id="java-yrs" type="text" value="5" />
+      </div>
+      <div class="fb-dash-form-element">
+        <label for="eng-lvl">What is your level of proficiency in English?*</label>
+        <select id="eng-lvl" required>
+          <option value="Conversational" selected>Conversational</option>
+          <option value="Professional">Professional</option>
+        </select>
+      </div>
+      <div class="fb-dash-form-element">
+        <label>Do you have work experience with coding agents (e.g., Claude Code, Cursor)? *</label>
+        <fieldset role="radiogroup" id="fs-agents">
+          <div class="sdui-opt-row">
+            <div class="sdui-box"><input id="_r_2u_" class="sdui-radio-input" type="radio" name="radio-group-_r_2s_" /><label class="sdui-radio-label" for="_r_2u_"></label></div>
+            <div><p>Yes</p></div>
+          </div>
+          <div class="sdui-opt-row">
+            <div class="sdui-box"><input id="_r_30_" class="sdui-radio-input" type="radio" name="radio-group-_r_2s_" /><label class="sdui-radio-label" for="_r_30_"></label></div>
+            <div><p>No</p></div>
+          </div>
+        </fieldset>
+      </div>
+      <div class="fb-dash-form-element">
+        <label>Are you located in European Union?*</label>
+        <fieldset role="radiogroup" id="fs-eu">
+          <div class="sdui-opt-row">
+            <div class="sdui-box"><input id="_r_32_" class="sdui-radio-input" type="radio" name="radio-group-_r_31_" /><label class="sdui-radio-label" for="_r_32_"></label></div>
+            <div><p>Yes</p></div>
+          </div>
+          <div class="sdui-opt-row">
+            <div class="sdui-box"><input id="_r_34_" class="sdui-radio-input" type="radio" name="radio-group-_r_31_" /><label class="sdui-radio-label" for="_r_34_"></label></div>
+            <div><p>No</p></div>
+          </div>
+        </fieldset>
+      </div>
+    </div>
+  </div>
+  <div class="modal-footer">
+    <button type="button" id="btn-submit">Submit application</button>
+  </div>
+</div>
+<script>
+  let remountSeq = 100;
+  function wireRemount(inputEl) {
+    inputEl.addEventListener('change', () => {
+      const box = inputEl.parentElement;
+      const gName = inputEl.name;
+      const newId = '_r_remount_' + (++remountSeq) + '_';
+      // Симулируем React SDUI: удаляем кликнутый input (теряется data-agent-id) и монтируем новый checked=true
+      const fresh = document.createElement('input');
+      fresh.id = newId;
+      fresh.className = 'sdui-radio-input';
+      fresh.type = 'radio';
+      fresh.name = gName;
+      fresh.checked = true;
+      const lbl = box.querySelector('label');
+      box.replaceChild(fresh, inputEl);
+      if (lbl) {
+        lbl.setAttribute('for', newId);
+        lbl.style.background = '#0a66c2';
+      }
+      wireRemount(fresh);
+    });
+  }
+  document.querySelectorAll('input[type="radio"]').forEach(wireRemount);
+  document.getElementById('btn-submit').addEventListener('click', () => {
+    document.getElementById('ea-modal').style.display = 'none';
+    document.getElementById('submitted-banner').style.display = 'block';
+  });
+</script>
+</body>
+</html>"""
+
+        repair_calls = []
+
+        def fake_llm(client, model, messages, **kwargs):
+            task = kwargs.get("task_name", "")
+            user_msg = messages[-1]["content"] if messages else ""
+            if task == "form_semantic_audit":
+                return _make_llm_resp({
+                    "all_valid": False,
+                    "corrections": [
+                        {"field_index": 1, "question": "English", "correct_value": "Professional", "reason": "B2", "is_new_qa_fact": False},
+                        {"field_index": 2, "question": "coding agents", "correct_value": "Yes", "reason": "Extensive experience with Codex, Antigravity, Claude Code", "is_new_qa_fact": False},
+                        {"field_index": 3, "question": "European Union", "correct_value": "No", "reason": "Located in Vietnam", "is_new_qa_fact": False},
+                    ],
+                    "audit_summary": "Planned all 3 changes",
+                })
+            if task == "form_chunk_repair":
+                repair_calls.append(user_msg)
+                return _make_llm_resp({"repairs": []})
+            if task == "microbatch_vision_check":
+                txt_part = user_msg[0]["text"] if isinstance(user_msg, list) else str(user_msg)
+                start = txt_part.find("[")
+                end = txt_part.find("]\n", start)
+                actions = json.loads(txt_part[start:end + 1]) if start >= 0 and end > start else []
+                return _make_llm_resp({
+                    "page_state": "form",
+                    "items": [{"element_id": a.get("element_id"), "action": a.get("action"), "field": a.get("field"), "status": "confirmed", "note": "OK"} for a in actions],
+                    "form_scan": {"unfilled_fields": [], "visible_buttons": ["Submit application"], "observations": []},
+                })
+            if task == "select_modal_button":
+                return _make_llm_resp({"button_index": 0, "action_type": "submit", "reason": "Ready to submit"})
+            return _make_llm_resp({})
+
+        with sync_playwright() as p:
+            b = p.chromium.launch(headless=True)
+            try:
+                page = b.new_page(viewport={"width": 1280, "height": 800})
+                page.set_content(sdui_html)
+                with patch("ats.form_auditor.safe_chat_completion", side_effect=fake_llm), \
+                     patch("agents.linkedin_agent.load_json", return_value={"vision_model": "mock-qwen4-vl"}), \
+                     patch("core.db.get_preferred_strategies_for_domain", return_value=[]), \
+                     patch("core.db.record_action_strategy_outcome"):
+                    ok, msg, _ = linkedin_agent.handle_linkedin_easy_apply(
+                        page=page,
+                        candidate_cfg=self.cand_cfg,
+                        qa_cfg=self.qa_cfg,
+                        llm_client=SimpleNamespace(chat=True),
+                        model_name="mock-qwen4",
+                        resume_text=self.resume_text,
+                        vacancy_title="AI Practitioner (Java)",
+                        company="Forte Group",
+                        lang="en",
+                    )
+                self.assertTrue(ok, f"SDUI remounting radio form should pass cleanly: {msg}")
+                self.assertEqual(len(repair_calls), 0, "Не должно быть лишних вызовов LLM-ремонта")
+                dom_res = page.evaluate("""() => {
+                    const getRadioTxt = (fsId) => {
+                        const checked = document.querySelector(`#${fsId} input[type="radio"]:checked`);
+                        if (!checked) return '';
+                        const row = checked.closest('.sdui-opt-row');
+                        return row ? (row.querySelector('p')?.innerText || '').trim() : '';
+                    };
+                    return {
+                        eng: document.getElementById('eng-lvl').value,
+                        agents: getRadioTxt('fs-agents'),
+                        eu: getRadioTxt('fs-eu'),
+                        agents_aid: document.querySelector('#fs-agents input[type="radio"]:checked')?.getAttribute('data-agent-id'),
+                        eu_aid: document.querySelector('#fs-eu input[type="radio"]:checked')?.getAttribute('data-agent-id'),
+                    };
+                }""")
+                self.assertEqual(dom_res["eng"], "Professional")
+                self.assertEqual(dom_res["agents"], "Yes")
+                self.assertEqual(dom_res["eu"], "No")
+                self.assertTrue(dom_res["agents_aid"], "data-agent-id должен быть восстановлен после React-ремаунта")
+                self.assertTrue(dom_res["eu_aid"], "data-agent-id должен быть восстановлен для блока 2/2")
+            finally:
+                b.close()
+
+    def test_ui_toggle_failure_retries_same_truthful_value_without_flipping_yes_to_no(self):
+        """
+        Если первый клик по радиокнопке не сработал технически (DOM без ошибок валидации, Vision: unconfirmed),
+        аудитор должен повторить клик по ТОМУ ЖЕ правдивому ответу ('Yes'), не вызывая LLM-ремонт
+        с правилом 'DO NOT REPEAT Yes', который раньше переворачивал правдивый 'Yes' в ложный 'No'.
+        """
+        html = """<!DOCTYPE html><html><body>
+        <div class="jobs-easy-apply-modal" role="dialog" aria-modal="true" id="ea-modal">
+          <fieldset role="radiogroup" id="fs-q">
+            <legend>Do you have work experience with coding agents?*</legend>
+            <label><input type="radio" name="ag" value="Yes" /> Yes</label>
+            <label><input type="radio" name="ag" value="No" /> No</label>
+          </fieldset>
+        </div></body></html>"""
+
+        repair_calls = []
+        apply_attempts = []
+        orig_apply = form_auditor.apply_field_with_action_skills
+
+        def flaky_apply(*args, **kwargs):
+            apply_attempts.append(kwargs.get("correct_value"))
+            if len(apply_attempts) == 1:
+                from ats.ats_action_skills import ActionResult
+                return False, ActionResult(
+                    status="FAILED_RETRYABLE",
+                    action_name="TOGGLE_CHECK",
+                    element_id=kwargs["field_info"].get("agent_id"),
+                    field_label="coding agents",
+                    intended_value="Yes",
+                    strategy_id="S5_focus_space",
+                    detail="Checkbox state remained None (wanted True)",
+                ), kwargs["field_info"].get("agent_id")
+            return orig_apply(*args, **kwargs)
+
+        def fake_llm(client, model, messages, **kwargs):
+            task = kwargs.get("task_name", "")
+            if task == "form_semantic_audit":
+                return _make_llm_resp({
+                    "all_valid": False,
+                    "corrections": [{"field_index": 0, "question": "coding agents", "correct_value": "Yes", "reason": "Yes", "is_new_qa_fact": False}],
+                    "audit_summary": "Need Yes",
+                })
+            if task == "form_chunk_repair":
+                repair_calls.append(messages[-1]["content"])
+                return _make_llm_resp({"repairs": [{"field_index": 0, "correct_value": "No", "reason": "Flipped"}]})
+            if task == "microbatch_vision_check":
+                status = "unconfirmed" if len(apply_attempts) == 1 else "confirmed"
+                return _make_llm_resp({
+                    "page_state": "form",
+                    "items": [{"element_id": 2, "action": "TOGGLE_CHECK", "field": "coding agents", "status": status, "note": "Not selected yet" if status == "unconfirmed" else "Yes selected"}],
+                    "form_scan": {"unfilled_fields": [], "visible_buttons": [], "observations": []},
+                })
+            return _make_llm_resp({})
+
+        with sync_playwright() as p:
+            b = p.chromium.launch(headless=True)
+            try:
+                page = b.new_page(viewport={"width": 1280, "height": 800})
+                page.set_content(html)
+                modal = page.query_selector("#ea-modal")
+                with patch("ats.form_auditor.safe_chat_completion", side_effect=fake_llm), \
+                     patch("ats.form_auditor.apply_field_with_action_skills", side_effect=flaky_apply), \
+                     patch("core.db.get_preferred_strategies_for_domain", return_value=[]), \
+                     patch("core.db.record_action_strategy_outcome"):
+                    ok, msg, _ = form_auditor.audit_and_verify_step_fields(
+                        page=page,
+                        container=modal,
+                        candidate_cfg=self.cand_cfg,
+                        qa_cfg=self.qa_cfg,
+                        llm_client=SimpleNamespace(chat=True),
+                        model_name="mock-qwen4",
+                        resume_text=self.resume_text,
+                        step_num=3,
+                        vision_model="mock-qwen4-vl",
+                        lang="en",
+                    )
+                self.assertTrue(ok, f"Повтор UI-клика по правдивому 'Yes' должен был успешно пройти: {msg}")
+                self.assertEqual(apply_attempts, ["Yes", "Yes"], "Повтор должен кликать ТОТ ЖЕ ответ 'Yes', не 'No'")
+                self.assertEqual(len(repair_calls), 0, "LLM-ремонт не должен вызываться для чистого UI-сбоя toggle")
+                self.assertEqual(page.evaluate("() => document.querySelector('input[name=\"ag\"]:checked')?.value"), "Yes")
+            finally:
+                b.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

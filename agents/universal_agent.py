@@ -3305,6 +3305,8 @@ Respond strictly in valid JSON:
         _system_prompt_cache[cache_key] = form_sys
         return form_sys
 
+    overlay_checked_origins: Set[str] = set()
+
     for step in range(1, max_steps + 1):
         if streamer:
             try:
@@ -3356,13 +3358,20 @@ Respond strictly in valid JSON:
         if top_handoff_res is not None:
             return top_handoff_res
 
-        if step == 1:
-            has_potential_overlay = False
-            try:
-                has_potential_overlay = bool(active_page.evaluate("""() => {
+        cur_overlay_origin = ""
+        try:
+            cur_overlay_origin = (urlparse(active_page.url or "").netloc or "").lower()
+        except Exception:
+            cur_overlay_origin = ""
+        should_check_overlay = (step == 1) or (bool(cur_overlay_origin) and cur_overlay_origin not in overlay_checked_origins)
+        if should_check_overlay:
+            if cur_overlay_origin:
+                overlay_checked_origins.add(cur_overlay_origin)
+            _overlay_probe_js = """() => {
                     const els = Array.from(document.querySelectorAll(
                         'dialog[open], [role="dialog"], [aria-modal="true"], ' +
                         '[class*="cookie" i], [id*="cookie" i], [class*="consent" i], [id*="consent" i], ' +
+                        '[id*="onetrust" i], [class*="onetrust" i], ' +
                         '[class*="modal" i], [class*="overlay" i], [class*="banner" i]'
                     ));
                     for (const el of els) {
@@ -3377,9 +3386,22 @@ Respond strictly in valid JSON:
                         }
                     }
                     return false;
-                }"""))
+                }"""
+            has_potential_overlay = False
+            try:
+                has_potential_overlay = bool(active_page.evaluate(_overlay_probe_js))
             except Exception:
                 has_potential_overlay = True
+            if has_potential_overlay:
+                # Быстрое структурное закрытие стандартных cookie-баннеров (OneTrust/Cookiebot/Didomi)
+                # до вызова Vision — закрывает свежий баннер при переходе на новый поддомен (например external.emiratesgroupcareers.com).
+                try:
+                    from ats.ats_handler import dismiss_cookie_banners
+                    dismiss_cookie_banners(active_page)
+                    active_page.wait_for_timeout(300)
+                    has_potential_overlay = bool(active_page.evaluate(_overlay_probe_js))
+                except Exception:
+                    pass
             if has_potential_overlay:
                 print("[Universal Agent] Обнаружен потенциальный оверлей/баннер — проверяем через Vision...")
                 update_stream(action="Проверка и закрытие оверлеев / cookie-баннеров...", url=active_page.url, page=active_page)
