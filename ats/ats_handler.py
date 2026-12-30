@@ -70,8 +70,8 @@ def dismiss_cookie_banners(target):
     try:
         cookie_selectors = [
             '#onetrust-accept-btn-handler',
-            '#onetrust-pc-btn-handler',
             '#accept-recommended-btn-handler',
+            '.save-preference-btn-handler',
             '.onetrust-close-btn-handler',
             'button[data-testid="uc-accept-all-button"]',
             '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll',

@@ -134,18 +134,32 @@ def capture_page_diagnostic_snapshot(page) -> Dict[str, Any]:
             if (!document.body) {
                 return { url, title, content_type: ctype, root_tag: rootTag, has_body: false };
             }
+            const isVis = (el) => {
+                if (!el) return false;
+                try {
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.05) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 || r.height > 0;
+                } catch (e) {
+                    return false;
+                }
+            };
+
+            const modalCands = Array.from(document.querySelectorAll(
+                '[data-qa="modal-container"], [data-qa="vacancy-response-popup"], ' +
+                '[class*="magritte-modal-container"], [class*="magritte-modal"], ' +
+                '.bloko-modal, dialog[open], [role="dialog"]:not([aria-hidden="true"]), ' +
+                '[role="alertdialog"]:not([aria-hidden="true"]), form#RESPONSE_MODAL_FORM_ID'
+            ));
+            const modal = modalCands.find(isVis) || null;
+            const scope = modal || document;
+
             const headings = Array.from(document.querySelectorAll('h1, h2, h3, [role="dialog"] h1, [role="dialog"] h2'))
-                .filter(el => el.offsetParent !== null || el.closest('[role="dialog"], [data-qa*="modal"]'))
+                .filter(isVis)
                 .slice(0, 6)
                 .map(el => (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 120))
                 .filter(Boolean);
-
-            const modal = document.querySelector(
-                '[data-qa="modal-container"], [data-qa="vacancy-response-popup"], ' +
-                '[class*="magritte-modal-container"], [class*="magritte-modal"], ' +
-                '.bloko-modal, [role="dialog"], form#RESPONSE_MODAL_FORM_ID'
-            );
-            const scope = modal || document;
 
             const buttons = Array.from(scope.querySelectorAll('button, input[type="submit"], [role="button"], a[class*="button"]'))
                 .filter(b => {

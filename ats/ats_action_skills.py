@@ -235,6 +235,221 @@ def _is_toggle_checked_in_dom(target_frame, eid: int, find_el_js: str) -> Option
         return None
 
 
+def _capture_toggle_fingerprint(target_frame, eid: int, find_el_js: str) -> Optional[dict]:
+    """Снимает структурный отпечаток toggle-элемента ДО клика и помечает стабильного предка,
+    чтобы после клика восстановить data-agent-id, если React/SDUI пересоздаст <input>
+    с новым динамическим id (например, LinkedIn Easy Apply radio useId() _r_2u_ -> _r_37_).
+    """
+    try:
+        fp = target_frame.evaluate(
+            """(id) => {
+"""
+            + find_el_js
+            + """
+            const el = _findAgentEl(id);
+            if (!el) return null;
+            const tag = (el.tagName || '').toLowerCase();
+            const type = (el.getAttribute('type') || '').toLowerCase();
+            const role = (el.getAttribute('role') || '').toLowerCase();
+            const name = el.getAttribute('name') || '';
+
+            const toggleSel = (tag === 'input' && (type === 'radio' || type === 'checkbox'))
+                ? `input[type="${type}"]`
+                : (role ? `[role="${role}"]` : 'input[type="radio"], input[type="checkbox"], [role="radio"], [role="checkbox"], [role="switch"]');
+
+            let nameIndex = -1;
+            if (tag === 'input' && name && (type === 'radio' || type === 'checkbox')) {
+                try {
+                    const sameName = _queryAllDeep(`input[type="${type}"][name="${CSS.escape(name)}"]`);
+                    nameIndex = sameName.indexOf(el);
+                } catch (e) {}
+            }
+
+            const groupContainer = el.closest(
+                'fieldset, [role="radiogroup"], [role="group"], .fb-dash-form-element, .fb-form-element, div[data-test-form-element], .form-group'
+            );
+            let groupMarker = '';
+            let groupIndex = -1;
+            if (groupContainer) {
+                groupMarker = groupContainer.getAttribute('data-agent-toggle-group') || ('tg_' + id + '_' + Date.now());
+                groupContainer.setAttribute('data-agent-toggle-group', groupMarker);
+                const inGroup = Array.from(groupContainer.querySelectorAll(toggleSel));
+                groupIndex = inGroup.indexOf(el);
+            }
+
+            // Ищем минимальный контейнер именно этой опции (содержит только этот toggle, без соседей по группе)
+            let optContainer = null;
+            let cur = el.parentElement;
+            for (let depth = 0; depth < 5 && cur && cur !== groupContainer && cur !== document.body; depth++) {
+                const countInCur = cur.querySelectorAll(toggleSel).length;
+                if (countInCur === 1) {
+                    optContainer = cur;
+                    const txt = (cur.innerText || cur.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (txt && txt.length <= 120) break;
+                } else {
+                    break;
+                }
+                cur = cur.parentElement;
+            }
+            let optMarker = '';
+            let optText = '';
+            if (optContainer) {
+                optMarker = optContainer.getAttribute('data-agent-toggle-opt') || ('to_' + id + '_' + Date.now());
+                optContainer.setAttribute('data-agent-toggle-opt', optMarker);
+                optText = (optContainer.innerText || optContainer.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+            }
+            if (!optText && el.id) {
+                try {
+                    const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                    if (lbl) optText = (lbl.innerText || lbl.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+                } catch (e) {}
+            }
+
+            return {
+                tag,
+                type,
+                role,
+                name,
+                name_index: nameIndex,
+                group_marker: groupMarker,
+                group_index: groupIndex,
+                opt_marker: optMarker,
+                opt_text: optText,
+            };
+        }""",
+            eid,
+        )
+        return fp if isinstance(fp, dict) else None
+    except Exception:
+        return None
+
+
+def _rebind_remounted_toggle_in_dom(target_frame, eid: int, fp: Optional[dict], find_el_js: str) -> bool:
+    """Если после клика React/SDUI размонтировал <input> и смонтировал новый узел без data-agent-id,
+    структурно находит заменённый контрол (по контейнеру опции, name+индексу или группе) и
+    повторно вешает data-agent-id=eid, чтобы DOM-проверка и повторные действия видели актуальный узел.
+    """
+    if not fp:
+        return False
+    try:
+        return bool(
+            target_frame.evaluate(
+                """([id, fp]) => {
+"""
+                + find_el_js
+                + """
+                if (_findAgentEl(id)) return true;
+
+                const tag = fp.tag || '';
+                const type = fp.type || '';
+                const role = fp.role || '';
+                const toggleSel = (tag === 'input' && (type === 'radio' || type === 'checkbox'))
+                    ? `input[type="${type}"]`
+                    : (role ? `[role="${role}"]` : 'input[type="radio"], input[type="checkbox"], [role="radio"], [role="checkbox"], [role="switch"]');
+
+                const normTxt = (s) => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                const targetTxt = normTxt(fp.opt_text);
+
+                const extractOptText = (cand) => {
+                    let cur = cand.parentElement;
+                    for (let d = 0; d < 4 && cur && cur !== document.body; d++) {
+                        if (cur.querySelectorAll(toggleSel).length !== 1) break;
+                        const t = normTxt(cur.innerText || cur.textContent || '');
+                        if (t && t.length <= 120) return t;
+                        cur = cur.parentElement;
+                    }
+                    if (cand.id) {
+                        try {
+                            const lbl = document.querySelector(`label[for="${CSS.escape(cand.id)}"]`);
+                            if (lbl) return normTxt(lbl.innerText || lbl.textContent || '');
+                        } catch (e) {}
+                    }
+                    return normTxt(cand.value !== 'on' ? cand.value : '');
+                };
+
+                const pickCandidate = (list, expectedIdx) => {
+                    if (!list || !list.length) return null;
+                    if (expectedIdx >= 0 && expectedIdx < list.length) {
+                        const byIdx = list[expectedIdx];
+                        if (!targetTxt) return byIdx;
+                        const idxTxt = extractOptText(byIdx);
+                        if (!idxTxt || idxTxt === targetTxt) return byIdx;
+                    }
+                    if (targetTxt) {
+                        const byTxt = list.find(c => extractOptText(c) === targetTxt);
+                        if (byTxt) return byTxt;
+                    }
+                    if (expectedIdx >= 0 && expectedIdx < list.length) return list[expectedIdx];
+                    return list.length === 1 ? list[0] : null;
+                };
+
+                let found = null;
+
+                // 1. Стабильный контейнер самой опции
+                if (!found && fp.opt_marker) {
+                    const optRoots = _queryAllDeep(`[data-agent-toggle-opt="${CSS.escape(fp.opt_marker)}"]`);
+                    if (optRoots.length) {
+                        const cands = Array.from(optRoots[0].querySelectorAll(toggleSel));
+                        if (cands.length === 1) found = cands[0];
+                    }
+                }
+
+                // 2. Группа по HTML-атрибуту name + индекс/текст опции
+                if (!found && tag === 'input' && fp.name && (type === 'radio' || type === 'checkbox')) {
+                    try {
+                        const sameName = _queryAllDeep(`input[type="${type}"][name="${CSS.escape(fp.name)}"]`);
+                        found = pickCandidate(sameName, fp.name_index);
+                    } catch (e) {}
+                }
+
+                // 3. Стабильный контейнер группы (fieldset / radiogroup / form-element)
+                if (!found && fp.group_marker) {
+                    const grpRoots = _queryAllDeep(`[data-agent-toggle-group="${CSS.escape(fp.group_marker)}"]`);
+                    if (grpRoots.length) {
+                        const inGroup = Array.from(grpRoots[0].querySelectorAll(toggleSel));
+                        found = pickCandidate(inGroup, fp.group_index);
+                    }
+                }
+
+                if (found) {
+                    found.setAttribute('data-agent-id', String(id));
+                    return true;
+                }
+                return false;
+            }""",
+                [eid, fp],
+            )
+        )
+    except Exception:
+        return False
+
+
+def _cleanup_toggle_markers(target_frame, fp: Optional[dict], find_el_js: str) -> None:
+    if not fp or (not fp.get("group_marker") and not fp.get("opt_marker")):
+        return
+    try:
+        target_frame.evaluate(
+            """(fp) => {
+"""
+            + find_el_js
+            + """
+            if (fp.opt_marker) {
+                for (const n of _queryAllDeep(`[data-agent-toggle-opt="${CSS.escape(fp.opt_marker)}"]`)) {
+                    n.removeAttribute('data-agent-toggle-opt');
+                }
+            }
+            if (fp.group_marker) {
+                for (const n of _queryAllDeep(`[data-agent-toggle-group="${CSS.escape(fp.group_marker)}"]`)) {
+                    n.removeAttribute('data-agent-toggle-group');
+                }
+            }
+        }""",
+            fp,
+        )
+    except Exception:
+        pass
+
+
 def _read_text_value_in_dom(target_frame, eid: int, find_el_js: str) -> Optional[str]:
     try:
         val = target_frame.evaluate(
@@ -794,11 +1009,22 @@ def execute_toggle_check(
             detail="already checked" if want_checked else "already unchecked",
         )
 
+    toggle_fp = _capture_toggle_fingerprint(target_frame, eid, find_el_js)
+
+    def _read_state() -> Optional[bool]:
+        st = _is_toggle_checked_in_dom(target_frame, eid, find_el_js)
+        if st is None and toggle_fp and _rebind_remounted_toggle_in_dom(target_frame, eid, toggle_fp, find_el_js):
+            st = _is_toggle_checked_in_dom(target_frame, eid, find_el_js)
+        return st
+
     strategies = resolve_strategy_order(url, action_name, sig, session_failed_strategies)
     last_strat = strategies[0] if strategies else "S1_peer_radix"
     recheck_via_toggle = bool(force_retry and cur_state is not None and cur_state == want_checked)
 
     def _run_toggle_attempt(sid: str) -> bool:
+        if toggle_fp:
+            _rebind_remounted_toggle_in_dom(target_frame, eid, toggle_fp, find_el_js)
+
         if sid == "S1_peer_radix":
             return bool(
                 target_frame.evaluate(
@@ -824,7 +1050,32 @@ def execute_toggle_check(
                 )
             )
         if sid == "S2_playwright_check":
-            if _is_toggle_checked_in_dom(target_frame, eid, find_el_js) is True and want_checked:
+            # Скрытые 0x0 / opacity:0 / pointer-events:none инпуты (LinkedIn SDUI radio и аналоги)
+            # приводят к пустому таймауту Playwright loc.check — пропускаем сразу в пользу S3/S4.
+            is_zero_or_hidden = False
+            try:
+                is_zero_or_hidden = bool(
+                    target_frame.evaluate(
+                        """(id) => {
+"""
+                        + find_el_js
+                        + """
+                        const el = _findAgentEl(id);
+                        if (!el) return true;
+                        const r = el.getBoundingClientRect();
+                        const st = window.getComputedStyle(el);
+                        return (r.width <= 0 && r.height <= 0)
+                            || st.display === 'none'
+                            || st.visibility === 'hidden';
+                    }""",
+                        eid,
+                    )
+                )
+            except Exception:
+                is_zero_or_hidden = False
+            if is_zero_or_hidden:
+                return False
+            if _read_state() is True and want_checked:
                 loc.uncheck(timeout=1500, force=True)
                 if active_page:
                     active_page.wait_for_timeout(50)
@@ -834,20 +1085,21 @@ def execute_toggle_check(
                 loc.uncheck(timeout=1500, force=True)
             return True
         if sid == "S3_js_click":
-            target_frame.evaluate(
-                """(id) => {
+            return bool(
+                target_frame.evaluate(
+                    """(id) => {
 """
-                + find_el_js
-                + """
-                const el = _findAgentEl(id);
-                if (el) {
+                    + find_el_js
+                    + """
+                    const el = _findAgentEl(id);
+                    if (!el) return false;
                     el.scrollIntoView({block: 'center'});
                     el.click();
-                }
-            }""",
-                eid,
+                    return true;
+                }""",
+                    eid,
+                )
             )
-            return True
         if sid == "S4_label_corner":
             el_id = target_frame.evaluate(
                 "(id) => {\n" + find_el_js + "\nreturn _findAgentEl(id)?.id || '';\n}",
@@ -859,24 +1111,47 @@ def execute_toggle_check(
             label_candidates.append(loc.locator("xpath=ancestor::label[1]").first)
             label_candidates.append(loc.locator("xpath=following-sibling::label[1]").first)
             label_candidates.append(loc.locator("xpath=preceding-sibling::label[1]").first)
-            before_st = _is_toggle_checked_in_dom(target_frame, eid, find_el_js)
+            before_st = _read_state()
             for lbl_loc in label_candidates:
                 try:
                     if lbl_loc and lbl_loc.count() > 0:
-                        lbl_loc.scroll_into_view_if_needed(timeout=1000)
-                        lbl_loc.click(position={"x": 6, "y": 6}, timeout=1500, force=True)
+                        try:
+                            lbl_loc.scroll_into_view_if_needed(timeout=1000)
+                        except Exception:
+                            pass
+                        clicked_lbl = False
+                        try:
+                            lbl_loc.click(position={"x": 6, "y": 6}, timeout=1500, force=True)
+                            clicked_lbl = True
+                        except Exception:
+                            try:
+                                lbl_loc.click(timeout=1500, force=True)
+                                clicked_lbl = True
+                            except Exception:
+                                try:
+                                    lbl_loc.evaluate("e => e.click()")
+                                    clicked_lbl = True
+                                except Exception:
+                                    pass
+                        if not clicked_lbl:
+                            continue
                         if active_page:
                             active_page.wait_for_timeout(80)
-                        if _is_toggle_checked_in_dom(target_frame, eid, find_el_js) != before_st:
+                        after_st = _read_state()
+                        if after_st is not None and after_st != before_st:
                             return True
                 except Exception:
                     pass
             return False
         if sid == "S5_focus_space":
-            target_frame.evaluate(
-                "(id) => {\n" + find_el_js + "\nconst el = _findAgentEl(id); if (el) { el.scrollIntoView({block:'center'}); el.focus(); }\n}",
-                eid,
+            focused = bool(
+                target_frame.evaluate(
+                    "(id) => {\n" + find_el_js + "\nconst el = _findAgentEl(id); if (!el) return false; el.scrollIntoView({block:'center'}); el.focus(); return true;\n}",
+                    eid,
+                )
             )
+            if not focused:
+                return False
             active_page.keyboard.press("Space")
             return True
         if sid == "S6_bbox_click":
@@ -918,87 +1193,90 @@ def execute_toggle_check(
             )
         return False
 
-    for sid in strategies:
-        last_strat = sid
-        try:
-            ran = _run_toggle_attempt(sid)
-        except Exception:
-            ran = False
-
-        if not ran:
-            continue
-
-        if active_page:
+    try:
+        for sid in strategies:
+            last_strat = sid
             try:
-                active_page.wait_for_timeout(80)
+                ran = _run_toggle_attempt(sid)
             except Exception:
-                pass
-        now_state = _is_toggle_checked_in_dom(target_frame, eid, find_el_js)
-        if recheck_via_toggle:
-            if sid != "S2_playwright_check" and now_state == cur_state:
+                ran = False
+
+            if not ran:
                 continue
-            if now_state is not None and now_state != want_checked:
+
+            if active_page:
                 try:
-                    _run_toggle_attempt(sid)
-                    if active_page:
-                        active_page.wait_for_timeout(80)
-                    now_state = _is_toggle_checked_in_dom(target_frame, eid, find_el_js)
+                    active_page.wait_for_timeout(80)
                 except Exception:
                     pass
+            now_state = _read_state()
+            if recheck_via_toggle:
+                if sid != "S2_playwright_check" and now_state == cur_state:
+                    continue
+                if now_state is not None and now_state != want_checked:
+                    try:
+                        _run_toggle_attempt(sid)
+                        if active_page:
+                            active_page.wait_for_timeout(80)
+                        now_state = _read_state()
+                    except Exception:
+                        pass
 
-        if now_state == want_checked:
-            _safe_blur_element(target_frame, eid, find_el_js)
-            _record_strategy_outcome(url, action_name, sid, sig, True, "", session_failed_strategies)
-            return ActionResult(
-                status="DONE",
-                action_name=action_name,
-                element_id=eid,
-                field_label=label,
-                intended_value=str(want_checked),
-                strategy_id=sid,
-                detail="checked" if want_checked else "unchecked",
+            if now_state == want_checked:
+                _safe_blur_element(target_frame, eid, find_el_js)
+                _record_strategy_outcome(url, action_name, sid, sig, True, "", session_failed_strategies)
+                return ActionResult(
+                    status="DONE",
+                    action_name=action_name,
+                    element_id=eid,
+                    field_label=label,
+                    intended_value=str(want_checked),
+                    strategy_id=sid,
+                    detail="checked" if want_checked else "unchecked",
+                )
+            _record_strategy_outcome(
+                url, action_name, sid, sig, False, f"remained not {want_checked}", session_failed_strategies
             )
-        _record_strategy_outcome(
-            url, action_name, sid, sig, False, f"remained not {want_checked}", session_failed_strategies
-        )
 
-    if recheck_via_toggle and _is_toggle_checked_in_dom(target_frame, eid, find_el_js) != want_checked:
+        if recheck_via_toggle and _read_state() != want_checked:
+            try:
+                if want_checked:
+                    loc.check(timeout=1500, force=True)
+                else:
+                    loc.uncheck(timeout=1500, force=True)
+            except Exception:
+                pass
+
+        final_state = _read_state()
+        diag = ""
         try:
-            if want_checked:
-                loc.check(timeout=1500, force=True)
-            else:
-                loc.uncheck(timeout=1500, force=True)
+            d = target_frame.evaluate(
+                """(id) => {
+"""
+                + find_el_js
+                + """
+                const el = _findAgentEl(id);
+                if (!el) return '';
+                const r = el.getBoundingClientRect();
+                return `${el.tagName.toLowerCase()}[${el.type||''}] dis=${!!el.disabled} ro=${!!el.readOnly} rect=${Math.round(r.width)}x${Math.round(r.height)}`;
+            }""",
+                eid,
+            )
+            if d:
+                diag = f" [{d}]"
         except Exception:
             pass
-
-    final_state = _is_toggle_checked_in_dom(target_frame, eid, find_el_js)
-    diag = ""
-    try:
-        d = target_frame.evaluate(
-            """(id) => {
-"""
-            + find_el_js
-            + """
-            const el = _findAgentEl(id);
-            if (!el) return '';
-            const r = el.getBoundingClientRect();
-            return `${el.tagName.toLowerCase()}[${el.type||''}] dis=${!!el.disabled} ro=${!!el.readOnly} rect=${Math.round(r.width)}x${Math.round(r.height)}`;
-        }""",
-            eid,
+        return ActionResult(
+            status="FAILED_RETRYABLE",
+            action_name=action_name,
+            element_id=eid,
+            field_label=label,
+            intended_value=str(want_checked),
+            strategy_id=last_strat,
+            detail=f"Checkbox state remained {final_state} (wanted {want_checked}){diag}",
         )
-        if d:
-            diag = f" [{d}]"
-    except Exception:
-        pass
-    return ActionResult(
-        status="FAILED_RETRYABLE",
-        action_name=action_name,
-        element_id=eid,
-        field_label=label,
-        intended_value=str(want_checked),
-        strategy_id=last_strat,
-        detail=f"Checkbox state remained {final_state} (wanted {want_checked}){diag}",
-    )
+    finally:
+        _cleanup_toggle_markers(target_frame, toggle_fp, find_el_js)
 
 
 def execute_dropdown_or_autocomplete(

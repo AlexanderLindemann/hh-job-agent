@@ -305,6 +305,66 @@ def test_llm_clustering_verification_and_regression_lifecycle():
             db.DB_PATH = orig_db_path
 
 
+def test_onetrust_cookie_dismiss_and_hidden_modal_snapshot():
+    """
+    Регрессия Emirates/OneTrust (external_careers_epam_com:run_universal_react_agent:universal_agent_step_limit_exceeded):
+    1) dismiss_cookie_banners() не должен кликать #onetrust-pc-btn-handler ('Cookie preferences'),
+       который открывает модальное окно #onetrust-pc-sdk, и должен закрывать открытое окно через
+       .save-preference-btn-handler;
+    2) capture_dom_snapshot() должен игнорировать скрытый #onetrust-pc-sdk ([role='dialog'] с display:none),
+       не выставлять ложный has_modal=True и сохранять реальные поля/кнопки формы.
+    """
+    from ats.ats_handler import dismiss_cookie_banners
+
+    html = """<!DOCTYPE html>
+    <html><body>
+      <main>
+        <h1>Senior Software Engineer - Customer Applications</h1>
+        <form>
+          <input type="text" name="first_name" placeholder="First name" />
+          <button type="submit">Submit application</button>
+        </form>
+      </main>
+      <div id="onetrust-banner-sdk">
+        <button id="onetrust-pc-btn-handler" type="button" onclick="document.getElementById('onetrust-pc-sdk').style.display='block'">Cookie preferences</button>
+      </div>
+      <div id="onetrust-pc-sdk" role="dialog" style="display:none;">
+        <h2>Customise your preferences</h2>
+        <h3>Cookie List</h3>
+        <button class="save-preference-btn-handler" type="button" onclick="document.getElementById('onetrust-pc-sdk').style.display='none'">Save &amp; continue</button>
+      </div>
+    </body></html>"""
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.set_content(html)
+
+            # 1. При отсутствии Accept-кнопки dismiss_cookie_banners НЕ должен открывать Cookie preferences
+            dismiss_cookie_banners(page)
+            pc_display = page.evaluate("() => getComputedStyle(document.getElementById('onetrust-pc-sdk')).display")
+            assert pc_display == "none", f"Expected #onetrust-pc-sdk to stay hidden, got display={pc_display}"
+
+            # 2. capture_page_diagnostic_snapshot игнорирует скрытый [role='dialog'] и видит реальную форму
+            snap = error_reporter.capture_page_diagnostic_snapshot(page)
+            assert snap["has_modal"] is False, f"Hidden OneTrust dialog caused false has_modal=True: {snap}"
+            assert "Customise your preferences" not in snap["headings"], f"Hidden modal heading leaked: {snap['headings']}"
+            assert any(b.get("text") == "Submit application" for b in snap["buttons"]), f"Real submit button missing: {snap['buttons']}"
+            assert any(f.get("name") == "first_name" for f in snap["fields"]), f"Real form field missing: {snap['fields']}"
+
+            # 3. Если окно настроек куки всё-таки открыто — dismiss_cookie_banners закрывает его через .save-preference-btn-handler
+            page.evaluate("() => { document.getElementById('onetrust-pc-sdk').style.display = 'block'; }")
+            snap_open = error_reporter.capture_page_diagnostic_snapshot(page)
+            assert snap_open["has_modal"] is True
+            dismiss_cookie_banners(page)
+            pc_display_after = page.evaluate("() => getComputedStyle(document.getElementById('onetrust-pc-sdk')).display")
+            assert pc_display_after == "none", f"Expected open #onetrust-pc-sdk to close, got display={pc_display_after}"
+        finally:
+            browser.close()
+
+
 if __name__ == "__main__":
     test_llm_clustering_verification_and_regression_lifecycle()
+    test_onetrust_cookie_dismiss_and_hidden_modal_snapshot()
     print("All error reporter LLM clustering & verification lifecycle tests passed!")
