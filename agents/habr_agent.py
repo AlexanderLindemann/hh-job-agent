@@ -139,7 +139,7 @@ def ensure_active_page(context, page=None):
 
             new_p = context.new_page()
             try:
-                Stealth().apply_stealth_sync(new_p)
+                Stealth(iframe_content_window=False).apply_stealth_sync(new_p)
             except Exception:
                 pass
             return new_p
@@ -352,7 +352,7 @@ def submit_habr_application_on_page(
 
         try:
             target_page = context.new_page()
-            Stealth().apply_stealth_sync(target_page)
+            Stealth(iframe_content_window=False).apply_stealth_sync(target_page)
             print("Открываем форму отклика на сайте компании...")
             nav_resp = target_page.goto(target_site_url, wait_until="domcontentloaded", timeout=15000)
             if nav_resp and nav_resp.status >= 500:
@@ -559,7 +559,7 @@ def main():
 
         context = open_browser_context()
         page = context.pages[0] if context.pages else context.new_page()
-        Stealth().apply_stealth_sync(page)
+        Stealth(iframe_content_window=False).apply_stealth_sync(page)
 
         streamer = BrowserStreamer(stage_name="Хабр Карьера")
         _attach_streamer_if_needed(streamer, page, context)
@@ -577,7 +577,7 @@ def main():
                 hard_reset_browser_session(context, HABR_USER_DATA_DIR)
                 context = open_browser_context()
                 page = context.pages[0] if context.pages else context.new_page()
-                Stealth().apply_stealth_sync(page)
+                Stealth(iframe_content_window=False).apply_stealth_sync(page)
                 _attach_streamer_if_needed(streamer, page, context)
                 return page
             except Exception as e_rec:

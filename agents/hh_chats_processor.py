@@ -385,8 +385,7 @@ def ensure_active_page(context, current_page=None):
                     pass
             new_p = context.new_page()
             try:
-                from playwright_stealth import Stealth
-                Stealth().apply_stealth_sync(new_p)
+                browser_resilience.apply_stealth(new_p)
             except Exception:
                 pass
             streamer = get_active_streamer()
@@ -496,12 +495,28 @@ def _read_hh_unread_filter_state(page) -> Dict[str, Any]:
                     isChecked = Boolean(exactCb.checked);
                 }
                 const rect = exactCb.getBoundingClientRect();
+                const vw = window.innerWidth || 0;
+                const vh = window.innerHeight || 0;
+                const inViewport = Boolean(
+                    rect.width > 0 && rect.height > 0 &&
+                    rect.right > 0 && rect.left < vw &&
+                    rect.bottom > 0 && rect.top < vh
+                );
                 return {
                     found: true,
                     kind: 'chatik_checkbox',
                     isChecked: isChecked,
                     rawChecked: Boolean(exactCb.checked),
                     visible: rect.width > 0 && rect.height > 0,
+                    inViewport: inViewport,
+                    rect: {
+                        x: Math.round(rect.x),
+                        y: Math.round(rect.y),
+                        width: Math.round(rect.width),
+                        height: Math.round(rect.height),
+                    },
+                    viewportWidth: vw,
+                    bodyWidth: document.body ? Math.round(document.body.getBoundingClientRect().width) : 0,
                     className: cls
                 };
             }
@@ -582,6 +597,58 @@ def _wait_chat_list_settled(page, enable: Optional[bool] = None, timeout_ms: int
             page.wait_for_timeout(250)
         except Exception:
             return
+
+
+def _ensure_hh_unread_filter_in_viewport(page) -> bool:
+    """
+    Гарантирует, что чекбокс «Только непрочитанные» реально попадает в видимый вьюпорт
+    перед кликом и Vision-аудитом.
+    Защищает от горизонтального улёта верстки (например, если сторонний скрипт
+    проставил inline `document.body.style.width = '4000px'`, сдвинув центрированный
+    интерфейс hh.ru/chat за правый край 1080px вьюпорта).
+    Возвращает True, если состояние страницы было скорректировано.
+    """
+    try:
+        adjusted = page.evaluate("""() => {
+            let changed = false;
+            const vw = window.innerWidth || 0;
+            const vh = window.innerHeight || 0;
+            if (document.body && vw > 0) {
+                const inlineW = parseFloat(document.body.style.width || '0');
+                if (inlineW && inlineW > vw * 1.5) {
+                    document.body.style.removeProperty('width');
+                    if (document.body.style.zoom === '1') {
+                        document.body.style.removeProperty('zoom');
+                    }
+                    if (document.body.style.webkitTextSizeAdjust === 'none' || document.body.style.textSizeAdjust === 'none') {
+                        document.body.style.removeProperty('text-size-adjust');
+                        document.body.style.removeProperty('-webkit-text-size-adjust');
+                    }
+                    changed = true;
+                }
+            }
+            if ((window.scrollX || 0) !== 0) {
+                window.scrollTo(0, window.scrollY || 0);
+                changed = true;
+            }
+            const cb = document.querySelector('input[data-qa="chatik-checkbox-only-unread"]');
+            if (cb && vw > 0 && vh > 0) {
+                const target = cb.closest('label') || cb;
+                const r = target.getBoundingClientRect();
+                const inVp = r.width > 0 && r.height > 0 && r.right > 0 && r.left < vw && r.bottom > 0 && r.top < vh;
+                if (!inVp) {
+                    window.scrollTo(0, 0);
+                    try {
+                        target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+                    } catch (e) {}
+                    changed = true;
+                }
+            }
+            return changed;
+        }""")
+        return bool(adjusted)
+    except Exception:
+        return False
 
 
 def _wait_hh_page_fully_loaded(page, timeout_sec: float = 8.0, min_text_len: int = 200) -> bool:
@@ -761,6 +828,9 @@ def set_chats_unread_filter(
             _report_filter_failure("hh_unread_checkbox_not_found", msg, state, None)
             return {"action": "not_found", "confirmed": False, "dom_confirmed": False, "vision_confirmed": None}
 
+        if _ensure_hh_unread_filter_in_viewport(page):
+            page.wait_for_timeout(150)
+
         click_action = "already_correct"
         if state.get("isChecked") != enable:
             for attempt in range(3):
@@ -784,6 +854,8 @@ def set_chats_unread_filter(
             try:
                 from ats.vision_inspector import verify_hh_unread_filter_visually
                 _wait_hh_page_fully_loaded(page, timeout_sec=6.0)
+                if _ensure_hh_unread_filter_in_viewport(page):
+                    page.wait_for_timeout(200)
                 vision_res = verify_hh_unread_filter_visually(
                     page=page,
                     client=llm_client,
@@ -799,21 +871,46 @@ def set_chats_unread_filter(
                 f"[HH Chats] Повторная попытка переключения 'Только непрочитанные' "
                 f"(enable={enable}, dom_confirmed={dom_confirmed}, vision_confirmed={vision_confirmed})..."
             )
-            click_action = _click_hh_unread_filter_control(page, enable=enable, attempt=1)
-            for _ in range(10):
-                page.wait_for_timeout(250)
+            vis_checkbox_visible = vision_res.get("checkbox_visible") if isinstance(vision_res, dict) else None
+            vis_blocking_overlay = bool(vision_res.get("blocking_overlay")) if isinstance(vision_res, dict) else False
+            vis_checked = vision_res.get("is_unread_checkbox_checked") if isinstance(vision_res, dict) else None
+
+            if vis_blocking_overlay:
+                dismiss_cookies_banner(page)
+            if vis_checkbox_visible is False or not state.get("inViewport", True):
+                if _ensure_hh_unread_filter_in_viewport(page):
+                    page.wait_for_timeout(250)
+                _wait_hh_page_fully_loaded(page, timeout_sec=6.0)
                 state = _read_hh_unread_filter_state(page)
-                if state.get("found") and state.get("isChecked") == enable:
-                    break
-            _wait_chat_list_settled(page, enable=enable, timeout_ms=4000)
-            page.wait_for_timeout(400)
-            state = _read_hh_unread_filter_state(page)
-            dom_confirmed = bool(state.get("found") and state.get("isChecked") == enable)
+                dom_confirmed = bool(state.get("found") and state.get("isChecked") == enable)
+
+            should_click_again = (
+                not dom_confirmed
+                or (vis_checkbox_visible is True and vis_checked is not None and vis_checked != enable)
+            )
+            if should_click_again:
+                click_action = _click_hh_unread_filter_control(page, enable=enable, attempt=1)
+                for _ in range(10):
+                    page.wait_for_timeout(250)
+                    state = _read_hh_unread_filter_state(page)
+                    if state.get("found") and state.get("isChecked") == enable:
+                        break
+                _wait_chat_list_settled(page, enable=enable, timeout_ms=4000)
+                page.wait_for_timeout(400)
+                state = _read_hh_unread_filter_state(page)
+                dom_confirmed = bool(state.get("found") and state.get("isChecked") == enable)
+            else:
+                print(
+                    "[HH Chats] Чекбокс уже в нужном состоянии по DOM (dom_confirmed=True), "
+                    "повторный клик пропущен (чтобы не снять галочку); перепроверяем экран..."
+                )
 
             if verify_with_vision and llm_client is not None:
                 try:
                     from ats.vision_inspector import verify_hh_unread_filter_visually
                     _wait_hh_page_fully_loaded(page, timeout_sec=6.0)
+                    if _ensure_hh_unread_filter_in_viewport(page):
+                        page.wait_for_timeout(200)
                     vision_res = verify_hh_unread_filter_visually(
                         page=page,
                         client=llm_client,

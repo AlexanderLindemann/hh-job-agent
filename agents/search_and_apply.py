@@ -1024,7 +1024,7 @@ def ensure_active_page(context, page):
                 pass
 
         new_p = context.new_page()
-        Stealth().apply_stealth_sync(new_p)
+        Stealth(iframe_content_window=False).apply_stealth_sync(new_p)
         return new_p
     except Exception as e:
         print(f"Сессия или контекст браузера недоступны: {e}")
@@ -2665,7 +2665,7 @@ def main():
                 except Exception:
                     pass
         page = context.pages[0] if context.pages else context.new_page()
-        Stealth().apply_stealth_sync(page)
+        Stealth(iframe_content_window=False).apply_stealth_sync(page)
 
         streamer = BrowserStreamer(stage_name="HeadHunter")
         streamer.attach(page, context)
@@ -2687,7 +2687,7 @@ def main():
                         except Exception:
                             pass
                     page = context.new_page()
-                    Stealth().apply_stealth_sync(page)
+                    Stealth(iframe_content_window=False).apply_stealth_sync(page)
                     if streamer:
                         streamer.attach(page, context)
                     return page
@@ -2699,7 +2699,7 @@ def main():
                 hard_reset_browser_session(context, USER_DATA_DIR)
                 context = open_browser_context()
                 page = context.pages[0] if context.pages else context.new_page()
-                Stealth().apply_stealth_sync(page)
+                Stealth(iframe_content_window=False).apply_stealth_sync(page)
                 if streamer:
                     streamer.attach(page, context)
                 return page

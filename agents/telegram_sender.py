@@ -84,7 +84,7 @@ def recover_page_after_renderer_crash(context, page, target_url: str = TG_ROOT_U
         except Exception:
             pass
         try:
-            Stealth().apply_stealth_sync(new_page)
+            Stealth(iframe_content_window=False).apply_stealth_sync(new_page)
         except Exception:
             pass
         new_page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
@@ -1108,7 +1108,7 @@ def _execute_telegram_web_flow(
     
     try:
         page = context.pages[0] if context.pages else context.new_page()
-        Stealth().apply_stealth_sync(page)
+        Stealth(iframe_content_window=False).apply_stealth_sync(page)
         from core.browser_streamer import BrowserStreamer, get_active_streamer
         streamer = get_active_streamer() or BrowserStreamer(stage_name="Telegram Web")
         streamer.stage_name = "Telegram Web"
@@ -1327,7 +1327,7 @@ def batch_send_telegram_applications(
             )
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            Stealth().apply_stealth_sync(page)
+            Stealth(iframe_content_window=False).apply_stealth_sync(page)
             from core.browser_streamer import BrowserStreamer, get_active_streamer
             active_streamer = streamer or get_active_streamer() or BrowserStreamer(stage_name="Telegram Web")
             if active_streamer:

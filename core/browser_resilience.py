@@ -829,6 +829,25 @@ def hide_agent_window(context, logger=print, user_data_dir: Optional[str] = None
         logger(f"[BROWSER] Окна агента скрыты за экраном ({hidden}) — трансляция CDP продолжается.")
 
 
+def apply_stealth(page) -> None:
+    """
+    Применяет playwright-stealth к странице с отключённым `iframe_content_window=False`.
+
+    Почему `iframe_content_window=False` обязателен:
+    эвейжн `iframe.contentWindow.js` в playwright-stealth перехватывает setter `iframe.srcdoc`
+    у ещё не вставленных в DOM iframe и навсегда подменяет `iframe.contentWindow` на
+    `new Proxy(window, ...)` (верхнее окно!). Скрипты фингерпринтинга (FingerprintJS на hh.ru и др.)
+    создают скрытый `<iframe srcdoc="...">` для замера шрифтов и пишут
+    `iframe.contentWindow.document.body.style.width = '4000px'`, что через этот Proxy
+    растягивает `document.body` ОСНОВНОЙ страницы до 4000px и уводит весь интерфейс за правый край
+    вьюпорта 1080px (белый экран в Studio и провал Vision-аудита).
+    """
+    if page is None:
+        return
+    from playwright_stealth import Stealth
+    Stealth(iframe_content_window=False).apply_stealth_sync(page)
+
+
 def launch_persistent_context_prefer_system_chrome(playwright_instance, **kwargs):
     """
     Запускает persistent context Playwright без появления всплывающих окон и перехвата фокуса.

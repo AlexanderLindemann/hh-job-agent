@@ -1645,6 +1645,150 @@ class TestHhUnreadFilterAndUnlimitedFollowupsRealChain(unittest.TestCase, _TempD
             self.assertFalse(st["spinner_present"], "Vision-\u0430\u0443\u0434\u0438\u0442 \u0432\u044b\u0437\u0432\u0430\u043d \u0434\u043e \u043f\u043e\u043b\u043d\u043e\u0439 \u0437\u0430\u0433\u0440\u0443\u0437\u043a\u0438 \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u044b")
             self.assertGreaterEqual(st["body_len"], 600)
 
+    def test_hh_stealth_srcdoc_iframe_does_not_corrupt_body_width(self):
+        """Регрессия hh_chats_messenger_not_loaded_wrong_page: browser_resilience.apply_stealth()
+        (iframe_content_window=False) не подменяет contentWindow у srcdoc-iframe на верхний window,
+        поэтому скрипт фингерпринтинга (FingerprintJS) не растягивает document.body до 4000px."""
+        from core import browser_resilience
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = browser.new_context(viewport={"width": 1080, "height": 1920})
+            page = ctx.new_page()
+            browser_resilience.apply_stealth(page)
+            page.set_content(
+                "<html><body style='margin:0;'><div style='width:960px;margin:0 auto;'>"
+                "<input data-qa='chatik-checkbox-only-unread' type='checkbox' />"
+                "</div></body></html>"
+            )
+            result = page.evaluate("""async () => {
+                const iframe = document.createElement('iframe');
+                iframe.style.display = 'none';
+                iframe.srcdoc = '<!doctype html><html><body></body></html>';
+                document.body.appendChild(iframe);
+                await new Promise(r => setTimeout(r, 80));
+                const sameAsTop = (iframe.contentWindow === window);
+                if (iframe.contentWindow && iframe.contentWindow.document && iframe.contentWindow.document.body) {
+                    const ib = iframe.contentWindow.document.body;
+                    ib.style.width = '4000px';
+                    ib.style.webkitTextSizeAdjust = 'none';
+                    ib.style.zoom = '1';
+                }
+                iframe.remove();
+                const cb = document.querySelector('input[data-qa="chatik-checkbox-only-unread"]');
+                return {
+                    sameAsTop,
+                    bodyInlineWidth: document.body.style.width,
+                    bodyClientWidth: document.body.clientWidth,
+                    cbX: cb ? Math.round(cb.getBoundingClientRect().x) : -1,
+                };
+            }""")
+            ctx.close()
+            browser.close()
+
+        self.assertFalse(result["sameAsTop"])
+        self.assertEqual(result["bodyInlineWidth"], "")
+        self.assertEqual(result["bodyClientWidth"], 1080)
+        self.assertLess(result["cbX"], 1080)
+
+    def test_hh_unread_filter_retry_recovers_offscreen_layout_without_untoggling(self):
+        """Если после клика DOM уже подтвердил галочку (dom_confirmed=True), а Vision вернул
+        checkbox_visible=False из-за улёта верстки (body.style.width='4000px'), ретрай восстанавливает
+        вьюпорт и НЕ кликает чекбокс повторно (не снимает галочку обратно)."""
+        html = """<!DOCTYPE html>
+        <html><head><title>Чаты</title></head>
+        <body style="margin:0;">
+          <div style="width:960px; margin:0 auto;">
+            <label class="magritte-card">
+              <input type="checkbox" />
+              <label class="magritte-cell" data-qa="cell">
+                <input data-qa="chatik-checkbox-only-unread"
+                       class="magritte-checkbox-input magritte-checkbox-input-unchecked"
+                       type="checkbox" />
+                <span data-qa="cell-text-content" style="cursor:pointer;">Только непрочитанные</span>
+              </label>
+            </label>
+            <div data-qa="chatik-chat-list">
+              <a data-qa="chatik-open-chat-101" href="/chat/101" style="display:block;">
+                <span data-qa="chat-cell-title">Senior Java</span>
+                <span data-qa="chat-cell-subtitle">UnreadCo</span>
+                <span data-qa="chat-cell-creation-time">Сегодня</span>
+                <span data-qa="chat-cell-last-message">Добрый день!</span>
+                <span data-qa="chatik-info-badges">1</span>
+              </a>
+            </div>
+            <p>""" + ("Лента диалогов HeadHunter для проверки фильтра непрочитанных. " * 8) + """</p>
+          </div>
+          <script>
+            window.__onlyUnread = false;
+            window.__clickCount = 0;
+            const cb = document.querySelector('input[data-qa="chatik-checkbox-only-unread"]');
+            document.querySelector('[data-qa="cell-text-content"]').addEventListener('click', () => {
+              window.__clickCount += 1;
+              window.__onlyUnread = !window.__onlyUnread;
+              cb.checked = window.__onlyUnread;
+              cb.className = window.__onlyUnread
+                ? 'magritte-checkbox-input magritte-checkbox-input-checked'
+                : 'magritte-checkbox-input magritte-checkbox-input-unchecked';
+            });
+          </script>
+        </body></html>
+        """
+
+        vision_calls = []
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = browser.new_context(viewport={"width": 1080, "height": 1920})
+            page = ctx.new_page()
+            page.set_content(html)
+
+            def _fake_vision(**kwargs):
+                call_idx = len(vision_calls)
+                if call_idx == 0:
+                    # Имитируем асинхронный сбой верстки прямо перед первым снимком Vision
+                    page.evaluate("() => { document.body.style.width = '4000px'; document.body.style.zoom = '1'; }")
+                    st = hh_chats_processor._read_hh_unread_filter_state(page)
+                    vision_calls.append({"call": 1, "inViewport": st.get("inViewport"), "bodyWidth": st.get("bodyWidth")})
+                    return self._vision_resp({
+                        "checkbox_visible": False,
+                        "is_unread_checkbox_checked": False,
+                        "blocking_overlay": False,
+                        "confirmed": False,
+                        "reason": "Чекбокс не виден на скриншоте (видно пустое белое пространство).",
+                    })
+                st = hh_chats_processor._read_hh_unread_filter_state(page)
+                vision_calls.append({"call": 2, "inViewport": st.get("inViewport"), "bodyWidth": st.get("bodyWidth")})
+                return self._vision_resp({
+                    "checkbox_visible": bool(st.get("inViewport")),
+                    "is_unread_checkbox_checked": bool(st.get("isChecked")),
+                    "blocking_overlay": False,
+                    "confirmed": bool(st.get("inViewport") and st.get("isChecked")),
+                    "reason": "Чекбокс виден и отмечен.",
+                })
+
+            with patch("ats.captcha_solver.resolve_vision_model", return_value="test-vision"), \
+                 patch.object(vision_inspector, "safe_chat_completion", side_effect=_fake_vision):
+                res = hh_chats_processor.set_chats_unread_filter(page=page, enable=True, llm_client=object())
+
+            click_count = page.evaluate("() => window.__clickCount")
+            final_dom = hh_chats_processor._read_hh_unread_filter_state(page)
+            ctx.close()
+            browser.close()
+
+        self.assertEqual(len(vision_calls), 2)
+        self.assertFalse(vision_calls[0]["inViewport"])
+        self.assertEqual(vision_calls[0]["bodyWidth"], 4000)
+        self.assertTrue(vision_calls[1]["inViewport"])
+        self.assertEqual(vision_calls[1]["bodyWidth"], 1080)
+        self.assertEqual(click_count, 1, "Ретрай не должен снимать уже установленную в DOM галочку повторным кликом")
+        self.assertTrue(res["confirmed"], res)
+        self.assertTrue(res["dom_confirmed"])
+        self.assertTrue(res["vision_confirmed"])
+        self.assertTrue(final_dom["isChecked"])
+        self.assertTrue(final_dom["inViewport"])
+        self.assertEqual(db.get_recurring_error_incidents(min_occurrences=1), [])
+
     def test_hh_unread_phase_analyzes_chat_even_when_input_unavailable(self):
         """Если поле ввода недоступно и готовых кнопок нет — сообщение ВСЁ РАВНО анализируется LLM;
         откладывается только текстовая отправка (без prompting пользователя), статус нейтрален для ретрая."""

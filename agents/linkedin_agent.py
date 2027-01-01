@@ -1879,7 +1879,7 @@ def run_linkedin_agent():
 
         page = context.pages[0] if context.pages else context.new_page()
         try:
-            Stealth().apply_stealth_sync(page)
+            Stealth(iframe_content_window=False).apply_stealth_sync(page)
         except Exception:
             pass
 

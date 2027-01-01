@@ -86,7 +86,7 @@ def respawn_gmail_session(p, data_dir, headless, streamer, old_context=None):
         )
         inject_platform_cookies(new_ctx, "https://mail.google.com")
         new_p = new_ctx.pages[0] if new_ctx.pages else new_ctx.new_page()
-        Stealth().apply_stealth_sync(new_p)
+        Stealth(iframe_content_window=False).apply_stealth_sync(new_p)
         if streamer:
             streamer.attach(new_p, new_ctx)
         new_p.goto("https://mail.google.com/mail/u/0/#inbox", wait_until="domcontentloaded", timeout=45000)
@@ -952,7 +952,7 @@ def ensure_gmail_page(context, current_page=None):
             except Exception:
                 pass
         new_tab = context.new_page()
-        Stealth().apply_stealth_sync(new_tab)
+        Stealth(iframe_content_window=False).apply_stealth_sync(new_tab)
         new_tab.goto("https://mail.google.com/mail/u/0/#inbox", wait_until="domcontentloaded", timeout=25000)
         return new_tab
     except Exception:
@@ -1031,7 +1031,7 @@ def batch_send_gmail_applications(
         inject_platform_cookies(ctx, "https://mail.google.com")
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            Stealth().apply_stealth_sync(page)
+            Stealth(iframe_content_window=False).apply_stealth_sync(page)
             from core.browser_streamer import BrowserStreamer, get_active_streamer
             active_streamer = streamer or get_active_streamer() or BrowserStreamer(stage_name="Gmail Web")
             active_streamer.stage_name = "Gmail Web"
