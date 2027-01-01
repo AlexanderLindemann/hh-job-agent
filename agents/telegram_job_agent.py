@@ -1860,7 +1860,7 @@ def run_telegram_job_agent():
 
         context.on("page", on_extra_page)
 
-        Stealth().apply_stealth_sync(page)
+        Stealth(iframe_content_window=False).apply_stealth_sync(page)
         streamer = BrowserStreamer(stage_name="Telegram Web")
         streamer.attach(page, context)
         streamer.update(action="Загрузка Telegram Web K...", url="https://web.telegram.org/k/")

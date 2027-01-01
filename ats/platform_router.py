@@ -233,7 +233,7 @@ def ensure_active_page(context, page=None):
                 except Exception:
                     pass
             new_p = context.new_page()
-            Stealth().apply_stealth_sync(new_p)
+            Stealth(iframe_content_window=False).apply_stealth_sync(new_p)
             return new_p
     except Exception:
         pass
@@ -319,7 +319,7 @@ class BrowserContextManager:
 
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         try:
-            Stealth().apply_stealth_sync(page)
+            Stealth(iframe_content_window=False).apply_stealth_sync(page)
         except Exception:
             pass
 

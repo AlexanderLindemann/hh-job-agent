@@ -280,7 +280,7 @@ def run_retry_failed_vacancies(only_platform=None, hours_limit=24, target_items=
 
             for item in items:
                 page = context.new_page()
-                Stealth().apply_stealth_sync(page)
+                Stealth(iframe_content_window=False).apply_stealth_sync(page)
                 vac_url = item.get("url", "")
                 title = item.get("title", "")
                 company = item.get("company", "")

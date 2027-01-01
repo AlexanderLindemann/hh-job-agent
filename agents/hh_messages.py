@@ -13,7 +13,6 @@ import sys
 import json
 import time
 from playwright.sync_api import sync_playwright
-from playwright_stealth import Stealth
 from core.llm import get_llm_client
 from agents.hh_chats_processor import process_all_unread_chats, load_json
 from core.browser_streamer import BrowserStreamer
@@ -102,7 +101,7 @@ def process_hh_negotiations():
         """)
 
         page = context.pages[0] if (context.pages and not context.pages[0].is_closed()) else context.new_page()
-        Stealth().apply_stealth_sync(page)
+        browser_resilience.apply_stealth(page)
 
         streamer = BrowserStreamer(stage_name="Чаты HeadHunter")
         streamer.attach(page, context)

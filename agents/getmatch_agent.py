@@ -49,7 +49,7 @@ def ensure_active_page(context, page=None):
 
             new_p = context.new_page()
             try:
-                Stealth().apply_stealth_sync(new_p)
+                Stealth(iframe_content_window=False).apply_stealth_sync(new_p)
             except Exception:
                 pass
             return new_p
@@ -714,7 +714,7 @@ def main():
         """)
 
         page = context.new_page()
-        Stealth().apply_stealth_sync(page)
+        Stealth(iframe_content_window=False).apply_stealth_sync(page)
 
         streamer = BrowserStreamer(stage_name="GetMatch")
         streamer.attach(page, context)

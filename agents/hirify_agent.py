@@ -58,7 +58,7 @@ def ensure_active_page(context, page=None):
 
             new_p = context.new_page()
             try:
-                Stealth().apply_stealth_sync(new_p)
+                Stealth(iframe_content_window=False).apply_stealth_sync(new_p)
             except Exception:
                 pass
             return new_p
@@ -617,7 +617,7 @@ def resolve_hirify_redirect_url(context, raw_url: str) -> str:
     try:
         r_page = context.new_page()
         try:
-            Stealth().apply_stealth_sync(r_page)
+            Stealth(iframe_content_window=False).apply_stealth_sync(r_page)
         except Exception:
             pass
 
@@ -909,7 +909,7 @@ def run_hirify_agent():
 
         context = open_browser_context()
         page = context.pages[0] if context.pages else context.new_page()
-        Stealth().apply_stealth_sync(page)
+        Stealth(iframe_content_window=False).apply_stealth_sync(page)
 
         streamer = BrowserStreamer(stage_name="Hirify")
         streamer.attach(page, context)
@@ -933,7 +933,7 @@ def run_hirify_agent():
                         except Exception:
                             pass
                     page = context.new_page()
-                    Stealth().apply_stealth_sync(page)
+                    Stealth(iframe_content_window=False).apply_stealth_sync(page)
                     if streamer:
                         streamer.attach(page, context)
                     return page
@@ -945,7 +945,7 @@ def run_hirify_agent():
                 cleanup_stale_singleton_lock(HIRIFY_USER_DATA_DIR)
                 context = open_browser_context()
                 page = context.pages[0] if context.pages else context.new_page()
-                Stealth().apply_stealth_sync(page)
+                Stealth(iframe_content_window=False).apply_stealth_sync(page)
                 if streamer:
                     streamer.attach(page, context)
                 return page

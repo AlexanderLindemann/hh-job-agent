@@ -507,7 +507,7 @@ def ensure_active_page(context, current_page=None):
 
         new_p = context.new_page()
         try:
-            Stealth().apply_stealth_sync(new_p)
+            Stealth(iframe_content_window=False).apply_stealth_sync(new_p)
         except Exception:
             pass
         streamer = get_active_streamer()
@@ -543,7 +543,7 @@ def respawn_gmail_session(p, data_dir, headless, streamer, target_hash="#inbox",
         )
         inject_platform_cookies(new_ctx, "https://mail.google.com")
         new_p = new_ctx.pages[0] if (new_ctx.pages and not new_ctx.pages[0].is_closed()) else new_ctx.new_page()
-        Stealth().apply_stealth_sync(new_p)
+        Stealth(iframe_content_window=False).apply_stealth_sync(new_p)
         if streamer:
             streamer.attach(new_p, new_ctx)
         target_url = f"https://mail.google.com/mail/u/0/{target_hash}"
@@ -2550,7 +2550,7 @@ def process_gmail_inbox(
         streamer = None
         try:
             page = context.pages[0] if (context.pages and not context.pages[0].is_closed()) else context.new_page()
-            Stealth().apply_stealth_sync(page)
+            Stealth(iframe_content_window=False).apply_stealth_sync(page)
 
             streamer = BrowserStreamer(stage_name="Gmail Web")
             streamer.attach(page, context)
