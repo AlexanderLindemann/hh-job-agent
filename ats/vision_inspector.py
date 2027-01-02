@@ -1090,3 +1090,183 @@ Respond strictly in valid JSON:
             "blocking_overlay": False,
             "reason": f"Ошибка Vision-проверки: {e_vis}",
         }
+
+
+def verify_hh_resume_boost_visually(
+    page,
+    client,
+    vision_model: Optional[str] = None,
+    page_context: str = "home_after_click",
+    logger=print,
+    screenshot_bytes: Optional[bytes] = None,
+) -> Dict[str, Any]:
+    """
+    Визуально проверяет через Vision AI состояние поднятия резюме на HeadHunter
+    (главная hh.ru — левый столбец / тост-уведомление, либо профиль hh.ru/applicant/profile/me — блок «Мои резюме»).
+    Извлекает статус ('boosted' | 'cooldown_active' | 'can_boost' | 'blocked_or_error' | 'unknown')
+    и, если видно на экране, время до следующего поднятия (в минутах или точное HH:MM).
+    """
+    if not vision_model or str(vision_model).lower() == "auto":
+        try:
+            from ats.captcha_solver import resolve_vision_model
+            vision_model = resolve_vision_model(client=client)
+        except Exception:
+            vision_model = None
+
+    if not client or not vision_model:
+        return {
+            "checked": False,
+            "status": "unknown",
+            "confirmed_boosted": None,
+            "next_boost_in_minutes": None,
+            "next_boost_time_hhmm": None,
+            "blocking_overlay": False,
+            "reason": "Клиент LLM или Vision-модель недоступны",
+        }
+
+    raw_bytes = screenshot_bytes
+    if raw_bytes is None:
+        try:
+            from core.browser_resilience import wait_for_visual_settle
+            wait_for_visual_settle(page, min_quiet_ms=250, max_wait_ms=2500)
+        except Exception:
+            pass
+        try:
+            from core.browser_streamer import capture_page_screenshot
+            raw_bytes = capture_page_screenshot(page, type="png")
+        except Exception as e_ss:
+            return {
+                "checked": False,
+                "status": "unknown",
+                "confirmed_boosted": None,
+                "next_boost_in_minutes": None,
+                "next_boost_time_hhmm": None,
+                "blocking_overlay": False,
+                "reason": f"Ошибка создания скриншота: {e_ss}",
+            }
+
+    if not raw_bytes:
+        return {
+            "checked": False,
+            "status": "unknown",
+            "confirmed_boosted": None,
+            "next_boost_in_minutes": None,
+            "next_boost_time_hhmm": None,
+            "blocking_overlay": False,
+            "reason": "Не удалось получить скриншот страницы",
+        }
+
+    b64_img = prepare_high_quality_screenshot_b64(raw_bytes)
+
+    v_prompt = f"""You are a strict visual QA inspector verifying the HeadHunter (hh.ru) resume boost ("Поднять в поиске") state.
+Inspection context: {page_context}
+
+Look closely at:
+- On hh.ru homepage: the LEFT sidebar cards (e.g. "Поднимите резюме в поиске / Поднять" vs "Вы подняли резюме / В следующий раз можно будет через N часа / Поднимать автоматически") AND any green/white toast notification at the top-right (e.g. "Готово, вы подняли резюме / Поднять снова можно через 4 часа").
+- On hh.ru/applicant/profile/me ("Мои резюме"): under each resume card, whether there is an active blue link "Поднять в поиске" OR a grey inactive cooldown label like "Поднять в 19:39".
+- Also check whether any CAPTCHA, login wall, error banner, or blocking modal popup obstructs the page.
+
+Classify the visible state strictly into one of:
+1. "boosted" (`confirmed_boosted=true`): A fresh boost confirmation toast is visible ("Готово, вы подняли резюме") AND/OR the sidebar shows "Вы подняли резюме" with a cooldown, OR all resumes on the profile page show cooldown times ("Поднять в HH:MM") with no active "Поднять в поиске" button.
+2. "cooldown_active" (`confirmed_boosted=true`): No fresh toast, but the page clearly indicates resumes were already boosted and are on cooldown (left card "Вы подняли резюме / В следующий раз можно будет через ..." with "Поднимать автоматически", or profile cards showing "Поднять в HH:MM" and no active "Поднять в поиске").
+3. "can_boost" (`confirmed_boosted=false`): An active boost call-to-action is still available (left card "Поднимите резюме в поиске" with "Поднять", or one or more active "Поднять в поиске" buttons under resumes on the profile page).
+4. "blocked_or_error" (`confirmed_boosted=false`): CAPTCHA, error alert, login wall, or blocking modal/popup prevents viewing or boosting.
+5. "unknown" (`confirmed_boosted=false`): Cannot tell from the screenshot.
+
+Also extract cooldown timing ONLY if explicitly visible on screen:
+- `next_boost_in_minutes`: integer total minutes if a relative duration is shown (e.g. "через 4 часа" -> 240, "через 3 часа" -> 180, "через 1 час 30 минут" -> 90, "через 45 минут" -> 45), else null.
+- `next_boost_time_hhmm`: exact 24-hour "HH:MM" string if a clock time is shown (e.g. "Поднять в 19:39" -> "19:39"), else null.
+
+Respond strictly in valid JSON:
+{{
+  "status": "boosted" | "cooldown_active" | "can_boost" | "blocked_or_error" | "unknown",
+  "confirmed_boosted": true | false,
+  "next_boost_in_minutes": <integer or null>,
+  "next_boost_time_hhmm": "<HH:MM or null>",
+  "blocking_overlay": true | false,
+  "reason": "<concise explanation in Russian>"
+}}"""
+
+    try:
+        resp = safe_chat_completion(
+            client=client,
+            model=vision_model,
+            messages=[
+                {"role": "system", "content": "You are an objective visual UI inspector. Output strictly valid JSON."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": v_prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
+                    ],
+                },
+            ],
+            temperature=0.1,
+            max_tokens=500,
+            retries=1,
+            task_name="hh_resume_boost_vision_check",
+            reasoning_effort="none",
+        )
+        raw_content = resp.choices[0].message.content or ""
+        data = parse_general_json(raw_content)
+        if not data or not isinstance(data, dict):
+            return {
+                "checked": False,
+                "status": "unknown",
+                "confirmed_boosted": None,
+                "next_boost_in_minutes": None,
+                "next_boost_time_hhmm": None,
+                "blocking_overlay": False,
+                "reason": "Некорректный JSON от Vision-модели",
+            }
+
+        status = str(data.get("status") or "unknown").strip().lower()
+        if status not in ("boosted", "cooldown_active", "can_boost", "blocked_or_error", "unknown"):
+            status = "unknown"
+        blocking_overlay = bool(data.get("blocking_overlay", False))
+        confirmed_boosted = bool(
+            data.get("confirmed_boosted", False)
+            and status in ("boosted", "cooldown_active")
+            and not blocking_overlay
+        )
+        raw_mins = data.get("next_boost_in_minutes")
+        next_mins: Optional[int] = None
+        if raw_mins is not None and not isinstance(raw_mins, bool):
+            try:
+                m_val = int(round(float(raw_mins)))
+                if 1 <= m_val <= 720:
+                    next_mins = m_val
+            except Exception:
+                next_mins = None
+
+        raw_hhmm = str(data.get("next_boost_time_hhmm") or "").strip()
+        next_hhmm: Optional[str] = None
+        m_hhmm = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", raw_hhmm)
+        if m_hhmm:
+            next_hhmm = f"{int(m_hhmm.group(1)):02d}:{m_hhmm.group(2)}"
+
+        reason = str(data.get("reason") or "").strip()
+        logger(
+            f"[Vision Boost Audit] status={status}, confirmed={confirmed_boosted}, "
+            f"in_min={next_mins}, hhmm={next_hhmm} ({reason})"
+        )
+        return {
+            "checked": True,
+            "status": status,
+            "confirmed_boosted": confirmed_boosted,
+            "next_boost_in_minutes": next_mins,
+            "next_boost_time_hhmm": next_hhmm,
+            "blocking_overlay": blocking_overlay,
+            "reason": reason,
+        }
+    except Exception as e_vis:
+        logger(f"[Vision Boost Audit] Ошибка Vision-проверки поднятия резюме: {e_vis}")
+        return {
+            "checked": False,
+            "status": "unknown",
+            "confirmed_boosted": None,
+            "next_boost_in_minutes": None,
+            "next_boost_time_hhmm": None,
+            "blocking_overlay": False,
+            "reason": f"Ошибка Vision-проверки: {e_vis}",
+        }

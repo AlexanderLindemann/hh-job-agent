@@ -431,6 +431,12 @@ def init_db():
         );
 
         CREATE INDEX IF NOT EXISTS idx_tg_seen_channel ON telegram_seen_posts(channel);
+
+        CREATE TABLE IF NOT EXISTS app_state (
+            key TEXT PRIMARY KEY NOT NULL,
+            value_json TEXT DEFAULT '{}',
+            updated_at TEXT
+        );
         """)
         existing_cols = {
             row["name"] for row in conn.execute("PRAGMA table_info(error_incidents)").fetchall()
@@ -2466,6 +2472,92 @@ def get_seen_telegram_post_keys() -> Set[str]:
             if pl:
                 keys.add(pl)
     return keys
+
+
+HH_RESUME_BOOST_STATE_KEY = "hh_resume_boost"
+
+
+def get_app_state(key: str) -> Optional[Dict[str, Any]]:
+    """Читает JSON-состояние из таблицы app_state по ключу."""
+    clean_key = (key or "").strip()
+    if not clean_key:
+        return None
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT value_json, updated_at FROM app_state WHERE key = ? LIMIT 1",
+            (clean_key,),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        data = json.loads(row["value_json"] or "{}")
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    if row["updated_at"] and "updated_at" not in data:
+        data["updated_at"] = row["updated_at"]
+    return data
+
+
+def set_app_state(key: str, value: Dict[str, Any]) -> Dict[str, Any]:
+    """Сохраняет JSON-состояние в таблицу app_state по ключу."""
+    clean_key = (key or "").strip()
+    if not clean_key:
+        return {}
+    payload = dict(value) if isinstance(value, dict) else {}
+    now_iso = datetime.now().isoformat()
+    payload["updated_at"] = now_iso
+    serialized = json.dumps(payload, ensure_ascii=False)
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO app_state (key, value_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at
+            """,
+            (clean_key, serialized, now_iso),
+        )
+    return payload
+
+
+def delete_app_state(key: str) -> bool:
+    """Удаляет запись состояния из app_state по ключу."""
+    clean_key = (key or "").strip()
+    if not clean_key:
+        return False
+    with get_connection() as conn:
+        cur = conn.execute("DELETE FROM app_state WHERE key = ?", (clean_key,))
+        return cur.rowcount > 0
+
+
+def get_hh_resume_boost_state() -> Optional[Dict[str, Any]]:
+    """Возвращает сохранённое состояние последнего поднятия резюме на HeadHunter."""
+    return get_app_state(HH_RESUME_BOOST_STATE_KEY)
+
+
+def save_hh_resume_boost_state(
+    next_boost_at: str,
+    status: str,
+    last_boost_at: Optional[str] = None,
+    reason: str = "",
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Сохраняет время последнего/следующего поднятия резюме HH в app_state."""
+    prev = get_hh_resume_boost_state() or {}
+    payload: Dict[str, Any] = {
+        "last_boost_at": last_boost_at if last_boost_at is not None else prev.get("last_boost_at"),
+        "next_boost_at": (next_boost_at or "").strip(),
+        "status": (status or "").strip(),
+        "reason": (reason or "").strip()[:300],
+    }
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            if k not in payload:
+                payload[k] = v
+    return set_app_state(HH_RESUME_BOOST_STATE_KEY, payload)
 
 
 init_db()
