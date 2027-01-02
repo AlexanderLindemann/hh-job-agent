@@ -11,7 +11,7 @@ import re
 import json
 import time
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timedelta
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
 from core.llm import get_llm_client, analyze_vacancy, answer_screening_question, validate_questionnaire_answers, pick_checkbox_options, format_custom_cover_letter, ensure_vacancy_in_cover_letter, safe_chat_completion, load_qa_answers, parse_general_json, auto_learn_and_save_qa_answer, _extract_multi_options_from_llm_output, _remap_answer_to_option_with_llm
@@ -19,7 +19,7 @@ from core.logger import log_application, update_application_log
 from ats.ats_handler import apply_to_external_site
 from agents.hh_chats_processor import process_all_unread_chats
 from ats.captcha_solver import check_and_solve_captcha, is_any_captcha_on_page
-from ats.vision_inspector import audit_submission_visual_proof
+from ats.vision_inspector import audit_submission_visual_proof, verify_hh_resume_boost_visually
 from core.browser_streamer import BrowserStreamer, update_stream
 from core import browser_resilience
 from core.browser_resilience import wait_for_page_stability, launch_persistent_context_prefer_system_chrome, hard_reset_browser_session
@@ -34,6 +34,22 @@ USER_DATA_DIR = os.path.abspath("./browser_data")
 # сторонние скрипты вешают DOMContentLoaded/readyState при уже готовом SSR-контенте).
 HH_SEARCH_READY_SELECTOR = 'a[data-qa="serp-item__title"], a[data-qa="vacancy-serp__vacancy-title"], [data-qa="pager-page"]'
 HH_VACANCY_READY_SELECTOR = 'h1, [data-qa="vacancy-title"]'
+HH_HOME_URL = "https://hh.ru/"
+HH_PROFILE_RESUMES_URL = "https://hh.ru/applicant/profile/me"
+HH_HOME_READY_SELECTOR = (
+    '[data-qa="applicant-index-nba-action_update-resumes"], '
+    '[data-qa="applicant-index-nba-action_enable-resume-autoupdate"], '
+    '[data-qa="profileAndResumes-button"], '
+    'input[data-qa="search-input"]'
+)
+HH_PROFILE_READY_SELECTOR = (
+    '[data-qa="compact-resume-title"], '
+    '[data-qa="resume-title"], '
+    '[data-qa="resume-update-button"]'
+)
+HH_RESUME_BOOST_INTERVAL_MINUTES = 240
+HH_RESUME_BOOST_BUFFER_MINUTES = 2
+HH_RESUME_BOOST_FALLBACK_COOLDOWN_MINUTES = 60
 
 def cleanup_stale_singleton_lock(data_dir):
     lock_file = os.path.join(data_dir, "SingletonLock")
@@ -2553,6 +2569,617 @@ def clear_unread_notifications(page):
     except Exception:
         pass
 
+def _format_hh_boost_remaining(delta: timedelta) -> str:
+    total_mins = max(1, int(round(delta.total_seconds() / 60.0)))
+    hours, mins = divmod(total_mins, 60)
+    if hours > 0 and mins > 0:
+        return f"{hours}ч {mins}м"
+    if hours > 0:
+        return f"{hours}ч"
+    return f"{mins}м"
+
+
+def compute_next_hh_resume_boost_at(
+    now: Optional[datetime] = None,
+    boosted_just_now: bool = False,
+    next_boost_in_minutes: Optional[int] = None,
+    next_boost_time_hhmm: Optional[str] = None,
+    default_interval_minutes: int = HH_RESUME_BOOST_INTERVAL_MINUTES,
+    buffer_minutes: int = HH_RESUME_BOOST_BUFFER_MINUTES,
+) -> datetime:
+    """Вычисляет время следующего допустимого поднятия резюме на hh.ru."""
+    ref_now = now or datetime.now()
+    buf = max(0, int(buffer_minutes))
+
+    if boosted_just_now:
+        if next_boost_in_minutes is not None:
+            try:
+                mins = int(next_boost_in_minutes)
+                if 60 <= mins <= 720:
+                    return ref_now + timedelta(minutes=mins + buf)
+            except Exception:
+                pass
+        return ref_now + timedelta(minutes=int(default_interval_minutes) + buf)
+
+    if next_boost_time_hhmm:
+        m = re.fullmatch(r"\s*([01]?\d|2[0-3]):([0-5]\d)\s*", str(next_boost_time_hhmm))
+        if m:
+            hh_val, mm_val = int(m.group(1)), int(m.group(2))
+            candidate = ref_now.replace(hour=hh_val, minute=mm_val, second=0, microsecond=0)
+            if candidate <= ref_now:
+                candidate += timedelta(days=1)
+            if candidate - ref_now <= timedelta(hours=12):
+                return candidate + timedelta(minutes=buf)
+
+    if next_boost_in_minutes is not None:
+        try:
+            mins = int(next_boost_in_minutes)
+            if 1 <= mins <= 720:
+                return ref_now + timedelta(minutes=mins + buf)
+        except Exception:
+            pass
+
+    return ref_now + timedelta(minutes=HH_RESUME_BOOST_FALLBACK_COOLDOWN_MINUTES)
+
+
+def should_attempt_hh_resume_boost(
+    state: Optional[dict] = None,
+    now: Optional[datetime] = None,
+    force: bool = False,
+):
+    """Возвращает (should_run, next_boost_dt, reason) на основе сохранённого состояния в SQLite."""
+    ref_now = now or datetime.now()
+    if force:
+        return True, None, "принудительный запуск (--force-boost)"
+
+    cur_state = state if state is not None else db.get_hh_resume_boost_state()
+    if not cur_state or not cur_state.get("next_boost_at"):
+        return True, None, "таймер поднятия ещё не задан"
+
+    try:
+        next_dt = datetime.fromisoformat(str(cur_state["next_boost_at"]).strip())
+    except Exception:
+        return True, None, "некорректная дата следующего поднятия в БД"
+
+    if ref_now < next_dt:
+        rem = _format_hh_boost_remaining(next_dt - ref_now)
+        return False, next_dt, f"кулдаун до {next_dt.strftime('%H:%M')} (осталось {rem})"
+
+    return True, next_dt, f"интервал истёк (было запланировано на {next_dt.strftime('%H:%M')})"
+
+
+def _read_hh_home_boost_dom_state(page) -> dict:
+    """Структурно (строго по data-qa) читает состояние карточек поднятия резюме на главной hh.ru."""
+    try:
+        return page.evaluate("""() => {
+            const isVis = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                const cs = window.getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0';
+            };
+            const upd = document.querySelector('[data-qa="applicant-index-nba-action_update-resumes"]');
+            const autoUpd = document.querySelector('[data-qa="applicant-index-nba-action_enable-resume-autoupdate"]');
+            const toast = document.querySelector('[data-qa="bloko-notification"]');
+            return {
+                has_update_card: isVis(upd),
+                has_autoupdate_card: isVis(autoUpd),
+                has_toast: isVis(toast),
+                toast_text: isVis(toast) ? (toast.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 180) : '',
+            };
+        }""")
+    except Exception:
+        return {
+            "has_update_card": False,
+            "has_autoupdate_card": False,
+            "has_toast": False,
+            "toast_text": "",
+        }
+
+
+def _click_hh_home_boost_card(page, attempt: int = 0) -> bool:
+    """Нажимает карточку поднятия резюме на главной hh.ru (строго update-resumes, никогда не кликает платное автоподнятие)."""
+    sel = '[data-qa="applicant-index-nba-action_update-resumes"]'
+    try:
+        loc = page.locator(sel).first
+        if loc.count() == 0 or not loc.is_visible(timeout=2000):
+            return False
+        try:
+            loc.scroll_into_view_if_needed(timeout=2000)
+        except Exception:
+            pass
+        if attempt == 0:
+            loc.click(timeout=5000)
+            return True
+        return bool(page.evaluate("""(selector) => {
+            const el = document.querySelector(selector);
+            if (!el) return false;
+            const target = el.closest('[role="button"], button, a') || el;
+            target.scrollIntoView({block: 'center'});
+            target.click();
+            return true;
+        }""", sel))
+    except Exception:
+        if attempt == 0:
+            try:
+                return bool(page.evaluate("""(selector) => {
+                    const el = document.querySelector(selector);
+                    if (!el) return false;
+                    const target = el.closest('[role="button"], button, a') || el;
+                    target.scrollIntoView({block: 'center'});
+                    target.click();
+                    return true;
+                }""", sel))
+            except Exception:
+                return False
+        return False
+
+
+def _read_hh_profile_boost_dom_state(page) -> dict:
+    """Структурно (строго по data-qa) читает список резюме и доступных кнопок поднятия на /applicant/profile/me."""
+    try:
+        return page.evaluate("""() => {
+            const isVis = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                const cs = window.getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0';
+            };
+            const titles = Array.from(document.querySelectorAll('[data-qa="resume-title"]')).filter(isVis);
+            const btns = Array.from(document.querySelectorAll('[data-qa="resume-update-button"]')).filter(isVis);
+            return {
+                resumes_count: titles.length,
+                update_buttons_count: btns.length,
+            };
+        }""")
+    except Exception:
+        return {"resumes_count": 0, "update_buttons_count": 0}
+
+
+def _boost_resumes_on_profile_page(
+    get_valid_page,
+    llm_client,
+    model_name: str,
+    vision_model: Optional[str] = None,
+    now_fn=datetime.now,
+    profile_url: str = HH_PROFILE_RESUMES_URL,
+) -> dict:
+    """Запасной путь поднятия резюме через страницу профиля (/applicant/profile/me)."""
+    nav_ok, page, nav_reason = browser_resilience.navigate_and_verify(
+        get_valid_page,
+        profile_url,
+        max_attempts=2,
+        timeout_ms=45000,
+        commit_fallback=True,
+        wait_until="commit",
+        wait_selector=HH_PROFILE_READY_SELECTOR,
+        hydration_timeout_sec=15,
+        label="профиль HH (поднятие резюме)",
+    )
+    if not nav_ok or not page:
+        return {"status": "error", "reason": f"Не удалось открыть профиль HH: {nav_reason}"}
+
+    try:
+        page.wait_for_timeout(1500)
+        check_and_solve_captcha(page)
+        dismiss_hh_promo_or_survey_modal(page, llm_client, model_name)
+    except Exception:
+        pass
+
+    dom_before = _read_hh_profile_boost_dom_state(page)
+    clicked_count = 0
+    touch_http_ok = False
+
+    def _on_profile_resp(resp):
+        nonlocal touch_http_ok
+        try:
+            u = (resp.url or "").lower()
+            if resp.request.method == "POST" and resp.status in (200, 204):
+                if any(p in u for p in ("/resume/batch_update", "/resumes/touch", "/resume/touch", "resume_update")):
+                    touch_http_ok = True
+        except Exception:
+            pass
+
+    try:
+        page.on("response", _on_profile_resp)
+    except Exception:
+        pass
+
+    try:
+        if dom_before["update_buttons_count"] > 0:
+            max_clicks = min(15, dom_before["update_buttons_count"] + 2)
+            for _ in range(max_clicks):
+                cur_state = _read_hh_profile_boost_dom_state(page)
+                before_n = cur_state["update_buttons_count"]
+                if before_n <= 0:
+                    break
+                btn_loc = page.locator('[data-qa="resume-update-button"]').first
+                try:
+                    btn_loc.scroll_into_view_if_needed(timeout=2000)
+                    btn_loc.click(timeout=4000)
+                except Exception:
+                    try:
+                        page.evaluate("""() => {
+                            const el = document.querySelector('[data-qa="resume-update-button"]');
+                            if (el) { el.scrollIntoView({block: 'center'}); el.click(); }
+                        }""")
+                    except Exception:
+                        break
+                clicked_count += 1
+                for _w in range(6):
+                    page.wait_for_timeout(500)
+                    after_n = _read_hh_profile_boost_dom_state(page)["update_buttons_count"]
+                    if after_n < before_n:
+                        break
+                if _read_hh_profile_boost_dom_state(page)["update_buttons_count"] >= before_n:
+                    break
+    finally:
+        try:
+            page.remove_listener("response", _on_profile_resp)
+        except Exception:
+            pass
+
+    dom_after = _read_hh_profile_boost_dom_state(page)
+    vis = verify_hh_resume_boost_visually(
+        page=page,
+        client=llm_client,
+        vision_model=vision_model,
+        page_context="profile_after_click" if clicked_count > 0 else "profile_cooldown_check",
+    )
+    now_dt = now_fn()
+    vision_ok = bool(vis.get("checked") and vis.get("confirmed_boosted") is True)
+
+    if clicked_count > 0:
+        dom_ok = (dom_after["update_buttons_count"] == 0) or touch_http_ok
+        if vision_ok or (not vis.get("checked") and dom_ok):
+            next_dt = compute_next_hh_resume_boost_at(
+                now=now_dt,
+                boosted_just_now=True,
+                next_boost_in_minutes=vis.get("next_boost_in_minutes"),
+                next_boost_time_hhmm=vis.get("next_boost_time_hhmm"),
+            )
+            db.save_hh_resume_boost_state(
+                last_boost_at=now_dt.isoformat(),
+                next_boost_at=next_dt.isoformat(),
+                status="boosted",
+                reason=vis.get("reason") or f"Поднято на странице профиля (кликов: {clicked_count})",
+                extra={
+                    "source": "profile",
+                    "clicked_count": clicked_count,
+                    "vision_confirmed": vision_ok,
+                    "http_confirmed": touch_http_ok,
+                },
+            )
+            print(
+                f"[HH Поднятие резюме] Резюме подняты через профиль (кликов: {clicked_count}, "
+                f"Vision: {'да' if vision_ok else 'н/д'}). Следующее поднятие после {next_dt.strftime('%H:%M')}."
+            )
+            return {
+                "status": "boosted",
+                "source": "profile",
+                "confirmed_by_vision": vision_ok,
+                "next_boost_at": next_dt.isoformat(),
+            }
+        return {
+            "status": "unconfirmed",
+            "source": "profile",
+            "reason": vis.get("reason") or "Поднятие через профиль не подтверждено",
+        }
+
+    if dom_after["resumes_count"] > 0 and dom_after["update_buttons_count"] == 0:
+        if vision_ok or not vis.get("checked"):
+            next_dt = compute_next_hh_resume_boost_at(
+                now=now_dt,
+                boosted_just_now=False,
+                next_boost_in_minutes=vis.get("next_boost_in_minutes"),
+                next_boost_time_hhmm=vis.get("next_boost_time_hhmm"),
+            )
+            db.save_hh_resume_boost_state(
+                next_boost_at=next_dt.isoformat(),
+                status="cooldown_active",
+                reason=vis.get("reason") or "Активен кулдаун поднятия на странице профиля",
+                extra={"source": "profile", "vision_confirmed": vision_ok},
+            )
+            print(
+                f"[HH Поднятие резюме] Резюме уже на кулдауне (профиль, Vision: {'да' if vision_ok else 'н/д'}). "
+                f"Следующее поднятие после {next_dt.strftime('%H:%M')}."
+            )
+            return {
+                "status": "cooldown_active",
+                "source": "profile",
+                "confirmed_by_vision": vision_ok,
+                "next_boost_at": next_dt.isoformat(),
+            }
+
+    return {
+        "status": "error",
+        "source": "profile",
+        "reason": vis.get("reason") or "Не найдены резюме или статус поднятия на странице профиля",
+    }
+
+
+def ensure_hh_resumes_boosted(
+    get_valid_page,
+    llm_client,
+    model_name: str,
+    vision_model: Optional[str] = None,
+    force: bool = False,
+    now_fn=datetime.now,
+    home_url: str = HH_HOME_URL,
+    profile_url: str = HH_PROFILE_RESUMES_URL,
+    check_auth: bool = True,
+) -> dict:
+    """
+    Перед началом поиска вакансий на hh.ru проверяет 4-часовой таймер поднятия резюме в SQLite.
+    Если интервал истёк (или таймер ещё не записан) — открывает главную hh.ru, нажимает карточку
+    поднятия резюме в левом столбце (при отсутствии — запасной путь /applicant/profile/me),
+    подтверждает результат через DOM + Vision AI и сохраняет время следующего поднятия.
+    При сбое не блокирует этап поиска вакансий (логирует предупреждение и регистрирует инцидент).
+    """
+    should_run, next_dt, check_reason = should_attempt_hh_resume_boost(now=now_fn(), force=force)
+    if not should_run:
+        print(f"[HH Поднятие резюме] Пропуск: {check_reason}.")
+        return {
+            "status": "skipped_cooldown",
+            "next_boost_at": next_dt.isoformat() if next_dt else "",
+            "reason": check_reason,
+            "auth_verified": False,
+        }
+
+    print(f"[HH Поднятие резюме] Проверяем возможность поднятия резюме ({check_reason})...")
+    update_stream(action="Поднятие резюме на HH.ru...", url=home_url, title="Поднятие резюме HH")
+
+    nav_ok, page, nav_reason = browser_resilience.navigate_and_verify(
+        get_valid_page,
+        home_url,
+        max_attempts=2,
+        timeout_ms=45000,
+        commit_fallback=True,
+        wait_until="commit",
+        wait_selector=HH_HOME_READY_SELECTOR,
+        hydration_timeout_sec=15,
+        label="главная HH (поднятие резюме)",
+    )
+    if not nav_ok or not page:
+        reason = f"Не удалось загрузить главную hh.ru для поднятия резюме: {nav_reason}"
+        print(f"[HH Поднятие резюме] {reason}. Переходим к поиску вакансий.")
+        try:
+            error_reporter.report_failure_incident(
+                platform="hh",
+                source_file="search_and_apply.py",
+                function_name="ensure_hh_resumes_boosted",
+                error_code="hh_resume_boost_nav_failed",
+                error_message=reason,
+                url=home_url,
+            )
+        except Exception:
+            pass
+        return {"status": "error", "reason": reason, "auth_verified": False}
+
+    try:
+        page.wait_for_timeout(1500)
+        check_and_solve_captcha(page)
+    except Exception as e_cap:
+        print(f"[HH Поднятие резюме] Предупреждение при проверке капчи: {e_cap}")
+
+    auth_verified = False
+    if check_auth:
+        try:
+            from auth.auth_verifier import check_hh_structure, AuthState
+            hh_auth = check_hh_structure(page)
+            if hh_auth and hh_auth.status == AuthState.LOGIN_REQUIRED:
+                return {"status": "auth_required", "auth_verified": False}
+            if hh_auth and hh_auth.status == AuthState.LOGGED_IN:
+                auth_verified = True
+        except Exception:
+            pass
+
+    try:
+        dismiss_hh_promo_or_survey_modal(page, llm_client, model_name)
+    except Exception:
+        pass
+
+    dom_state = _read_hh_home_boost_dom_state(page)
+
+    # Ветка A: карточка «Поднимите резюме в поиске» доступна на главной
+    if dom_state["has_update_card"]:
+        batch_update_ok = False
+
+        def _on_home_resp(resp):
+            nonlocal batch_update_ok
+            try:
+                u = (resp.url or "").lower()
+                if resp.request.method == "POST" and resp.status in (200, 204):
+                    if any(p in u for p in ("/resume/batch_update", "/resumes/touch", "/resume/touch")):
+                        batch_update_ok = True
+            except Exception:
+                pass
+
+        try:
+            page.on("response", _on_home_resp)
+        except Exception:
+            pass
+
+        last_vis = {}
+        try:
+            for attempt in range(2):
+                clicked = _click_hh_home_boost_card(page, attempt=attempt)
+                if not clicked:
+                    break
+                post_dom = dom_state
+                for _w in range(10):
+                    page.wait_for_timeout(500)
+                    post_dom = _read_hh_home_boost_dom_state(page)
+                    if (
+                        batch_update_ok
+                        or not post_dom["has_update_card"]
+                        or post_dom["has_autoupdate_card"]
+                        or post_dom["has_toast"]
+                    ):
+                        break
+
+                last_vis = verify_hh_resume_boost_visually(
+                    page=page,
+                    client=llm_client,
+                    vision_model=vision_model,
+                    page_context="home_after_click",
+                )
+                vision_ok = bool(last_vis.get("checked") and last_vis.get("confirmed_boosted") is True)
+                dom_ok = (not post_dom["has_update_card"]) and (
+                    post_dom["has_autoupdate_card"] or batch_update_ok or post_dom["has_toast"]
+                )
+
+                if vision_ok or (not last_vis.get("checked") and dom_ok):
+                    now_dt = now_fn()
+                    next_dt = compute_next_hh_resume_boost_at(
+                        now=now_dt,
+                        boosted_just_now=True,
+                        next_boost_in_minutes=last_vis.get("next_boost_in_minutes"),
+                        next_boost_time_hhmm=last_vis.get("next_boost_time_hhmm"),
+                    )
+                    db.save_hh_resume_boost_state(
+                        last_boost_at=now_dt.isoformat(),
+                        next_boost_at=next_dt.isoformat(),
+                        status="boosted",
+                        reason=last_vis.get("reason") or post_dom.get("toast_text") or "Резюме поднято с главной HH",
+                        extra={
+                            "source": "home",
+                            "vision_confirmed": vision_ok,
+                            "http_confirmed": batch_update_ok,
+                        },
+                    )
+                    print(
+                        f"[HH Поднятие резюме] Резюме успешно поднято (Vision: {'да' if vision_ok else 'н/д'}, "
+                        f"HTTP: {'200' if batch_update_ok else 'н/д'}). Следующее поднятие после {next_dt.strftime('%H:%M')}."
+                    )
+                    return {
+                        "status": "boosted",
+                        "source": "home",
+                        "confirmed_by_vision": vision_ok,
+                        "http_confirmed": batch_update_ok,
+                        "next_boost_at": next_dt.isoformat(),
+                        "auth_verified": auth_verified,
+                    }
+
+                if attempt == 0:
+                    try:
+                        check_and_solve_captcha(page)
+                        dismiss_hh_promo_or_survey_modal(page, llm_client, model_name)
+                    except Exception:
+                        pass
+                    dom_retry = _read_hh_home_boost_dom_state(page)
+                    if not dom_retry["has_update_card"] and dom_retry["has_autoupdate_card"]:
+                        dom_state = dom_retry
+                        break
+        finally:
+            try:
+                page.remove_listener("response", _on_home_resp)
+            except Exception:
+                pass
+
+        print(
+            f"[HH Поднятие резюме] Главная не подтвердила поднятие ({last_vis.get('reason') or 'нет сигнала'}), "
+            f"проверяем запасной путь через профиль..."
+        )
+        fb_res = _boost_resumes_on_profile_page(
+            get_valid_page=get_valid_page,
+            llm_client=llm_client,
+            model_name=model_name,
+            vision_model=vision_model,
+            now_fn=now_fn,
+            profile_url=profile_url,
+        )
+        fb_res["auth_verified"] = auth_verified
+        if fb_res.get("status") not in ("boosted", "cooldown_active"):
+            try:
+                error_reporter.report_failure_incident(
+                    platform="hh",
+                    source_file="search_and_apply.py",
+                    function_name="ensure_hh_resumes_boosted",
+                    error_code="hh_resume_boost_unconfirmed",
+                    error_message=fb_res.get("reason") or "Не удалось подтвердить поднятие резюме HH",
+                    url=page.url if page else home_url,
+                    page=page,
+                )
+            except Exception:
+                pass
+        return fb_res
+
+    # Ветка B: на главной уже активен кулдаун (карточка платного автоподнятия — НЕ кликать!)
+    if dom_state["has_autoupdate_card"]:
+        vis = verify_hh_resume_boost_visually(
+            page=page,
+            client=llm_client,
+            vision_model=vision_model,
+            page_context="home_cooldown_check",
+        )
+        if vis.get("blocking_overlay"):
+            try:
+                check_and_solve_captcha(page)
+                dismiss_hh_promo_or_survey_modal(page, llm_client, model_name)
+                vis = verify_hh_resume_boost_visually(
+                    page=page,
+                    client=llm_client,
+                    vision_model=vision_model,
+                    page_context="home_cooldown_check_retry",
+                )
+            except Exception:
+                pass
+
+        now_dt = now_fn()
+        next_dt = compute_next_hh_resume_boost_at(
+            now=now_dt,
+            boosted_just_now=False,
+            next_boost_in_minutes=vis.get("next_boost_in_minutes"),
+            next_boost_time_hhmm=vis.get("next_boost_time_hhmm"),
+        )
+        vision_ok = bool(vis.get("checked") and vis.get("confirmed_boosted") is True)
+        db.save_hh_resume_boost_state(
+            next_boost_at=next_dt.isoformat(),
+            status="cooldown_active",
+            reason=vis.get("reason") or "Активен 4-часовой кулдаун на главной hh.ru",
+            extra={"source": "home", "vision_confirmed": vision_ok},
+        )
+        print(
+            f"[HH Поднятие резюме] Резюме уже подняты на сайте (Vision: {'да' if vision_ok else 'н/д'}). "
+            f"Следующее поднятие после {next_dt.strftime('%H:%M')}."
+        )
+        return {
+            "status": "cooldown_active",
+            "source": "home",
+            "confirmed_by_vision": vision_ok,
+            "next_boost_at": next_dt.isoformat(),
+            "auth_verified": auth_verified,
+        }
+
+    # Ветка C: ни одна из карточек не отображается на главной — пробуем профиль /applicant/profile/me
+    print("[HH Поднятие резюме] На главной нет карточки поднятия — проверяем страницу «Мои резюме»...")
+    fb_res = _boost_resumes_on_profile_page(
+        get_valid_page=get_valid_page,
+        llm_client=llm_client,
+        model_name=model_name,
+        vision_model=vision_model,
+        now_fn=now_fn,
+        profile_url=profile_url,
+    )
+    fb_res["auth_verified"] = auth_verified
+    if fb_res.get("status") not in ("boosted", "cooldown_active"):
+        print(f"[HH Поднятие резюме] Не удалось поднять/подтвердить резюме: {fb_res.get('reason')}. Продолжаем поиск.")
+        try:
+            error_reporter.report_failure_incident(
+                platform="hh",
+                source_file="search_and_apply.py",
+                function_name="ensure_hh_resumes_boosted",
+                error_code="hh_resume_boost_not_found",
+                error_message=fb_res.get("reason") or "Карточка и кнопки поднятия резюме HH не найдены",
+                url=page.url if page else profile_url,
+                page=page,
+            )
+        except Exception:
+            pass
+    return fb_res
+
+
 def main():
     cfg = load_json(CONFIG_PATH)
     qa_cfg = load_json(QA_PATH)
@@ -2719,6 +3346,30 @@ def main():
             return
 
         checked_hh_auth = False
+
+        if "--no-boost" not in sys.argv:
+            try:
+                boost_res = ensure_hh_resumes_boosted(
+                    get_valid_page=get_valid_page,
+                    llm_client=llm_client,
+                    model_name=cfg.get("model_name", "qwen/qwen3.5-9b"),
+                    vision_model=cfg.get("vision_model"),
+                    force="--force-boost" in sys.argv,
+                )
+                if boost_res.get("status") == "auth_required":
+                    print("[AUTH_REQUIRED] hh")
+                    print("[HH.RU] Вы не авторизованы на hh.ru — нажмите кнопку «Логин» рядом с этапом.")
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+                    sys.exit(3)
+                if boost_res.get("auth_verified"):
+                    checked_hh_auth = True
+            except SystemExit:
+                raise
+            except Exception as e_boost:
+                print(f"[HH Поднятие резюме] Ошибка шага поднятия: {e_boost}. Переходим к поиску вакансий...")
 
         for query in queries:
             print(f"\n Поиск вакансий по запросу: '{query}'")
