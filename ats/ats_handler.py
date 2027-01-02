@@ -989,6 +989,21 @@ def _run_ats_queue_internal(
                         reason=outcome.reason,
                     )
 
+                elif outcome.status == "blocked_antibot":
+                    print(f"[Router] Антибот-защита (HTTP 403): {final_comp} — {final_title}. Переносим в «Неуспешные отклики» для ручного отклика.")
+                    update_stream(action=f"Антибот (HTTP 403) — в Неуспешные: {final_comp}", url=log_url, page=ctx_mgr.page)
+                    db.mark_queue_item_status(q_id, "failed", outcome.reason, report_incident=False)
+                    db.enqueue_failed_application(
+                        source=item_src or "external",
+                        url=log_url,
+                        title=final_title,
+                        company=final_comp,
+                        cover_letter=final_letter,
+                        score=final_score,
+                        lang=final_lang,
+                        reason=outcome.reason,
+                    )
+
                 else:
                     fail_count = db.bump_queue_item_fail_count(q_id)
                     if fail_count < 2:
@@ -996,9 +1011,19 @@ def _run_ats_queue_internal(
                         update_stream(action=f"Сбой ({final_comp}): попытка {fail_count} — элемент остаётся в очереди", url=log_url, page=ctx_mgr.page)
                         db.mark_queue_item_status(q_id, "pending", outcome.reason)
                     else:
-                        print(f"[Router] Отклик не выполнен повторно ({outcome.status}, сбой {fail_count}): {outcome.reason}. Убираем из очереди (failed).")
-                        update_stream(action=f"Отклик не завершен ({final_comp}): {outcome.reason[:60]}", url=log_url, page=ctx_mgr.page)
+                        print(f"[Router] Отклик не выполнен повторно ({outcome.status}, сбой {fail_count}): {outcome.reason}. Переносим в «Неуспешные отклики».")
+                        update_stream(action=f"Отклик не завершен ({final_comp}) — перенесён в Неуспешные", url=log_url, page=ctx_mgr.page)
                         db.mark_queue_item_status(q_id, "failed", outcome.reason)
+                        db.enqueue_failed_application(
+                            source=item_src or "external",
+                            url=log_url,
+                            title=final_title,
+                            company=final_comp,
+                            cover_letter=final_letter,
+                            score=final_score,
+                            lang=final_lang,
+                            reason=outcome.reason,
+                        )
 
             except Exception as e_ats:
                 fail_count = db.bump_queue_item_fail_count(q_id)
@@ -1006,8 +1031,18 @@ def _run_ats_queue_internal(
                     print(f"Ошибка отклика ATS {ext_url} (сбой {fail_count}): {e_ats}. Первый сбой — оставляем в очереди pending.")
                     db.mark_queue_item_status(q_id, "pending", str(e_ats))
                 else:
-                    print(f"Ошибка отклика ATS {ext_url} (повторно, сбой {fail_count}): {e_ats}. Убираем из очереди (failed).")
+                    print(f"Ошибка отклика ATS {ext_url} (повторно, сбой {fail_count}): {e_ats}. Переносим в «Неуспешные отклики».")
                     db.mark_queue_item_status(q_id, "failed", str(e_ats))
+                    db.enqueue_failed_application(
+                        source=item_src or "external",
+                        url=ext_url or v_url,
+                        title=v_title,
+                        company=v_comp,
+                        cover_letter=c_letter,
+                        score=int(item.get("score") or 7),
+                        lang=item_lang,
+                        reason=str(e_ats),
+                    )
 
             ctx_mgr.close_extra_tabs()
     finally:

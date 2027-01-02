@@ -1198,11 +1198,103 @@ def add_to_multichannel_queue(
     }
     return enqueue_multichannel_items([item], source=source)
 
+_TRACKING_QUERY_PARAMS = frozenset({
+    "ysclid", "fbclid", "gclid", "dclid", "yclid", "msclkid", "mc_cid", "mc_eid",
+    "ref", "source", "coref", "iis", "iisn", "gh_src", "lever-source",
+    "trk", "trkinfo", "trackingid", "refid", "midtoken", "lipi",
+})
+
+
+def canonical_ats_queue_target(url: Optional[str]) -> str:
+    """Нормализует URL для дедупликации очереди ATS/failed без потери ID вакансии в query.
+
+    Для известных площадок делегирует в canonical_url(). Для внешних ATS удаляет только
+    трекинг-параметры (utm_*, ysclid, fbclid, __cf_chl_*, source, ref и т.п.), сохраняя
+    значимые идентификаторы вакансии (jobSeqNo, company, gh_jid, id и т.д.).
+    """
+    if not url:
+        return ""
+    u = str(url).strip()
+    if not u:
+        return ""
+    if re.search(
+        r'/vacancy/\d+|jobs/view/\d+|linkedin\.com/.*?(?:urn:li:activity:|posts/[^?#]+-)\d{15,22}|'
+        r'getmatch\.ru/vacancies/\d+|career\.habr\.com/vacancies/\d+',
+        u,
+        flags=re.IGNORECASE,
+    ):
+        return canonical_url(u)
+
+    try:
+        from urllib.parse import urlsplit, parse_qsl, urlencode
+        parts = urlsplit(u)
+        if not parts.netloc:
+            return canonical_url(u)
+        host = re.sub(r'^www\.', '', parts.netloc.lower())
+        path = re.sub(r'/+', '/', parts.path or '').rstrip('/').lower()
+        kept_params = []
+        for k, v in parse_qsl(parts.query, keep_blank_values=False):
+            kl = k.lower().strip()
+            if (
+                kl.startswith("utm_")
+                or kl.startswith("__cf_chl_")
+                or kl in _TRACKING_QUERY_PARAMS
+            ):
+                continue
+            kept_params.append((kl, v.strip()))
+        kept_params.sort()
+        q_str = urlencode(kept_params)
+        return f"ats://{host}{path}?{q_str}" if q_str else f"ats://{host}{path}"
+    except Exception:
+        return canonical_url(u)
+
+
+def _normalize_contact_dedup_key(channel_type: str, target: str) -> str:
+    t = (target or "").strip()
+    if not t:
+        return ""
+    if channel_type == "ats":
+        return canonical_ats_queue_target(t)
+    if channel_type == "email":
+        return t.lower()
+    if channel_type == "telegram":
+        tl = t.lower()
+        if "t.me/" in tl:
+            tl = tl.split("t.me/", 1)[-1].split("?", 1)[0].strip("/")
+        elif "telegram.me/" in tl:
+            tl = tl.split("telegram.me/", 1)[-1].split("?", 1)[0].strip("/")
+        return tl.lstrip("@").strip()
+    return t.lower()
+
+
 def enqueue_multichannel_items(items: List[Dict[str, Any]], source: str = "hirify") -> int:
-    """Добавляет контакты в персистентную очередь многоканальной отправки."""
+    """Добавляет контакты в персистентную очередь многоканальной отправки с дедупликацией по каноническому target."""
     now_iso = datetime.now().isoformat()
     inserted = 0
     with get_connection() as conn:
+        active_keys: Dict[str, set] = {"telegram": set(), "email": set(), "ats": set()}
+        exact_pending: Dict[str, set] = {"telegram": set(), "email": set(), "ats": set()}
+        for row in conn.execute(
+            """
+            SELECT source, channel_type, target, vac_url, status
+            FROM multichannel_queue
+            WHERE status IN ('pending', 'manual', 'sent', 'skipped_auth')
+            """
+        ).fetchall():
+            ch = row["channel_type"]
+            st = row["status"]
+            tgt = row["target"] or ""
+            if ch in active_keys:
+                key = _normalize_contact_dedup_key(ch, tgt)
+                if key:
+                    active_keys[ch].add(key)
+                if st == "pending":
+                    exact_pending[ch].add((row["source"] or "", tgt, row["vac_url"] or ""))
+            elif ch == "failed" and st in ("pending", "manual"):
+                key = canonical_ats_queue_target(tgt or row["vac_url"] or "")
+                if key:
+                    active_keys["ats"].add(key)
+
         for it in items:
             title = it.get("title", "")
             comp = it.get("company", "")
@@ -1211,51 +1303,32 @@ def enqueue_multichannel_items(items: List[Dict[str, Any]], source: str = "hirif
             score = it.get("score", 0)
             lang = it.get("lang", "ru")
             vac_url = it.get("vac_url", "")
-            
-            for tg in it.get("telegrams", []):
-                clean_tg = tg.strip()
-                if clean_tg:
+
+            for ch, raw_list in (
+                ("telegram", it.get("telegrams", [])),
+                ("email", it.get("emails", [])),
+                ("ats", it.get("external_urls", [])),
+            ):
+                for raw_target in raw_list:
+                    clean_target = (raw_target or "").strip()
+                    if not clean_target:
+                        continue
+                    dedup_key = _normalize_contact_dedup_key(ch, clean_target)
+                    exact_sig = (source, clean_target, vac_url)
+                    if dedup_key and dedup_key in active_keys[ch] and exact_sig not in exact_pending[ch]:
+                        continue
                     try:
                         conn.execute("""
                             INSERT INTO multichannel_queue (source, channel_type, target, vac_url, title, company, cover_letter, pdf_path, score, lang, status, created_at, updated_at)
-                            VALUES (?, 'telegram', ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                             ON CONFLICT(source, channel_type, target, vac_url) DO UPDATE SET
                                 cover_letter = excluded.cover_letter,
                                 updated_at = excluded.updated_at
                             WHERE multichannel_queue.status NOT IN ('sent', 'manual', 'dismissed', 'skipped_auth')
-                        """, (source, clean_tg, vac_url, title, comp, cov, pdf, score, lang, now_iso, now_iso))
-                        inserted += 1
-                    except Exception:
-                        pass
-            
-            for em in it.get("emails", []):
-                clean_em = em.strip()
-                if clean_em:
-                    try:
-                        conn.execute("""
-                            INSERT INTO multichannel_queue (source, channel_type, target, vac_url, title, company, cover_letter, pdf_path, score, lang, status, created_at, updated_at)
-                            VALUES (?, 'email', ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-                            ON CONFLICT(source, channel_type, target, vac_url) DO UPDATE SET
-                                cover_letter = excluded.cover_letter,
-                                updated_at = excluded.updated_at
-                            WHERE multichannel_queue.status NOT IN ('sent', 'manual', 'dismissed', 'skipped_auth')
-                        """, (source, clean_em, vac_url, title, comp, cov, pdf, score, lang, now_iso, now_iso))
-                        inserted += 1
-                    except Exception:
-                        pass
-                        
-            for ats_u in it.get("external_urls", []):
-                clean_ats = ats_u.strip()
-                if clean_ats:
-                    try:
-                        conn.execute("""
-                            INSERT INTO multichannel_queue (source, channel_type, target, vac_url, title, company, cover_letter, pdf_path, score, lang, status, created_at, updated_at)
-                            VALUES (?, 'ats', ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-                            ON CONFLICT(source, channel_type, target, vac_url) DO UPDATE SET
-                                cover_letter = excluded.cover_letter,
-                                updated_at = excluded.updated_at
-                            WHERE multichannel_queue.status NOT IN ('sent', 'manual', 'dismissed', 'skipped_auth')
-                        """, (source, clean_ats, vac_url, title, comp, cov, pdf, score, lang, now_iso, now_iso))
+                        """, (source, ch, clean_target, vac_url, title, comp, cov, pdf, score, lang, now_iso, now_iso))
+                        if dedup_key:
+                            active_keys[ch].add(dedup_key)
+                        exact_pending[ch].add(exact_sig)
                         inserted += 1
                     except Exception:
                         pass
@@ -1315,7 +1388,7 @@ def enqueue_failed_application(
     if not clean_url or not clean_url.lower().startswith(("http://", "https://")):
         return False
 
-    canon = canonical_url(clean_url)
+    canon = canonical_ats_queue_target(clean_url)
     src = (source or "external").strip().lower() or "external"
     now_iso = datetime.now().isoformat()
 
@@ -1324,7 +1397,7 @@ def enqueue_failed_application(
             "SELECT id, vac_url, target, status FROM multichannel_queue WHERE channel_type = 'failed'"
         ).fetchall()
         for row in existing_rows:
-            row_canon = canonical_url(row["vac_url"] or row["target"] or "")
+            row_canon = canonical_ats_queue_target(row["vac_url"] or row["target"] or "")
             if row_canon and row_canon == canon:
                 if row["status"] in ("sent", "manual", "dismissed", "skipped_auth"):
                     return False
@@ -1363,7 +1436,7 @@ def resolve_failed_queue_items_by_url(url: str) -> int:
     clean_url = (url or "").strip()
     if not clean_url:
         return 0
-    canon = canonical_url(clean_url)
+    canon = canonical_ats_queue_target(clean_url)
     now_iso = datetime.now().isoformat()
     updated = 0
     with get_connection() as conn:
@@ -1371,7 +1444,7 @@ def resolve_failed_queue_items_by_url(url: str) -> int:
             "SELECT id, vac_url, target FROM multichannel_queue WHERE channel_type = 'failed' AND status IN ('pending', 'failed')"
         ).fetchall()
         for row in rows:
-            row_canon = canonical_url(row["vac_url"] or row["target"] or "")
+            row_canon = canonical_ats_queue_target(row["vac_url"] or row["target"] or "")
             if row_canon and row_canon == canon:
                 conn.execute(
                     "UPDATE multichannel_queue SET status = 'sent', error_msg = NULL, updated_at = ? WHERE id = ?",
@@ -1442,12 +1515,17 @@ def set_queue_item_manual(item_id: int, is_manual: bool = True) -> Optional[Dict
         row = cur.fetchone()
         return dict(row) if row else None
 
-def mark_queue_item_status(item_id: int, status: str, error_msg: Optional[str] = None):
+def mark_queue_item_status(
+    item_id: int,
+    status: str,
+    error_msg: Optional[str] = None,
+    report_incident: bool = True,
+):
     """Обновляет статус элемента очереди (sent, failed, manual, pending) и фиксирует сбои в error_reporter."""
     now_iso = datetime.now().isoformat()
     row_info = None
     with get_connection() as conn:
-        if (status or "").strip().lower() == "failed":
+        if report_incident and (status or "").strip().lower() == "failed":
             row_info = conn.execute(
                 "SELECT source, channel_type, target, vac_url, title, company FROM multichannel_queue WHERE id = ?",
                 (item_id,),
@@ -1458,7 +1536,7 @@ def mark_queue_item_status(item_id: int, status: str, error_msg: Optional[str] =
             WHERE id = ?
         """, (status, error_msg, now_iso, item_id))
 
-    if row_info and (status or "").strip().lower() == "failed":
+    if report_incident and row_info and (status or "").strip().lower() == "failed":
         try:
             from core import error_reporter
             ch = row_info["channel_type"] or "deferred"

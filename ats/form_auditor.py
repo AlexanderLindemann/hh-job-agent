@@ -3298,6 +3298,17 @@ def verify_microbatch_visually(
         else ""
     )
 
+    long_text_instruction = (
+        "\nLONG TEXT / TEXTAREA RULE: A multiline <textarea> or long description/cover-letter field only displays a few scrolled lines in the screenshot (either the beginning or the tail of the text). "
+        "If `dom_status` is `DONE`/`DOM_CHANGED`, there is NO red validation error or character-limit overflow warning on that field, and the box visibly contains non-empty text consistent with `intended_value` (even if truncated/scrolled), classify it as `'confirmed'` — NEVER mark it `'unconfirmed'` solely because the rest of the paragraph is scrolled out of view!"
+        if any(
+            str(a.get("action") or "").upper() == "TEXT_FILL"
+            and len(str(a.get("intended_value") or "")) >= 80
+            for a in compact_actions
+        )
+        else ""
+    )
+
     group_section = ""
     group_schema = ""
     if checkbox_group_contexts:
@@ -3319,7 +3330,7 @@ def verify_microbatch_visually(
     v_prompt = f"""You are a concise visual verification auditor for a web form automation agent.
 Look at the screenshot(s) and verify the results of the last micro-batch of actions:
 {json.dumps(compact_actions, ensure_ascii=False)}
-{zoom_instruction}{upload_instruction}{group_section}
+{zoom_instruction}{upload_instruction}{long_text_instruction}{group_section}
 
 Check visually:
 1. "page_state":

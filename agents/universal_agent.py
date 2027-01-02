@@ -168,6 +168,7 @@ EXTRACT_DOM_JS = """(startId) => {
 
     const items = [];
     const itemNodes = [];
+    const _docForms = Array.from(document.forms || []);
     let idx = startId;
 
     function isNodeVisible(node) {
@@ -1307,6 +1308,10 @@ EXTRACT_DOM_JS = """(startId) => {
             hintText = descParts.join(' ').slice(0, 120);
         }
 
+        const _ownerForm = el.form || (el.closest ? el.closest('form') : null);
+        const _formIdxRaw = _ownerForm ? _docForms.indexOf(_ownerForm) : -1;
+        const formIndex = _formIdxRaw >= 0 ? _formIdxRaw : null;
+
         items.push({
             id: idx,
             tag: tag,
@@ -1321,6 +1326,7 @@ EXTRACT_DOM_JS = """(startId) => {
             hint: hintText,
             maxLength: maxLen,
             domKey: domKey,
+            formIndex: formIndex,
             expanded: isExpanded,
             checked: isChecked || optionSelected,
             disabled: isDisabled,
@@ -2693,6 +2699,7 @@ def run_universal_react_agent(
     if entry_url_norm:
         checked_discovered_urls.add(entry_url_norm)
     any_form_filled = False
+    has_interacted_with_form = False
     used_playbooks: Dict[str, Dict[str, Any]] = {}
     playbook_cache_by_domain: Dict[str, Optional[Dict[str, Any]]] = {}
 
@@ -2723,7 +2730,83 @@ def run_universal_react_agent(
     last_submit_rejected = False
     last_submit_had_validation_errors = False
     last_submit_diff_texts: List[str] = []
+    last_submit_net_errors: List[str] = []
     prev_has_form_inputs: Optional[bool] = None
+
+    def _scope_items_to_form(items_list: List[dict], btn_el: Optional[dict]) -> List[dict]:
+        """Ограничивает список незаполненных полей/ошибок той же <form>, что и кнопка Submit (если у кнопки есть formIndex)."""
+        btn_fi = btn_el.get("formIndex") if isinstance(btn_el, dict) else None
+        if btn_fi is None:
+            return list(items_list)
+        return [it for it in items_list if it.get("formIndex") in (btn_fi, None)]
+
+    def _attach_post_submit_diagnostics(page_obj):
+        """Вешает временные слушатели XHR/fetch ошибок (HTTP >= 400) и console/pageerror на момент Submit."""
+        captured: List[str] = []
+        if not page_obj or not hasattr(page_obj, "on"):
+            return captured, (lambda: None)
+
+        def _on_response(resp):
+            try:
+                status_code = int(getattr(resp, "status", 0) or 0)
+                if status_code < 400:
+                    return
+                req = getattr(resp, "request", None)
+                res_type = (getattr(req, "resource_type", "") or "").lower()
+                method = (getattr(req, "method", "") or "GET").upper()
+                if res_type not in ("xhr", "fetch") and method not in ("POST", "PUT", "PATCH"):
+                    return
+                r_url = str(getattr(resp, "url", "") or "")[:90]
+                snippet = ""
+                try:
+                    body_txt = (resp.text() or "").strip().replace("\n", " ")
+                    if body_txt and not body_txt.lstrip().startswith("<!"):
+                        snippet = f" — {body_txt[:140]}"
+                except Exception:
+                    pass
+                entry = f"HTTP {status_code} {method} {r_url}{snippet}"
+                if entry not in captured and len(captured) < 8:
+                    # Приоритет сетевым HTTP-ответам (с URL и телом ответа) перед общими console-ошибками браузера
+                    captured.insert(0, entry)
+            except Exception:
+                pass
+
+        def _on_pageerror(err):
+            try:
+                msg = f"JS pageerror: {str(err)[:160]}"
+                if msg not in captured and len(captured) < 8:
+                    captured.append(msg)
+            except Exception:
+                pass
+
+        def _on_console(msg):
+            try:
+                if (getattr(msg, "type", "") or "").lower() != "error":
+                    return
+                txt = str(getattr(msg, "text", "") or "").strip()[:160]
+                if txt:
+                    entry = f"Console error: {txt}"
+                    if entry not in captured and len(captured) < 8:
+                        captured.append(entry)
+            except Exception:
+                pass
+
+        try:
+            page_obj.on("response", _on_response)
+            page_obj.on("pageerror", _on_pageerror)
+            page_obj.on("console", _on_console)
+        except Exception:
+            return captured, (lambda: None)
+
+        def _detach():
+            for ev_name, handler in (("response", _on_response), ("pageerror", _on_pageerror), ("console", _on_console)):
+                try:
+                    if hasattr(page_obj, "remove_listener"):
+                        page_obj.remove_listener(ev_name, handler)
+                except Exception:
+                    pass
+
+        return captured, _detach
     session_failed_strategies: Dict[Tuple[str, str], Set[str]] = {}
     vision_confirmed_fields: Dict[str, str] = {}
     vision_confirmed_meta: Dict[str, Dict[str, Any]] = {}
@@ -3536,9 +3619,9 @@ Respond strictly in valid JSON:
         should_check_proof = (
             step > 1 and (
                 (last_action == "submit" and active_page.url != last_url) or
-                (last_action == "advancing_click" and not has_form_inputs) or
-                (active_page.url != last_url and not has_form_inputs) or
-                (prev_has_form_inputs is True and not has_form_inputs) or
+                (has_interacted_with_form and last_action == "advancing_click" and not has_form_inputs) or
+                (has_interacted_with_form and active_page.url != last_url and not has_form_inputs) or
+                (has_interacted_with_form and prev_has_form_inputs is True and not has_form_inputs) or
                 (step == max_steps and last_action in ("submit", "advancing_click"))
             )
         )
@@ -3880,6 +3963,12 @@ Respond strictly in valid JSON:
             error_notice += (
                 "NEWLY APPEARED PAGE MESSAGE AFTER LAST SUBMIT (HIGHEST PRIORITY — READ THIS FIRST!):\n"
                 f"{diff_preview}\n"
+            )
+        if last_submit_net_errors and active_page.url == last_url and has_form_inputs:
+            net_preview = "\n".join(f"  * {e[:220]}" for e in last_submit_net_errors[:5])
+            error_notice += (
+                "POST-SUBMIT NETWORK / CONSOLE ERRORS DETECTED AFTER LAST SUBMIT:\n"
+                f"{net_preview}\n"
             )
         if last_submit_rejected and active_page.url == last_url and has_form_inputs:
             if last_submit_had_validation_errors or unfilled_req_sorted or error_items:
@@ -4699,6 +4788,9 @@ INTERACTIVE ELEMENTS:
                 last_submit_rejected = False
                 last_submit_had_validation_errors = False
                 last_submit_diff_texts = []
+                last_submit_net_errors = []
+            if filled_count > 0:
+                has_interacted_with_form = True
             if filled_count > 0 and (cur_url_norm != entry_url_norm or filled_count >= 2 or has_file_upload):
                 any_form_filled = True
             last_action = "batch_fill"
@@ -4766,6 +4858,8 @@ INTERACTIVE ELEMENTS:
         untried_submit_strats = [
             s for s in STRATEGY_DEFAULTS.get("SUBMIT_CLICK", []) if s not in failed_submit_strats
         ]
+        scoped_unfilled_req = _scope_items_to_form(unfilled_req_sorted, target_el)
+        scoped_error_items = _scope_items_to_form(error_items, target_el)
 
         if (
             is_final_submit
@@ -4776,13 +4870,17 @@ INTERACTIVE ELEMENTS:
             and has_form_inputs
             and (
                 last_submit_had_validation_errors
-                or unfilled_req_sorted
-                or error_items
+                or scoped_unfilled_req
+                or scoped_error_items
                 or (last_action == "submit" and not captcha_solved_this_step and not untried_submit_strats)
             )
         ):
-            missing_hint = topmost_req_str if unfilled_req_sorted else (
-                ", ".join(f"[{e['id']}] '{e.get('label')}'" for e in error_items[:4]) if error_items else "see Vision Feedback"
+            scoped_top_req_str = ", ".join(
+                f"[{e['id']}] '{(e.get('groupLabel') or e.get('label') or e.get('text') or '')[:45]}' (y={e.get('y')}px)"
+                for e in scoped_unfilled_req[:6]
+            )
+            missing_hint = scoped_top_req_str if scoped_unfilled_req else (
+                ", ".join(f"[{e['id']}] '{e.get('label')}'" for e in scoped_error_items[:4]) if scoped_error_items else "see Vision Feedback"
             )
             err_red = (
                 f"BLOCKED_REDUNDANT_SUBMIT: Site already rejected Submit on this form and no fields were fixed since then! "
@@ -4876,6 +4974,8 @@ INTERACTIVE ELEMENTS:
         single_executed_for_vision: Optional[List[Dict[str, Any]]] = None
         used_submit_strategy = ""
         submit_diff_before_ctx: Optional[Dict[str, Any]] = None
+        submit_net_errors: List[str] = []
+        detach_submit_diag = lambda: None
         is_single_form_action = (
             action in ("upload", "select", "fill", "check")
             or is_combobox
@@ -4932,6 +5032,7 @@ INTERACTIVE ELEMENTS:
                     )
                     if click_action_name == "SUBMIT_CLICK" and not dry_run:
                         submit_diff_before_ctx = _prepare_submit_visual_diff_before(active_page, eid)
+                        submit_net_errors, detach_submit_diag = _attach_post_submit_diagnostics(active_page)
                     click_res = execute_option_or_nav_click(
                         active_page, target_frame, loc, eid, target_el, str(val),
                         find_el_js=_FIND_AGENT_EL_JS,
@@ -4944,6 +5045,7 @@ INTERACTIVE ELEMENTS:
                         used_submit_strategy = click_res.strategy_id or ""
                     print(click_res.format_log_line())
                     if not click_res.ok:
+                        detach_submit_diag()
                         step_success = False
                         err_msg = click_res.detail[:80]
 
@@ -5057,6 +5159,10 @@ INTERACTIVE ELEMENTS:
                         pass
 
         except Exception as e_act:
+            try:
+                detach_submit_diag()
+            except Exception:
+                pass
             step_success = False
             err_msg = str(e_act)[:80]
             print(f"[Universal Agent] Ошибка исполнения {action} на id={eid}: {err_msg}")
@@ -5157,8 +5263,11 @@ INTERACTIVE ELEMENTS:
                 last_submit_rejected = False
                 last_submit_had_validation_errors = False
                 last_submit_diff_texts = []
-            if step_success and action in ("fill", "select", "check", "upload") and cur_url_norm != entry_url_norm:
-                any_form_filled = True
+                last_submit_net_errors = []
+            if step_success and action in ("fill", "select", "check", "upload"):
+                has_interacted_with_form = True
+                if cur_url_norm != entry_url_norm:
+                    any_form_filled = True
 
             handoff_res = _check_and_handoff_url(
                 active_page.url,
@@ -5186,8 +5295,16 @@ INTERACTIVE ELEMENTS:
             if is_final_submit and not dry_run:
                 print(f"[Universal Agent] Клик по кнопке отправки [{eid}] выполнен. Ожидаем ответ сайта и запускаем Post-submit аудит...")
                 update_stream(action="Заявка отправлена — проверка подтверждения нейросетью...", url=active_page.url, page=active_page)
-                active_page.wait_for_timeout(2500)
-                wait_for_page_hydration(active_page, timeout_sec=6, min_text_len=20)
+                try:
+                    active_page.wait_for_timeout(2500)
+                    wait_for_page_hydration(active_page, timeout_sec=6, min_text_len=20)
+                finally:
+                    try:
+                        detach_submit_diag()
+                    except Exception:
+                        pass
+                if submit_net_errors:
+                    print(f"[Post-Submit Network/Console] Зафиксированы ошибки после Submit: {submit_net_errors[:3]}")
 
                 post_wait_handoff = _check_and_handoff_url(
                     active_page.url,
@@ -5305,10 +5422,11 @@ INTERACTIVE ELEMENTS:
                             vision_confirmed_fields.clear()
                             vision_confirmed_meta.clear()
                         has_val_errs = bool(getattr(audit_res, "has_validation_errors", False))
-                        last_submit_had_validation_errors = bool(has_val_errs or unfilled_req_sorted or error_items)
+                        last_submit_had_validation_errors = bool(has_val_errs or scoped_unfilled_req or scoped_error_items)
                         if active_page.url == step_url_before and has_form_inputs:
                             last_submit_rejected = True
                         last_submit_diff_texts = list(newly_appeared_texts[:5])
+                        last_submit_net_errors = list(submit_net_errors[:5])
                         if not last_submit_had_validation_errors and used_submit_strategy:
                             session_failed_strategies.setdefault(
                                 (target_sig, "SUBMIT_CLICK"), set()
@@ -5319,10 +5437,31 @@ INTERACTIVE ELEMENTS:
                                     "SUBMIT_CLICK",
                                     used_submit_strategy,
                                     success=False,
-                                    error_text="submit did not advance form",
+                                    error_text=(submit_net_errors[0][:120] if submit_net_errors else "submit did not advance form"),
                                 )
                             except Exception:
                                 pass
+                            remaining_submit_strats = [
+                                s for s in STRATEGY_DEFAULTS.get("SUBMIT_CLICK", [])
+                                if s not in session_failed_strategies.get((target_sig, "SUBMIT_CLICK"), set())
+                            ]
+                            if not remaining_submit_strats and active_page.url == step_url_before:
+                                net_hint = f" ({submit_net_errors[0][:120]})" if submit_net_errors else ""
+                                abort_msg = f"Форма не приняла отправку после перебора всех стратегий Submit{net_hint}"
+                                print(f"[Universal Agent] Досрочная остановка: {abort_msg}")
+                                record_step(
+                                    step, thought, f"SUBMIT id={eid}", abort_msg, audit_reason,
+                                    action_type="submit", url_before=step_url_before, url_after=active_page.url,
+                                    has_form_before=has_form_inputs, errors_before=cur_errors_count,
+                                    element_meta=target_meta, step_success=False, opened_new_tab=opened_new_tab_this_step,
+                                )
+                                _finalize_playbook_learning(
+                                    client=client, model_name=model_name,
+                                    entry_url=entry_url, final_url=active_page.url,
+                                    trajectory_history=trajectory_history, used_playbooks=used_playbooks,
+                                    is_confirmed=False, dry_run=dry_run, steps_taken=step,
+                                )
+                                return False, abort_msg
                         if has_val_errs:
                             print(f"[Universal Agent] Сайт отклонил отправку (ошибки валидации) — передаём обратную связь агенту для исправления.")
                     if newly_appeared_texts:

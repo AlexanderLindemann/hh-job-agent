@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.llm import parse_general_json, safe_chat_completion
@@ -53,6 +54,31 @@ def _norm_tokens(s: str) -> List[str]:
     return [t for t in re.sub(r"[()]+", " ", (s or "").lower()).split() if t]
 
 
+_LLM_OPTIONS_CHUNK_SIZE = 150
+_LLM_OPTIONS_MAX_SCAN = 600
+_EXTRA_CHAR_FOLD = str.maketrans({
+    "đ": "d",
+    "Đ": "d",
+    "ø": "o",
+    "Ø": "o",
+    "ł": "l",
+    "Ł": "l",
+    "ß": "ss",
+    "æ": "ae",
+    "Æ": "ae",
+    "œ": "oe",
+    "Œ": "oe",
+})
+
+
+def _normalize_option_text(s: str) -> str:
+    """Нормализует текст опции со снятием диакритики (Đà Nẵng -> da nang, São Paulo -> sao paulo)."""
+    raw = (s or "").translate(_EXTRA_CHAR_FOLD)
+    decomposed = unicodedata.normalize("NFKD", raw)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return re.sub(r"\s+", " ", re.sub(r"[()]+", " ", stripped.lower())).strip()
+
+
 def _llm_pick_dropdown_option(
     client,
     model_name: str,
@@ -65,16 +91,29 @@ def _llm_pick_dropdown_option(
     """
     Использует локальную LLM для семантического сопоставления вопроса формы и запрошенного значения
     с реальными доступными опциями в открытом выпадающем списке.
+    Для длинных списков (>150 опций) сканирует чанками, не отбрасывая хвост списка.
     """
     if not client or not options:
         return {"matched_index": None, "search_hint": None, "reasoning": "No LLM client or options"}
 
-    numbered = "\n".join(f"[{idx}] {opt}" for idx, opt in enumerate(options[:80]))
     cand_block = (candidate_context or "")[:1500]
     qa_block = (qa_context or "")[:1500]
+    scan_opts = options[:_LLM_OPTIONS_MAX_SCAN]
+    last_result: Dict[str, Any] = {"matched_index": None, "search_hint": None, "reasoning": "No match found"}
 
-    prompt = f"""You are a precise semantic form-filling assistant for a job application dropdown.
-Select the SINGLE best matching option from the REAL AVAILABLE OPTIONS below.
+    for chunk_start in range(0, len(scan_opts), _LLM_OPTIONS_CHUNK_SIZE):
+        chunk = scan_opts[chunk_start:chunk_start + _LLM_OPTIONS_CHUNK_SIZE]
+        numbered = "\n".join(f"[{idx}] {opt}" for idx, opt in enumerate(chunk))
+        chunk_note = (
+            f" (part {chunk_start // _LLM_OPTIONS_CHUNK_SIZE + 1}/"
+            f"{(len(scan_opts) + _LLM_OPTIONS_CHUNK_SIZE - 1) // _LLM_OPTIONS_CHUNK_SIZE}, "
+            f"if none in this slice match, return matched_index: null so the next slice is checked)"
+            if len(scan_opts) > _LLM_OPTIONS_CHUNK_SIZE
+            else ""
+        )
+
+        prompt = f"""You are a precise semantic form-filling assistant for a job application dropdown.
+Select the SINGLE best matching option from the REAL AVAILABLE OPTIONS below{chunk_note}.
 
 FIELD / QUESTION CONTEXT:
 - Field Label: "{field_label or 'Unknown dropdown'}"
@@ -93,7 +132,7 @@ RULES:
    - Requested a country name for Phone Country Code -> pick the matching option with its country name and/or dial code (e.g. "Country (+CC)").
    - Requested "5 years" -> pick "4-6 years" or "5+ years" if present.
    - If the field is a country/location dropdown and the candidate's preferred country does not exist (e.g. EU-only list), return null unless the candidate context explicitly names a valid country in the list.
-2. NEVER invent an index outside 0..{len(options[:80]) - 1}.
+2. NEVER invent an index outside 0..{len(chunk) - 1}.
 3. If NONE of the real options match the question/candidate at all, set "matched_index": null.
 4. If the list looks like a partial/async search result and you suggest a better short search term (e.g. "Viet" or "Upper"), put it in "search_hint", otherwise null.
 
@@ -105,37 +144,39 @@ Respond strictly in valid JSON:
   "reasoning": "<one short sentence>"
 }}"""
 
-    try:
-        resp = safe_chat_completion(
-            client=client,
-            model=model_name,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.0,
-            max_tokens=300,
-            reasoning_effort="none",
-            task_name="dropdown_option_match",
-        )
-        raw = (resp.choices[0].message.content or "") if resp and resp.choices else ""
-        parsed = parse_general_json(raw)
-        if isinstance(parsed, dict):
-            idx = parsed.get("matched_index")
-            if isinstance(idx, int) and 0 <= idx < len(options):
-                return {
-                    "matched_index": idx,
-                    "matched_option": options[idx],
+        try:
+            resp = safe_chat_completion(
+                client=client,
+                model=model_name,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.0,
+                max_tokens=300,
+                reasoning_effort="none",
+                task_name="dropdown_option_match",
+            )
+            raw = (resp.choices[0].message.content or "") if resp and resp.choices else ""
+            parsed = parse_general_json(raw)
+            if isinstance(parsed, dict):
+                idx = parsed.get("matched_index")
+                if isinstance(idx, int) and 0 <= idx < len(chunk):
+                    global_idx = chunk_start + idx
+                    return {
+                        "matched_index": global_idx,
+                        "matched_option": options[global_idx],
+                        "search_hint": parsed.get("search_hint"),
+                        "reasoning": parsed.get("reasoning", ""),
+                    }
+                last_result = {
+                    "matched_index": None,
+                    "matched_option": None,
                     "search_hint": parsed.get("search_hint"),
                     "reasoning": parsed.get("reasoning", ""),
                 }
-            return {
-                "matched_index": None,
-                "matched_option": None,
-                "search_hint": parsed.get("search_hint"),
-                "reasoning": parsed.get("reasoning", ""),
-            }
-    except Exception as e_llm:
-        print(f"[Dropdown LLM] Ошибка семантического подбора опции: {e_llm}")
+        except Exception as e_llm:
+            print(f"[Dropdown LLM] Ошибка семантического подбора опции: {e_llm}")
+            return {"matched_index": None, "search_hint": None, "reasoning": "LLM parse failed"}
 
-    return {"matched_index": None, "search_hint": None, "reasoning": "LLM parse failed"}
+    return last_result
 
 
 def _llm_suggest_autocomplete_query(
@@ -198,10 +239,7 @@ Respond strictly in valid JSON:
 
 def _fallback_match_index(options: List[str], target_val: str) -> Optional[int]:
     """Детерминированное точное/префиксное сопоставление, когда LLM-клиент не передан (оффлайн-тесты)."""
-    def _norm(s: str) -> str:
-        return re.sub(r"\s+", " ", re.sub(r"[()]+", " ", (s or "").lower())).strip()
-
-    t_norm = _norm(target_val)
+    t_norm = _normalize_option_text(target_val)
     if not t_norm:
         return None
     tokens = [t for t in t_norm.split(" ") if t]
@@ -209,7 +247,7 @@ def _fallback_match_index(options: List[str], target_val: str) -> Optional[int]:
     best_idx = None
     best_score = 0
     for idx, opt in enumerate(options):
-        o_norm = _norm(opt)
+        o_norm = _normalize_option_text(opt)
         if not o_norm:
             continue
         score = 0
@@ -230,14 +268,11 @@ def _fallback_match_index(options: List[str], target_val: str) -> Optional[int]:
 
 
 def _find_exact_match_index(options: List[str], target_val: str) -> Optional[int]:
-    def _norm(s: str) -> str:
-        return re.sub(r"\s+", " ", re.sub(r"[()]+", " ", (s or "").lower())).strip()
-
-    t_norm = _norm(target_val)
+    t_norm = _normalize_option_text(target_val)
     if not t_norm:
         return None
     for idx, opt in enumerate(options):
-        if _norm(opt) == t_norm:
+        if _normalize_option_text(opt) == t_norm:
             return idx
     return None
 

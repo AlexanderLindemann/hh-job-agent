@@ -3673,6 +3673,20 @@ def route_and_apply(
                     and not landed_url.startswith("chrome-error://")
                 )
                 fail_url = landed_url if is_real_landed else current_url
+                nav_low = (nav_reason or "").lower()
+                if "http 403" in nav_low or "403 forbidden" in nav_low:
+                    return RouteOutcome(
+                        False,
+                        "blocked_antibot",
+                        current_platform,
+                        PLATFORM_STAGE_NAMES.get(current_platform, "External ATS"),
+                        f"Антибот-защита (HTTP 403) на {fail_url} — требуется ручной отклик",
+                        title=vacancy_title,
+                        company=company,
+                        final_url=fail_url,
+                        score=score,
+                        lang=lang,
+                    )
                 return _report_failed_outcome(
                     RouteOutcome(
                         False, "failed", current_platform,

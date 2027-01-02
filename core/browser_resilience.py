@@ -255,10 +255,11 @@ def is_page_loaded(
             const rs = document.readyState || '';
             const title = (document.title || '').trim();
             const bodyText = document.body ? (document.body.innerText || '').trim() : '';
+            const interactiveCount = document.querySelectorAll('a[href], button, input, textarea, select, form').length;
             const hasBusy = Boolean(
                 document.querySelector('[aria-busy="true"], .spinner, .loading, .fd-busy-indicator, [data-automation-id="loadingBar"]')
             );
-            return { readyState: rs, title, bodyText: bodyText.slice(0, 1500), bodyLen: bodyText.length, hasBusy };
+            return { readyState: rs, title, bodyText: bodyText.slice(0, 1500), bodyLen: bodyText.length, interactiveCount, hasBusy };
         }""")
     except Exception as e:
         return False, f"Ошибка проверки DOM: {e}"
@@ -267,12 +268,22 @@ def is_page_loaded(
         return False, "DOM не вернул состояние готовности"
 
     rs = (state.get("readyState") or "").lower()
+    body_len = int(state.get("bodyLen") or 0)
+    interactive_count = int(state.get("interactiveCount") or 0)
     if require_ready_state and rs not in ("interactive", "complete"):
-        return False, f"Документ ещё не готов (readyState={rs or 'unknown'})"
+        # Медленные внешние скрипты/метрики иногда держат readyState='loading' после commit-фолбэка,
+        # хотя основной SSR-контент и форма уже отрендерились в DOM (напр. usetech.ru).
+        has_usable_dom = (
+            rs == "loading"
+            and body_len >= max(min_text_len, 250)
+            and interactive_count >= 3
+            and not state.get("hasBusy")
+        )
+        if not has_usable_dom:
+            return False, f"Документ ещё не готов (readyState={rs or 'unknown'})"
 
     title_low = (state.get("title") or "").lower()
     body_low = (state.get("bodyText") or "").lower()
-    body_len = int(state.get("bodyLen") or 0)
 
     if not ignore_http_title and not _is_page_verified_live(page):
         if any(b in title_low for b in ["403 forbidden", "403 - forbidden", "access denied", "404 not found", "error 403", "error 404", "502 bad gateway", "503 service unavailable"]):
